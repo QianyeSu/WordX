@@ -571,6 +571,32 @@ fn read_bibtex_value(input: &str) -> Result<(String, &str), CiteError> {
     Ok((combined, rest))
 }
 
+fn is_single_braced_group(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'{' || bytes[bytes.len() - 1] != b'}' {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let adv = s[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + adv;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return i == bytes.len() - 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn parse_bibtex_authors(raw: &str) -> (Vec<Value>, String) {
     if raw.trim().is_empty() {
         return (Vec::new(), String::new());
@@ -578,8 +604,24 @@ fn parse_bibtex_authors(raw: &str) -> (Vec<Value>, String) {
     let mut authors = Vec::new();
     let mut first_family = String::new();
 
-    for part in split_authors_and(raw) {
-        let trimmed = collapse_whitespace(&unescape_latex(part.trim()));
+    for raw_part in split_authors_and(raw) {
+        let raw_trimmed = raw_part.trim();
+        if raw_trimmed.is_empty() {
+            continue;
+        }
+        if is_single_braced_group(raw_trimmed) {
+            let interior = &raw_trimmed[1..raw_trimmed.len() - 1];
+            let trimmed = collapse_whitespace(&unescape_latex(interior));
+            if trimmed.is_empty() {
+                continue;
+            }
+            if first_family.is_empty() {
+                first_family = trimmed.clone();
+            }
+            authors.push(json!({ "literal": trimmed }));
+            continue;
+        }
+        let trimmed = collapse_whitespace(&unescape_latex(raw_trimmed));
         if trimmed.is_empty() {
             continue;
         }
@@ -597,18 +639,50 @@ fn parse_bibtex_authors(raw: &str) -> (Vec<Value>, String) {
     (authors, first_family)
 }
 
+fn is_bib_author_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
 fn split_authors_and(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
     let mut parts = Vec::new();
     let mut last = 0usize;
-    let lower = raw.to_ascii_lowercase();
-    let mut idx = 0usize;
-    while let Some(pos) = lower[idx..].find(" and ") {
-        let abs = idx + pos;
-        parts.push(&raw[last..abs]);
-        last = abs + 5;
-        idx = last;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let adv = raw[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + adv;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0
+                && is_bib_author_ws(b)
+                && bytes
+                    .get(i + 1..i + 4)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"and"))
+                && bytes.get(i + 4).is_some_and(|&nb| is_bib_author_ws(nb)) =>
+            {
+                parts.push(raw[last..i].trim());
+                last = i + 4;
+                i = last;
+            }
+            _ => {
+                let adv = raw[i..].chars().next().map_or(1, char::len_utf8);
+                i += adv;
+            }
+        }
     }
-    parts.push(&raw[last..]);
+    parts.push(raw[last..].trim());
     parts
 }
 
@@ -989,6 +1063,7 @@ fn unescape_latex_inner(
                             after_cmd = &after_cmd[ws_len..];
                             if after_cmd.starts_with('{') {
                                 if let Some(rel_close) = find_matching_brace(after_cmd) {
+                                    let before_arg1 = out.len();
                                     let inner = &after_cmd[1..rel_close];
                                     unescape_latex_inner(
                                         inner,
@@ -1004,8 +1079,8 @@ fn unescape_latex_inner(
                                         let tail_trim = &tail[tail_ws..];
                                         if tail_trim.starts_with('{') {
                                             if let Some(c2) = find_matching_brace(tail_trim) {
-                                                // Replace URL with link label
-                                                out.clear();
+                                                // Replace URL with link label while preserving preceding text
+                                                out.truncate(before_arg1);
                                                 unescape_latex_inner(
                                                     &tail_trim[1..c2],
                                                     preserve_tilde,
@@ -1070,7 +1145,10 @@ fn is_unicode_hex_escape(rest_after_backslash: &str) -> bool {
         }
         return false;
     }
-    after_u.len() >= 4 && after_u[..4].bytes().all(|b| b.is_ascii_hexdigit())
+    after_u
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
 }
 
 fn is_alpha_accent_cmd(c: char, after_c: &str) -> bool {
@@ -2498,5 +2576,60 @@ ER  -
         assert_eq!(extract_year("1000"), Some("1000".to_string()));
         assert_eq!(extract_year("0999"), None);
         assert_eq!(extract_year("2101"), None);
+    }
+
+    #[test]
+    fn unescapes_utf8_unicode_escape_href_and_parses_multiline_and_corporate_bibtex_authors() {
+        // \u followed by non-ASCII UTF-8 must not panic
+        let u_cjk = unescape_latex(r"\u中文");
+        assert!(!u_cjk.is_empty());
+
+        // \href preserves preceding text
+        assert_eq!(
+            unescape_latex(r"See \href{https://example.com}{Appendix A} for details"),
+            "See Appendix A for details"
+        );
+
+        let bib = r#"
+@article{MultiLine2025,
+  author = {Smith, Alice and
+  Jones, Bob},
+  title = {Multi-line Author Separator},
+  year = {2025}
+}
+@report{Who2024,
+  author = {{World Health Organization}},
+  title = {Global Health Report},
+  year = {2024}
+}
+@report{Fao2024,
+  author = {{Food and Agriculture Organization}},
+  title = {World Food Outlook},
+  year = {2024}
+}
+"#;
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(
+            entries[0].csl_json["author"],
+            json!([
+                { "family": "Smith", "given": "Alice" },
+                { "family": "Jones", "given": "Bob" }
+            ])
+        );
+        assert_eq!(entries[0].first_author, "Smith");
+
+        assert_eq!(
+            entries[1].csl_json["author"],
+            json!([{ "literal": "World Health Organization" }])
+        );
+        assert_eq!(entries[1].first_author, "World Health Organization");
+
+        assert_eq!(
+            entries[2].csl_json["author"],
+            json!([{ "literal": "Food and Agriculture Organization" }])
+        );
+        assert_eq!(entries[2].first_author, "Food and Agriculture Organization");
     }
 }

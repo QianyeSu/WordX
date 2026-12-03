@@ -285,8 +285,20 @@ impl McpSandbox {
             );
         }
         validate_lexical_path(raw)?;
-        if raw.exists() {
-            return self.check_read_path(raw);
+        match fs::symlink_metadata(raw) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "access denied: refusing to write through symbolic link '{}'",
+                        raw.display()
+                    ));
+                }
+                return self.check_read_path(raw);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("cannot inspect target '{}': {e}", raw.display()));
+            }
         }
         if raw.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(format!(
@@ -308,6 +320,21 @@ impl McpSandbox {
             )
         })?;
         let candidate = canon_parent.join(file_name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "access denied: refusing to write through symbolic link '{}'",
+                    raw.display()
+                ));
+            }
+            Ok(_) => {
+                return self.check_read_path(&candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("cannot inspect target '{}': {e}", raw.display()));
+            }
+        }
         let cand_cmp = strip_verbatim_drive_path(&candidate);
         if self
             .allowed_roots
@@ -322,6 +349,114 @@ impl McpSandbox {
             ))
         }
     }
+}
+
+/// Validates a Better BibTeX RPC URL to prevent SSRF and HTTP/CRLF header smuggling.
+fn validate_mcp_bbt_url(raw: &str) -> Result<&str, String> {
+    let err = || {
+        "access denied: bbt_url must target loopback Better BibTeX RPC (127.0.0.1, localhost, or [::1], optional http://, /better-bibtex/...)"
+            .to_string()
+    };
+    if raw.is_empty()
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || raw.chars().any(char::is_whitespace)
+    {
+        return Err(err());
+    }
+    let after_scheme = if raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &raw[7..]
+    } else if raw.contains("://") {
+        return Err(err());
+    } else {
+        raw
+    };
+    let (authority, path_rest) = match after_scheme.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (after_scheme, None),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return Err(err());
+    }
+    let valid_port = |port_str: &str| -> bool {
+        !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().ok().is_some_and(|p| p >= 1)
+    };
+    let host_ok = if authority.starts_with('[') {
+        if let Some(rest) = authority.strip_prefix("[::1]") {
+            if rest.is_empty() {
+                true
+            } else if let Some(port_str) = rest.strip_prefix(':') {
+                valid_port(port_str)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        port_opt.is_none_or(valid_port)
+            && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+    };
+    if !host_ok {
+        return Err(err());
+    }
+    if let Some(rest) = path_rest.filter(|p| !p.is_empty()) {
+        if rest.contains('?')
+            || rest.contains('#')
+            || rest.contains('\\')
+            || rest.split('/').any(|seg| seg == "..")
+            || !(rest == "better-bibtex" || rest.starts_with("better-bibtex/"))
+        {
+            return Err(err());
+        }
+    }
+    Ok(raw)
+}
+
+/// Validates a CSL style reference (alias, Zotero style URI, or sandboxed `.csl` path)
+/// before any filesystem `.exists()` probe.
+fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty style identifier".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if trimmed.contains('\0') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!(
+                "invalid control character in style URI '{trimmed}'"
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    let p = Path::new(trimmed);
+    validate_lexical_path(p)?;
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "access denied: parent '..' traversal not allowed in style reference '{trimmed}'"
+        ));
+    }
+    let looks_path_like = trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.starts_with('.')
+        || lower.ends_with(".csl");
+    if looks_path_like || p.exists() {
+        return Ok(sandbox.check_read_path(p)?.display().to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -882,6 +1017,9 @@ impl McpDocCache {
     }
 
     fn invalidate_prefix(&mut self, dir: &Path) {
+        if self.entries.is_empty() || validate_lexical_path(dir).is_err() {
+            return;
+        }
         let canon_dir = canonical_cache_path(dir);
         let mut idx = 0;
         while idx < self.entries.len() {
@@ -910,6 +1048,9 @@ impl McpDocCache {
     }
 
     fn invalidate_path(&mut self, path: &Path) {
+        if self.entries.is_empty() || validate_lexical_path(path).is_err() {
+            return;
+        }
         let canon = canonical_cache_path(path);
         let mut idx = 0;
         while idx < self.entries.len() {
@@ -1156,7 +1297,7 @@ fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value
         }
         return;
     }
-    for key in ["file", "output", "base"] {
+    for key in ["file", "output", "base", "target"] {
         if let Some(p) = opt_str(args, key) {
             cache.invalidate_path(Path::new(p));
         }
@@ -1166,6 +1307,11 @@ fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value
             for p in arr.iter().filter_map(Value::as_str) {
                 cache.invalidate_path(Path::new(p));
             }
+        }
+    }
+    if name == "wordx_merge" {
+        if let Some(out_dir) = opt_str(args, "out_dir") {
+            cache.invalidate_prefix(Path::new(out_dir));
         }
     }
 }
@@ -1208,6 +1354,78 @@ fn overwrite_denied_message(dest: &Path, server_policy: bool) -> String {
     }
 }
 
+fn check_split_overwrite_policy(
+    input_raw: Option<&str>,
+    out_dir_raw: Option<&str>,
+    prefix_opt: Option<&str>,
+    force: bool,
+    sandbox: &McpSandbox,
+    server_policy: bool,
+) -> Result<(), String> {
+    if force {
+        return Err(
+            "overwrite denied: split force=true is disallowed under --no-overwrite / overwrite=false"
+                .to_string(),
+        );
+    }
+    let Some(dir_raw) = out_dir_raw.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let out_dir = sandbox.check_write_path(Path::new(dir_raw))?;
+    if out_dir.is_file() {
+        return Err(overwrite_denied_message(&out_dir, server_policy));
+    }
+    if out_dir.is_dir() {
+        let prefix = prefix_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                input_raw
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| Path::new(s).file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "part".to_string());
+        let expected_prefix = format!("{prefix}_");
+        if let Ok(entries) = fs::read_dir(&out_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    if fname.starts_with(&expected_prefix) && fname.ends_with(".docx") {
+                        return Err(overwrite_denied_message(&p, server_policy));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_dir_existing_files_overwrite_policy(
+    dir_raw: &str,
+    sandbox: &McpSandbox,
+    server_policy: bool,
+) -> Result<(), String> {
+    let dir = sandbox.check_write_path(Path::new(dir_raw))?;
+    if dir.is_file() {
+        return Err(overwrite_denied_message(&dir, server_policy));
+    }
+    if dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink() || m.is_file())
+                {
+                    return Err(overwrite_denied_message(&p, server_policy));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_output_overwrite_policy(
     name: &str,
     args: &Value,
@@ -1245,38 +1463,166 @@ fn check_output_overwrite_policy(
         if dest.exists() {
             return Err(overwrite_denied_message(&dest, opts.no_overwrite));
         }
-        return Ok(());
+    } else {
+        let file_is_readonly_input = matches!(
+            name,
+            "wordx_export"
+                | "wordx_split"
+                | "wordx_cite_list"
+                | "wordx_diff"
+                | "wordx_merge"
+                | "wordx_review_export_clean"
+        ) || (name == "wordx_cite_sync_preview"
+            && matches!(
+                opt_str(args, "action"),
+                Some(
+                    "import"
+                        | "styles_install"
+                        | "styles_list"
+                        | "styles_search"
+                        | "styles_info"
+                        | "prefs_get"
+                )
+            ))
+            || (name == "wordx_eq_xref" && opt_str(args, "action") == Some("sync_frontmatter"))
+            || (name == "wordx_review_accept" && opt_str(args, "action") == Some("export_clean"));
+        if !file_is_readonly_input {
+            if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
+                let dest = sandbox.check_write_path(Path::new(file_raw))?;
+                if dest.exists() {
+                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+                }
+            }
+        }
     }
-    let file_is_readonly_input = matches!(
-        name,
-        "wordx_export"
-            | "wordx_split"
-            | "wordx_cite_list"
-            | "wordx_diff"
-            | "wordx_merge"
-            | "wordx_review_export_clean"
-    ) || (name == "wordx_cite_sync_preview"
-        && matches!(
-            opt_str(args, "action"),
-            Some(
-                "import"
-                    | "styles_install"
-                    | "styles_list"
-                    | "styles_search"
-                    | "styles_info"
-                    | "prefs_get"
-            )
-        ))
-        || (name == "wordx_eq_xref" && opt_str(args, "action") == Some("sync_frontmatter"))
-        || (name == "wordx_review_accept" && opt_str(args, "action") == Some("export_clean"));
-    if !file_is_readonly_input {
-        if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
-            let dest = sandbox.check_write_path(Path::new(file_raw))?;
+
+    // Enforce overwrite checks across all secondary destinations.
+    if matches!(name, "wordx_figure_edit" | "wordx_table_edit") {
+        if let Some(arr) = args.get("cross_docs").and_then(Value::as_array) {
+            for entry in arr {
+                let raw = entry
+                    .as_str()
+                    .ok_or_else(|| "cross_docs array entries must be path strings".to_string())?;
+                let r = sandbox.check_read_path(Path::new(raw))?;
+                let dest = sandbox.check_write_path(&r)?;
+                if dest.exists() {
+                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+                }
+            }
+        }
+    }
+
+    if name == "wordx_eq_xref"
+        && opt_str(args, "action") == Some("sync_frontmatter")
+        && !opt_bool(args, "check_only", false)
+    {
+        if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+            for entry in arr {
+                let raw = entry
+                    .as_str()
+                    .ok_or_else(|| "targets array entries must be path strings".to_string())?;
+                let r = sandbox.check_read_path(Path::new(raw))?;
+                let dest = sandbox.check_write_path(&r)?;
+                if dest.exists() {
+                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+                }
+            }
+        } else if let Some(single) = opt_str(args, "target").filter(|s| !s.is_empty()) {
+            let r = sandbox.check_read_path(Path::new(single))?;
+            let dest = sandbox.check_write_path(&r)?;
             if dest.exists() {
                 return Err(overwrite_denied_message(&dest, opts.no_overwrite));
             }
         }
     }
+
+    if name == "wordx_merge" {
+        let action = opt_str(args, "action");
+        let is_split = action == Some("split")
+            || (action != Some("merge_feedback")
+                && args.get("into").is_none()
+                && args.get("from").is_none()
+                && args.get("parts").is_none()
+                && (args.get("out_dir").is_some()
+                    || args.get("split_by").is_some()
+                    || args.get("ranges").is_some()));
+        if is_split {
+            let src_raw = opt_str(args, "file").or_else(|| opt_str(args, "base"));
+            check_split_overwrite_policy(
+                src_raw,
+                opt_str(args, "out_dir"),
+                opt_str(args, "prefix"),
+                opt_bool(args, "force", false),
+                sandbox,
+                opts.no_overwrite,
+            )?;
+        }
+    }
+
+    if name == "wordx_batch" {
+        if let Some(ops) = args.get("ops").and_then(Value::as_array) {
+            let src_raw = opt_str(args, "file");
+            for op in ops {
+                if op.get("op").and_then(Value::as_str) == Some("split") {
+                    check_split_overwrite_policy(
+                        src_raw,
+                        op.get("out_dir").and_then(Value::as_str),
+                        op.get("prefix").and_then(Value::as_str),
+                        op.get("force").and_then(Value::as_bool).unwrap_or(false),
+                        sandbox,
+                        opts.no_overwrite,
+                    )?;
+                }
+            }
+        }
+    }
+
+    if name == "wordx_cite_sync_preview" && opt_str(args, "action") == Some("styles_install") {
+        if let Some(csl_raw) = opt_str(args, "csl_file").filter(|s| !s.is_empty()) {
+            let csl_file = sandbox.check_read_path(Path::new(csl_raw))?;
+            let styles_dir = match opt_str(args, "styles_dir") {
+                Some(d) => sandbox.check_write_path(Path::new(d))?,
+                None => {
+                    let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
+                        .ok_or_else(|| {
+                            "unable to determine Zotero styles directory; pass styles_dir"
+                                .to_string()
+                        })?;
+                    sandbox.check_write_path(&discovered)?
+                }
+            };
+            let dry_rep = apply_cite_styles_install(&csl_file, Some(&styles_dir), true)?;
+            if dry_rep.overwrote_existing {
+                let dest = styles_dir.join(format!("{}.csl", dry_rep.style.slug));
+                return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+            }
+        }
+    }
+
+    if name == "wordx_export" {
+        match opt_str(args, "action") {
+            Some("pages") => {
+                if let Some(out_dir_raw) = opt_str(args, "out_dir").filter(|s| !s.is_empty()) {
+                    check_dir_existing_files_overwrite_policy(
+                        out_dir_raw,
+                        sandbox,
+                        opts.no_overwrite,
+                    )?;
+                }
+            }
+            Some("md") => {
+                if let Some(media_raw) = opt_str(args, "extract_media").filter(|s| !s.is_empty()) {
+                    check_dir_existing_files_overwrite_policy(
+                        media_raw,
+                        sandbox,
+                        opts.no_overwrite,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+
     Ok(())
 }
 
@@ -2155,6 +2501,12 @@ fn dispatch_tool(
                     let fmt = resolve_bib_export_format(export_arg, out_path.as_deref())?;
                     let rep = apply_cite_export_bib(&cached.pkg, fmt)?;
                     if let Some(ref p) = out_path {
+                        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                            return Err(format!(
+                                "access denied: refusing to write through symbolic link '{}'",
+                                p.display()
+                            ));
+                        }
                         if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                         }
@@ -2242,7 +2594,9 @@ fn dispatch_tool(
                 None => None,
             };
             let use_bbt = opt_bool(args, "bbt", false);
-            let bbt_url = opt_str(args, "bbt_url");
+            let bbt_url = opt_str(args, "bbt_url")
+                .map(validate_mcp_bbt_url)
+                .transpose()?;
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
             let filter = ZoteroSearchFilter {
                 collection: opt_str(args, "collection").map(str::to_string),
@@ -3210,6 +3564,9 @@ fn dispatch_tool(
                 None => cfg.citation_mode,
             };
 
+            let bbt_url = opt_str(args, "bbt_url")
+                .map(validate_mcp_bbt_url)
+                .transpose()?;
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
             let mut rep = apply_cite_inject_with_bbt_and_library(
@@ -3230,7 +3587,7 @@ fn dispatch_tool(
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
                 opt_bool(args, "bbt", false),
-                opt_str(args, "bbt_url"),
+                bbt_url,
                 library,
                 opt_str(args, "style"),
                 opt_bool(args, "superscript", true),
@@ -5576,14 +5933,7 @@ fn dispatch_tool(
                     let style_ref = opt_str(args, "style_ref")
                         .or_else(|| opt_str(args, "style"))
                         .ok_or_else(|| "missing required 'style_ref' parameter".to_string())?;
-                    let checked_style_ref = if Path::new(style_ref).exists() {
-                        sandbox
-                            .check_read_path(Path::new(style_ref))?
-                            .display()
-                            .to_string()
-                    } else {
-                        style_ref.to_string()
-                    };
+                    let checked_style_ref = validate_mcp_style_ref(style_ref, sandbox)?;
                     let styles_dir = match opt_str(args, "styles_dir") {
                         Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
                         None => None,
@@ -6034,14 +6384,7 @@ fn dispatch_tool(
                 }
                 "switch_style" => {
                     let style_raw = req_str(args, "style")?;
-                    let style_checked = if Path::new(style_raw).exists() {
-                        sandbox
-                            .check_read_path(Path::new(style_raw))?
-                            .display()
-                            .to_string()
-                    } else {
-                        style_raw.to_string()
-                    };
+                    let style_checked = validate_mcp_style_ref(style_raw, sandbox)?;
                     let styles_dir = match opt_str(args, "styles_dir") {
                         Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
                         None => None,
@@ -12410,8 +12753,19 @@ mod tests {
             }
         });
 
-        // Unbindable port 0 for offline BBT fallback check (avoids ephemeral drop/rebind TOCTOU).
-        let closed_addr = "127.0.0.1:0";
+        // Deterministic unavailable BBT listener (avoids port 0 rejection & ephemeral drop/rebind TOCTOU).
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap().to_string();
+        let closed_handle = thread::spawn(move || {
+            if let Ok((mut s, _)) = closed_listener.accept() {
+                let mut req_buf = [0u8; 4096];
+                let _ = s.read(&mut req_buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+            }
+        });
 
         let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
@@ -12498,6 +12852,7 @@ mod tests {
         assert!(doc_xml.contains("Adaptive Solver Analysis"));
         assert!(doc_xml.contains("Mock BBT Discovery"));
 
+        let _ = closed_handle.join();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -18007,5 +18362,704 @@ mod tests {
         assert!(!final_doc.contains("ZHAO M"), "{final_doc}");
         assert!(final_doc.contains("Updated MCP Study"));
         assert!(final_doc.contains("http://zotero.org/users/local/0/items/MCPKEY01"));
+    }
+
+    fn try_create_test_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(target, link) {
+                Ok(()) => true,
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(1 | 1314))
+                        || matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    false
+                }
+                Err(e) => panic!("unexpected symlink_file error: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_issue_280_bbt_url_ssrf_and_crlf_validation() {
+        assert_eq!(tool_definitions().len(), 50);
+
+        for ok in [
+            "127.0.0.1:23119",
+            "127.0.0.1",
+            "http://127.0.0.1:23119",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:23119/better-bibtex/json-rpc",
+            "http://localhost:23119/better-bibtex/cayw",
+            "http://LOCALHOST:23119/better-bibtex/json-rpc",
+            "[::1]",
+            "[::1]:23119",
+            "http://[::1]:23119/better-bibtex/json-rpc",
+        ] {
+            assert!(
+                validate_mcp_bbt_url(ok).is_ok(),
+                "expected valid bbt_url for {ok:?}"
+            );
+        }
+
+        for bad in [
+            "",
+            "http://127.0.0.1:23119/better-bibtex/json-rpc\r\nX-Injected: 1",
+            "http://127.0.0.1:23119/better-bibtex/json-rpc\nHost: evil.com",
+            "http://127.0.0.1:23119\t/better-bibtex/json-rpc",
+            "http://127.0.0.1:23119 /better-bibtex/json-rpc",
+            "https://127.0.0.1:23119/better-bibtex/json-rpc",
+            "ftp://127.0.0.1:23119/better-bibtex/json-rpc",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://example.com/better-bibtex/json-rpc",
+            "http://127.0.0.2:23119/better-bibtex/json-rpc",
+            "http://0.0.0.0:23119/better-bibtex/json-rpc",
+            "http://[::ffff:127.0.0.1]:23119/better-bibtex/json-rpc",
+            "http://evil.com@127.0.0.1:23119/better-bibtex/json-rpc",
+            "http://127.0.0.1:23119?evil=1",
+            "http://127.0.0.1:23119#frag",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:abc",
+            "127.0.0.1:",
+            "http://127.0.0.1:23119/admin",
+            "http://127.0.0.1:23119/better-bibtex-evil",
+            "http://127.0.0.1:23119/better-bibtex/../admin",
+            "中文测试",
+            "éééé",
+            "ab中文测试",
+        ] {
+            let err = validate_mcp_bbt_url(bad).unwrap_err();
+            assert_eq!(
+                classify_mcp_error(&err),
+                McpErrorCode::PathDenied,
+                "expected PATH_DENIED for {bad:?}: {err}"
+            );
+        }
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_280_bbt_guard");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("paper.docx");
+        create_doc_with_para(&doc_path, "Paper", "Claim one");
+        let doc_s = doc_path.display().to_string();
+        let cfg = WordxConfig::default();
+
+        // Search under --read-only must still reject bad bbt_url with PATH_DENIED.
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let ro_req = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_search",
+                    "arguments": { "query": "test", "bbt": true, "bbt_url": "http://169.254.169.254/latest/meta-data/" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_search",
+                    "arguments": { "query": "test", "bbt": false, "bbt_url": "http://127.0.0.1:23119/better-bibtex/json-rpc\r\nEvil: 1" }
+                }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_req.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps.len(), 2);
+        for r in &ro_resps {
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            assert_eq!(
+                r["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{r}"
+            );
+        }
+
+        // Inject must reject bad bbt_url before touching cite_cmds.
+        let rw_sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let rw_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &doc_s,
+                        "anchor": "Claim one",
+                        "keys": ["@Smith2024"],
+                        "bbt": true,
+                        "bbt_url": "https://127.0.0.1:23119/better-bibtex/json-rpc"
+                    }
+                }
+            })
+        );
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(rw_req.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let rw_resp: Value =
+            serde_json::from_str(String::from_utf8(rw_out).unwrap().trim()).unwrap();
+        assert_eq!(rw_resp["result"]["isError"], true, "{rw_resp}");
+        assert_eq!(
+            rw_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{rw_resp}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_issue_281_style_ref_symlinks_and_cache_invalidation() {
+        assert_eq!(tool_definitions().len(), 50);
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_281_sandbox");
+        let dir = _dir_guard.path().to_path_buf();
+        let _outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_281_outside");
+        let outside_dir = _outside_guard.path().to_path_buf();
+
+        let outside_csl = outside_dir.join("outside-style.csl");
+        fs::write(
+            &outside_csl,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">"#,
+                r#"<info><title>Outside Style</title><id>http://example.com/outside</id>"#,
+                r#"<category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+
+        let doc_path = dir.join("paper.docx");
+        create_doc_with_para(&doc_path, "Paper", "Intro text");
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. Untrimmed & lexical style_ref checks
+        assert_eq!(
+            validate_mcp_style_ref("  nature  ", &sandbox).unwrap(),
+            "nature"
+        );
+        assert_eq!(
+            validate_mcp_style_ref("  http://www.zotero.org/styles/nature  ", &sandbox).unwrap(),
+            "http://www.zotero.org/styles/nature"
+        );
+        let dotdot_outside = dir
+            .join("..")
+            .join(outside_dir.file_name().unwrap())
+            .join("outside-style.csl");
+        for blocked_ref in [
+            format!("  {}  ", outside_csl.display()),
+            format!("  {}  ", dotdot_outside.display()),
+            "../nonexistent_escape.csl".to_string(),
+            r"  \\server\share\evil.csl  ".to_string(),
+            "  CON  ".to_string(),
+        ] {
+            let err = validate_mcp_style_ref(&blocked_ref, &sandbox).unwrap_err();
+            assert_eq!(
+                classify_mcp_error(&err),
+                McpErrorCode::PathDenied,
+                "expected PATH_DENIED for {blocked_ref:?}: {err}"
+            );
+        }
+
+        // Verify styles_info and switch_style both block untrimmed outside .csl via server dispatch.
+        let padded_outside = format!(" {} ", outside_csl.display());
+        let doc_s = doc_path.display().to_string();
+        let reqs_style = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "action": "styles_info", "style_ref": &padded_outside }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "action": "switch_style", "file": &doc_s, "style": &padded_outside }
+                }
+            }),
+        );
+        let mut out_style = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs_style.as_bytes()),
+            &mut out_style,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps_style: Vec<Value> = String::from_utf8(out_style)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps_style.len(), 2);
+        for r in &resps_style {
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            assert_eq!(
+                r["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{r}"
+            );
+        }
+
+        // 2. Dangling & child symlink write protections
+        let outside_nonexistent = outside_dir.join("dangling_target.docx");
+        let dangling_link = dir.join("dangling.docx");
+        if try_create_test_symlink(&outside_nonexistent, &dangling_link) {
+            let err = sandbox.check_write_path(&dangling_link).unwrap_err();
+            assert!(
+                err.contains("symbolic link"),
+                "expected symlink denial: {err}"
+            );
+            assert_eq!(classify_mcp_error(&err), McpErrorCode::PathDenied);
+            assert!(!outside_nonexistent.exists());
+
+            // wordx_cite_list output symlink check
+            let cite_link = dir.join("cite_out.bib");
+            let outside_bib = outside_dir.join("pwned.bib");
+            if try_create_test_symlink(&outside_bib, &cite_link) {
+                let cite_link_s = cite_link.display().to_string();
+                let req_cite = format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                        "params": {
+                            "name": "wordx_cite_list",
+                            "arguments": { "file": &doc_s, "export": "bib", "output": &cite_link_s }
+                        }
+                    })
+                );
+                let mut out_cite = Vec::new();
+                run_mcp_server_with_opts(
+                    Cursor::new(req_cite.as_bytes()),
+                    &mut out_cite,
+                    &sandbox,
+                    &McpOptions::default(),
+                    &cfg,
+                )
+                .unwrap();
+                let resp_cite: Value =
+                    serde_json::from_str(String::from_utf8(out_cite).unwrap().trim()).unwrap();
+                assert_eq!(resp_cite["result"]["isError"], true, "{resp_cite}");
+                assert_eq!(
+                    resp_cite["result"]["structuredContent"]["code"], "PATH_DENIED",
+                    "{resp_cite}"
+                );
+                assert!(!outside_bib.exists());
+            }
+
+            // doc_cmds::apply_export_md_with_opts symlink out_md & media file guards
+            let md_link = dir.join("out_link.md");
+            let outside_md = outside_dir.join("pwned.md");
+            if try_create_test_symlink(&outside_md, &md_link) {
+                let err_md = apply_export_md_with_opts(
+                    &doc_path,
+                    Some(&md_link),
+                    None,
+                    "final",
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap_err();
+                assert!(err_md.contains("symbolic link"), "{err_md}");
+                assert!(!outside_md.exists());
+            }
+
+            let media_doc = dir.join("with_media.docx");
+            apply_new(&media_doc, "blank", "a4", Some("Media"), Some("T"), false).unwrap();
+            let img_src = dir.join("sample.png");
+            fs::write(
+                &img_src,
+                [
+                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
+                    0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+                    0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44,
+                    0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D,
+                    0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42,
+                    0x60, 0x82,
+                ],
+            )
+            .unwrap();
+            let mut mpkg = DocxPackage::open(&media_doc).unwrap();
+            apply_figure_insert_with_opts(
+                &mut mpkg,
+                &img_src,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                wordx_review::FigureWrapMode::default(),
+                wordx_review::FigureHAlign::default(),
+            )
+            .unwrap();
+            commit_package(
+                &mut mpkg,
+                &media_doc,
+                &media_doc,
+                false,
+                CommitOptions::default(),
+            )
+            .unwrap();
+
+            let media_dir = dir.join("media_out");
+            fs::create_dir_all(&media_dir).unwrap();
+            let media_link = media_dir.join("image1.png");
+            let outside_png = outside_dir.join("pwned.png");
+            if try_create_test_symlink(&outside_png, &media_link) {
+                let err_media = apply_export_md_with_opts(
+                    &media_doc,
+                    None,
+                    Some(&media_dir),
+                    "final",
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap_err();
+                assert!(err_media.contains("symbolic link"), "{err_media}");
+                assert!(!outside_png.exists());
+            }
+        }
+
+        // 3. McpDocCache empty/lexical early return & invalidate_cache_after_tool for target / out_dir
+        let mut cache = McpDocCache::new();
+        // Empty cache + UNC/DOS paths must return early without error or canonicalize.
+        cache.invalidate_path(Path::new(r"\\server\share\nonexistent.docx"));
+        cache.invalidate_prefix(Path::new("CON"));
+        assert_eq!(cache.cache_stats().entries, 0);
+
+        // Populate cache with a doc and verify UNC/DOS invalidation keeps it intact, while target & out_dir invalidate it.
+        let tgt_doc = dir.join("target_doc.docx");
+        create_doc_with_para(&tgt_doc, "Old Title", "Body text");
+        let _ = cache.get_or_load(&tgt_doc).unwrap();
+        assert_eq!(cache.cache_stats().entries, 1);
+        cache.invalidate_path(Path::new(r"\\server\share\doc.docx"));
+        cache.invalidate_prefix(Path::new("NUL"));
+        assert_eq!(cache.cache_stats().entries, 1);
+
+        invalidate_cache_after_tool(
+            &mut cache,
+            "wordx_eq_xref",
+            &json!({ "action": "sync_frontmatter", "file": &doc_s, "target": tgt_doc.display().to_string() }),
+        );
+        assert_eq!(cache.cache_stats().entries, 0);
+
+        let split_dir = dir.join("split_cache_dir");
+        fs::create_dir_all(&split_dir).unwrap();
+        let split_part = split_dir.join("paper_01.docx");
+        create_doc_with_para(&split_part, "Split", "Chunk 1");
+        let _ = cache.get_or_load(&split_part).unwrap();
+        assert_eq!(cache.cache_stats().entries, 1);
+        invalidate_cache_after_tool(
+            &mut cache,
+            "wordx_merge",
+            &json!({ "action": "split", "file": &doc_s, "out_dir": split_dir.display().to_string() }),
+        );
+        assert_eq!(cache.cache_stats().entries, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn mcp_issue_281_no_overwrite_secondary_destinations() {
+        assert_eq!(tool_definitions().len(), 50);
+
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_281_overwrite_secondary");
+        let dir = _dir_guard.path().to_path_buf();
+
+        let main_doc = dir.join("main.docx");
+        let cross_doc = dir.join("cross.docx");
+        let target_doc = dir.join("target.docx");
+        let target2_doc = dir.join("target2.docx");
+        create_doc_with_para(&main_doc, "Main", "See Figure 1 and Table 1.");
+        create_doc_with_para(&cross_doc, "Cross", "See Figure 1 and Table 1.");
+        create_doc_with_para(&target_doc, "Target", "Old frontmatter");
+        create_doc_with_para(&target2_doc, "Target2", "Old frontmatter 2");
+
+        let cross_before = fs::read(&cross_doc).unwrap();
+        let target_before = fs::read(&target_doc).unwrap();
+        let target2_before = fs::read(&target2_doc).unwrap();
+
+        // Styles dir with pre-existing nature.csl
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+        let existing_csl = styles_dir.join("nature.csl");
+        let csl_sentinel = b"<!-- SENTINEL CSL -->";
+        fs::write(&existing_csl, csl_sentinel).unwrap();
+        let install_src_dir = dir.join("install_src");
+        fs::create_dir_all(&install_src_dir).unwrap();
+        let install_csl = install_src_dir.join("nature.csl");
+        fs::write(
+            &install_csl,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">"#,
+                r#"<info><title>Nature</title><id>http://www.zotero.org/styles/nature</id>"#,
+                r#"<category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+
+        // Split out_dir with existing main_01.docx
+        let split_dir = dir.join("split_out");
+        fs::create_dir_all(&split_dir).unwrap();
+        let split_existing = split_dir.join("main_01.docx");
+        fs::write(&split_existing, b"SPLIT-SENTINEL").unwrap();
+
+        // Export pages dir & extract_media dir with existing files
+        let pages_dir = dir.join("pages_out");
+        fs::create_dir_all(&pages_dir).unwrap();
+        fs::write(pages_dir.join("page-1.png"), b"PNG-SENTINEL").unwrap();
+        let media_dir = dir.join("media_out");
+        fs::create_dir_all(&media_dir).unwrap();
+        fs::write(media_dir.join("image1.png"), b"MEDIA-SENTINEL").unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let cfg = WordxConfig::default();
+
+        let main_s = main_doc.display().to_string();
+        let cross_s = cross_doc.display().to_string();
+        let target_s = target_doc.display().to_string();
+        let target2_s = target2_doc.display().to_string();
+        let fresh1_s = dir.join("fresh1.docx").display().to_string();
+        let fresh2_s = dir.join("fresh2.docx").display().to_string();
+        let fresh3_s = dir.join("fresh3.docx").display().to_string();
+        let fresh_md_s = dir.join("fresh.md").display().to_string();
+        let styles_s = styles_dir.display().to_string();
+        let install_csl_s = install_csl.display().to_string();
+        let split_dir_s = split_dir.display().to_string();
+        let empty_split_dir = dir.join("split_empty");
+        fs::create_dir_all(&empty_split_dir).unwrap();
+        let empty_split_s = empty_split_dir.display().to_string();
+        let pages_dir_s = pages_dir.display().to_string();
+        let media_dir_s = media_dir.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            // 1. wordx_figure_edit with fresh output + existing cross_docs
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_figure_edit",
+                    "arguments": {
+                        "file": &main_s, "action": "sync", "output": &fresh1_s,
+                        "cross_docs": [&cross_s]
+                    }
+                }
+            }),
+            // 2. wordx_table_edit with fresh output + existing cross_docs
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": &main_s, "action": "sync", "output": &fresh2_s,
+                        "cross_docs": [&cross_s]
+                    }
+                }
+            }),
+            // 3. wordx_eq_xref sync_frontmatter (single target)
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": { "action": "sync_frontmatter", "source": &main_s, "target": &target_s }
+                }
+            }),
+            // 4. wordx_eq_xref sync_frontmatter (targets array)
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": { "action": "sync_frontmatter", "source": &main_s, "targets": [&target2_s] }
+                }
+            }),
+            // 5. wordx_merge split with force=true in empty dir
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": { "action": "split", "file": &main_s, "out_dir": &empty_split_s, "force": true }
+                }
+            }),
+            // 6. wordx_merge split with existing main_01.docx in out_dir
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": { "action": "split", "file": &main_s, "out_dir": &split_dir_s }
+                }
+            }),
+            // 7. wordx_batch with fresh output + op=split force=true
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &main_s,
+                        "output": &fresh3_s,
+                        "ops": [{ "op": "split", "out_dir": &empty_split_s, "force": true }]
+                    }
+                }
+            }),
+            // 8. wordx_cite_sync_preview styles_install colliding with existing nature.csl
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "action": "styles_install", "csl_file": &install_csl_s, "styles_dir": &styles_s }
+                }
+            }),
+            // 9. wordx_export pages with existing file in out_dir
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {
+                    "name": "wordx_export",
+                    "arguments": { "file": &main_s, "action": "pages", "out_dir": &pages_dir_s }
+                }
+            }),
+            // 10. wordx_export md with fresh output + existing file in extract_media
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "name": "wordx_export",
+                    "arguments": { "file": &main_s, "action": "md", "output": &fresh_md_s, "extract_media": &media_dir_s }
+                }
+            }),
+            // 11. wordx_eq_xref sync_frontmatter check_only=true is still allowed under --no-overwrite
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": { "action": "sync_frontmatter", "source": &main_s, "target": &target_s, "check_only": true }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 11);
+        for (i, r) in resps.iter().take(10).enumerate() {
+            assert_eq!(
+                r["result"]["isError"],
+                true,
+                "req {} should fail: {r}",
+                i + 1
+            );
+            assert_eq!(
+                r["result"]["structuredContent"]["code"],
+                "PATH_DENIED",
+                "req {} expected PATH_DENIED: {r}",
+                i + 1
+            );
+        }
+        assert_eq!(resps[10]["result"]["isError"], false, "{}", resps[10]);
+
+        assert_eq!(fs::read(&cross_doc).unwrap(), cross_before);
+        assert_eq!(fs::read(&target_doc).unwrap(), target_before);
+        assert_eq!(fs::read(&target2_doc).unwrap(), target2_before);
+        assert_eq!(fs::read(&existing_csl).unwrap(), csl_sentinel);
+        assert_eq!(fs::read(&split_existing).unwrap(), b"SPLIT-SENTINEL");
+
+        // Also check per-call overwrite=false when server no_overwrite=false for styles_install & batch split.
+        let reqs_per_call = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "styles_install",
+                        "csl_file": &install_csl_s,
+                        "styles_dir": &styles_s,
+                        "overwrite": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &main_s,
+                        "output": &fresh3_s,
+                        "overwrite": false,
+                        "ops": [{ "op": "split", "out_dir": &split_dir_s }]
+                    }
+                }
+            }),
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs_per_call.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps2: Vec<Value> = String::from_utf8(out2)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps2.len(), 2);
+        for r in &resps2 {
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            assert_eq!(
+                r["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{r}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

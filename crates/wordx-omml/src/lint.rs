@@ -101,6 +101,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
     let mut reader = Reader::from_str(omml_xml);
     reader.config_mut().trim_text(false);
     let mut fallback_depth: usize = 0;
+    let mut rpr_change_depth: usize = 0;
     let mut in_mr = false;
     let mut mr_is_nor = false;
     let mut in_ctrl_pr: usize = 0;
@@ -122,6 +123,13 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     continue;
                 }
                 if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:rPrChange" {
+                    rpr_change_depth += 1;
+                    continue;
+                }
+                if rpr_change_depth > 0 {
                     continue;
                 }
                 match qn.as_ref() {
@@ -158,7 +166,10 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 {
+                if fallback_depth > 0 || rpr_change_depth > 0 {
+                    continue;
+                }
+                if e.name().as_ref() == "w:rPrChange" {
                     continue;
                 }
                 match e.name().as_ref() {
@@ -192,6 +203,13 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:rPrChange" {
+                    rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                    continue;
+                }
+                if rpr_change_depth > 0 {
+                    continue;
+                }
                 match qn.as_ref() {
                     "m:r" => {
                         in_mr = false;
@@ -207,7 +225,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     _ => {}
                 }
             }
-            Event::Text(ref e) if in_mt && fallback_depth == 0 => {
+            Event::Text(ref e) if in_mt && fallback_depth == 0 && rpr_change_depth == 0 => {
                 let text = e.xml10_content().into_owned();
                 if text.contains('/') {
                     issues.push(OmmlIssue {
@@ -225,7 +243,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     });
                 }
             }
-            Event::GeneralRef(ref e) if in_mt && fallback_depth == 0 => {
+            Event::GeneralRef(ref e) if in_mt && fallback_depth == 0 && rpr_change_depth == 0 => {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
                     let text = t.into_owned();
                     if text.contains('/') {
@@ -529,6 +547,7 @@ pub fn normalize_omml_xml(
     reader.config_mut().trim_text(false);
 
     let mut fallback_depth: usize = 0;
+    let mut rpr_change_depth: usize = 0;
     let mut math_depth: usize = 0;
     let mut cur_ctrl: Option<CtrlPrScan> = None;
     let mut cur_mr: Option<MrScan> = None;
@@ -550,6 +569,13 @@ pub fn normalize_omml_xml(
                     continue;
                 }
                 if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:rPrChange" {
+                    rpr_change_depth += 1;
+                    continue;
+                }
+                if rpr_change_depth > 0 {
                     continue;
                 }
 
@@ -642,7 +668,10 @@ pub fn normalize_omml_xml(
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 || math_depth == 0 {
+                if fallback_depth > 0 || rpr_change_depth > 0 || math_depth == 0 {
+                    continue;
+                }
+                if e.name().as_ref() == "w:rPrChange" {
                     continue;
                 }
                 match e.name().as_ref() {
@@ -727,7 +756,9 @@ pub fn normalize_omml_xml(
                     }
                 }
             }
-            Event::Text(ref e) if fallback_depth == 0 && math_depth > 0 => {
+            Event::Text(ref e)
+                if fallback_depth == 0 && rpr_change_depth == 0 && math_depth > 0 =>
+            {
                 if let Some(mr) = cur_mr.as_mut()
                     && mr.in_mt
                 {
@@ -746,7 +777,9 @@ pub fn normalize_omml_xml(
                     }
                 }
             }
-            Event::GeneralRef(ref e) if fallback_depth == 0 && math_depth > 0 => {
+            Event::GeneralRef(ref e)
+                if fallback_depth == 0 && rpr_change_depth == 0 && math_depth > 0 =>
+            {
                 if let Some(mr) = cur_mr.as_mut()
                     && mr.in_mt
                     && let Ok(t) = wordx_span::decode_general_ref(e)
@@ -772,6 +805,13 @@ pub fn normalize_omml_xml(
                     continue;
                 }
                 if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:rPrChange" {
+                    rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                    continue;
+                }
+                if rpr_change_depth > 0 {
                     continue;
                 }
 
@@ -1128,5 +1168,73 @@ mod tests {
         assert_eq!(bad_ea_issues[0].code, "OMML002");
         assert!(bad_ea_issues[0].message.contains(r#"w:eastAsia="SimSun""#));
         assert!(!bad_ea_issues[0].message.contains("Times New Roman"));
+    }
+
+    #[test]
+    fn skips_w_rpr_change_subtrees_in_lint_and_normalize() {
+        let mr_change = concat!(
+            r#"<w:rPrChange w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:b/><w:i/></w:rPr>"#,
+            r#"</w:rPrChange>"#,
+        );
+        let ctrl_change = concat!(
+            r#"<w:rPrChange w:id="2" w:author="Alice" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr>"#,
+            r#"</w:rPrChange>"#,
+        );
+
+        // (a) Zero false OMML002 warnings when live fonts are Cambria Math and historical fonts live in <w:rPrChange>.
+        let clean_with_history = format!(
+            concat!(
+                r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<m:f><m:fPr><m:ctrlPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/>{ctrl_change}</w:rPr></m:ctrlPr></m:fPr>"#,
+                r#"<m:num><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/>{mr_change}</w:rPr><m:t>x</m:t></m:r></m:num>"#,
+                r#"<m:den><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>y</m:t></m:r></m:den>"#,
+                r#"</m:f></m:oMath>"#,
+            ),
+            ctrl_change = ctrl_change,
+            mr_change = mr_change,
+        );
+        let issues = lint_omml(&clean_with_history);
+        assert!(issues.is_empty(), "unexpected OMML issues: {issues:?}");
+
+        // (b), (c), (d): normalize_omml_xml keeps <w:rPrChange> byte-for-byte intact,
+        // does not leak historical <w:b/>/<w:i/> into live <m:sty>, and inserts live <w:rFonts> when missing.
+        let missing_live_fonts = format!(
+            concat!(
+                r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<m:f><m:fPr><m:ctrlPr><w:rPr>{ctrl_change}</w:rPr></m:ctrlPr></m:fPr>"#,
+                r#"<m:num><m:r><w:rPr>{mr_change}</w:rPr><m:t>x</m:t></m:r></m:num>"#,
+                r#"<m:den><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>y</m:t></m:r></m:den>"#,
+                r#"</m:f></m:oMath>"#,
+            ),
+            ctrl_change = ctrl_change,
+            mr_change = mr_change,
+        );
+        // Zero OMML002 warnings even before normalization because <w:rPrChange> is skipped.
+        assert!(lint_omml(&missing_live_fonts).is_empty());
+
+        let opts = MathFormatOptions::default();
+        let (updated, rep) = normalize_omml_xml(&missing_live_fonts, &opts).unwrap();
+        assert_eq!(rep.fonts_inserted, 2);
+        assert_eq!(rep.fonts_updated, 0);
+        assert_eq!(rep.sty_normalized, 0);
+        assert!(updated.contains(mr_change));
+        assert!(updated.contains(ctrl_change));
+        assert!(!updated.contains(r#"<m:sty m:val="b"/>"#));
+        assert!(!updated.contains(r#"<m:sty m:val="bi"/>"#));
+        assert!(!updated.contains(r#"<m:sty m:val="i"/>"#));
+        assert!(updated.contains(&format!(
+            r#"<m:ctrlPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/>{ctrl_change}</w:rPr></m:ctrlPr>"#
+        )));
+        assert!(updated.contains(&format!(
+            r#"<m:num><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/>{mr_change}</w:rPr><m:t>x</m:t></m:r></m:num>"#
+        )));
+        assert!(lint_omml(&updated).is_empty());
+
+        // Second pass must be a 0-patch no-op.
+        let (updated2, rep2) = normalize_omml_xml(&updated, &opts).unwrap();
+        assert_eq!(updated2, updated);
+        assert_eq!(rep2.total_patches, 0);
     }
 }

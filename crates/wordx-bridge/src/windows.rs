@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::BridgeError;
+use crate::{BridgeError, escape_ps_single};
 #[cfg(target_os = "windows")]
 use crate::{
     FieldSyncBridgeReport, PageLine, WordBridge, absolutize_path, export_pdf_libreoffice,
@@ -404,10 +404,6 @@ pub(crate) fn stage_docx_without_dirty_fields(
 
     writer.finish().map_err(zip_err)?;
     Ok(Some((guard, staged_path)))
-}
-
-pub(crate) fn escape_ps_single(s: &str) -> String {
-    s.replace('\'', "''")
 }
 
 pub(crate) fn clean_windows_path(path: &Path) -> String {
@@ -1080,6 +1076,24 @@ mod tests {
     #[test]
     fn escapes_powershell_single_quotes_and_strips_verbatim_prefix() {
         assert_eq!(escape_ps_single("O'Brien's doc"), "O''Brien''s doc");
+        assert_eq!(
+            escape_ps_single("' \u{2018} \u{2019} \u{201A} \u{201B}"),
+            "'' \u{2018}\u{2018} \u{2019}\u{2019} \u{201A}\u{201A} \u{201B}\u{201B}"
+        );
+        assert_eq!(
+            escape_ps_single("Earth\u{2019}s climate"),
+            "Earth\u{2019}\u{2019}s climate"
+        );
+        assert_eq!(
+            escape_ps_single("foo\u{2019}; Write-Output INJECTED #"),
+            "foo\u{2019}\u{2019}; Write-Output INJECTED #"
+        );
+        let locate = build_locate_phrase_script(
+            r"C:\docs\Earth’s climate.docx",
+            "Earth’s climate.docx",
+            "foo\u{2019}; Write-Output INJECTED #",
+        );
+        assert!(locate.contains("'foo\u{2019}\u{2019}; Write-Output INJECTED #'"));
         assert_eq!(
             clean_windows_path(Path::new(r"\\?\C:\docs\paper.docx")),
             r"C:\docs\paper.docx"

@@ -1869,8 +1869,14 @@ pub fn apply_export_md_with_opts(
                     media_dir_created = true;
                 }
                 let fname = safe_streamed_media_filename(rel_path).map_err(ReviewError::Edit)?;
-                fs::write(media_dir.join(fname), bytes)
-                    .map_err(|e| ReviewError::Edit(e.to_string()))?;
+                let media_dest = media_dir.join(fname);
+                if fs::symlink_metadata(&media_dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(ReviewError::Edit(format!(
+                        "access denied: refusing to write through symbolic link '{}'",
+                        media_dest.display()
+                    )));
+                }
+                fs::write(&media_dest, bytes).map_err(|e| ReviewError::Edit(e.to_string()))?;
                 media_files_written += 1;
             }
             Ok(())
@@ -1885,6 +1891,12 @@ pub fn apply_export_md_with_opts(
     }
 
     if let Some(out_md) = output {
+        if fs::symlink_metadata(out_md).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "access denied: refusing to write through symbolic link '{}'",
+                out_md.display()
+            ));
+        }
         if let Some(parent) = out_md.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;

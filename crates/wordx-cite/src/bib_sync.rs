@@ -272,6 +272,12 @@ pub fn mutate_zotero_citation_items_with_specs(
     if !field.balanced {
         return Err(CiteError::UnbalancedField(field.index));
     }
+    if field.in_revision || contains_revision_tag(field.full_span.slice(doc_xml)) {
+        return Err(CiteError::BibParse(format!(
+            "Zotero citation field {} overlaps Track Changes (<w:ins>/<w:del>); resolve or unwrap Track Changes before mutating",
+            field.index
+        )));
+    }
 
     let json_str = extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
         CiteError::BibParse(format!(
@@ -397,6 +403,7 @@ pub fn mutate_zotero_citation_items_with_specs(
     let mut patches = PatchSet::new();
     patches.replace(field.full_span, rebuilt);
     let updated_doc_xml = patches.apply(doc_xml)?;
+    verify_well_formed_xml(&updated_doc_xml)?;
 
     let citation_id = payload
         .get("citationID")
@@ -1320,12 +1327,16 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
             || cur_has_super != superscript;
 
         if needs_update {
+            let field_slice = pf.field.full_span.slice(part_xml);
+            if pf.field.in_revision || contains_revision_tag(field_slice) {
+                continue;
+            }
             let citation_id = pf
                 .payload
                 .get("citationID")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let run_style = extract_field_run_style(pf.field.full_span.slice(part_xml));
+            let run_style = extract_field_run_style(field_slice);
             update_payload_properties(&mut pf.payload, &new_label, superscript);
             let rebuilt =
                 build_field_xml_from_payload(&pf.payload, &new_label, superscript, &run_style)?;
@@ -1351,14 +1362,38 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
             author_case,
         );
         for bf in bib_fields {
-            let (Some(sep), Some(end)) = (bf.field.separate_run_span, bf.field.end_run_span) else {
-                continue;
-            };
             let part_xml = parts[bf.part_idx].1;
+            let field_slice = bf.field.full_span.slice(part_xml);
+            if bf.field.in_revision || contains_revision_tag(field_slice) {
+                continue;
+            }
+
+            let is_simple = field_slice.trim_start().starts_with("<w:fldSimple")
+                || bf.field.separate_run_span.is_some_and(|sep| {
+                    sep == bf.field.begin_run_span || bf.field.begin_run_span.end > sep.start
+                });
+
+            let (sep_end, end_start, same_para, max_grid_end) = if is_simple {
+                (0usize, 0usize, true, bf.field.full_span.start)
+            } else {
+                let (Some(sep), Some(end)) = (bf.field.separate_run_span, bf.field.end_run_span)
+                else {
+                    continue;
+                };
+                if sep.end > end.start {
+                    continue;
+                }
+                (
+                    sep.end,
+                    end.start,
+                    bf.field.para_idx == bf.field.end_para_idx,
+                    sep.end,
+                )
+            };
+
             let part_has_grid = doc_has_grid || part_xml.contains("<w:docGrid");
-            let run_style = extract_field_run_style(bf.field.full_span.slice(part_xml));
+            let run_style = extract_field_run_style(field_slice);
             let rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
-            let same_para = bf.field.para_idx == bf.field.end_para_idx;
             let multi_para = bib_lines.len() > 1;
 
             if part_has_grid {
@@ -1368,7 +1403,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                     patch_para_snap_to_grid_zero(
                         part_xml,
                         para_span,
-                        sep.end,
+                        max_grid_end,
                         &mut part_patches[bf.part_idx],
                     );
                 }
@@ -1379,8 +1414,8 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                     part_xml,
                     &part_para_spans[bf.part_idx],
                     bf.field.para_idx,
-                    sep.end,
-                    end.start,
+                    sep_end,
+                    end_start,
                 )
             } else {
                 String::new()
@@ -1412,11 +1447,19 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                     runs.into_iter().next().unwrap_or_default()
                 }
             };
-            if sep.end <= end.start && &part_xml[sep.end..end.start] != replacement_xml {
+
+            if is_simple {
+                let instr_escaped = escape_xml_text(&bf.field.instr_text);
+                let expanded_field = format!(
+                    "<w:r>{rpr}<w:fldChar w:fldCharType=\"begin\"/></w:r><w:r>{rpr}<w:instrText xml:space=\"preserve\">{instr_escaped}</w:instrText></w:r><w:r>{rpr}<w:fldChar w:fldCharType=\"separate\"/></w:r>{replacement_xml}<w:r>{rpr}<w:fldChar w:fldCharType=\"end\"/></w:r>"
+                );
+                part_patches[bf.part_idx].replace(bf.field.full_span, expanded_field);
+                bib_entries_updated += bib_lines.len();
+            } else if sep_end <= end_start && &part_xml[sep_end..end_start] != replacement_xml {
                 part_patches[bf.part_idx].replace(
                     ByteSpan {
-                        start: sep.end,
-                        end: end.start,
+                        start: sep_end,
+                        end: end_start,
                     },
                     replacement_xml,
                 );
@@ -1430,11 +1473,14 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
     for (idx, patches) in part_patches.into_iter().enumerate() {
         let mut part_out: Option<String> = None;
         if !patches.is_empty() {
-            part_out = Some(patches.apply(parts[idx].1)?);
+            let applied = patches.apply(parts[idx].1)?;
+            verify_well_formed_xml(&applied)?;
+            part_out = Some(applied);
         }
         if with_bib && doc_has_grid && parts[idx].0 == "word/styles.xml" {
             let cur_xml = part_out.as_deref().unwrap_or(parts[idx].1);
             if let Some(updated_styles) = patch_bibliography_style_snap_to_grid(cur_xml) {
+                verify_well_formed_xml(&updated_styles)?;
                 part_out = Some(updated_styles);
             }
         }
@@ -2859,7 +2905,7 @@ fn extract_bib_para_ppr_template(
     {
         let tmpl = extract_para_style_template(span.slice(part_xml));
         if !tmpl.p_pr_xml.is_empty() {
-            return strip_ppr_change(&tmpl.p_pr_xml);
+            return strip_sect_pr(&strip_ppr_change(&tmpl.p_pr_xml));
         }
     }
     if sep_end < end_start && end_start <= part_xml.len() {
@@ -2870,15 +2916,15 @@ fn extract_bib_para_ppr_template(
             let para_slice = &inner[p_start..p_start + p_rel_end + "</w:p>".len()];
             let tmpl = extract_para_style_template(para_slice);
             if !tmpl.p_pr_xml.is_empty() {
-                return strip_ppr_change(&tmpl.p_pr_xml);
+                return strip_sect_pr(&strip_ppr_change(&tmpl.p_pr_xml));
             }
         }
     }
     String::new()
 }
 
-fn strip_ppr_change(ppr_xml: &str) -> String {
-    if !ppr_xml.contains("<w:pPrChange") {
+fn strip_ppr_child_element(ppr_xml: &str, target_tag: &str) -> String {
+    if !ppr_xml.contains(target_tag) {
         return ppr_xml.to_string();
     }
     let mut reader = Reader::from_str(ppr_xml);
@@ -2894,13 +2940,13 @@ fn strip_ppr_change(ppr_xml: &str) -> String {
         };
         let ev_end = reader.buffer_position() as usize;
         match ev {
-            Event::Start(ref e) if e.name().as_ref() == "w:pPrChange" => {
+            Event::Start(ref e) if e.name().as_ref() == target_tag => {
                 if depth == 0 {
                     start = ev_start;
                 }
                 depth += 1;
             }
-            Event::End(ref e) if e.name().as_ref() == "w:pPrChange" => {
+            Event::End(ref e) if e.name().as_ref() == target_tag => {
                 if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
@@ -2908,7 +2954,7 @@ fn strip_ppr_change(ppr_xml: &str) -> String {
                     }
                 }
             }
-            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == "w:pPrChange" => {
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == target_tag => {
                 patches.delete(ByteSpan {
                     start: ev_start,
                     end: ev_end,
@@ -2924,6 +2970,14 @@ fn strip_ppr_change(ppr_xml: &str) -> String {
             .apply(ppr_xml)
             .unwrap_or_else(|_| ppr_xml.to_string())
     }
+}
+
+fn strip_ppr_change(ppr_xml: &str) -> String {
+    strip_ppr_child_element(ppr_xml, "w:pPrChange")
+}
+
+fn strip_sect_pr(ppr_xml: &str) -> String {
+    strip_ppr_child_element(ppr_xml, "w:sectPr")
 }
 
 fn ensure_ppr_snap_to_grid_zero(ppr_xml: &str) -> String {
@@ -4720,6 +4774,121 @@ mod tests {
         assert!(
             title_bib.contains("[3] Smith-Jones A B, Ouyang X Y."),
             "title_bib={title_bib}"
+        );
+    }
+
+    #[test]
+    fn guards_track_changes_fldsimple_and_strips_sectpr_on_bib_clone() {
+        let e1 = sample_entry("K1", &["Smith"], "2024");
+        let e2 = sample_entry("K2", &["Taylor"], "2023");
+        let f1 =
+            ZoteroLiveBuilder::build_field_xml("cidTC1", std::slice::from_ref(&e1), "?", false)
+                .unwrap();
+        let f2 =
+            ZoteroLiveBuilder::build_field_xml("cidTC2", std::slice::from_ref(&e2), "?", false)
+                .unwrap();
+        let bibl = build_zotero_bib_field_xml(&RunStyle::default());
+
+        // 1. mutate_zotero_citation_items rejects Track Changes field
+        let ins_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f1}</w:ins></w:p></w:body></w:document>"#
+        );
+        let mut_err = mutate_zotero_citation_items(
+            &ins_doc,
+            "cidTC1",
+            std::slice::from_ref(&e2),
+            &[],
+            &RunStyle::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(mut_err, CiteError::BibParse(_)));
+
+        // 2. sync skips ZOTERO_ITEM and ZOTERO_BIBL inside <w:ins> without malformed XML
+        let tracked_doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:ins w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f1}</w:ins></w:p>"#,
+                r#"<w:p><w:ins w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z">{bibl}</w:ins></w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            f1 = f1,
+            bibl = bibl,
+        );
+        let (tracked_parts, tracked_rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &tracked_doc)],
+            PreviewCiteStyle::NatureNumeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tracked_rep.fields_updated, 0);
+        assert_eq!(tracked_rep.bib_entries_updated, 0);
+        assert!(tracked_parts.is_empty());
+
+        // 3. ZOTERO_BIBL as <w:fldSimple> expands safely for multi-entry bibliography
+        let simple_bibl_doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p>{f1}<w:r><w:t xml:space="preserve"> and </w:t></w:r>{f2}</w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:fldSimple w:instr=" ADDIN ZOTERO_BIBL {{&quot;uncited&quot;:[]}} CSL_BIBLIOGRAPHY "><w:r><w:t>[1] old</w:t></w:r></w:fldSimple></w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            f1 = f1,
+            f2 = f2,
+        );
+        let (simple_out, simple_rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &simple_bibl_doc)],
+            PreviewCiteStyle::NatureNumeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(simple_rep.bib_entries_updated, 2);
+        let simple_updated = &simple_out[0].1;
+        verify_well_formed_xml(simple_updated).unwrap();
+        assert!(!simple_updated.contains("<w:fldSimple"));
+        let simple_idx = DocumentIndex::parse(simple_updated).unwrap();
+        assert!(validate_citations(simple_updated, &simple_idx).is_ok());
+
+        // 4. Multi-para bibliography clones strip <w:sectPr> so <w:sectPr> is never duplicated
+        let sect_host_ppr = r#"<w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:hanging="420"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr>"#;
+        let sect_doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p>{f1}<w:r><w:t xml:space="preserve"> and </w:t></w:r>{f2}</w:p>"#,
+                r#"<w:p>{sect_host_ppr}{bibl}</w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            f1 = f1,
+            f2 = f2,
+            sect_host_ppr = sect_host_ppr,
+            bibl = bibl,
+        );
+        let (sect_out, sect_rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &sect_doc)],
+            PreviewCiteStyle::NatureNumeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sect_rep.bib_entries_updated, 2);
+        let sect_updated = &sect_out[0].1;
+        verify_well_formed_xml(sect_updated).unwrap();
+        assert_eq!(sect_updated.matches("<w:sectPr").count(), 1);
+        assert_eq!(
+            sect_updated
+                .matches(r#"<w:pStyle w:val="Bibliography"/>"#)
+                .count(),
+            2
         );
     }
 }

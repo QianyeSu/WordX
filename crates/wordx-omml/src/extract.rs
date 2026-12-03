@@ -13,17 +13,31 @@ enum Node {
     Text(String),
 }
 
-fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    e.attributes()
-        .flatten()
-        .find(|a| a.key.as_ref() == "m:val")
-        .map_or(true, |a| {
-            let v = a.value.as_ref();
-            !matches!(
+fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> Result<bool, OmmlError> {
+    for attr in e.attributes() {
+        let a = attr.map_err(|err| OmmlError::XmlParse(err.to_string()))?;
+        if a.key.as_ref() == "m:val" {
+            let v = wordx_span::decode_attr_value(&a)
+                .map_err(|err| OmmlError::XmlParse(err.to_string()))?;
+            return Ok(!matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off"
-            )
-        })
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn decode_attrs(e: &quick_xml::events::BytesStart<'_>) -> Result<Vec<(String, String)>, OmmlError> {
+    let mut attrs = Vec::new();
+    for attr in e.attributes() {
+        let a = attr.map_err(|err| OmmlError::XmlParse(err.to_string()))?;
+        let val = wordx_span::decode_attr_value(&a)
+            .map_err(|err| OmmlError::XmlParse(err.to_string()))?
+            .into_owned();
+        attrs.push((a.key.as_ref().to_string(), val));
+    }
+    Ok(attrs)
 }
 
 fn mark_parent_run_attr_val(
@@ -45,23 +59,34 @@ fn mark_parent_run_attr(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)]
 fn inspect_rpr_child(
     e: &quick_xml::events::BytesStart<'_>,
     stack: &mut [(String, Vec<(String, String)>, Vec<Node>)],
-) {
+) -> Result<(), OmmlError> {
     match e.name().as_ref() {
-        "m:nor" if is_nor_attr_enabled(e) => mark_parent_run_attr(stack, "m:nor"),
-        "m:aln" if is_nor_attr_enabled(e) => mark_parent_run_attr(stack, "m:aln"),
+        "m:nor" => {
+            if is_nor_attr_enabled(e)? {
+                mark_parent_run_attr(stack, "m:nor");
+            }
+        }
+        "m:aln" => {
+            if is_nor_attr_enabled(e)? {
+                mark_parent_run_attr(stack, "m:aln");
+            }
+        }
         "m:scr" | "m:sty" => {
             let key = e.name().as_ref().to_string();
-            if let Some(val) = e
-                .attributes()
-                .flatten()
-                .find(|a| a.key.as_ref() == "m:val")
-                .map(|a| a.value.to_string())
-            {
-                mark_parent_run_attr_val(stack, &key, val);
+            for attr in e.attributes() {
+                let a = attr.map_err(|err| OmmlError::XmlParse(err.to_string()))?;
+                if a.key.as_ref() == "m:val" {
+                    let val = wordx_span::decode_attr_value(&a)
+                        .map_err(|err| OmmlError::XmlParse(err.to_string()))?
+                        .into_owned();
+                    mark_parent_run_attr_val(stack, &key, val);
+                    break;
+                }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
@@ -89,7 +114,7 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                         return Err(OmmlError::NestingLimitExceeded);
                     }
                     if mrpr_depth == 2 {
-                        inspect_rpr_child(&e, &mut stack);
+                        inspect_rpr_child(&e, &mut stack)?;
                     }
                     continue;
                 }
@@ -112,11 +137,7 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                     return Err(OmmlError::NestingLimitExceeded);
                 }
                 let name = qname.as_ref().to_string();
-                let attrs = e
-                    .attributes()
-                    .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
-                    .collect();
+                let attrs = decode_attrs(&e)?;
                 stack.push((name, attrs, Vec::new()));
             }
             Ok(Event::Empty(e)) => {
@@ -125,7 +146,7 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                 }
                 if mrpr_depth > 0 {
                     if mrpr_depth == 1 {
-                        inspect_rpr_child(&e, &mut stack);
+                        inspect_rpr_child(&e, &mut stack)?;
                     }
                     continue;
                 }
@@ -133,11 +154,7 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                     continue;
                 }
                 let name = e.name().as_ref().to_string();
-                let attrs = e
-                    .attributes()
-                    .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
-                    .collect();
+                let attrs = decode_attrs(&e)?;
                 let node = Node::Elem {
                     name,
                     attrs,
@@ -1138,5 +1155,32 @@ mod tests {
             num_aligned_s.contains(r"#\left(1\right)"),
             "got: {num_aligned_s}"
         );
+    }
+
+    #[test]
+    fn decodes_xml_entities_and_numeric_char_refs_in_attributes() {
+        let angle_xml = compile_latex_to_omml(r"\left< x \right>", false).unwrap();
+        assert_eq!(extract_readable_math(&angle_xml), r"\left<x\right>");
+
+        let vec_xml = r#"<m:oMath><m:acc><m:accPr><m:chr m:val="&#x20D7;"/></m:accPr><m:e><m:r><m:t>v</m:t></m:r></m:e></m:acc></m:oMath>"#;
+        assert_eq!(extract_readable_math(vec_xml), r"\vec{v}");
+
+        let sum_xml = r#"<m:oMath><m:nary><m:naryPr><m:chr m:val="&#x2211;"/></m:naryPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"#;
+        assert_eq!(extract_readable_math(sum_xml), r"\sum x");
+
+        let overbrace_xml = r#"<m:oMath><m:groupChr><m:groupChrPr><m:chr m:val="&#x23DE;"/><m:pos m:val="top"/></m:groupChrPr><m:e><m:r><m:t>a+b</m:t></m:r></m:e></m:groupChr></m:oMath>"#;
+        assert_eq!(extract_readable_math(overbrace_xml), r"\overbrace{a+b}");
+
+        let braket_ncr = r#"<m:oMath><m:d><m:dPr><m:begChr m:val="&#x27E8;"/><m:endChr m:val="&#x27E9;"/></m:dPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:oMath>"#;
+        assert_eq!(extract_readable_math(braket_ncr), r"\left⟨x\right⟩");
+
+        let rpr_ncr = r#"<m:oMath><m:r><m:rPr><m:nor m:val="&#x30;"/><m:sty m:val="&#x62;"/></m:rPr><m:t>v</m:t></m:r></m:oMath>"#;
+        assert_eq!(extract_readable_math(rpr_ncr), r"\mathbf{v}");
+
+        let bad_entity = r#"<m:oMath><m:d><m:dPr><m:begChr m:val="&bogus;"/></m:dPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:oMath>"#;
+        assert!(matches!(
+            try_extract_readable_math(bad_entity),
+            Err(OmmlError::XmlParse(_))
+        ));
     }
 }

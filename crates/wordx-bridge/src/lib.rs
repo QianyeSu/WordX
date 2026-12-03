@@ -572,8 +572,15 @@ fn clear_page_pngs(out_dir: &Path) {
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn escape_ps_single(s: &str) -> String {
-    s.replace('\'', "''")
+pub(crate) fn escape_ps_single(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        out.push(ch);
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -1188,6 +1195,22 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn escapes_all_five_powershell_single_quote_delimiters() {
+        assert_eq!(
+            escape_ps_single("' \u{2018} \u{2019} \u{201A} \u{201B}"),
+            "'' \u{2018}\u{2018} \u{2019}\u{2019} \u{201A}\u{201A} \u{201B}\u{201B}"
+        );
+        assert_eq!(
+            escape_ps_single("Earth\u{2019}s climate"),
+            "Earth\u{2019}\u{2019}s climate"
+        );
+        assert_eq!(
+            escape_ps_single("foo\u{2019}; Write-Output INJECTED #"),
+            "foo\u{2019}\u{2019}; Write-Output INJECTED #"
         );
     }
 }

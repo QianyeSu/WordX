@@ -288,7 +288,11 @@ pub fn add_hyperlink(
                 .any(|sp| span_start >= sp.start && span_end <= sp.end);
             if inside_existing {
                 saw_nested_match = true;
-                search_from = m_start + 1;
+                let step = c.combined_text[m_start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                search_from = m_start + step;
                 continue;
             }
 
@@ -1311,6 +1315,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("already inside"));
+    }
+
+    #[test]
+    fn cjk_hyperlink_match_advances_on_utf8_char_boundary() {
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org" TargetMode="External"/></Relationships>"#;
+
+        // 1. Single CJK occurrence inside existing <w:hyperlink> returns clean error (no UTF-8 panic).
+        let doc_single = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:hyperlink r:id="rId1"><w:r><w:t>中文链接</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#;
+        let err = add_hyperlink(
+            doc_single,
+            rels,
+            &ParaSelector::Index(0),
+            "中文链接",
+            "https://other.org",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already inside"));
+
+        // 2. First CJK occurrence inside <w:hyperlink>, second unlinked occurrence succeeds.
+        let doc_two = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:hyperlink r:id="rId1"><w:r><w:t>中文链接</w:t></w:r></w:hyperlink><w:r><w:t>以及另一个中文链接文本</w:t></w:r></w:p></w:body></w:document>"#;
+        let res = add_hyperlink(
+            doc_two,
+            rels,
+            &ParaSelector::Index(0),
+            "中文链接",
+            "https://second.org",
+        )
+        .unwrap();
+        assert_eq!(res.r_id, "rId2");
+        verify_well_formed_xml(&res.updated_doc_xml).unwrap();
+        verify_well_formed_xml(&res.updated_rels_xml).unwrap();
+        let idx = DocumentIndex::parse(&res.updated_doc_xml).unwrap();
+        assert_eq!(
+            idx.paragraphs[0].final_text,
+            "中文链接以及另一个中文链接文本"
+        );
+        let items = list_hyperlinks(&res.updated_doc_xml, &res.updated_rels_xml).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url.as_deref(), Some("https://example.org"));
+        assert_eq!(items[1].url.as_deref(), Some("https://second.org"));
+        assert_eq!(items[1].text, "中文链接");
     }
 
     #[test]

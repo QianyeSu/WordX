@@ -1655,7 +1655,11 @@ fn parse_single_author_year_seg(seg: &str) -> Option<AuthorYearSeg> {
         "e.g. ",
         "for example, ",
     ] {
-        if body.len() > pfx.len() && body[..pfx.len()].eq_ignore_ascii_case(pfx) {
+        if body.len() > pfx.len()
+            && body
+                .get(..pfx.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+        {
             prefix = Some(body[..pfx.len()].to_string());
             body = body[pfx.len()..].trim();
             break;
@@ -1672,10 +1676,10 @@ fn parse_single_author_year_seg(seg: &str) -> Option<AuthorYearSeg> {
     }
     let bytes = h_trimmed.as_bytes();
     let tail_start = h_trimmed.len().checked_sub(4)?;
-    let year_slice = &h_trimmed[tail_start..];
     if !bytes[tail_start..].iter().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let year_slice = &h_trimmed[tail_start..];
     let y_num: u16 = year_slice.parse().ok()?;
     if !(1800..=2100).contains(&y_num) {
         return None;
@@ -1741,8 +1745,14 @@ fn split_trailing_locator(body: &str) -> (&str, Option<String>, Option<String>) 
 fn strip_et_al_suffix(s: &str) -> Option<&str> {
     let t = s.trim();
     for sfx in ["et al.", "et al", "等"] {
-        if t.len() > sfx.len() && t[t.len() - sfx.len()..].eq_ignore_ascii_case(sfx) {
-            let head = t[..t.len() - sfx.len()].trim_end_matches(',').trim();
+        let Some(split) = t.len().checked_sub(sfx.len()) else {
+            continue;
+        };
+        if split > 0
+            && t.get(split..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(sfx))
+        {
+            let head = t[..split].trim_end_matches(',').trim();
             if !head.is_empty() {
                 return Some(head);
             }
@@ -2422,5 +2432,56 @@ mod tests {
         assert_eq!(rep.unmatched, 1);
         assert_eq!(rep.items[0].marker, "[1]");
         assert_eq!(rep.items[0].confidence, RelinkConfidence::Unmatched);
+    }
+
+    #[test]
+    fn relink_plain_citations_handles_utf8_cjk_accented_authors_and_caption_without_panic() {
+        let zhang = parse_parenthetical_author_year("张三, 2020").unwrap();
+        assert_eq!(zhang.len(), 1);
+        assert_eq!(zhang[0].author1, "张三");
+        assert_eq!(zhang[0].year, "2020");
+        assert!(zhang[0].kind == AuthorPatternKind::Single);
+
+        let zhang_et_al = parse_parenthetical_author_year("张三等, 2020").unwrap();
+        assert_eq!(zhang_et_al.len(), 1);
+        assert_eq!(zhang_et_al[0].author1, "张三");
+        assert_eq!(zhang_et_al[0].year, "2020");
+        assert!(zhang_et_al[0].kind == AuthorPatternKind::EtAl);
+
+        let jose = parse_parenthetical_author_year("José, 2020").unwrap();
+        assert_eq!(jose.len(), 1);
+        assert_eq!(jose[0].author1, "José");
+        assert_eq!(jose[0].year, "2020");
+
+        let muller = parse_parenthetical_author_year("Müller, 2020").unwrap();
+        assert_eq!(muller.len(), 1);
+        assert_eq!(muller[0].author1, "Müller");
+        assert_eq!(muller[0].year, "2020");
+
+        assert!(parse_parenthetical_author_year("Figure 1: 示意图ab").is_none());
+
+        let entries = vec![
+            lib_entry_authors(
+                "Zhang2020",
+                &["张三", "李四", "王五"],
+                "2020",
+                "中文测试论文",
+                "",
+            ),
+            lib_entry_authors("Jose2020", &["José"], "2020", "Accented Study", ""),
+            lib_entry_authors("Muller2020", &["Müller"], "2020", "Umlaut Study", ""),
+        ];
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">研究显示 (张三, 2020) 与 (张三等, 2020)，以及 (José, 2020) 和 (Müller, 2020)，见 (Figure 1: 示意图ab)。</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (updated, rep) = relink_plain_citations(doc, &entries, false).unwrap();
+        assert_eq!(rep.markers_relinked, 4);
+        assert!(updated.contains("(Figure 1: 示意图ab)"));
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx.fields.len(), 4);
+        assert!(validate_citations(&updated, &idx).is_ok());
     }
 }
