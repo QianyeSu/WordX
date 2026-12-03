@@ -3203,10 +3203,11 @@ pub fn cmd_cite_export_bib(
         );
     } else if let Some(out_path) = output {
         println!(
-            "[OK] Exported {} unique reference(s) ({:?}, raw={}, zotero={}, endnote={}) -> {}",
+            "[OK] Exported {} unique reference(s) ({:?}, raw={}, duplicates_collapsed={}, zotero={}, endnote={}) -> {}",
             rep.unique_entries,
             rep.format,
             rep.raw_entries_found,
+            rep.duplicates_collapsed,
             rep.zotero_entries,
             rep.endnote_entries,
             out_path.display()
@@ -3221,6 +3222,9 @@ pub fn cmd_cite_export_bib(
     } else {
         crate::output::write_stdout_str(&rep.content)
             .map_err(|e| format!("stdout write error: {e}"))?;
+        for w in &rep.warnings {
+            eprintln!("[WARNING] {w}");
+        }
     }
     Ok(())
 }

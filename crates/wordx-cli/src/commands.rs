@@ -3489,6 +3489,26 @@ fn build_validate_report_core(
     let unused_media_count = unused_media_parts.len();
     let security_audit = audit_package_security(&part_names, &xml_refs_all, &rels_refs)
         .map_err(|e| e.to_string())?;
+    if security_audit.ole_embeddings > 0 {
+        let ole_parts: Vec<String> = security_audit
+            .findings
+            .iter()
+            .filter(|f| f.kind == wordx_review::SecurityThreatKind::OleEmbedding)
+            .map(|f| f.part.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        warnings.push(ValidateWarning {
+            kind: "ole_embeddings".to_string(),
+            message: format!(
+                "{} benign OLE embedding(s) detected ({}); no VBA macros or ActiveX controls found",
+                security_audit.ole_embeddings,
+                ole_parts.join(", ")
+            ),
+            parts: ole_parts,
+            bytes: None,
+        });
+    }
 
     let ok = idx.ignorable_ok
         && cite_rep.is_ok()
@@ -3551,7 +3571,11 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
             );
         }
         for w in &out.warnings {
-            println!("  [WARNING] {}", w.message);
+            if w.kind == "ole_embeddings" {
+                println!("  [INFO] {}", w.message);
+            } else {
+                println!("  [WARNING] {}", w.message);
+            }
         }
     } else {
         eprintln!("[FAILED] Validation failed:");
@@ -3592,6 +3616,9 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
             eprintln!("  - Part error: {err}");
         }
         for f in &out.security_audit.findings {
+            if f.kind == wordx_review::SecurityThreatKind::OleEmbedding {
+                continue;
+            }
             let tgt = f
                 .target
                 .as_deref()
@@ -4229,7 +4256,12 @@ fn check_single_docx_bounded(
         + val.part_errors.len()
         + val.duplicate_zip_entries.len()
         + val.duplicate_docpr_ids.len()
-        + val.security_audit.findings.len();
+        + val
+            .security_audit
+            .findings
+            .iter()
+            .filter(|f| f.kind != wordx_review::SecurityThreatKind::OleEmbedding)
+            .count();
     let validate_warnings = val.warnings.len() + val.zotero_track_changes_hazards.len();
     let validate_ok = val.ok && (!strict || validate_warnings == 0);
 
@@ -4550,27 +4582,67 @@ pub fn apply_cite_unlink(
     Ok(total)
 }
 
+#[allow(dead_code)]
 pub fn cmd_cite_unlink(
     input: &Path,
     output: &Path,
     kinds_raw: &str,
     commit: CommitOptions,
 ) -> Result<(), String> {
+    cmd_cite_unlink_with_opts(input, output, kinds_raw, commit, false)
+}
+
+pub fn cmd_cite_unlink_with_opts(
+    input: &Path,
+    output: &Path,
+    kinds_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let scope = parse_unlink_scope(kinds_raw)?;
     let has_if_match = commit.expected_sha256.is_some();
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_cite_unlink(&mut pkg, scope)?;
     let total_changed =
         rep.fields_unlinked + rep.sdt_unlinked + rep.bookmarks_unlinked + rep.prefs_removed;
+    let zero_touch = total_changed == 0 && output == input && !has_if_match;
 
-    if total_changed == 0 && output == input && !has_if_match {
+    let save_rep = if zero_touch {
+        None
+    } else {
+        commit_package(&mut pkg, input, output, false, commit)?
+    };
+
+    if json_out {
+        #[derive(Serialize)]
+        struct CiteUnlinkCliReport<'a> {
+            fields_unlinked: usize,
+            sdt_unlinked: usize,
+            bookmarks_unlinked: usize,
+            prefs_removed: usize,
+            dry_run: bool,
+            destination: Option<String>,
+            kinds: &'a str,
+        }
+        let out = CiteUnlinkCliReport {
+            fields_unlinked: rep.fields_unlinked,
+            sdt_unlinked: rep.sdt_unlinked,
+            bookmarks_unlinked: rep.bookmarks_unlinked,
+            prefs_removed: rep.prefs_removed,
+            dry_run,
+            destination: save_rep.map(|r| r.destination.display().to_string()),
+            kinds: kinds_raw.trim(),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else if zero_touch {
         println!(
             "[OK] No citation fields, Zotero bookmarks, or Zotero preferences to unlink (zero-touch)."
         );
-        return Ok(());
-    }
-
-    if let Some(save_rep) = commit_package(&mut pkg, input, output, false, commit)? {
+    } else if let Some(save_rep) = save_rep {
         println!(
             "[OK] Unlinked {} field(s), {} SDT control(s), {} Zotero bookmark(s), removed {} Zotero pref(s) -> {} (raw-copied {} untouched entries, rewrote {})",
             rep.fields_unlinked,
@@ -7439,7 +7511,12 @@ mod tests {
                     + ref_val.part_errors.len()
                     + ref_val.duplicate_zip_entries.len()
                     + ref_val.duplicate_docpr_ids.len()
-                    + ref_val.security_audit.findings.len();
+                    + ref_val
+                        .security_audit
+                        .findings
+                        .iter()
+                        .filter(|f| f.kind != wordx_review::SecurityThreatKind::OleEmbedding)
+                        .count();
                 let ref_validate_warnings =
                     ref_val.warnings.len() + ref_val.zotero_track_changes_hazards.len();
                 let ref_validate_ok = ref_val.ok && (!strict || ref_validate_warnings == 0);

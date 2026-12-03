@@ -29,11 +29,11 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use commands::{
     CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadSliceOptions, ReadView,
-    classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new_full,
-    cmd_outline, cmd_read_with_opts, cmd_stats_with_opts, cmd_template_fill, cmd_template_inspect,
-    cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_undo, cmd_validate,
-    cmd_validate_with_opts,
+    classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink_with_opts,
+    cmd_comments_list, cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge,
+    cmd_new_full, cmd_outline, cmd_read_with_opts, cmd_stats_with_opts, cmd_template_fill,
+    cmd_template_inspect, cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_undo,
+    cmd_validate, cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -1501,6 +1501,8 @@ enum CiteCmd {
         word_sync: bool,
         #[arg(long)]
         if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect discovered Zotero SQLite database path and item counts (read-only)
     DbInfo {
@@ -5082,11 +5084,13 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-            } => cmd_cite_unlink(
+                json,
+            } => cmd_cite_unlink_with_opts(
                 &file,
                 &output,
                 &kinds,
                 make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
             ),
             CiteCmd::DbInfo {
                 db,

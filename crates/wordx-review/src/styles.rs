@@ -45,8 +45,9 @@ pub struct StyleSpec {
 }
 
 /// Supported Word table-of-contents / list-of-figures / list-of-tables fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TocKind {
+    #[default]
     Toc,
     Tof,
     Lot,
@@ -159,27 +160,83 @@ pub struct TocInsertOptions {
     pub wrap_sdt: bool,
 }
 
+/// Summary returned by [`insert_or_refresh_toc_field_with_opts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocInsertReport {
+    pub kind: TocKind,
+    pub populated: bool,
+    pub wrap_sdt: bool,
+    #[serde(default)]
+    pub refreshed_existing: bool,
+    pub toc_fields_updated: usize,
+    pub sdt_toc_fields_updated: usize,
+    pub entries_populated: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 const STYLE_ALIAS_GROUPS: &[&[&str]] = &[
-    &["标题 1", "标题1", "heading 1", "heading1"],
-    &["标题 2", "标题2", "heading 2", "heading2"],
-    &["标题 3", "标题3", "heading 3", "heading3"],
-    &["标题 4", "标题4", "heading 4", "heading4"],
-    &["标题", "title"],
-    &["副标题", "subtitle"],
+    &["标题", "標題", "title"],
+    &["副标题", "副標題", "subtitle"],
     &["正文", "normal"],
-    &["题注", "caption"],
-    &["参考文献", "bibliography", "references"],
+    &["题注", "題注", "caption"],
+    &["参考文献", "參考文獻", "bibliography", "references"],
     &["摘要", "abstract"],
-    &["关键词", "keywords"],
-    &["目录 1", "toc 1", "toc1"],
-    &["目录 2", "toc 2", "toc2"],
-    &["目录 3", "toc 3", "toc3"],
-    &["图表目录", "table of figures", "tableoffigures"],
-    &["页眉", "header"],
-    &["页脚", "footer"],
-    &["脚注文本", "footnote text", "footnotetext"],
-    &["尾注文本", "endnote text", "endnotetext"],
+    &["关键词", "關鍵詞", "keywords"],
+    &["图表目录", "圖表目錄", "table of figures", "tableoffigures"],
+    &["页眉", "頁眉", "header"],
+    &["页脚", "頁腳", "footer"],
+    &["脚注文本", "腳註文本", "footnote text", "footnotetext"],
+    &["尾注文本", "尾註文本", "endnote text", "endnotetext"],
 ];
+
+fn numbered_style_alias_group(req_compact: &str) -> Option<Vec<String>> {
+    for prefixes in [
+        &["heading", "标题", "標題"][..],
+        &["toc", "目录", "目錄"][..],
+    ] {
+        for p in prefixes {
+            if let Some(rest) = req_compact.strip_prefix(p)
+                && let Ok(level) = rest.parse::<u8>()
+                && (1..=9).contains(&level)
+            {
+                return Some(
+                    prefixes
+                        .iter()
+                        .flat_map(|pref| [format!("{pref} {level}"), format!("{pref}{level}")])
+                        .collect(),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn resolve_alias_candidates<S: AsRef<str>>(styles: &[StyleDef], aliases: &[S]) -> Option<String> {
+    for alias in aliases {
+        let a_norm = normalize_style_key(alias.as_ref());
+        let a_compact = a_norm.replace(' ', "");
+        if let Some(s) = styles.iter().find(|s| {
+            let id_n = normalize_style_key(&s.style_id);
+            id_n == a_norm || id_n.replace(' ', "") == a_compact
+        }) {
+            return Some(s.style_id.clone());
+        }
+    }
+    for alias in aliases {
+        let a_norm = normalize_style_key(alias.as_ref());
+        let a_compact = a_norm.replace(' ', "");
+        if let Some(s) = styles.iter().find(|s| {
+            s.name.as_deref().is_some_and(|n| {
+                let nn = normalize_style_key(n);
+                nn == a_norm || nn.replace(' ', "") == a_compact
+            })
+        }) {
+            return Some(s.style_id.clone());
+        }
+    }
+    None
+}
 
 fn normalize_style_key(s: &str) -> String {
     s.trim().to_ascii_lowercase()
@@ -317,6 +374,11 @@ pub fn resolve_style_id(styles_xml: &str, requested: &str) -> Option<String> {
 
     // 3. Bidirectional Chinese <-> English alias resolution.
     let req_compact = req_norm.replace(' ', "");
+    if let Some(group) = numbered_style_alias_group(&req_compact)
+        && let Some(found) = resolve_alias_candidates(&styles, &group)
+    {
+        return Some(found);
+    }
     for group in STYLE_ALIAS_GROUPS {
         let in_group = group.iter().any(|alias| {
             let a_norm = normalize_style_key(alias);
@@ -325,28 +387,8 @@ pub fn resolve_style_id(styles_xml: &str, requested: &str) -> Option<String> {
         if !in_group {
             continue;
         }
-        // Prefer styleId match across group aliases, then name match.
-        for alias in *group {
-            let a_norm = normalize_style_key(alias);
-            let a_compact = a_norm.replace(' ', "");
-            if let Some(s) = styles.iter().find(|s| {
-                let id_n = normalize_style_key(&s.style_id);
-                id_n == a_norm || id_n.replace(' ', "") == a_compact
-            }) {
-                return Some(s.style_id.clone());
-            }
-        }
-        for alias in *group {
-            let a_norm = normalize_style_key(alias);
-            let a_compact = a_norm.replace(' ', "");
-            if let Some(s) = styles.iter().find(|s| {
-                s.name.as_deref().is_some_and(|n| {
-                    let nn = normalize_style_key(n);
-                    nn == a_norm || nn.replace(' ', "") == a_compact
-                })
-            }) {
-                return Some(s.style_id.clone());
-            }
+        if let Some(found) = resolve_alias_candidates(&styles, group) {
+            return Some(found);
         }
     }
 
@@ -1079,10 +1121,72 @@ pub fn insert_toc_field_with_opts(
     opts: &TocInsertOptions,
     styles_xml: Option<&str>,
 ) -> Result<String, ReviewError> {
+    insert_or_refresh_toc_field_with_opts(doc_xml, Some(after_para), kind, title, opts, styles_xml)
+        .map(|(xml, _)| xml)
+}
+
+/// Inserts a new Word `TOC`/`TOF`/`LOT` complex field or, when `after_para` is `None` and a
+/// matching field already exists (including inside `<w:sdt>`), refreshes the existing field
+/// in-place instead of inserting at `p0` or creating a duplicate.
+pub fn insert_or_refresh_toc_field_with_opts(
+    doc_xml: &str,
+    after_para: Option<&ParaSelector>,
+    kind: TocKind,
+    title: Option<&str>,
+    opts: &TocInsertOptions,
+    styles_xml: Option<&str>,
+) -> Result<(String, TocInsertReport), ReviewError> {
     let raw_instr =
         kind.field_instruction_with_opts(opts.levels.as_deref(), opts.label.as_deref())?;
     let index = DocumentIndex::parse(doc_xml)?;
-    let para = resolve_paragraph(&index, after_para)?;
+    let has_existing = crate::xref::has_toc_field_for_kind(&index, kind, opts.label.as_deref());
+
+    if after_para.is_none() && has_existing {
+        let sync_opts = crate::xref::TocSyncOptions {
+            levels: if kind == TocKind::Toc {
+                opts.levels.clone()
+            } else {
+                None
+            },
+            label: if kind != TocKind::Toc {
+                opts.label.clone()
+            } else {
+                None
+            },
+            dry_run: false,
+        };
+        let (refreshed, sync_rep) =
+            crate::xref::sync_toc_fields_with_opts(doc_xml, styles_xml, &sync_opts)?;
+        return Ok((
+            refreshed,
+            TocInsertReport {
+                kind,
+                populated: true,
+                wrap_sdt: opts.wrap_sdt,
+                refreshed_existing: true,
+                toc_fields_updated: sync_rep.toc_fields_updated,
+                sdt_toc_fields_updated: sync_rep.sdt_toc_fields_updated,
+                entries_populated: sync_rep.entries_populated,
+                warnings: Vec::new(),
+            },
+        ));
+    }
+
+    let mut warnings = Vec::new();
+    if after_para.is_some() && has_existing {
+        let kind_label = match kind {
+            TocKind::Toc => "TOC",
+            TocKind::Tof => "TOF",
+            TocKind::Lot => "LOT",
+        };
+        warnings.push(format!(
+            "document already contains an existing {kind_label} field; inserted an additional {kind_label} field because an explicit target paragraph was specified"
+        ));
+    }
+
+    let default_sel = ParaSelector::Index(0);
+    let target_sel = after_para.unwrap_or(&default_sel);
+    let para = resolve_paragraph(&index, target_sel)?;
     if para.in_textbox || para.in_table {
         return Err(ReviewError::Edit(format!(
             "cannot insert TOC/TOF/LOT field inside table or textbox paragraph p{}",
@@ -1144,10 +1248,34 @@ pub fn insert_toc_field_with_opts(
     patches.insert_at(para.span.end, insert_xml);
     let inserted = patches.apply(doc_xml)?;
     if opts.populate {
-        let (populated, _) = crate::xref::sync_toc_fields(&inserted, styles_xml)?;
-        Ok(populated)
+        let (populated, sync_rep) = crate::xref::sync_toc_fields(&inserted, styles_xml)?;
+        Ok((
+            populated,
+            TocInsertReport {
+                kind,
+                populated: true,
+                wrap_sdt: opts.wrap_sdt,
+                refreshed_existing: false,
+                toc_fields_updated: sync_rep.toc_fields_updated,
+                sdt_toc_fields_updated: sync_rep.sdt_toc_fields_updated,
+                entries_populated: sync_rep.entries_populated,
+                warnings,
+            },
+        ))
     } else {
-        Ok(inserted)
+        Ok((
+            inserted,
+            TocInsertReport {
+                kind,
+                populated: false,
+                wrap_sdt: opts.wrap_sdt,
+                refreshed_existing: false,
+                toc_fields_updated: 0,
+                sdt_toc_fields_updated: 0,
+                entries_populated: 0,
+                warnings,
+            },
+        ))
     }
 }
 
@@ -4205,6 +4333,37 @@ mod tests {
             Some("Caption")
         );
         assert_eq!(resolve_style_id(SAMPLE_STYLES, "NonExistent"), None);
+
+        let extended_styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading5"><w:name w:val="heading 5"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading9"><w:name w:val="heading 9"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC6"><w:name w:val="toc 6"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="H7CN"><w:name w:val="標題 7"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="BibTC"><w:name w:val="參考文獻"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        assert_eq!(
+            resolve_style_id(extended_styles, "标题 5").as_deref(),
+            Some("Heading5")
+        );
+        assert_eq!(
+            resolve_style_id(extended_styles, "標題 9").as_deref(),
+            Some("Heading9")
+        );
+        assert_eq!(
+            resolve_style_id(extended_styles, "目录 6").as_deref(),
+            Some("TOC6")
+        );
+        assert_eq!(
+            resolve_style_id(extended_styles, "Heading 7").as_deref(),
+            Some("H7CN")
+        );
+        assert_eq!(
+            resolve_style_id(extended_styles, "Bibliography").as_deref(),
+            Some("BibTC")
+        );
     }
 
     #[test]
@@ -4954,5 +5113,91 @@ mod tests {
         assert!(dry_rep.dry_run);
         assert_eq!(dry_rep.keep_next_added, 1);
         assert_eq!(dry_rep.paras_resized, 3);
+    }
+
+    #[test]
+    fn insert_or_refresh_toc_field_with_opts_refreshes_sdt_toc_with_cover_table_at_p0() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0 inside cover table (would fail default Index(0) insertion!)
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cover Title</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            // Existing SDT TOC later in document
+            r#"<w:sdt><w:sdtPr><w:id w:val="12345"/><w:docPartObj><w:docPartGallery w:val="Table of Contents"/><w:docPartUnique/></w:docPartObj></w:sdtPr><w:sdtContent>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="TOCHeading"/></w:pPr><w:r><w:t>Table of Contents</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Stale Entry ... 9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:sdtContent></w:sdt>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Overview</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Methods</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Body intro.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let (refreshed, rep) = insert_or_refresh_toc_field_with_opts(
+            doc,
+            None,
+            TocKind::Toc,
+            None,
+            &TocInsertOptions {
+                populate: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        verify_well_formed_xml(&refreshed).unwrap();
+        assert!(rep.refreshed_existing);
+        assert!(rep.populated);
+        assert_eq!(rep.toc_fields_updated, 1);
+        assert_eq!(rep.sdt_toc_fields_updated, 1);
+        assert_eq!(rep.entries_populated, 2);
+        assert!(rep.warnings.is_empty());
+        assert!(!refreshed.contains("Stale Entry ... 9"));
+        assert!(refreshed.contains("1. Overview"));
+        assert!(refreshed.contains("1.1 Methods"));
+
+        let idx = DocumentIndex::parse(&refreshed).unwrap();
+        let toc_count = idx
+            .fields
+            .iter()
+            .filter(|f| {
+                f.balanced
+                    && f.instr_text
+                        .trim_start()
+                        .to_ascii_uppercase()
+                        .starts_with("TOC")
+            })
+            .count();
+        assert_eq!(toc_count, 1);
+
+        // Passing explicit after_para on a doc that already has a TOC inserts at target + emits warning.
+        let (dup_xml, dup_rep) = insert_or_refresh_toc_field_with_opts(
+            &refreshed,
+            Some(&ParaSelector::Anchor("Body intro.".to_string())),
+            TocKind::Toc,
+            None,
+            &TocInsertOptions {
+                populate: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        verify_well_formed_xml(&dup_xml).unwrap();
+        assert!(!dup_rep.refreshed_existing);
+        assert!(!dup_rep.warnings.is_empty());
+        let dup_idx = DocumentIndex::parse(&dup_xml).unwrap();
+        let dup_toc_count = dup_idx
+            .fields
+            .iter()
+            .filter(|f| {
+                f.balanced
+                    && f.instr_text
+                        .trim_start()
+                        .to_ascii_uppercase()
+                        .starts_with("TOC")
+            })
+            .count();
+        assert_eq!(dup_toc_count, 2);
     }
 }

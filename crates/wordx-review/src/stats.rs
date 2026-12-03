@@ -184,10 +184,10 @@ pub fn infer_heading_level_from_name(raw: &str) -> Option<u8> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower == "title" || trimmed == "标题" {
+    if lower == "title" || trimmed == "标题" || trimmed == "標題" {
         return Some(1);
     }
-    if lower == "subtitle" || trimmed == "副标题" {
+    if lower == "subtitle" || trimmed == "副标题" || trimmed == "副標題" {
         return Some(2);
     }
     if let Some(rest) = lower.strip_prefix("heading")
@@ -196,11 +196,13 @@ pub fn infer_heading_level_from_name(raw: &str) -> Option<u8> {
     {
         return Some(lvl);
     }
-    if let Some(rest) = trimmed.strip_prefix("标题")
-        && let Ok(lvl) = rest.trim().parse::<u8>()
-        && (1..=9).contains(&lvl)
-    {
-        return Some(lvl);
+    for prefix in ["标题", "標題"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && let Ok(lvl) = rest.trim().parse::<u8>()
+            && (1..=9).contains(&lvl)
+        {
+            return Some(lvl);
+        }
     }
     None
 }
@@ -688,46 +690,42 @@ fn is_non_main_body_section_title(title: &str) -> bool {
             | "appendix"
             | "appendices"
             | "附录"
+            | "附錄"
     ) {
         return true;
     }
 
-    const PREFIXES: [&str; 27] = [
-        "appendix ",
-        "appendix:",
-        "appendix：",
-        "appendix-",
-        "appendix–",
-        "appendix—",
-        "appendix (",
-        "appendix（",
-        "extended data ",
-        "extended data:",
-        "supplementary information ",
-        "supplementary information:",
-        "supplementary material ",
-        "supplementary materials ",
-        "supporting information ",
-        "acknowledgments ",
-        "acknowledgments:",
-        "acknowledgements ",
-        "acknowledgements:",
-        "data availability ",
-        "code availability ",
-        "author contributions ",
-        "competing interests ",
-        "附录 ",
-        "附录:",
-        "附录：",
-        "附录-",
+    const PREFIX_STEMS: &[&str] = &[
+        "appendix",
+        "extended data",
+        "supplementary information",
+        "supplementary material",
+        "supplementary materials",
+        "supporting information",
+        "acknowledgments",
+        "acknowledgements",
+        "data availability",
+        "code availability",
+        "author contributions",
+        "competing interests",
+        "附录",
+        "附錄",
     ];
-    if PREFIXES.iter().any(|p| norm.starts_with(p)) {
+    if PREFIX_STEMS.iter().any(|stem| {
+        norm.strip_prefix(stem).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '：' | '-' | '–' | '—' | '(' | '（')
+                })
+        })
+    }) {
         return true;
     }
 
     static APPENDIX_COMPACT_RE: OnceLock<Regex> = OnceLock::new();
     let re = APPENDIX_COMPACT_RE.get_or_init(|| {
-        Regex::new(r"^(?:appendix\s*[a-z0-9]+|附录\s*[a-z0-9一二三四五六七八九十]+)\b").unwrap()
+        Regex::new(r"^(?:appendix\s*[a-z0-9]+|(?:附录|附錄)\s*[a-z0-9一二三四五六七八九十]+)\b")
+            .unwrap()
     });
     re.is_match(&norm)
 }
@@ -1884,5 +1882,26 @@ mod tests {
             res.excluded_sections_matched,
             vec!["Appendix A: Derivations"]
         );
+    }
+
+    #[test]
+    fn non_main_body_section_stems_and_traditional_heading_levels_match_cleanly() {
+        assert_eq!(infer_heading_level_from_name("標題"), Some(1));
+        assert_eq!(infer_heading_level_from_name("副標題"), Some(2));
+        assert_eq!(infer_heading_level_from_name("標題 9"), Some(9));
+
+        assert!(is_non_main_body_section_title(
+            "Data Availability: Synthetic dataset archive"
+        ));
+        assert!(is_non_main_body_section_title(
+            "Code Availability: Analysis scripts"
+        ));
+        assert!(is_non_main_body_section_title("附录（一）补充推导"));
+        assert!(is_non_main_body_section_title("附錄 A"));
+        assert!(is_non_main_body_section_title(
+            "Supplementary Material: Extra tables"
+        ));
+        assert!(!is_non_main_body_section_title("Results and Discussion"));
+        assert!(!is_non_main_body_section_title("Data Analysis Overview"));
     }
 }

@@ -1508,12 +1508,13 @@ pub fn cmd_sanitize(
                 rep.metadata.keywords
             );
             println!(
-                "Security (clean={}): dangerous_rel_uris={}, external_templates={}, external_tracking_links={}, macro_or_activex_parts={}",
+                "Security (clean={}): dangerous_rel_uris={}, external_templates={}, external_tracking_links={}, macro_or_activex_parts={}, ole_embeddings={}",
                 rep.security.is_clean,
                 rep.security.dangerous_rel_uris,
                 rep.security.external_templates,
                 rep.security.external_tracking_links,
                 rep.security.macro_or_activex_parts,
+                rep.security.ole_embeddings,
             );
             for f in &rep.security.findings {
                 println!("  - [{:?}] {}: {}", f.kind, f.part, f.detail);

@@ -3125,7 +3125,18 @@ fn extract_csl_author_names(item_data: &Value) -> Vec<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                names.push(fam.to_string());
+                let giv = creator
+                    .get("given")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(g) = giv
+                    && (!fam.is_ascii() || !g.is_ascii())
+                {
+                    names.push(format!("{fam}{g}"));
+                } else {
+                    names.push(fam.to_string());
+                }
             } else if let Some(lit) = creator
                 .get("literal")
                 .and_then(|v| v.as_str())
@@ -3157,6 +3168,9 @@ struct CitedCrossCheckItem {
     title: Option<String>,
     authors: Vec<String>,
     year: Option<String>,
+    doi: Option<String>,
+    pages: Option<String>,
+    container_title: Option<String>,
     numeric_indices: BTreeSet<usize>,
     first_location: CitationLocation,
 }
@@ -3222,6 +3236,27 @@ impl BibCrossCheckTracker {
             .map(str::to_string);
         let year = item_data.and_then(extract_csl_year);
         let authors = item_data.map(extract_csl_author_names).unwrap_or_default();
+        let doi = item_data
+            .and_then(|d| d.get("DOI").or_else(|| d.get("doi")))
+            .and_then(|v| v.as_str())
+            .map(normalize_doi_value)
+            .filter(|s| !s.is_empty());
+        let pages = item_data
+            .and_then(|d| d.get("page"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let container_title = item_data
+            .and_then(|d| {
+                d.get("container-title")
+                    .or_else(|| d.get("journalAbbreviation"))
+                    .or_else(|| d.get("publisher"))
+            })
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         if title.is_none() && authors.is_empty() && !numeric_indices.is_empty() {
             for &n in numeric_indices {
@@ -3240,6 +3275,9 @@ impl BibCrossCheckTracker {
                 title: title.clone(),
                 authors: authors.clone(),
                 year: year.clone(),
+                doi: doi.clone(),
+                pages: pages.clone(),
+                container_title: container_title.clone(),
                 numeric_indices: BTreeSet::new(),
                 first_location: location.clone(),
             });
@@ -3251,6 +3289,15 @@ impl BibCrossCheckTracker {
         }
         if entry.year.is_none() && year.is_some() {
             entry.year = year;
+        }
+        if entry.doi.is_none() && doi.is_some() {
+            entry.doi = doi;
+        }
+        if entry.pages.is_none() && pages.is_some() {
+            entry.pages = pages;
+        }
+        if entry.container_title.is_none() && container_title.is_some() {
+            entry.container_title = container_title;
         }
         for &n in numeric_indices {
             entry.numeric_indices.insert(n);
@@ -3302,6 +3349,27 @@ impl BibCrossCheckTracker {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let doi = cite
+                        .record
+                        .as_ref()
+                        .and_then(|r| r.doi.as_deref())
+                        .map(normalize_doi_value)
+                        .filter(|s| !s.is_empty());
+                    let pages = cite
+                        .record
+                        .as_ref()
+                        .and_then(|r| r.pages.as_deref())
+                        .or(cite.pages.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let container_title = cite
+                        .record
+                        .as_ref()
+                        .and_then(|r| r.secondary_title.as_deref().or(r.publisher.as_deref()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     if author.is_some() || title.is_some() {
                         let id = format!(
                             "endnote:{}::{}::{}",
@@ -3317,6 +3385,9 @@ impl BibCrossCheckTracker {
                                 title,
                                 authors: author.into_iter().collect(),
                                 year,
+                                doi,
+                                pages,
+                                container_title,
                                 numeric_indices: BTreeSet::new(),
                                 first_location: location.clone(),
                             });
@@ -3359,6 +3430,9 @@ impl BibCrossCheckTracker {
                     title: None,
                     authors: vec![author],
                     year: Some(year),
+                    doi: None,
+                    pages: None,
+                    container_title: None,
                     numeric_indices: BTreeSet::new(),
                     first_location: location.clone(),
                 });
@@ -3407,6 +3481,9 @@ impl BibCrossCheckTracker {
                     title: None,
                     authors: vec![author],
                     year: Some(year),
+                    doi: None,
+                    pages: None,
+                    container_title: None,
                     numeric_indices: BTreeSet::new(),
                     first_location: loc.clone(),
                 });
@@ -3628,12 +3705,27 @@ impl BibCrossCheckTracker {
             "REFERENCES_UNCITED_ENTRY"
         };
 
+        let mut num_owners: HashMap<usize, usize> = HashMap::new();
+        for cited in self.cited_items.values() {
+            for &n in &cited.numeric_indices {
+                *num_owners.entry(n).or_insert(0) += 1;
+            }
+        }
+        for &n in self.plain_numeric_indices.keys() {
+            num_owners.entry(n).or_insert(1);
+        }
+        let colliding_nums: HashSet<usize> = num_owners
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(n, _)| n)
+            .collect();
+
         let mut matched_rendered = vec![false; self.rendered_entries.len()];
 
         for (_id, cited) in &self.cited_items {
             let mut found_match = false;
             for (idx, r) in self.rendered_entries.iter().enumerate() {
-                if cited_matches_rendered(cited, r) {
+                if cited_matches_rendered(cited, r, &colliding_nums) {
                     matched_rendered[idx] = true;
                     found_match = true;
                 }
@@ -3719,38 +3811,510 @@ impl BibCrossCheckTracker {
     }
 }
 
-fn cited_matches_rendered(cited: &CitedCrossCheckItem, r: &RenderedRefEntry) -> bool {
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0xAC00..=0xD7AF
+            | 0x1100..=0x11FF
+    )
+}
+
+fn strip_cjk_adjacent_spaces(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            let prev_cjk = i > 0 && is_cjk_char(chars[i - 1]);
+            let next_cjk = i + 1 < chars.len() && is_cjk_char(chars[i + 1]);
+            if prev_cjk || next_cjk {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn normalize_title_for_crosscheck(raw: &str) -> String {
+    strip_cjk_adjacent_spaces(&normalize_title_for_dedup(raw))
+}
+
+fn strip_scraped_site_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((prefix, _)) = trimmed.split_once(" | ") {
+        let p = prefix.trim();
+        if p.chars().filter(|c| !c.is_whitespace()).count() >= 12 {
+            return p;
+        }
+    }
+    if let Some((prefix, _)) = trimmed.rsplit_once(" | ") {
+        let p = prefix.trim();
+        if p.chars().filter(|c| !c.is_whitespace()).count() >= 12 {
+            return p;
+        }
+    }
+    trimmed
+}
+
+fn strip_subtitle_for_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    for sep in [": ", "：", " — ", " – ", " - "] {
+        if let Some((prefix, _)) = trimmed.split_once(sep) {
+            let p = prefix.trim();
+            if normalize_title_for_crosscheck(p).chars().count() >= 24 {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_crosscheck_with_raw_ends(raw: &str) -> (String, Vec<usize>) {
+    let mut dedup_chars: Vec<(char, usize)> = Vec::with_capacity(raw.len());
+    let mut prev_space = true;
+    for (byte_idx, ch) in raw.char_indices() {
+        let end_idx = byte_idx + ch.len_utf8();
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                dedup_chars.push((lc, end_idx));
+            }
+            prev_space = false;
+        } else if !prev_space {
+            dedup_chars.push((' ', end_idx));
+            prev_space = true;
+        }
+    }
+    while dedup_chars.first().is_some_and(|(c, _)| *c == ' ') {
+        dedup_chars.remove(0);
+    }
+    while dedup_chars.last().is_some_and(|(c, _)| *c == ' ') {
+        dedup_chars.pop();
+    }
+
+    let mut out = String::with_capacity(dedup_chars.len());
+    let mut ends = Vec::with_capacity(dedup_chars.len());
+    for (i, &(ch, end_idx)) in dedup_chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            let prev_cjk = i > 0 && is_cjk_char(dedup_chars[i - 1].0);
+            let next_cjk = i + 1 < dedup_chars.len() && is_cjk_char(dedup_chars[i + 1].0);
+            if prev_cjk || next_cjk {
+                continue;
+            }
+        }
+        out.push(ch);
+        ends.push(end_idx);
+    }
+    (out, ends)
+}
+
+fn rendered_matches_title_prefix(
+    norm_t: &str,
+    raw_r: &str,
+    norm_r: &str,
+    norm_r_ends: &[usize],
+    cited_year: Option<&str>,
+    author_matched: bool,
+) -> bool {
+    let t_chars: Vec<char> = norm_t.chars().collect();
+    if t_chars.len() < 24 {
+        return false;
+    }
+    if let Some(y) = cited_year
+        && extract_4digit_year(raw_r).is_some()
+        && !raw_r.contains(y)
+    {
+        return false;
+    }
+
+    let prefix24: String = t_chars.iter().take(24).collect();
+    let r_chars: Vec<char> = norm_r.chars().collect();
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = norm_r[search_from..].find(&prefix24) {
+        let byte_pos = search_from + rel_pos;
+        let r_start = norm_r[..byte_pos].chars().count();
+        let common_len = t_chars
+            .iter()
+            .zip(r_chars[r_start..].iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common_len >= 24 {
+            let end_char_idx = r_start + common_len - 1;
+            let boundary_clean = norm_r_ends.get(end_char_idx).is_some_and(|&raw_end| {
+                let after = raw_r[raw_end..].trim_start();
+                after.is_empty()
+                    || after.starts_with([
+                        '.', '。', ',', '，', ';', '；', ':', '：', '[', ']', '(', '（', '…', '—',
+                        '–',
+                    ])
+                    || after.starts_with("...")
+            });
+            if boundary_clean || common_len >= 36 || author_matched {
+                return true;
+            }
+        }
+        let step = norm_r[byte_pos..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        search_from = byte_pos + step;
+    }
+    false
+}
+
+fn ordered_char_lcs_ratio(needle: &[char], hay: &[char]) -> (usize, usize) {
+    if needle.is_empty() || hay.is_empty() {
+        return (0, needle.len());
+    }
+    let needle_set: HashSet<char> = needle.iter().copied().collect();
+    let filtered_hay: Vec<char> = hay
+        .iter()
+        .copied()
+        .filter(|c| needle_set.contains(c))
+        .collect();
+    if filtered_hay.is_empty() {
+        return (0, needle.len());
+    }
+    let m = needle.len();
+    let mut dp = vec![0usize; m + 1];
+    for &hc in &filtered_hay {
+        let mut prev_diag = 0usize;
+        for j in 0..m {
+            let old = dp[j + 1];
+            if hc == needle[j] {
+                dp[j + 1] = prev_diag + 1;
+            } else {
+                dp[j + 1] = dp[j + 1].max(dp[j]);
+            }
+            prev_diag = old;
+        }
+    }
+    (dp[m], m)
+}
+
+fn has_non_alnum_boundaries(hay: &str, byte_start: usize, byte_end: usize) -> bool {
+    let left_ok = byte_start == 0
+        || !hay[..byte_start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+    let right_ok = byte_end == hay.len()
+        || !hay[byte_end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+    left_ok && right_ok
+}
+
+fn match_bounded_token(hay_lower: &str, tok_lower: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0usize;
+    while let Some(rel) = hay_lower[search_from..].find(tok_lower) {
+        let start = search_from + rel;
+        let end = start + tok_lower.len();
+        if has_non_alnum_boundaries(hay_lower, start, end) {
+            return Some((start, end));
+        }
+        let step = hay_lower[start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        search_from = start + step;
+    }
+    None
+}
+
+fn pages_match_rendered(pages: &str, raw_r: &str) -> bool {
+    let tokens: Vec<String> = pages
+        .split(['-', '–', '—', '\u{2212}', ',', '/', ' ', '\t'])
+        .map(|part| {
+            part.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|tok| !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit()))
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let r_lower = raw_r.to_ascii_lowercase();
+    if tokens.len() >= 2 {
+        let start_l = tokens[0].to_ascii_lowercase();
+        let end_l = tokens[1].to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(rel_s) = r_lower[search_from..].find(&start_l) {
+            let s_pos = search_from + rel_s;
+            let s_end = s_pos + start_l.len();
+            if has_non_alnum_boundaries(&r_lower, s_pos, s_end) {
+                let tail = &r_lower[s_end..];
+                let mut e_from = 0usize;
+                while let Some(rel_e) = tail[e_from..].find(&end_l) {
+                    let e_pos = e_from + rel_e;
+                    let gap = &tail[..e_pos];
+                    let gap_chars = gap.chars().count();
+                    if gap_chars > 6 {
+                        break;
+                    }
+                    let gap_valid = (1..=6).contains(&gap_chars)
+                        && gap.chars().all(|c| !c.is_alphanumeric())
+                        && gap.chars().any(|c| {
+                            c.is_whitespace() || matches!(c, '-' | '–' | '—' | '\u{2212}' | ',')
+                        });
+                    if gap_valid && has_non_alnum_boundaries(tail, e_pos, e_pos + end_l.len()) {
+                        return true;
+                    }
+                    let step = tail[e_pos..]
+                        .chars()
+                        .next()
+                        .map(char::len_utf8)
+                        .unwrap_or(1);
+                    e_from = e_pos + step;
+                }
+            }
+            let step = r_lower[s_pos..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            search_from = s_pos + step;
+        }
+    }
+
+    if tokens.len() == 1 {
+        let tok = &tokens[0];
+        if tok.len() >= 4 && tok.chars().any(|c| c.is_ascii_digit()) {
+            return match_bounded_token(&r_lower, &tok.to_ascii_lowercase()).is_some();
+        }
+    }
+
+    false
+}
+
+fn author_shares_cjk_char(authors: &[String], raw_r: &str, year: Option<&str>) -> bool {
+    let prefix = author_prefix_slice(raw_r, year);
+    let prefix_chars: HashSet<char> = prefix.chars().filter(|&c| is_cjk_char(c)).collect();
+    if prefix_chars.is_empty() {
+        return false;
+    }
+    authors
+        .iter()
+        .flat_map(|a| a.chars())
+        .filter(|&c| is_cjk_char(c))
+        .any(|c| prefix_chars.contains(&c))
+}
+
+fn titles_overlap_significantly(norm_t: &str, norm_r: &str) -> bool {
+    if norm_t.is_empty() || norm_r.is_empty() {
+        return false;
+    }
+    if norm_r.contains(norm_t) {
+        return true;
+    }
+    if norm_t.chars().any(is_cjk_char) {
+        let t_chars: Vec<char> = norm_t.chars().filter(|c| !c.is_whitespace()).collect();
+        let r_chars: Vec<char> = norm_r.chars().filter(|c| !c.is_whitespace()).collect();
+        if t_chars.len() < 4 {
+            return !t_chars.is_empty()
+                && r_chars
+                    .windows(t_chars.len())
+                    .any(|w| w == t_chars.as_slice());
+        }
+        let (lcs, total) = ordered_char_lcs_ratio(&t_chars, &r_chars);
+        return lcs * 100 >= total * 55;
+    }
+    let t_words: Vec<&str> = norm_t
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+    if t_words.len() < 2 {
+        return false;
+    }
+    let r_words: HashSet<&str> = norm_r.split_whitespace().collect();
+    let matched = t_words.iter().filter(|w| r_words.contains(**w)).count();
+    matched >= 2 && matched * 2 >= t_words.len()
+}
+
+fn author_prefix_slice<'a>(raw_r: &'a str, year: Option<&str>) -> &'a str {
+    let mut s = raw_r.trim_start();
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((_, tail)) = rest.split_once(']')
+    {
+        s = tail.trim_start();
+    }
+    let mut cutoff = s.len();
+    if let Some(y) = year
+        && let Some(pos) = s.find(y)
+    {
+        cutoff = cutoff.min(pos);
+    }
+    for delim in [". ", "。", "《", "“"] {
+        if let Some(pos) = s.find(delim) {
+            cutoff = cutoff.min(pos);
+        }
+    }
+    &s[..cutoff]
+}
+
+fn author_matches_rendered(author: &str, norm_r: &str, raw_r: &str, year: Option<&str>) -> bool {
+    let norm_a = normalize_title_for_crosscheck(author);
+    let char_len = norm_a.chars().count();
+    if char_len >= 2 {
+        let a_trim = author.trim().to_lowercase();
+        return norm_r.contains(&norm_a) || raw_r.to_lowercase().contains(&a_trim);
+    }
+    if char_len == 1 && norm_a.chars().next().is_some_and(is_cjk_char) {
+        let prefix = normalize_title_for_crosscheck(author_prefix_slice(raw_r, year));
+        return prefix.contains(&norm_a);
+    }
+    false
+}
+
+fn cited_matches_rendered(
+    cited: &CitedCrossCheckItem,
+    r: &RenderedRefEntry,
+    colliding_nums: &HashSet<usize>,
+) -> bool {
     if !cited.has_metadata() {
         return r
             .leading_num
             .is_some_and(|n| cited.numeric_indices.contains(&n));
     }
 
-    if let Some(ref title) = cited.title {
-        let norm_t = normalize_title_for_dedup(title);
-        let char_len = norm_t.chars().count();
-        if (char_len >= 8 || norm_t.split_whitespace().count() >= 2)
-            && normalize_title_for_dedup(&r.text).contains(&norm_t)
+    // Layer 1: Exact normalized DOI match
+    if let Some(ref doi) = cited.doi
+        && !doi.is_empty()
+        && r.text.to_ascii_lowercase().contains(doi)
+    {
+        return true;
+    }
+
+    let (norm_r, norm_r_ends) = normalize_crosscheck_with_raw_ends(&r.text);
+    let norm_r_nospace: Vec<char> = norm_r.chars().filter(|c| !c.is_whitespace()).collect();
+    let author_matched = !cited.authors.is_empty()
+        && cited
+            .authors
+            .iter()
+            .any(|a| author_matches_rendered(a, &norm_r, &r.text, cited.year.as_deref()));
+
+    let stripped_title = cited.title.as_deref().map(strip_scraped_site_suffix);
+    let norm_title = stripped_title.map(normalize_title_for_crosscheck);
+    let norm_title_nospace: Vec<char> = norm_title
+        .as_deref()
+        .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect())
+        .unwrap_or_default();
+
+    // Layer 2: Normalized Title Exact / Subtitle / Prefix Match
+    if let (Some(title), Some(stripped)) = (cited.title.as_deref(), stripped_title) {
+        for candidate in [stripped, title] {
+            let norm_t = normalize_title_for_crosscheck(candidate);
+            let char_len = norm_t.chars().count();
+            if (char_len >= 8 || norm_t.split_whitespace().count() >= 2) && norm_r.contains(&norm_t)
+            {
+                return true;
+            }
+        }
+        if let Some(sub_prefix) = strip_subtitle_for_prefix(stripped) {
+            let norm_sub = normalize_title_for_crosscheck(sub_prefix);
+            if norm_sub.chars().count() >= 24 && norm_r.contains(&norm_sub) {
+                return true;
+            }
+        }
+        if let Some(ref norm_stripped) = norm_title
+            && rendered_matches_title_prefix(
+                norm_stripped,
+                &r.text,
+                &norm_r,
+                &norm_r_ends,
+                cited.year.as_deref(),
+                author_matched,
+            )
         {
             return true;
         }
     }
 
-    if !cited.authors.is_empty() {
-        let r_lower = r.text.to_lowercase();
-        let author_matched = cited.authors.iter().any(|a| {
-            let a_trim = a.trim().to_lowercase();
-            let char_len = a_trim.chars().count();
-            char_len >= 2 && r_lower.contains(&a_trim)
+    let year_in_r = cited.year.as_deref().is_some_and(|y| r.text.contains(y));
+    let leading_num_match = r
+        .leading_num
+        .is_some_and(|n| cited.numeric_indices.contains(&n));
+    let container_matches = cited.container_title.as_deref().is_some_and(|ct| {
+        let ct_chars: Vec<char> = normalize_title_for_crosscheck(ct)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if ct_chars.len() < 3 {
+            return false;
+        }
+        let (lcs, total) = ordered_char_lcs_ratio(&ct_chars, &norm_r_nospace);
+        lcs * 100 >= total * 50
+    });
+
+    // Layer 3: Year + Pages / Article-ID Anchor
+    if year_in_r
+        && let Some(ref pages) = cited.pages
+        && pages_match_rendered(pages, &r.text)
+    {
+        let title_partial = norm_title.as_deref().is_some_and(|nt| {
+            let (lcs, total) = ordered_char_lcs_ratio(&norm_title_nospace, &norm_r_nospace);
+            let lcs_ok = total >= 4 && lcs * 100 >= total * 40;
+            let t_words: Vec<&str> = nt
+                .split_whitespace()
+                .filter(|w| w.chars().count() >= 2)
+                .collect();
+            let r_words: HashSet<&str> = norm_r.split_whitespace().collect();
+            let shared_latin = t_words
+                .iter()
+                .filter(|w| w.is_ascii() && r_words.contains(**w))
+                .count();
+            lcs_ok || shared_latin >= 2
         });
-        if author_matched {
-            if let Some(ref y) = cited.year {
-                if r.text.contains(y.as_str()) {
-                    return true;
-                }
-            } else {
-                return true;
+        if author_matched || leading_num_match || container_matches || title_partial {
+            return true;
+        }
+    }
+
+    // Layer 4: Year + Ordered Character LCS Title Similarity (for books/theses lacking pages/DOI)
+    if year_in_r && norm_title.is_some() {
+        let (lcs, total) = ordered_char_lcs_ratio(&norm_title_nospace, &norm_r_nospace);
+        if total >= 10 && lcs * 100 >= total * 72 {
+            return true;
+        }
+        if total >= 6
+            && lcs * 100 >= total * 55
+            && (leading_num_match
+                || container_matches
+                || author_shares_cjk_char(&cited.authors, &r.text, cited.year.as_deref()))
+        {
+            return true;
+        }
+    }
+
+    // Layer 5: Author + year path
+    if author_matched {
+        let year_ok = match cited.year {
+            Some(ref y) => r.text.contains(y.as_str()),
+            None => true,
+        };
+        if year_ok {
+            let has_non_ascii_author = cited.authors.iter().any(|a| !a.is_ascii());
+            if has_non_ascii_author
+                && cited.year.is_some()
+                && let Some(ref nt) = norm_title
+            {
+                let title_overlap = titles_overlap_significantly(nt, &norm_r);
+                let safe_num_match = r.leading_num.is_some_and(|n| {
+                    cited.numeric_indices.contains(&n) && !colliding_nums.contains(&n)
+                });
+                return title_overlap || safe_num_match;
             }
+            return true;
         }
     }
 
@@ -4060,29 +4624,9 @@ fn parse_author_year_segments(raw: &str) -> Vec<(String, String)> {
 }
 
 fn parse_single_author_year_segment(seg: &str) -> Option<(String, String)> {
-    let mut t = seg.trim();
+    let t = seg.trim();
     if t.is_empty() {
         return None;
-    }
-    for prefix in [
-        "see also ",
-        "see ",
-        "e.g., ",
-        "e.g. ",
-        "cf. ",
-        "e.g.,",
-        "参见",
-        "见",
-    ] {
-        if let Some(rest) = t.strip_prefix(prefix) {
-            t = rest.trim_start();
-            break;
-        }
-        let lower = t.to_ascii_lowercase();
-        if lower.starts_with(prefix) && t.is_char_boundary(prefix.len()) {
-            t = t[prefix.len()..].trim_start();
-            break;
-        }
     }
 
     let bytes = t.as_bytes();
@@ -4110,6 +4654,7 @@ fn parse_single_author_year_segment(seg: &str) -> Option<(String, String)> {
     // Skip segments where the matched 4-digit year is part of a year range or CJK year phrasing ending in 年.
     if raw_before
         .ends_with(|c: char| matches!(c, '-' | '–' | '—' | '\u{2212}' | '~' | '～' | '至' | '到'))
+        || raw_before.to_ascii_lowercase().ends_with(" to")
         || after_year.starts_with(|c: char| {
             matches!(
                 c,
@@ -4120,24 +4665,152 @@ fn parse_single_author_year_segment(seg: &str) -> Option<(String, String)> {
         return None;
     }
 
-    let before = raw_before
+    const CJK_MULTI_CHAR_CONNECTORS: &[&str] = &[
+        "例如", "比如", "譬如", "截至", "始于", "终于", "约于", "大约", "自从", "基于",
+    ];
+    const CJK_SINGLE_CHAR_PREPOSITIONS: &[&str] = &["即", "自", "从", "约", "于", "在"];
+
+    // Structural author-clause extraction before year_pos:
+    let mut clause = raw_before.trim();
+
+    // 1) Colon delimiter: advance past the last colon and trim whitespace/punctuation.
+    if let Some(colon_pos) = clause.rfind([':', '：']) {
+        let after_colon = clause[colon_pos
+            + if clause[colon_pos..].starts_with('：') {
+                3
+            } else {
+                1
+            }..]
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；')
+            });
+        clause = after_colon;
+    }
+
+    // 2) Script-boundary extraction (CJK lead-in -> Latin author):
+    if clause.chars().next().is_some_and(is_cjk_char) {
+        let mut latin_start: Option<usize> = None;
+        let mut prev_is_ascii_alnum = false;
+        for (idx, ch) in clause.char_indices() {
+            if !prev_is_ascii_alnum && ch.is_ascii_uppercase() {
+                latin_start = Some(idx);
+                break;
+            }
+            prev_is_ascii_alnum = ch.is_ascii_alphanumeric();
+        }
+        if let Some(idx) = latin_start {
+            let head = &clause[..idx];
+            let head_cjk_count = head.chars().filter(|&c| is_cjk_char(c)).count();
+            if head_cjk_count <= 12
+                && !CJK_MULTI_CHAR_CONNECTORS
+                    .iter()
+                    .any(|conn| head.contains(conn))
+            {
+                clause = &clause[idx..];
+            }
+        }
+    }
+
+    // 3) English lead-in stripping (case-driven):
+    if clause.chars().next().is_some_and(|c| c.is_ascii()) {
+        for _ in 0..3 {
+            let trimmed = clause.trim_start();
+            let Some(tok_end) = trimmed.find(char::is_whitespace) else {
+                break;
+            };
+            let tok = &trimmed[..tok_end];
+            if !tok.chars().any(|c| c.is_ascii_uppercase()) {
+                clause = trimmed[tok_end..].trim_start();
+            } else {
+                break;
+            }
+        }
+        let trimmed = clause.trim_start();
+        let mut word_spans = Vec::new();
+        let mut in_word = false;
+        let mut w_start = 0usize;
+        for (idx, ch) in trimmed.char_indices() {
+            if ch.is_whitespace() {
+                if in_word {
+                    word_spans.push((w_start, idx));
+                    in_word = false;
+                }
+            } else if !in_word {
+                w_start = idx;
+                in_word = true;
+            }
+        }
+        if in_word {
+            word_spans.push((w_start, trimmed.len()));
+        }
+        if word_spans.len() >= 3 {
+            let tok0 = &trimmed[word_spans[0].0..word_spans[0].1];
+            let tok1 = &trimmed[word_spans[1].0..word_spans[1].1];
+            let tok2 = &trimmed[word_spans[2].0..word_spans[2].1];
+            let tok0_title = tok0.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && tok0.chars().any(|c| c.is_ascii_lowercase());
+            let tok1_prep = matches!(tok1, "from" | "after" | "on" | "by" | "in" | "per" | "to");
+            let tok2_cap = tok2.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if tok0_title && tok1_prep && tok2_cap {
+                clause = &trimmed[word_spans[2].0..];
+            }
+        }
+    }
+
+    // 4) Structural CJK lead-in -> CJK author:
+    let trimmed_cjk = clause.trim_end_matches([',', '，', ' ']).trim();
+    let cjk_core = trimmed_cjk
+        .strip_suffix('等')
+        .filter(|s| s.chars().count() >= 2)
+        .unwrap_or(trimmed_cjk);
+    if !cjk_core.is_empty() && cjk_core.chars().all(is_cjk_char) {
+        let mut stripped_cjk: Option<&str> = None;
+        let mut rejected_empty = false;
+        'outer: for particle in ["自于", "参见", "详见", "根据", "参考", "自", "见", "据"]
+        {
+            for (idx, _) in cjk_core.match_indices(particle) {
+                let lead_end = idx + particle.len();
+                let lead_chars = cjk_core[..lead_end].chars().count();
+                if (1..=4).contains(&lead_chars) {
+                    let rest = &cjk_core[lead_end..];
+                    let rest_chars = rest.chars().count();
+                    if rest_chars == 0 {
+                        rejected_empty = true;
+                        break 'outer;
+                    }
+                    if (2..=6).contains(&rest_chars) {
+                        stripped_cjk = Some(rest);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if rejected_empty {
+            return None;
+        }
+        if let Some(rest) = stripped_cjk {
+            clause = rest;
+        }
+    }
+
+    let before = clause
         .trim_end_matches(|c: char| matches!(c, ',' | '，' | ' '))
         .trim();
     if before.is_empty() {
         return None;
     }
-    let first_word = before
+    let raw_first_word = before
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '&' | '、' | '和' | '与'))
         .next()
         .unwrap_or("")
         .trim();
+    let first_word = raw_first_word
+        .strip_suffix('等')
+        .filter(|s| s.chars().count() >= 2 && s.chars().all(is_cjk_char))
+        .unwrap_or(raw_first_word);
     if first_word.chars().count() < 2 {
         return None;
     }
-    const CJK_MULTI_CHAR_CONNECTORS: &[&str] = &[
-        "例如", "比如", "譬如", "截至", "始于", "终于", "约于", "大约", "自从", "基于",
-    ];
-    const CJK_SINGLE_CHAR_PREPOSITIONS: &[&str] = &["即", "自", "从", "约", "于", "在"];
     let has_year_separator =
         t[..year_pos].ends_with(|c: char| matches!(c, ',' | '，' | ' ' | '\t'));
     if first_word
@@ -4171,17 +4844,28 @@ fn parse_single_author_year_segment(seg: &str) -> Option<(String, String)> {
             | "ref"
             | "refs"
             | "jan"
+            | "january"
             | "feb"
+            | "february"
             | "mar"
+            | "march"
             | "apr"
+            | "april"
             | "may"
             | "jun"
+            | "june"
             | "jul"
+            | "july"
             | "aug"
+            | "august"
             | "sep"
+            | "september"
             | "oct"
+            | "october"
             | "nov"
+            | "november"
             | "dec"
+            | "december"
             | "since"
             | "from"
             | "after"
@@ -5791,5 +6475,290 @@ mod tests {
             drft2.suggested_value.as_deref(),
             Some("http://zotero.org/users/local/0/items/DRFT2")
         );
+    }
+
+    #[test]
+    fn issue_297_bilingual_crosscheck_handles_pangu_spaces_site_suffixes_prefixes_and_cjk_variants()
+    {
+        // 1. CJK-Latin pangu space difference: "冬季Model环流研究" vs "冬季 Model 环流研究"
+        let mut e_pangu = make_entry("PANGU01", "冬季Model环流研究", "2024", 1);
+        e_pangu.csl_json["author"] = json!([{ "family": "张", "given": "三" }]);
+        e_pangu.csl_json["language"] = json!("zh-CN");
+
+        // 2. Scraped repository suffix " | Archive" + truncated long subtitle (>= 24 normalized chars)
+        let mut e_suffix = make_entry(
+            "SUFF02",
+            "Global Atmospheric Circulation Variability: Multi-Model Synthesis | Archive",
+            "2023",
+            2,
+        );
+        e_suffix.csl_json["author"] = json!([{ "family": "Smith", "given": "Alice" }]);
+        e_suffix.csl_json["language"] = json!("en");
+
+        // 3. CJK author + year with minor title variant (1-2 chars changed)
+        let mut e_variant = make_entry("CVAR03", "东亚冬季风环流异常特征研究", "2022", 3);
+        e_variant.csl_json["author"] = json!([{ "family": "李", "given": "四" }]);
+        e_variant.csl_json["language"] = json!("zh-CN");
+
+        // 4. CJK author + year + non-colliding leading citation number [4] with translated title
+        let mut e_num = make_entry("CNUM04", "青藏高原积雪对夏季降水的影响", "2021", 4);
+        e_num.csl_json["author"] = json!([{ "family": "王", "given": "五" }]);
+        e_num.csl_json["language"] = json!("zh-CN");
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cid297_1", &[e_pangu.clone()], "[1]", true)
+            .unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cid297_2", &[e_suffix.clone()], "[2]", true)
+            .unwrap();
+        let f3 = ZoteroLiveBuilder::build_field_xml("cid297_3", &[e_variant.clone()], "[3]", true)
+            .unwrap();
+        let f4 =
+            ZoteroLiveBuilder::build_field_xml("cid297_4", &[e_num.clone()], "[4]", true).unwrap();
+
+        let bibl_instr = wordx_span::escape_xml_text(
+            r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#,
+        );
+        let bibl_paras = format!(
+            concat!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{bibl_instr}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>[1] 张三. 冬季 Model 环流研究[J]. 气象学报, 2024, 82(1): 1-10.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>[2] Smith A. (2023). Global Atmospheric Circulation Variability. J. Clim., 36: 100-115.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>[3] 李四. 东亚冬季风环流异常特征分析[J]. 大气科学, 2022, 46(2): 20-30.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>[4] 王五. Tibetan Plateau Snow Cover and Summer Rainfall[J]. Science Bulletin, 2021, 66: 50-60.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            bibl_instr = bibl_instr,
+        );
+
+        let doc = wrap_doc(&format!(
+            "<w:body><w:p>{f1}{f2}{f3}{f4}</w:p>{bibl_paras}</w:body>"
+        ));
+        let (custom, _) = ensure_zotero_prefs(
+            None,
+            Some("http://www.zotero.org/styles/china-national-standard-gb-t-7714-2015-numeric"),
+            "sess_297_clean",
+        )
+        .unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
+
+        let lib = vec![e_pangu, e_suffix, e_variant, e_num];
+        let rep = audit_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            Some(&custom_bib),
+            Some(&lib),
+            None,
+        )
+        .unwrap();
+        assert!(
+            rep.is_clean,
+            "expected clean bilingual crosscheck, got: {:?}",
+            rep.findings
+        );
+
+        // Negative control: same CJK author + year, completely different title and mismatched leading number
+        // MUST still emit paired ZOTERO_BIBL_MISSING_CITED + ZOTERO_BIBL_UNCITED_ENTRY!
+        let mut e_diff_cited = make_entry("CDIFF01", "北极海冰变化与欧亚冬季气温异常", "2024", 10);
+        e_diff_cited.csl_json["author"] = json!([{ "family": "张", "given": "三" }]);
+        e_diff_cited.csl_json["language"] = json!("zh-CN");
+        let f_diff =
+            ZoteroLiveBuilder::build_field_xml("cid297_diff", &[e_diff_cited.clone()], "[1]", true)
+                .unwrap();
+        let bibl_diff = format!(
+            concat!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{bibl_instr}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>[2] 张三. 南海热带气旋路径预报研究[J]. 气象学报, 2024, 82(3): 30-40.</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            bibl_instr = bibl_instr,
+        );
+        let doc_diff = wrap_doc(&format!("<w:body><w:p>{f_diff}</w:p>{bibl_diff}</w:body>"));
+        let rep_diff = audit_citations_in_parts(
+            &[("word/document.xml", &doc_diff)],
+            Some(&custom_bib),
+            Some(&[e_diff_cited]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            rep_diff
+                .findings
+                .iter()
+                .any(|f| f.code == "ZOTERO_BIBL_MISSING_CITED"
+                    && f.item_key.as_deref() == Some("CDIFF01")),
+            "expected missing cited finding, got: {:?}",
+            rep_diff.findings
+        );
+        assert!(
+            rep_diff
+                .findings
+                .iter()
+                .any(|f| f.code == "ZOTERO_BIBL_UNCITED_ENTRY"),
+            "expected uncited entry finding, got: {:?}",
+            rep_diff.findings
+        );
+    }
+
+    #[test]
+    fn issue_297_script_agnostic_matching_and_structural_caption_credits() {
+        // 1. Arbitrary Traditional<->Simplified CJK article via Year + Pages + LCS (>=0.40) without any lookup table
+        let mut e_trad_journal = make_entry("TRAD01", "臺灣海峽氣象變遷模擬研究", "2020", 1);
+        e_trad_journal.csl_json["author"] = json!([{ "family": "張", "given": "三" }]);
+        e_trad_journal.csl_json["container-title"] = json!("大氣科學學報");
+        e_trad_journal.csl_json["page"] = json!("281-294");
+        e_trad_journal.csl_json["language"] = json!("zh-CN");
+
+        // 2. Traditional book without pages or DOI: Layer 4 Year + LCS (>=0.55) + publisher LCS (>=0.50)
+        let mut e_trad_book = make_entry("TRAD02", "大氣環流的若干基本問題", "1958", 2);
+        e_trad_book.csl_json["type"] = json!("book");
+        e_trad_book.csl_json["author"] = json!([{ "family": "陳", "given": "華" }]);
+        e_trad_book.csl_json["publisher"] = json!("科學出版社");
+        e_trad_book.csl_json["language"] = json!("zh-CN");
+
+        // 3. Exact DOI anchor (Layer 1) even with translated title
+        let mut e_doi = make_entry("TRAD03", "Synthetic Translated Monsoon Title", "2021", 3);
+        e_doi.csl_json["author"] = json!([{ "family": "Zhao", "given": "Ming" }]);
+        e_doi.csl_json["DOI"] = json!("https://doi.org/10.1000/synthetic.2021.77");
+        e_doi.csl_json["language"] = json!("en");
+
+        let f1 =
+            ZoteroLiveBuilder::build_field_xml("cidTrad1", &[e_trad_journal.clone()], "[1]", true)
+                .unwrap();
+        let f2 =
+            ZoteroLiveBuilder::build_field_xml("cidTrad2", &[e_trad_book.clone()], "[2]", true)
+                .unwrap();
+        let f3 =
+            ZoteroLiveBuilder::build_field_xml("cidTrad3", &[e_doi.clone()], "[3]", true).unwrap();
+
+        let bibl_instr = wordx_span::escape_xml_text(
+            r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#,
+        );
+        let bibl = format!(
+            concat!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{bibl_instr}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>[1] 张三. 台湾海峡气象变迁模拟研究[J]. 大气科学学报, 2020, 44(2): 281-294.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>[2] 陈华. 大气环流的若干基本问题[M]. 北京: 科学出版社, 1958.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>[3] Zhao M. (2021). Completely Different Rendered Language Title. doi:10.1000/synthetic.2021.77.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            bibl_instr = bibl_instr,
+        );
+
+        let doc = wrap_doc(&format!(
+            "<w:body><w:p><w:r><w:t>经典研究</w:t></w:r>{f1}{f2}{f3}</w:p>{bibl}</w:body>"
+        ));
+        let (custom, _) = ensure_zotero_prefs(
+            None,
+            Some("http://www.zotero.org/styles/china-national-standard-gb-t-7714-2015-numeric"),
+            "sess_297_trad",
+        )
+        .unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
+
+        let rep = audit_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            Some(&custom_bib),
+            Some(&[e_trad_journal, e_trad_book, e_doi]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !rep.findings.iter().any(|f| {
+                f.code == "ZOTERO_BIBL_MISSING_CITED" || f.code == "ZOTERO_BIBL_UNCITED_ENTRY"
+            }),
+            "unexpected cross-check findings: {:?}",
+            rep.findings
+        );
+
+        // Negative test: two distinct 1955 papers with different titles/pages must NOT false-match
+        let mut e_1955_a = make_entry("NEG55A", "东亚夏季风环流年际变化特征", "1955", 10);
+        e_1955_a.csl_json["author"] = json!([{ "family": "张", "given": "三" }]);
+        e_1955_a.csl_json["page"] = json!("10-20");
+        e_1955_a.csl_json["language"] = json!("zh-CN");
+        let f_1955 =
+            ZoteroLiveBuilder::build_field_xml("cidNeg55", &[e_1955_a.clone()], "[1]", true)
+                .unwrap();
+        let bibl_1955 = format!(
+            concat!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{bibl_instr}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>[2] 李四. 北极海冰变化与欧亚冬季气温异常[J]. 气象学报, 1955, 25(3): 110-125.</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            bibl_instr = bibl_instr,
+        );
+        let doc_1955 = wrap_doc(&format!("<w:body><w:p>{f_1955}</w:p>{bibl_1955}</w:body>"));
+        let rep_1955 = audit_citations_in_parts(
+            &[("word/document.xml", &doc_1955)],
+            Some(&custom_bib),
+            Some(&[e_1955_a]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            rep_1955
+                .findings
+                .iter()
+                .any(|f| f.code == "ZOTERO_BIBL_MISSING_CITED"
+                    && f.item_key.as_deref() == Some("NEG55A")),
+            "expected missing cited finding for distinct 1955 paper, got: {:?}",
+            rep_1955.findings
+        );
+        assert!(
+            rep_1955
+                .findings
+                .iter()
+                .any(|f| f.code == "ZOTERO_BIBL_UNCITED_ENTRY"),
+            "expected uncited entry finding for distinct 1955 paper, got: {:?}",
+            rep_1955.findings
+        );
+
+        // Structural caption-credit extraction on unseen phrases
+        assert_eq!(
+            extract_parenthetical_author_year("（数据来源于 Smith et al. 2020）"),
+            vec![("Smith".to_string(), "2020".to_string())]
+        );
+        assert_eq!(
+            extract_parenthetical_author_year("（图件重绘自 Jones & Lee, 2019）"),
+            vec![("Jones".to_string(), "2019".to_string())]
+        );
+        assert_eq!(
+            extract_parenthetical_author_year("(adapted from Brown et al., 2018)"),
+            vec![("Brown".to_string(), "2018".to_string())]
+        );
+        assert_eq!(
+            extract_parenthetical_author_year("(Modified after Chen et al. 2021)"),
+            vec![("Chen".to_string(), "2021".to_string())]
+        );
+        assert_eq!(
+            extract_parenthetical_author_year("（引自张三等，2020）"),
+            vec![("张三".to_string(), "2020".to_string())]
+        );
+        assert_eq!(
+            extract_parenthetical_author_year("（来源：王五等 2021）"),
+            vec![("王五".to_string(), "2021".to_string())]
+        );
+
+        // Negative cases must yield empty
+        assert!(extract_parenthetical_author_year("(in January 2020)").is_empty());
+        assert!(extract_parenthetical_author_year("(from 1979 to 2020)").is_empty());
+        assert!(extract_parenthetical_author_year("(参见2010年数据)").is_empty());
     }
 }

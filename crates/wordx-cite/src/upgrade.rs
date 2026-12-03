@@ -1859,6 +1859,9 @@ fn is_plausible_author_token(tok: &str) -> bool {
 fn fold_latin_accents(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
         match ch {
             'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
             'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'Ā' | 'Ă' | 'Ą' => out.push('A'),
@@ -2452,6 +2455,7 @@ mod tests {
         assert_eq!(jose.len(), 1);
         assert_eq!(jose[0].author1, "José");
         assert_eq!(jose[0].year, "2020");
+        assert_eq!(normalize_surname("Jose\u{0301}"), "jose");
 
         let muller = parse_parenthetical_author_year("Müller, 2020").unwrap();
         assert_eq!(muller.len(), 1);

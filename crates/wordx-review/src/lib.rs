@@ -142,10 +142,11 @@ pub use sanitize::{
     anonymize_authors_in_xml, audit_media_references, audit_package_security,
     classify_dangerous_rel_uri, collect_part_rel_ids, find_duplicate_docpr_ids,
     fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part,
-    normalize_macro_enabled_content_types, prune_content_type_overrides_for_parts,
-    prune_unused_media_rels_in_xml, resolve_rel_target, sanitize_app_xml, sanitize_core_xml,
-    source_part_for_rels, strip_external_template_in_settings, strip_hidden_text_in_xml,
-    strip_rsids_in_xml, strip_security_refs_in_xml, strip_security_rels_in_xml,
+    is_ole_embedding_part, normalize_macro_enabled_content_types,
+    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, resolve_rel_target,
+    sanitize_app_xml, sanitize_core_xml, source_part_for_rels, strip_external_template_in_settings,
+    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
+    strip_security_rels_in_xml,
 };
 pub use sdt::{SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set};
 pub use split::{
@@ -162,13 +163,14 @@ pub use stats::{
 pub use styles::{
     BibParaHardeningOptions, BibParaHardeningReport, HardenBibliographyStyleOptions,
     HardenBibliographyStyleReport, HardenTocStylesOptions, HardenTocStylesReport, StyleDef,
-    StyleImportOptions, StyleImportReport, StyleSpec, TocInsertOptions, TocKind,
+    StyleImportOptions, StyleImportReport, StyleSpec, TocInsertOptions, TocInsertReport, TocKind,
     apply_paragraph_style, clear_direct_formatting, create_or_update_style,
     default_minimal_styles_xml, ensure_styles_in_content_types, ensure_styles_in_rels,
     ensure_theme_in_content_types, ensure_theme_in_rels, harden_bibliography_paragraphs,
     harden_bibliography_paragraphs_with_opts, harden_bibliography_styles, harden_toc_styles,
-    import_styles_xml, insert_toc_field, insert_toc_field_with_opts, list_styles,
-    parse_toc_level_range, resolve_style_id, sync_line_number_character_style,
+    import_styles_xml, insert_or_refresh_toc_field_with_opts, insert_toc_field,
+    insert_toc_field_with_opts, list_styles, parse_toc_level_range, resolve_style_id,
+    sync_line_number_character_style,
 };
 pub use table_edit::{
     CellMarginsSpec, CellVAlign, TableExportFormat, TableExportReport, TableFormulaReport,
