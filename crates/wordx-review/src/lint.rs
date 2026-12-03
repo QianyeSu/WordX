@@ -168,10 +168,8 @@ fn handle_wt_text(
     issues: &mut Vec<LintIssue>,
     cjk: Option<&mut CjkLayoutStats>,
 ) {
-    if check_spacing
-        && !has_preserve
-        && (t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace))
-    {
+    let is_xml_ws = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    if check_spacing && !has_preserve && (t.starts_with(is_xml_ws) || t.ends_with(is_xml_ws)) {
         issues.push(LintIssue {
             code: "W001".to_string(),
             severity: LintSeverity::Warning,
@@ -2347,7 +2345,7 @@ fn check_academic_nomenclature_rules(
             }
         }
 
-        if is_heading_or_caption_para(p, p_xml, text, &styles_info) {
+        if is_heading_or_caption_para(p, p_xml, text, &styles_info) || is_keywords_para(text) {
             continue;
         }
 
@@ -2536,6 +2534,24 @@ fn extract_para_text_with_math(para_xml: &str) -> String {
     }
 
     out
+}
+
+fn is_keywords_para(trimmed: &str) -> bool {
+    let t = trimmed.trim();
+    if ["关键词", "关键字", "關鍵詞", "關鍵字"].iter().any(|p| {
+        t.strip_prefix(p)
+            .is_some_and(|rest| rest.trim_start().starts_with([':', '：']))
+    }) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    ["keywords", "key words", "keyword", "index terms"]
+        .iter()
+        .any(|p| {
+            lower
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.trim_start().starts_with([':', '：']))
+        })
 }
 
 fn is_heading_or_caption_para(
@@ -4456,7 +4472,15 @@ fn check_format_numbering_and_layout_rules(
 
         // 1. FMT_STRAY_OUTLINE_LVL: inline <w:outlineLvl w:val="0..8"/> on non-heading / caption / bib paragraph.
         if let Some(lvl) = scan.inline_outline_lvl {
-            if lvl <= 8 && (!style_is_heading || is_caption_para || is_bib_para) {
+            let is_preserved_numbered_heading = !p.in_table
+                && !is_caption_para
+                && !is_bib_para
+                && is_explicit_numbered_heading_text(trimmed);
+            if lvl <= 8
+                && ((!style_is_heading && !is_preserved_numbered_heading)
+                    || is_caption_para
+                    || is_bib_para)
+            {
                 issues.push(LintIssue {
                     code: "FMT_STRAY_OUTLINE_LVL".to_string(),
                     severity: LintSeverity::Warning,
@@ -6839,5 +6863,100 @@ mod tests {
             .iter()
             .all(|i| i.code != "FONT_MOJIBAKE")
         );
+    }
+
+    #[test]
+    fn issue_293_w001_ignores_nbsp_and_flags_ascii_xml_whitespace() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            "<w:p><w:r><w:t>\u{00A0}</w:t></w:r><w:r><w:t>alpha\u{00A0}</w:t></w:r></w:p>",
+            r#"<w:p><w:r><w:t> leading</w:t></w:r><w:r><w:t>trailing </w:t></w:r></w:p>"#,
+            "<w:p><w:r><w:t>\t</w:t></w:r></w:p>",
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let w001: Vec<_> = lint_document(doc, &idx, LintProfile::General)
+            .into_iter()
+            .filter(|i| i.code == "W001")
+            .collect();
+        assert_eq!(w001.len(), 3, "{w001:?}");
+        assert!(w001.iter().all(|i| i.para_idx != Some(0)));
+        assert_eq!(
+            w001.iter().filter(|i| i.para_idx == Some(1)).count(),
+            2,
+            "{w001:?}"
+        );
+        assert_eq!(
+            w001.iter().filter(|i| i.para_idx == Some(2)).count(),
+            1,
+            "{w001:?}"
+        );
+    }
+
+    #[test]
+    fn issue_295_fmt_stray_outline_lvl_exempts_numbered_normal_headings() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0: Normal-styled numbered heading -> exempt
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>4.1 Regional Analysis</w:t></w:r></w:p>"#,
+            // p1: Normal-styled Chinese chapter heading -> exempt
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>第一章 绪论</w:t></w:r></w:p>"#,
+            // p2: prose with stray outlineLvl -> flagged
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>4.1 Regional analysis shows significant changes across simulations.</w:t></w:r></w:p>"#,
+            // p3: caption with stray outlineLvl -> flagged
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Fig. 2 | Regional anomalies.</w:t></w:r></w:p>"#,
+            // p4: empty para with stray outlineLvl -> flagged
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr></w:p>"#,
+            // p5: numbered heading text inside table -> flagged
+            r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>4.1 Regional Analysis</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            // p6: list fragment with stray outlineLvl -> flagged
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>(1) First sub-item</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::Academic);
+        let stray: Vec<_> = issues
+            .iter()
+            .filter(|i| i.code == "FMT_STRAY_OUTLINE_LVL")
+            .map(|i| i.para_idx)
+            .collect();
+        assert_eq!(
+            stray,
+            vec![Some(2), Some(3), Some(4), Some(5), Some(6)],
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn issue_296_acr001_exempts_keywords_paragraphs() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Synthetic Hadley circulation (HC) and sea surface temperature (SST) variability.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Keywords: Hadley circulation; sea surface temperature</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>  KEY WORDS：Hadley circulation; sea surface temperature</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Keyword: Hadley circulation</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>关键词：Hadley circulation；sea surface temperature</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>关键字: Hadley circulation</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>關鍵詞：Hadley circulation；sea surface temperature</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Index Terms: Hadley circulation, sea surface temperature</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Keywords are related to Hadley circulation in this sentence.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let acr001: Vec<_> = lint_document(doc, &idx, LintProfile::Academic)
+            .into_iter()
+            .filter(|i| i.code == "ACR001")
+            .collect();
+        assert_eq!(acr001.len(), 1, "{acr001:?}");
+        assert_eq!(acr001[0].para_idx, Some(8));
+        assert!(is_keywords_para("關鍵詞：氣候變化"));
+        assert!(is_keywords_para("關鍵字: 氣候變化"));
+        assert!(is_keywords_para("Index Terms: Climate diagnostics"));
+        assert!(!is_keywords_para("Index Terms are listed below."));
     }
 }

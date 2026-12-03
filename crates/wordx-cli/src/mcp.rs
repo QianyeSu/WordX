@@ -3609,7 +3609,8 @@ fn dispatch_tool(
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
             let dry_run = opt_bool(args, "dry_run", false);
-            let scope = parse_unlink_scope(opt_str(args, "kinds").unwrap_or("all"))?;
+            let kinds_raw = opt_str(args, "kinds").unwrap_or("all");
+            let scope = parse_unlink_scope(kinds_raw)?;
             let has_if_match = opt_str(args, "if_match").is_some();
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
@@ -3633,7 +3634,8 @@ fn dispatch_tool(
                 "bookmarks_unlinked": rep.bookmarks_unlinked,
                 "prefs_removed": rep.prefs_removed,
                 "dry_run": dry_run,
-                "destination": save_rep.map(|r| r.destination.display().to_string())
+                "destination": save_rep.map(|r| r.destination.display().to_string()),
+                "kinds": kinds_raw
             }))
         }
         "wordx_figure_edit" => {

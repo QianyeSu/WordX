@@ -19,11 +19,11 @@ use wordx_review::{
     clean_unused_fonts_in_font_table, clear_direct_formatting, create_or_update_style,
     default_minimal_styles_xml, ensure_styles_in_content_types, ensure_styles_in_rels, format_math,
     format_para, format_preset, format_text, harden_bibliography_paragraphs_with_opts,
-    harden_bibliography_styles, harden_toc_styles, insert_section_break,
-    insert_toc_field_with_opts, inspect_formatting, list_headers_footers, list_sections,
-    list_styles, normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value,
-    parse_toc_level_range, replace_font_in_font_table, replace_font_in_xml, resolve_style_id,
-    set_header_footer, set_page_border, set_section_page_numbers, sync_line_number_character_style,
+    harden_bibliography_styles, harden_toc_styles, insert_or_refresh_toc_field_with_opts,
+    insert_section_break, inspect_formatting, list_headers_footers, list_sections, list_styles,
+    normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value, parse_toc_level_range,
+    replace_font_in_font_table, replace_font_in_xml, resolve_style_id, set_header_footer,
+    set_page_border, set_section_page_numbers, sync_line_number_character_style,
     unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
@@ -1808,10 +1808,20 @@ pub struct FormatTocReport {
     pub kind: TocKind,
     pub populated: bool,
     pub wrap_sdt: bool,
+    #[serde(default)]
+    pub refreshed_existing: bool,
+    #[serde(default)]
+    pub toc_fields_updated: usize,
+    #[serde(default)]
+    pub sdt_toc_fields_updated: usize,
+    #[serde(default)]
+    pub entries_populated: usize,
     pub styles_hardened: bool,
     pub update_fields_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub toc_styles: Option<HardenTocStylesReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 pub fn apply_format_toc(
@@ -1832,10 +1842,11 @@ pub fn apply_format_toc_with_opts(
     opts: &FormatTocOptions,
 ) -> Result<FormatTocReport, String> {
     let kind = TocKind::parse(kind_raw).map_err(|e| e.to_string())?;
-    let sel = match after.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(a) => parse_flex_selector(a)?,
-        None => ParaSelector::Index(0),
-    };
+    let sel = after
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_flex_selector)
+        .transpose()?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -1853,16 +1864,18 @@ pub fn apply_format_toc_with_opts(
         populate: opts.populate,
         wrap_sdt: opts.wrap_sdt,
     };
-    let updated = insert_toc_field_with_opts(
+    let (updated, toc_rep) = insert_or_refresh_toc_field_with_opts(
         &doc_xml,
-        &sel,
+        sel.as_ref(),
         kind,
         title,
         &toc_opts,
         styles_xml.as_deref(),
     )
     .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
+    }
 
     let toc_styles = if opts.harden_styles {
         Some(apply_format_toc_styles(
@@ -1881,12 +1894,17 @@ pub fn apply_format_toc_with_opts(
     }
 
     Ok(FormatTocReport {
-        kind,
-        populated: opts.populate,
-        wrap_sdt: opts.wrap_sdt,
+        kind: toc_rep.kind,
+        populated: toc_rep.populated,
+        wrap_sdt: toc_rep.wrap_sdt,
+        refreshed_existing: toc_rep.refreshed_existing,
+        toc_fields_updated: toc_rep.toc_fields_updated,
+        sdt_toc_fields_updated: toc_rep.sdt_toc_fields_updated,
+        entries_populated: toc_rep.entries_populated,
         styles_hardened: opts.harden_styles,
         update_fields_enabled: opts.update_fields_on_open,
         toc_styles,
+        warnings: toc_rep.warnings,
     })
 }
 
@@ -1953,17 +1971,26 @@ pub fn cmd_format_toc_with_opts(
         } else {
             "quiet-open"
         };
+        let verb = if rep.report.refreshed_existing {
+            "Refreshed existing"
+        } else {
+            "Inserted"
+        };
         println!(
-            "{prefix} Inserted {:?} field (populated={}, wrap_sdt={}, styles_hardened={}, {open_mode}){}",
+            "{prefix} {verb} {:?} field (populated={}, wrap_sdt={}, refreshed_existing={}, styles_hardened={}, {open_mode}){}",
             rep.report.kind,
             rep.report.populated,
             rep.report.wrap_sdt,
+            rep.report.refreshed_existing,
             rep.report.styles_hardened,
             rep.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
         );
+        for w in &rep.report.warnings {
+            println!("  [WARNING] {w}");
+        }
     }
     Ok(())
 }

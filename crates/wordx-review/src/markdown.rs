@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
+use wordx_omml::{compile_latex_to_omml, extract_readable_math};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_attr, escape_xml_text,
     extract_para_style_template, inject_ppr_revision_marker, parse_table_structure,
@@ -1126,13 +1126,15 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             let omml = &para_xml[math_start..ev_end];
                             let readable = extract_readable_math(omml).trim().to_string();
                             self.math_count += 1;
-                            if math_is_display {
-                                has_any_display_math = true;
-                                last_display_latex = readable.clone();
-                                out.push_str(&format!("$${readable}$$"));
-                            } else {
-                                only_display_math = false;
-                                out.push_str(&format!("${readable}$"));
+                            if !readable.is_empty() {
+                                if math_is_display {
+                                    has_any_display_math = true;
+                                    last_display_latex = readable.clone();
+                                    out.push_str(&format!("$${readable}$$"));
+                                } else {
+                                    only_display_math = false;
+                                    out.push_str(&format!("${readable}$"));
+                                }
                             }
                         }
                         continue;
@@ -2740,6 +2742,18 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                 continue;
             }
         }
+        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
+            if let Some(rel) = find_closing_double(&chars[i + 2..], '$') {
+                flush(&mut plain, &mut out);
+                let latex: String = chars[i + 2..i + 2 + rel].iter().collect();
+                out.push(MdInline::Math(latex.trim().to_string()));
+                i = i + 2 + rel + 2;
+                continue;
+            }
+            plain.push_str("$$");
+            i += 2;
+            continue;
+        }
         if c == '$' {
             if let Some(rel) = find_closing(&chars[i + 1..], '$') {
                 flush(&mut plain, &mut out);
@@ -2997,6 +3011,24 @@ fn is_http_url(url: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
+fn compile_validated_omml(latex: &str, display: bool) -> Result<String, ReviewError> {
+    let kind = if display { "display" } else { "inline" };
+    let omml = compile_latex_to_omml(latex, display)
+        .map_err(|e| ReviewError::Edit(format!("invalid {kind} math '{latex}': {e}")))?;
+    verify_well_formed_xml(&omml)?;
+    let expected_root = if display {
+        "<m:oMathPara>"
+    } else {
+        "<m:oMath>"
+    };
+    if !omml.starts_with(expected_root) {
+        return Err(ReviewError::Edit(format!(
+            "compiled {kind} math '{latex}' missing expected OMML root"
+        )));
+    }
+    Ok(omml)
+}
+
 fn compile_md_inline_to_ooxml(
     text: &str,
     base_style: &RunStyle,
@@ -3057,16 +3089,7 @@ fn compile_md_inline_to_ooxml(
             }
             MdInline::Math(latex) => {
                 flush_buf(&mut buf, &mut out, &mut track)?;
-                let omml = compile_latex_to_omml(&latex, false).map_err(|e| {
-                    ReviewError::Edit(format!("invalid inline math '{latex}': {e}"))
-                })?;
-                let issues = lint_omml(&omml);
-                if !issues.is_empty() {
-                    return Err(ReviewError::Edit(format!(
-                        "inline math '{latex}' failed OMML lint: {}",
-                        issues[0].message
-                    )));
-                }
+                let omml = compile_validated_omml(&latex, false)?;
                 out.push_str(&omml);
             }
             MdInline::FootnoteRef(label) => {
@@ -3559,16 +3582,7 @@ fn compile_markdown_blocks(
             MdBlock::DisplayMath { latex } => {
                 math_blocks_inserted += 1;
                 paragraphs_inserted += 1;
-                let omml = compile_latex_to_omml(&latex, true).map_err(|e| {
-                    ReviewError::Edit(format!("invalid display math '{latex}': {e}"))
-                })?;
-                let issues = lint_omml(&omml);
-                if !issues.is_empty() {
-                    return Err(ReviewError::Edit(format!(
-                        "display math '{latex}' failed OMML lint: {}",
-                        issues[0].message
-                    )));
-                }
+                let omml = compile_validated_omml(&latex, true)?;
                 let ppr = if let Some(ref mut t) = tb {
                     let pid = t.alloc_id();
                     inject_ppr_revision_marker("<w:pPr/>", "ins", pid, &opts.base.author, &date_iso)
@@ -4937,5 +4951,121 @@ mod tests {
             .unwrap();
         assert_ne!(link_rel.id, fn_rel.id);
         assert!(out_doc.contains(&format!(r#"<w:hyperlink r:id="{}""#, link_rel.id)));
+    }
+
+    #[test]
+    fn issue_300_math_roundtrip_preserves_linear_slash_and_unicode_symbols() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Ratio </w:t></w:r>"#,
+            r#"<m:oMath><m:r><w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr><m:t>M∝P/q</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:t xml:space="preserve"> and phase </w:t></w:r>"#,
+            r#"<m:oMath><m:r><m:t>ϕ-p</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:t xml:space="preserve"> for </w:t></w:r>"#,
+            r#"<m:oMath><m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub></m:oMath>"#,
+            r#"<w:r><w:t xml:space="preserve"> and </w:t></w:r>"#,
+            r#"<m:oMath><m:sSup><m:e><m:r><m:t>u</m:t></m:r></m:e><m:sup><m:r><m:t xml:space="preserve"> </m:t></m:r></m:sup></m:sSup></m:oMath>"#,
+            r#"</w:p>"#,
+            r#"<w:p><m:oMathPara><m:oMath><m:r><m:t>M∝P/q</m:t></m:r></m:oMath></m:oMathPara></w:p>"#,
+            r#"<w:p><m:oMathPara><m:oMath><m:r><m:t>ϕ-p</m:t></m:r></m:oMath></m:oMathPara></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><m:oMathPara><m:oMath><m:r><m:t>m/s</m:t></m:r></m:oMath></m:oMathPara></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t>Tail</w:t></w:r><m:oMath><m:r><m:t/></m:r></m:oMath></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+        let src_pkg = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels);
+
+        let exported = export_markdown(
+            &src_pkg,
+            &ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+        )
+        .unwrap();
+
+        assert!(exported.markdown.contains("$M∝P/q$"));
+        assert!(exported.markdown.contains("$ϕ-p$"));
+        assert!(exported.markdown.contains("$x_i$"));
+        assert!(exported.markdown.contains("$u$"));
+        assert!(!exported.markdown.contains("$u^$"));
+        assert!(exported.markdown.contains("$$\nM∝P/q\n$$"));
+        assert!(exported.markdown.contains("$$\nϕ-p\n$$"));
+        assert!(exported.markdown.contains("| $$m/s$$ |"));
+        assert!(exported.markdown.contains("Tail"));
+        assert!(!exported.markdown.contains("Tail$$"));
+
+        let blank_doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/><w:sectPr/></w:body></w:document>"#;
+        let mut dst_pkg = MemPkg::new()
+            .with_str("word/document.xml", blank_doc)
+            .with_str("word/_rels/document.xml.rels", rels);
+
+        let rep = append_markdown_to_pkg_ext(
+            &mut dst_pkg,
+            &exported.markdown,
+            &AppendMarkdownExtOptions {
+                base: AppendMarkdownOptions::default(),
+                no_trailing_empty_para: true,
+                apply_frontmatter_to_core: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.base.math_blocks_inserted, 2);
+
+        let out_doc = dst_pkg.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&out_doc).unwrap();
+        assert!(out_doc.contains("<m:oMath>"));
+        assert!(out_doc.contains("<m:oMathPara>"));
+        assert!(out_doc.contains("<m:sSub>"));
+        assert!(out_doc.contains("<m:t>M∝P/q</m:t>"));
+        assert!(out_doc.contains("<m:t>m/s</m:t>"));
+        assert!(out_doc.contains("<m:t>ϕ</m:t>"));
+        assert!(out_doc.contains("<m:t>−</m:t>"));
+        assert!(out_doc.contains("<m:t>p</m:t>"));
+
+        let re_exported = export_markdown(
+            &dst_pkg,
+            &ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+        )
+        .unwrap();
+        assert!(re_exported.markdown.contains("$M∝P/q$"));
+        assert!(re_exported.markdown.contains("$x_i$"));
+        assert!(re_exported.markdown.contains("$$\nM∝P/q\n$$"));
+    }
+
+    #[test]
+    fn issue_300_invalid_latex_math_still_errors_cleanly() {
+        let blank_doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/><w:sectPr/></w:body></w:document>"#;
+
+        for bad_inline in [r"$\frac{a}{$", r"$\unknowncmd$", "$ $"] {
+            let err =
+                append_markdown_to_doc(blank_doc, bad_inline, &AppendMarkdownOptions::default())
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid inline math"),
+                "unexpected error for '{bad_inline}': {err}"
+            );
+        }
+
+        for bad_display in ["$$\n\\left( x\n$$", "$$\n\\unknowncmd\n$$"] {
+            let err =
+                append_markdown_to_doc(blank_doc, bad_display, &AppendMarkdownOptions::default())
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid display math"),
+                "unexpected error for '{bad_display}': {err}"
+            );
+        }
     }
 }

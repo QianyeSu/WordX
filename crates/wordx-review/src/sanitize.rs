@@ -60,7 +60,7 @@ pub struct SanitizeReport {
     pub dirty_fields_cleared: usize,
 }
 
-/// Category of an active security threat detected by [`audit_package_security`].
+/// Category of a security finding detected by [`audit_package_security`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecurityThreatKind {
@@ -68,9 +68,10 @@ pub enum SecurityThreatKind {
     ExternalTemplate,
     ExternalTrackingLink,
     MacroOrActiveX,
+    OleEmbedding,
 }
 
-/// A single active security finding inside a `.docx` package.
+/// A single security finding inside a `.docx` package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityFinding {
     pub kind: SecurityThreatKind,
@@ -82,7 +83,8 @@ pub struct SecurityFinding {
     pub detail: String,
 }
 
-/// Summary of active security threats detected across package parts, relationships, and `settings.xml`.
+/// Summary of security threats and benign OLE embeddings detected across package parts,
+/// relationships, and `settings.xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityAuditReport {
     pub is_clean: bool,
@@ -90,6 +92,8 @@ pub struct SecurityAuditReport {
     pub external_templates: usize,
     pub external_tracking_links: usize,
     pub macro_or_activex_parts: usize,
+    #[serde(default)]
+    pub ole_embeddings: usize,
     pub findings: Vec<SecurityFinding>,
 }
 
@@ -1253,8 +1257,15 @@ pub fn classify_dangerous_rel_uri(target: &str) -> Option<&'static str> {
     None
 }
 
-/// Returns `true` when `part_name` corresponds to a VBA macro, ActiveX control, attached toolbar,
-/// or binary OLE macro payload.
+/// Returns `true` when `part_name` corresponds to an embedded binary OLE object
+/// (`embeddings/*.bin`, e.g. `word/embeddings/oleObject1.bin`).
+pub fn is_ole_embedding_part(part_name: &str) -> bool {
+    let norm = normalize_archive_path(part_name).to_ascii_lowercase();
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    (norm.starts_with("embeddings/") || norm.contains("/embeddings/")) && base.ends_with(".bin")
+}
+
+/// Returns `true` when `part_name` corresponds to a VBA macro, ActiveX control, or attached toolbar.
 pub fn is_macro_or_activex_part(part_name: &str) -> bool {
     let norm = normalize_archive_path(part_name).to_ascii_lowercase();
     let base = norm.rsplit('/').next().unwrap_or(&norm);
@@ -1263,8 +1274,10 @@ pub fn is_macro_or_activex_part(part_name: &str) -> bool {
         || norm.starts_with("activex/")
         || norm.contains("/activex/")
         || base.starts_with("attachedtoolbars")
-        || ((norm.starts_with("embeddings/") || norm.contains("/embeddings/"))
-            && base.ends_with(".bin"))
+}
+
+fn is_ole_object_rel_type(rel_type: &str) -> bool {
+    rel_type.trim().to_ascii_lowercase().ends_with("/oleobject")
 }
 
 fn is_attached_template_rel_type(rel_type: &str) -> bool {
@@ -1318,7 +1331,9 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
 
 /// Audits package parts, `[Content_Types].xml`, `word/settings.xml`, `*.rels`, and XML parts for
 /// active security threats (`javascript:`/`vbscript:`/`data:`/`file:`/`smb:`/UNC relationships,
-/// `<w:attachedTemplate>`, external tracking-pixel image links, and VBA/ActiveX/OLE macro parts).
+/// `<w:attachedTemplate>`, external tracking-pixel image links, and VBA/ActiveX macro parts),
+/// while separately reporting benign embedded OLE objects (`embeddings/*.bin`) without marking
+/// the package unclean.
 pub fn audit_package_security(
     part_names: &[String],
     xml_parts: &[(&str, &str)],
@@ -1334,7 +1349,15 @@ pub fn audit_package_security(
                 part: norm.clone(),
                 rel_id: None,
                 target: None,
-                detail: format!("macro/ActiveX/OLE binary part '{norm}' present in package"),
+                detail: format!("macro/ActiveX binary part '{norm}' present in package"),
+            });
+        } else if is_ole_embedding_part(&norm) {
+            findings.push(SecurityFinding {
+                kind: SecurityThreatKind::OleEmbedding,
+                part: norm.clone(),
+                rel_id: None,
+                target: None,
+                detail: format!("embedded OLE object part '{norm}' present in package"),
             });
         }
     }
@@ -1396,8 +1419,11 @@ pub fn audit_package_security(
                         });
                     }
 
-                    let points_to_macro = !rel.is_external
-                        && is_macro_or_activex_part(&resolve_rel_target(&owner_part, rel.target));
+                    let resolved_target =
+                        (!rel.is_external).then(|| resolve_rel_target(&owner_part, rel.target));
+                    let points_to_macro = resolved_target
+                        .as_deref()
+                        .is_some_and(is_macro_or_activex_part);
                     if is_macro_rel_type(rel.rel_type) || points_to_macro {
                         findings.push(SecurityFinding {
                             kind: SecurityThreatKind::MacroOrActiveX,
@@ -1405,6 +1431,18 @@ pub fn audit_package_security(
                             rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
                             target: Some(rel.target.to_string()),
                             detail: format!("macro/ActiveX relationship '{}'", rel.id),
+                        });
+                    } else if is_ole_object_rel_type(rel.rel_type)
+                        && resolved_target
+                            .as_deref()
+                            .is_some_and(is_ole_embedding_part)
+                    {
+                        findings.push(SecurityFinding {
+                            kind: SecurityThreatKind::OleEmbedding,
+                            part: rels_path.to_string(),
+                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
+                            target: Some(rel.target.to_string()),
+                            detail: format!("embedded OLE object relationship '{}'", rel.id),
                         });
                     }
 
@@ -1541,21 +1579,29 @@ pub fn audit_package_security(
     let mut external_templates = 0usize;
     let mut external_tracking_links = 0usize;
     let mut macro_or_activex_parts = 0usize;
+    let mut ole_embeddings = 0usize;
     for f in &findings {
         match f.kind {
             SecurityThreatKind::DangerousRelUri => dangerous_rel_uris += 1,
             SecurityThreatKind::ExternalTemplate => external_templates += 1,
             SecurityThreatKind::ExternalTrackingLink => external_tracking_links += 1,
             SecurityThreatKind::MacroOrActiveX => macro_or_activex_parts += 1,
+            SecurityThreatKind::OleEmbedding => ole_embeddings += 1,
         }
     }
 
+    let is_clean = dangerous_rel_uris == 0
+        && external_templates == 0
+        && external_tracking_links == 0
+        && macro_or_activex_parts == 0;
+
     Ok(SecurityAuditReport {
-        is_clean: findings.is_empty(),
+        is_clean,
         dangerous_rel_uris,
         external_templates,
         external_tracking_links,
         macro_or_activex_parts,
+        ole_embeddings,
         findings,
     })
 }
@@ -2210,6 +2256,89 @@ mod tests {
         assert!(!clean_ct.contains("macroEnabled"));
         assert!(!clean_ct.contains("vbaProject"));
         assert!(clean_ct.contains("wordprocessingml.document.main+xml"));
+    }
+
+    #[test]
+    fn separates_benign_ole_embeddings_from_macro_and_activex_threats() {
+        assert!(is_ole_embedding_part("word/embeddings/oleObject1.bin"));
+        assert!(is_ole_embedding_part("/embeddings/oleObject2.BIN"));
+        assert!(!is_ole_embedding_part("word/embeddings/chart_data.xlsx"));
+        assert!(!is_ole_embedding_part("word/vbaProject.bin"));
+
+        assert!(!is_macro_or_activex_part("word/embeddings/oleObject1.bin"));
+        assert!(!is_macro_or_activex_part("embeddings/oleObject2.BIN"));
+        assert!(is_macro_or_activex_part("word/vbaProject.bin"));
+        assert!(is_macro_or_activex_part("word/vbaData.xml"));
+        assert!(is_macro_or_activex_part("word/activeX/activeX1.xml"));
+        assert!(is_macro_or_activex_part("word/attachedToolbars.bin"));
+
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p><w:r><w:t>Embedded equation object</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let ole_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        let benign_parts = vec![
+            "word/document.xml".to_string(),
+            "word/_rels/document.xml.rels".to_string(),
+            "word/embeddings/oleObject1.bin".to_string(),
+        ];
+        let benign_audit = audit_package_security(
+            &benign_parts,
+            &[("word/document.xml", doc_xml)],
+            &[("word/_rels/document.xml.rels", ole_rels)],
+        )
+        .unwrap();
+        assert!(benign_audit.is_clean);
+        assert_eq!(benign_audit.macro_or_activex_parts, 0);
+        assert_eq!(benign_audit.ole_embeddings, 2);
+        assert_eq!(benign_audit.findings.len(), 2);
+        assert!(
+            benign_audit
+                .findings
+                .iter()
+                .all(|f| f.kind == SecurityThreatKind::OleEmbedding)
+        );
+
+        let rel_strip =
+            strip_security_rels_in_xml(ole_rels, "word/document.xml", true, true, true).unwrap();
+        assert_eq!(rel_strip.removed_macro_rels, 0);
+        assert!(rel_strip.updated_xml.contains("oleObject1.bin"));
+
+        let mixed_parts = vec![
+            "word/document.xml".to_string(),
+            "word/_rels/document.xml.rels".to_string(),
+            "word/embeddings/oleObject1.bin".to_string(),
+            "word/vbaProject.bin".to_string(),
+            "word/activeX/activeX1.xml".to_string(),
+        ];
+        let mixed_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/oleObject1.bin"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>"#,
+            r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/control" Target="activeX/activeX1.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let mixed_audit = audit_package_security(
+            &mixed_parts,
+            &[("word/document.xml", doc_xml)],
+            &[("word/_rels/document.xml.rels", mixed_rels)],
+        )
+        .unwrap();
+        assert!(!mixed_audit.is_clean);
+        assert_eq!(mixed_audit.ole_embeddings, 2);
+        assert_eq!(mixed_audit.macro_or_activex_parts, 4);
+
+        let default_rep = SecurityAuditReport::default();
+        assert_eq!(default_rep.ole_embeddings, 0);
+        assert!(!default_rep.is_clean);
     }
 
     #[test]

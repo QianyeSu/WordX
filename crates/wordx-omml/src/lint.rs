@@ -53,22 +53,66 @@ fn attr_is_on(e: &BytesStart<'_>) -> bool {
     true
 }
 
+fn is_greek_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0370..=0x03FF | 0x1F00..=0x1FFF | 0x1D6A8..=0x1D7CB
+    ) && c.is_alphabetic()
+}
+
+fn is_coordinate_pair_label(text: &str) -> bool {
+    let Some((left, right)) = text.split_once('-') else {
+        return false;
+    };
+    if right.contains('-') {
+        return false;
+    }
+    let is_alpha_or_greek = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphabetic() || is_greek_char(c))
+    };
+    if !is_alpha_or_greek(left) || !is_alpha_or_greek(right) {
+        return false;
+    }
+    let is_greek_or_multi = |s: &str| s.chars().any(is_greek_char) || s.chars().count() >= 2;
+    is_greek_or_multi(left) || is_greek_or_multi(right)
+}
+
+fn has_disallowed_ascii_minus(text: &str) -> bool {
+    text.contains('-') && !is_coordinate_pair_label(text)
+}
+
 fn collect_non_cambria_fonts(e: &BytesStart<'_>, skip_east_asia: bool) -> Vec<String> {
-    let mut ascii_is_cambria = false;
-    let mut hansi_is_cambria = false;
+    let mut ascii_seen = false;
+    let mut ascii_non_cambria = false;
+    let mut hansi_seen = false;
+    let mut hansi_non_cambria = false;
     let mut cs_tnr_idx: Option<usize> = None;
     let mut bad = Vec::new();
 
     for a in e.attributes().flatten() {
         let k = a.key.as_ref();
         let val = a.value.trim();
-        if k == "w:ascii" && val.eq_ignore_ascii_case("Cambria Math") {
-            ascii_is_cambria = true;
-            continue;
+        if k == "w:ascii" {
+            ascii_seen = true;
+            if !val.is_empty() && !val.eq_ignore_ascii_case("Cambria Math") {
+                ascii_non_cambria = true;
+            }
         }
-        if k == "w:hAnsi" && val.eq_ignore_ascii_case("Cambria Math") {
-            hansi_is_cambria = true;
-            continue;
+        if k == "w:hAnsi" {
+            hansi_seen = true;
+            if !val.is_empty() && !val.eq_ignore_ascii_case("Cambria Math") {
+                hansi_non_cambria = true;
+            }
+        }
+        if k == "w:asciiTheme" && !val.is_empty() && !val.eq_ignore_ascii_case("Cambria Math") {
+            ascii_seen = true;
+            ascii_non_cambria = true;
+        }
+        if k == "w:hAnsiTheme" && !val.is_empty() && !val.eq_ignore_ascii_case("Cambria Math") {
+            hansi_seen = true;
+            hansi_non_cambria = true;
         }
         let is_font_attr = matches!(
             k,
@@ -85,9 +129,12 @@ fn collect_non_cambria_fonts(e: &BytesStart<'_>, skip_east_asia: bool) -> Vec<St
         }
     }
 
-    // Microsoft Word natively emits `w:cs="Times New Roman"` alongside
-    // `w:ascii="Cambria Math"` and `w:hAnsi="Cambria Math"` on standard OMML runs.
-    if let Some(idx) = cs_tnr_idx.filter(|_| ascii_is_cambria && hansi_is_cambria) {
+    // Microsoft Word natively emits `w:cs="Times New Roman"` inside OMML runs
+    // either alongside `w:ascii`/`w:hAnsi="Cambria Math"` or standalone when
+    // `<m:mathFont m:val="Cambria Math"/>` is inherited.
+    let ascii_ok = !ascii_seen || !ascii_non_cambria;
+    let hansi_ok = !hansi_seen || !hansi_non_cambria;
+    if let Some(idx) = cs_tnr_idx.filter(|_| ascii_ok && hansi_ok) {
         bad.remove(idx);
     }
 
@@ -235,7 +282,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                         snippet: text.clone(),
                     });
                 }
-                if !mr_is_nor && text.contains('-') {
+                if !mr_is_nor && has_disallowed_ascii_minus(&text) {
                     issues.push(OmmlIssue {
                         code: "OMML003".to_string(),
                         message: "ASCII hyphen '-' found inside <m:t>; use Unicode minus '−' (U+2212) instead".to_string(),
@@ -255,7 +302,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                             snippet: text.clone(),
                         });
                     }
-                    if !mr_is_nor && text.contains('-') {
+                    if !mr_is_nor && has_disallowed_ascii_minus(&text) {
                         issues.push(OmmlIssue {
                             code: "OMML003".to_string(),
                             message: "ASCII hyphen '-' found inside <m:t>; use Unicode minus '−' (U+2212) instead".to_string(),
@@ -1141,16 +1188,31 @@ mod tests {
             2
         );
 
-        // Standalone w:cs="Times New Roman" without both ascii+hAnsi Cambria Math still triggers OMML002.
+        // Standalone w:cs="Times New Roman" or partial Cambria Math with w:cs="Times New Roman"
+        // is exempted when neither w:ascii nor w:hAnsi specifies a non-Cambria font.
         let standalone_cs = concat!(
             r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<m:r><w:rPr><w:rFonts w:cs="Times New Roman"/></w:rPr><m:t>x</m:t></m:r>"#,
             r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:cs="Times New Roman"/></w:rPr><m:t>y</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:hAnsi="Cambria Math" w:cs="Times New Roman"/></w:rPr><m:t>z</m:t></m:r>"#,
             r#"</m:oMath>"#,
         );
         let standalone_issues = lint_omml(standalone_cs);
+        assert!(
+            standalone_issues.is_empty(),
+            "standalone/inherited Cambria Math with w:cs=\"Times New Roman\" should not trigger OMML002: {standalone_issues:?}"
+        );
+
+        // Standalone w:cs="Arial" or non-Cambria w:ascii with w:cs="Times New Roman" still triggers OMML002.
+        let bad_cs_or_ascii = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><w:rPr><w:rFonts w:cs="Arial"/></w:rPr><m:t>x</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:cs="Times New Roman"/></w:rPr><m:t>y</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let bad_cs_or_ascii_issues = lint_omml(bad_cs_or_ascii);
         assert_eq!(
-            standalone_issues
+            bad_cs_or_ascii_issues
                 .iter()
                 .filter(|i| i.code == "OMML002")
                 .count(),
@@ -1236,5 +1298,37 @@ mod tests {
         let (updated2, rep2) = normalize_omml_xml(&updated, &opts).unwrap();
         assert_eq!(updated2, updated);
         assert_eq!(rep2.total_patches, 0);
+    }
+
+    #[test]
+    fn lint_omml_exempts_coordinate_pair_labels_but_flags_arithmetic_minus() {
+        let exempt_xml = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>ϕ-p</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>φ-p</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>lat-p</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>lon-lat</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let exempt_issues = lint_omml(exempt_xml);
+        assert!(
+            exempt_issues.iter().all(|i| i.code != "OMML003"),
+            "coordinate-pair labels should not trigger OMML003: {exempt_issues:?}"
+        );
+
+        let arithmetic_xml = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>a-b</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>-x</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>10^-2</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>x - y</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>-2.5</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let arithmetic_issues: Vec<_> = lint_omml(arithmetic_xml)
+            .into_iter()
+            .filter(|i| i.code == "OMML003")
+            .collect();
+        assert_eq!(arithmetic_issues.len(), 5, "{arithmetic_issues:?}");
     }
 }

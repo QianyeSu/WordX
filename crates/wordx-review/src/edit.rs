@@ -1462,9 +1462,34 @@ fn emit_flat_slice<'a>(
     }
 }
 
-/// Strips heading layout flags (`<w:keepNext>` and `<w:outlineLvl>`) from a cloned
-/// `<w:pPr>...</w:pPr>` fragment, collapsing an empty `<w:pPr></w:pPr>` or `<w:pPr/>`
-/// to an empty string when no other paragraph properties remain.
+/// Returns `true` when `raw` looks like a heading paragraph style ID
+/// (`Heading1`..`Heading9`, `heading 1`..`heading 9`, `"1"`..`"9"`, `"标题 1"`..`"标题 9"`, etc.).
+fn is_heading_style_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.len() == 1 && matches!(trimmed.as_bytes()[0], b'1'..=b'9') {
+        return true;
+    }
+    crate::stats::infer_heading_level_from_name(trimmed).is_some()
+}
+
+fn should_strip_heading_ppr_child(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    match e.name().as_ref() {
+        "w:keepNext" | "w:outlineLvl" => true,
+        "w:pStyle" => e
+            .attributes()
+            .flatten()
+            .any(|a| a.key.as_ref() == "w:val" && is_heading_style_id(a.value.as_ref())),
+        _ => false,
+    }
+}
+
+/// Strips heading layout flags (`<w:keepNext>` and `<w:outlineLvl>`) and heading
+/// `<w:pStyle>` declarations from a cloned `<w:pPr>...</w:pPr>` fragment, collapsing
+/// an empty `<w:pPr></w:pPr>` or `<w:pPr/>` to an empty string when no other paragraph
+/// properties remain. Body styles (e.g. `BodyText`, `Normal`) are preserved.
 fn strip_heading_layout_props(ppr_xml: &str) -> String {
     use quick_xml::Reader;
     use quick_xml::events::Event;
@@ -1504,10 +1529,7 @@ fn strip_heading_layout_props(ppr_xml: &str) -> String {
                 }
                 if strip_depth > 0 {
                     strip_depth += 1;
-                } else if saw_root_ppr
-                    && elem_depth == 1
-                    && matches!(name.as_ref(), "w:keepNext" | "w:outlineLvl")
-                {
+                } else if saw_root_ppr && elem_depth == 1 && should_strip_heading_ppr_child(e) {
                     strip_start = ev_start;
                     strip_depth = 1;
                 } else if elem_depth == 1 {
@@ -1526,10 +1548,7 @@ fn strip_heading_layout_props(ppr_xml: &str) -> String {
                 if strip_depth > 0 {
                     continue;
                 }
-                if saw_root_ppr
-                    && elem_depth == 1
-                    && matches!(name.as_ref(), "w:keepNext" | "w:outlineLvl")
-                {
+                if saw_root_ppr && elem_depth == 1 && should_strip_heading_ppr_child(e) {
                     patches.delete(ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -2802,8 +2821,8 @@ mod tests {
         );
         let idx = DocumentIndex::parse(&doc).unwrap();
 
-        // Default (preserve_heading_props = false, untracked): strips keepNext & outlineLvl,
-        // keeps pStyle/spacing/ind/jc and leaves anchor heading untouched.
+        // Default (preserve_heading_props = false, untracked): strips heading pStyle,
+        // keepNext & outlineLvl, keeps spacing/ind/jc and leaves anchor heading untouched.
         let opts_default = EditOptions::default();
         let (u_default, rep_def) = edit_insert_paragraph(
             &doc,
@@ -2821,17 +2840,19 @@ mod tests {
         assert_eq!(idx_def.paragraphs[1].final_text, "Body paragraph.");
         let anchor_xml = idx_def.paragraphs[0].span.slice(&u_default);
         let inserted_xml = idx_def.paragraphs[1].span.slice(&u_default);
+        assert!(anchor_xml.contains(r#"<w:pStyle w:val="Heading1"/>"#));
         assert!(anchor_xml.contains("<w:keepNext/>"));
         assert!(anchor_xml.contains(r#"<w:outlineLvl w:val="1"/>"#));
         assert!(!inserted_xml.contains("w:keepNext"));
         assert!(!inserted_xml.contains("w:outlineLvl"));
-        assert!(inserted_xml.contains(r#"<w:pStyle w:val="Heading1"/>"#));
+        assert!(!inserted_xml.contains("w:pStyle"));
+        assert!(idx_def.paragraphs[1].style.is_none());
         assert!(inserted_xml.contains(r#"<w:spacing w:before="240" w:after="120"/>"#));
         assert!(inserted_xml.contains(r#"<w:ind w:firstLine="480"/>"#));
         assert!(inserted_xml.contains(r#"<w:jc w:val="left"/>"#));
 
         // Tracked mode (preserve_heading_props = false, track_changes = true): strips heading
-        // props cleanly before injecting <w:rPr><w:ins .../></w:rPr>.
+        // props & heading pStyle cleanly before injecting <w:rPr><w:ins .../></w:rPr>.
         let opts_tracked = EditOptions {
             track_changes: true,
             author: "Reviewer".to_string(),
@@ -2854,7 +2875,8 @@ mod tests {
         let inserted_tr = idx_tr.paragraphs[1].span.slice(&u_tracked);
         assert!(!inserted_tr.contains("w:keepNext"));
         assert!(!inserted_tr.contains("w:outlineLvl"));
-        assert!(inserted_tr.contains(r#"<w:pStyle w:val="Heading1"/>"#));
+        assert!(!inserted_tr.contains("w:pStyle"));
+        assert!(idx_tr.paragraphs[1].style.is_none());
         assert!(inserted_tr.contains("<w:rPr><w:ins "));
         let (accepted, _) = crate::accept::accept_all_revisions(&u_tracked, &idx_tr).unwrap();
         assert_eq!(
@@ -2862,7 +2884,7 @@ mod tests {
             "Tracked body paragraph."
         );
 
-        // Opt-in preserve_heading_props = true retains both <w:keepNext/> and <w:outlineLvl/>.
+        // Opt-in preserve_heading_props = true retains <w:pStyle>, <w:keepNext/>, and <w:outlineLvl/>.
         let opts_preserve = EditOptions {
             preserve_heading_props: true,
             ..EditOptions::default()
@@ -2879,6 +2901,7 @@ mod tests {
         wordx_span::verify_well_formed_xml(&u_keep).unwrap();
         let idx_keep = DocumentIndex::parse(&u_keep).unwrap();
         let inserted_keep = idx_keep.paragraphs[1].span.slice(&u_keep);
+        assert!(inserted_keep.contains(r#"<w:pStyle w:val="Heading1"/>"#));
         assert!(inserted_keep.contains("<w:keepNext/>"));
         assert!(inserted_keep.contains(r#"<w:outlineLvl w:val="1"/>"#));
     }
@@ -2941,5 +2964,96 @@ mod tests {
         assert_eq!(strip_heading_layout_props(spaced_ppr), "");
         let body_ppr = r#"<w:pPr><w:pStyle w:val="BodyText"/><w:ind w:firstLine="420"/></w:pPr>"#;
         assert_eq!(strip_heading_layout_props(body_ppr), body_ppr);
+        let normal_ppr = r#"<w:pPr><w:pStyle w:val="Normal"/></w:pPr>"#;
+        assert_eq!(strip_heading_layout_props(normal_ppr), normal_ppr);
+    }
+
+    #[test]
+    fn insert_paragraph_after_heading_styles_clears_heading_level_by_default() {
+        let styles_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let style_levels = crate::stats::parse_styles_heading_levels(styles_xml);
+        let heading_level_of = |para_xml: &str, style: Option<&str>| -> Option<u8> {
+            crate::stats::extract_inline_outline_lvl(para_xml).or_else(|| {
+                style.and_then(|st| {
+                    style_levels
+                        .get(st)
+                        .copied()
+                        .or_else(|| crate::stats::infer_heading_level_from_name(st))
+                })
+            })
+        };
+
+        for style_id in ["1", "Heading1", "heading 2", "标题 1"] {
+            let doc = format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="{style_id}"/></w:pPr><w:r><w:t>Heading Anchor</w:t></w:r></w:p>"#,
+                    r#"</w:body></w:document>"#,
+                ),
+                style_id = style_id,
+            );
+            let idx = DocumentIndex::parse(&doc).unwrap();
+            assert!(
+                heading_level_of(
+                    idx.paragraphs[0].span.slice(&doc),
+                    idx.paragraphs[0].style.as_deref()
+                )
+                .is_some(),
+                "expected anchor {style_id} to resolve as a heading"
+            );
+
+            let (u_default, _) = edit_insert_paragraph(
+                &doc,
+                &idx,
+                &ParaSelector::Index(0),
+                false,
+                "Body paragraph after heading.",
+                &EditOptions::default(),
+            )
+            .unwrap();
+            wordx_span::verify_well_formed_xml(&u_default).unwrap();
+            let idx_def = DocumentIndex::parse(&u_default).unwrap();
+            let ins_def = &idx_def.paragraphs[1];
+            assert!(
+                ins_def.style.is_none(),
+                "expected default insert after {style_id} to clear style, got {:?}",
+                ins_def.style
+            );
+            assert_eq!(
+                heading_level_of(ins_def.span.slice(&u_default), ins_def.style.as_deref()),
+                None,
+                "expected default insert after {style_id} to clear heading_level"
+            );
+
+            let (u_preserve, _) = edit_insert_paragraph(
+                &doc,
+                &idx,
+                &ParaSelector::Index(0),
+                false,
+                "Sibling heading.",
+                &EditOptions {
+                    preserve_heading_props: true,
+                    ..EditOptions::default()
+                },
+            )
+            .unwrap();
+            wordx_span::verify_well_formed_xml(&u_preserve).unwrap();
+            let idx_keep = DocumentIndex::parse(&u_preserve).unwrap();
+            let ins_keep = &idx_keep.paragraphs[1];
+            assert_eq!(ins_keep.style.as_deref(), Some(style_id));
+            assert!(
+                heading_level_of(ins_keep.span.slice(&u_preserve), ins_keep.style.as_deref())
+                    .is_some(),
+                "expected preserve_heading_props=true after {style_id} to keep heading_level"
+            );
+        }
     }
 }

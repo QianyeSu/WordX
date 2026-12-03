@@ -254,6 +254,14 @@ fn push_wrapped(s: &str, out: &mut String) {
     }
 }
 
+fn push_script(marker: char, raw: &str, out: &mut String) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        out.push(marker);
+        push_wrapped(trimmed, out);
+    }
+}
+
 fn render_matrix_rows_into(matrix_node: &Node, out: &mut String) {
     let Node::Elem { children, .. } = matrix_node else {
         return;
@@ -531,14 +539,8 @@ fn render_nary(node: &Node, out: &mut String) {
             .unwrap_or_default()
     };
     out.push_str(cmd);
-    if !sub.is_empty() {
-        out.push('_');
-        push_wrapped(&sub, out);
-    }
-    if !sup.is_empty() {
-        out.push('^');
-        push_wrapped(&sup, out);
-    }
+    push_script('_', &sub, out);
+    push_script('^', &sup, out);
     if let Some(body_node) = find_child(node, "m:e") {
         out.push(' ');
         let body_start = out.len();
@@ -709,11 +711,10 @@ fn render_into(node: &Node, out: &mut String) {
                 let sup = find_child(node, "m:sup")
                     .map(render_node)
                     .unwrap_or_default();
-                if sup == "'" {
+                if sup.trim() == "'" {
                     out.push('\'');
                 } else {
-                    out.push('^');
-                    push_wrapped(&sup, out);
+                    push_script('^', &sup, out);
                 }
             }
             "m:sSub" => {
@@ -723,8 +724,7 @@ fn render_into(node: &Node, out: &mut String) {
                 let sub = find_child(node, "m:sub")
                     .map(render_node)
                     .unwrap_or_default();
-                out.push('_');
-                push_wrapped(&sub, out);
+                push_script('_', &sub, out);
             }
             "m:sSubSup" => {
                 if let Some(base) = find_child(node, "m:e") {
@@ -736,10 +736,8 @@ fn render_into(node: &Node, out: &mut String) {
                 let sup = find_child(node, "m:sup")
                     .map(render_node)
                     .unwrap_or_default();
-                out.push('_');
-                push_wrapped(&sub, out);
-                out.push('^');
-                push_wrapped(&sup, out);
+                push_script('_', &sub, out);
+                push_script('^', &sup, out);
             }
             "m:sPre" => {
                 let sup = find_child(node, "m:sup")
@@ -800,8 +798,7 @@ fn render_into(node: &Node, out: &mut String) {
                     .map(render_node)
                     .unwrap_or_default();
                 push_limit_base(&base, out);
-                out.push('_');
-                push_wrapped(&lim, out);
+                push_script('_', &lim, out);
             }
             "m:limUpp" => {
                 let base = find_child(node, "m:e").map(render_node).unwrap_or_default();
@@ -809,8 +806,7 @@ fn render_into(node: &Node, out: &mut String) {
                     .map(render_node)
                     .unwrap_or_default();
                 push_limit_base(&base, out);
-                out.push('^');
-                push_wrapped(&lim, out);
+                push_script('^', &lim, out);
             }
             "m:bar" => {
                 let pos = find_child(node, "m:barPr")
@@ -1182,5 +1178,44 @@ mod tests {
             try_extract_readable_math(bad_entity),
             Err(OmmlError::XmlParse(_))
         ));
+    }
+
+    #[test]
+    fn omits_empty_or_whitespace_only_superscripts_and_subscripts() {
+        let blank_sup = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:sSup><m:e><m:r><m:t>u</m:t></m:r></m:e><m:sup><m:r><m:t xml:space="preserve"> </m:t></m:r></m:sup></m:sSup>"#,
+            r#"</m:oMath>"#,
+        );
+        let extracted_u = extract_readable_math(blank_sup);
+        assert_eq!(extracted_u, "u");
+        assert!(compile_latex_to_omml(&extracted_u, false).is_ok());
+
+        let blank_sub = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:sSub><m:e><m:r><m:t>v</m:t></m:r></m:e><m:sub><m:r><m:t xml:space="preserve">  </m:t></m:r></m:sub></m:sSub>"#,
+            r#"</m:oMath>"#,
+        );
+        let extracted_v = extract_readable_math(blank_sub);
+        assert_eq!(extracted_v, "v");
+        assert!(compile_latex_to_omml(&extracted_v, false).is_ok());
+
+        let partial_sub_sup = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:sSubSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t xml:space="preserve"> </m:t></m:r></m:sup></m:sSubSup>"#,
+            r#"</m:oMath>"#,
+        );
+        let extracted_x = extract_readable_math(partial_sub_sup);
+        assert_eq!(extracted_x, "x_i");
+        assert!(compile_latex_to_omml(&extracted_x, false).is_ok());
+
+        let blank_nary_sup = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub><m:r><m:t>i=1</m:t></m:r></m:sub><m:sup><m:r><m:t xml:space="preserve"> </m:t></m:r></m:sup><m:e><m:r><m:t>a</m:t></m:r></m:e></m:nary>"#,
+            r#"</m:oMath>"#,
+        );
+        let extracted_sum = extract_readable_math(blank_nary_sup);
+        assert_eq!(extracted_sum, r"\sum_{i=1} a");
+        assert!(compile_latex_to_omml(&extracted_sum, false).is_ok());
     }
 }

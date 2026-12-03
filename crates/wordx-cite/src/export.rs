@@ -24,6 +24,8 @@ pub struct ExportedBibReport {
     pub fields_scanned: usize,
     pub raw_entries_found: usize,
     pub unique_entries: usize,
+    #[serde(default)]
+    pub duplicates_collapsed: usize,
     pub zotero_entries: usize,
     pub endnote_entries: usize,
     pub keys: Vec<String>,
@@ -64,12 +66,132 @@ struct ExtractedEntry {
     csl: Map<String, Value>,
     source_uri: Option<String>,
     explicit_key: Option<String>,
+    zotero_key: Option<String>,
 }
 
 struct MergedEntry {
     csl: Map<String, Value>,
     explicit_key: Option<String>,
     doi_norm: Option<String>,
+    zotero_key: Option<String>,
+    collapsed_zotero_keys: HashSet<String>,
+}
+
+enum DedupReason {
+    Doi(String),
+    Uri,
+    TitleYear(String),
+}
+
+fn deduplicate_entries(
+    extracted: Vec<ExtractedEntry>,
+    warnings: &mut Vec<String>,
+) -> (Vec<MergedEntry>, usize) {
+    let mut merged: Vec<MergedEntry> = Vec::new();
+    let mut by_doi: HashMap<String, usize> = HashMap::new();
+    let mut by_uri: HashMap<String, usize> = HashMap::new();
+    let mut by_ty: HashMap<String, usize> = HashMap::new();
+    let mut duplicates_collapsed = 0usize;
+
+    for entry in extracted {
+        let doi_norm = extract_norm_doi(&entry.csl);
+        let uri_norm = entry
+            .source_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let ty_norm = extract_norm_title_year(&entry.csl);
+
+        let match_info = doi_norm
+            .as_ref()
+            .and_then(|d| {
+                by_doi
+                    .get(d)
+                    .copied()
+                    .map(|idx| (idx, DedupReason::Doi(d.clone())))
+            })
+            .or_else(|| {
+                uri_norm
+                    .as_ref()
+                    .and_then(|u| by_uri.get(u).copied().map(|idx| (idx, DedupReason::Uri)))
+            })
+            .or_else(|| {
+                ty_norm.as_ref().and_then(|ty| {
+                    let idx = by_ty.get(ty).copied()?;
+                    // Never merge two distinct non-empty DOIs even if title+year collide.
+                    if let (Some(d_new), Some(d_old)) =
+                        (doi_norm.as_deref(), merged[idx].doi_norm.as_deref())
+                        && d_new != d_old
+                    {
+                        return None;
+                    }
+                    Some((idx, DedupReason::TitleYear(ty.clone())))
+                })
+            });
+
+        if let Some((idx, reason)) = match_info {
+            merge_csl_maps(&mut merged[idx].csl, &entry.csl);
+            if merged[idx].explicit_key.is_none() {
+                merged[idx].explicit_key = entry.explicit_key;
+            }
+            if merged[idx].doi_norm.is_none()
+                && let Some(d) = doi_norm
+            {
+                by_doi.insert(d.clone(), idx);
+                merged[idx].doi_norm = Some(d);
+            }
+            if let Some(u) = uri_norm {
+                by_uri.entry(u).or_insert(idx);
+            }
+            if let Some(ty) = ty_norm {
+                by_ty.entry(ty).or_insert(idx);
+            }
+            match (merged[idx].zotero_key.clone(), entry.zotero_key) {
+                (None, Some(new_k)) => {
+                    merged[idx].zotero_key = Some(new_k);
+                }
+                (Some(existing_k), Some(new_k)) if new_k != existing_k => {
+                    let reason_desc = match reason {
+                        DedupReason::Doi(d) => Some(format!("identical normalized DOI '{d}'")),
+                        DedupReason::TitleYear(ty) => {
+                            Some(format!("identical normalized title+year '{ty}'"))
+                        }
+                        DedupReason::Uri => None,
+                    };
+                    if let Some(desc) = reason_desc
+                        && merged[idx].collapsed_zotero_keys.insert(new_k.clone())
+                    {
+                        duplicates_collapsed += 1;
+                        warnings.push(format!(
+                            "Collapsed duplicate Zotero item '{new_k}' into '{existing_k}' ({desc}); unique_entries reflects merged bibliography entries rather than distinct Zotero keys"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let idx = merged.len();
+            if let Some(ref d) = doi_norm {
+                by_doi.insert(d.clone(), idx);
+            }
+            if let Some(u) = uri_norm {
+                by_uri.insert(u, idx);
+            }
+            if let Some(ty) = ty_norm {
+                by_ty.insert(ty, idx);
+            }
+            merged.push(MergedEntry {
+                csl: entry.csl,
+                explicit_key: entry.explicit_key,
+                doi_norm,
+                zotero_key: entry.zotero_key,
+                collapsed_zotero_keys: HashSet::new(),
+            });
+        }
+    }
+
+    (merged, duplicates_collapsed)
 }
 
 /// Scans multiple OOXML parts (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`)
@@ -123,75 +245,7 @@ pub fn export_embedded_citations_in_parts(
     }
     let raw_entries_found = extracted.len();
 
-    let mut merged: Vec<MergedEntry> = Vec::new();
-    let mut by_doi: HashMap<String, usize> = HashMap::new();
-    let mut by_uri: HashMap<String, usize> = HashMap::new();
-    let mut by_ty: HashMap<String, usize> = HashMap::new();
-
-    for entry in extracted {
-        let doi_norm = extract_norm_doi(&entry.csl);
-        let uri_norm = entry
-            .source_uri
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let ty_norm = extract_norm_title_year(&entry.csl);
-
-        let existing_idx = doi_norm
-            .as_ref()
-            .and_then(|d| by_doi.get(d).copied())
-            .or_else(|| uri_norm.as_ref().and_then(|u| by_uri.get(u).copied()))
-            .or_else(|| {
-                ty_norm.as_ref().and_then(|ty| {
-                    let idx = by_ty.get(ty).copied()?;
-                    // Never merge two distinct non-empty DOIs even if title+year collide.
-                    if let (Some(d_new), Some(d_old)) =
-                        (doi_norm.as_deref(), merged[idx].doi_norm.as_deref())
-                    {
-                        if d_new != d_old {
-                            return None;
-                        }
-                    }
-                    Some(idx)
-                })
-            });
-
-        if let Some(idx) = existing_idx {
-            merge_csl_maps(&mut merged[idx].csl, &entry.csl);
-            if merged[idx].explicit_key.is_none() {
-                merged[idx].explicit_key = entry.explicit_key;
-            }
-            if merged[idx].doi_norm.is_none() {
-                if let Some(d) = doi_norm {
-                    by_doi.insert(d.clone(), idx);
-                    merged[idx].doi_norm = Some(d);
-                }
-            }
-            if let Some(u) = uri_norm {
-                by_uri.entry(u).or_insert(idx);
-            }
-            if let Some(ty) = ty_norm {
-                by_ty.entry(ty).or_insert(idx);
-            }
-        } else {
-            let idx = merged.len();
-            if let Some(ref d) = doi_norm {
-                by_doi.insert(d.clone(), idx);
-            }
-            if let Some(u) = uri_norm {
-                by_uri.insert(u, idx);
-            }
-            if let Some(ty) = ty_norm {
-                by_ty.insert(ty, idx);
-            }
-            merged.push(MergedEntry {
-                csl: entry.csl,
-                explicit_key: entry.explicit_key,
-                doi_norm,
-            });
-        }
-    }
+    let (mut merged, duplicates_collapsed) = deduplicate_entries(extracted, &mut warnings);
 
     let mut used_keys: HashSet<String> = HashSet::new();
     let mut keys = Vec::with_capacity(merged.len());
@@ -211,6 +265,7 @@ pub fn export_embedded_citations_in_parts(
         fields_scanned,
         raw_entries_found,
         unique_entries: merged.len(),
+        duplicates_collapsed,
         zotero_entries,
         endnote_entries,
         keys,
@@ -268,13 +323,49 @@ fn extract_zotero_field(
         };
 
         let explicit_key = derive_zotero_explicit_key(data_obj, source_uri.as_deref());
+        let zotero_key =
+            extract_zotero_item_key(data_obj, source_uri.as_deref(), explicit_key.as_deref());
         out.push(ExtractedEntry {
             source: EntrySource::Zotero,
             csl: data_obj.clone(),
             source_uri,
             explicit_key,
+            zotero_key,
         });
     }
+}
+
+fn extract_zotero_item_key(
+    data: &Map<String, Value>,
+    source_uri: Option<&str>,
+    explicit_key: Option<&str>,
+) -> Option<String> {
+    fn key_from_uri(uri: &str) -> Option<String> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let tail = if trimmed.starts_with("urn:") {
+            trimmed.rsplit(':').next()
+        } else {
+            trimmed.rsplit('/').next()
+        };
+        tail.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    if let Some(uri) = source_uri
+        && let Some(k) = key_from_uri(uri)
+    {
+        return Some(k);
+    }
+    if let Some(id_str) = data.get("id").and_then(|v| v.as_str())
+        && let Some(k) = key_from_uri(id_str)
+    {
+        return Some(k);
+    }
+    explicit_key.map(str::to_string)
 }
 
 fn derive_zotero_explicit_key(
@@ -341,6 +432,7 @@ fn extract_endnote_field(
                         csl,
                         source_uri,
                         explicit_key: None,
+                        zotero_key: None,
                     });
                 }
             }
@@ -874,5 +966,39 @@ mod tests {
         assert_eq!(rep.raw_entries_found, 3);
         assert_eq!(rep.unique_entries, 2);
         assert_eq!(rep.keys, vec!["Smith2024", "Smith2024_2"]);
+    }
+
+    #[test]
+    fn collapses_distinct_zotero_keys_sharing_doi_with_count_and_warning() {
+        let e1 = sample_zotero_entry(
+            "SYNKEY1",
+            "Alpha",
+            "Alice",
+            "Synthetic Ocean Circulation Study",
+            "10.1000/synthetic.2024.42",
+        );
+        let e2 = sample_zotero_entry(
+            "SYNKEY2",
+            "Alpha",
+            "Alice",
+            "Synthetic Ocean Circulation Study (Duplicate Record)",
+            "https://doi.org/10.1000/SYNTHETIC.2024.42",
+        );
+        let zf1 = ZoteroLiveBuilder::build_field_xml("cdup1", &[e1], "[1]", true).unwrap();
+        let zf2 = ZoteroLiveBuilder::build_field_xml("cdup2", &[e2], "[2]", true).unwrap();
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf1}{zf2}</w:p></w:body></w:document>"#
+        );
+
+        let rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+        assert_eq!(rep.raw_entries_found, 2);
+        assert_eq!(rep.unique_entries, 1);
+        assert_eq!(rep.duplicates_collapsed, 1);
+        assert_eq!(rep.warnings.len(), 1);
+        assert!(
+            rep.warnings[0].contains("SYNKEY2") && rep.warnings[0].contains("SYNKEY1"),
+            "unexpected warning: {:?}",
+            rep.warnings
+        );
     }
 }
