@@ -11,7 +11,7 @@
   <rect x="1" y="30" width="958" height="9" fill="#f2f1ee"/>
   <line x1="1" y1="39" x2="959" y2="39" stroke="#111113" stroke-opacity="0.12" stroke-width="1"/>
   <circle cx="22" cy="20" r="4" fill="#2B579A"/>
-  <text x="36" y="25" font-family="Menlo, Monaco, monospace" font-size="13" font-weight="600" fill="#111113">FIG. 02 — OFFLINE ZOTERO CITATION INJECTION</text>
+  <text x="36" y="25" font-family="Menlo, Monaco, monospace" font-size="13" font-weight="600" fill="#111113">FIG. 03 — OFFLINE ZOTERO CITATION INJECTION</text>
   <text x="924" y="25" text-anchor="end" font-family="Menlo, Monaco, monospace" font-size="12" fill="#55555a">READ-ONLY SQLITE · ZERO API KEYS</text>
 
   <!-- Node 1: Zotero SQLite -->
