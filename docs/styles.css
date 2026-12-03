@@ -1564,3 +1564,7 @@ html[data-ruler-scrub="on"] {
     transition: none;
   }
 }
+
+readthedocs-flyout {
+  display: none !important;
+}
