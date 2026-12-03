@@ -402,7 +402,7 @@ pre {
 }
 
 .section-body--hero {
-  padding: 60px 28px 56px;
+  padding: 72px 28px 60px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -458,49 +458,22 @@ pre {
    Hero Lockup, Tag, Actions & 4-Preset Interactive Split Live Stage
    ========================================================================== */
 
-.hero-brand-lockup {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 14px;
-  margin-bottom: 24px;
-}
-
 .hero-emblem {
-  width: 48px;
-  height: 48px;
-  filter: drop-shadow(0 8px 18px rgba(30, 78, 140, 0.24));
+  width: 128px;
+  height: 128px;
+  margin-bottom: 26px;
+  filter: drop-shadow(0 12px 24px rgba(30, 78, 140, 0.24));
 }
 
-.hero-wordmark {
-  height: 28px;
-  width: auto;
+[data-theme="dark"] .hero-emblem {
+  filter: drop-shadow(0 12px 26px rgba(0, 0, 0, 0.42));
 }
 
 .hero-tag {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 22px;
-}
-
-.hero-tag__num {
-  display: inline-flex;
-  align-items: center;
   justify-content: center;
-  min-width: 34px;
-  height: 28px;
-  padding: 0 8px;
-  background: var(--app);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-}
-
-[data-theme="dark"] .hero-tag__num {
-  color: #0b0b0c;
+  margin-bottom: 26px;
 }
 
 .hero-tag__name {
@@ -508,7 +481,7 @@ pre {
   font-weight: 700;
   font-stretch: 122%;
   font-variation-settings: "wdth" 122, "wght" 700;
-  font-size: 30px;
+  font-size: 32px;
   line-height: 1;
   letter-spacing: -0.03em;
   color: var(--ink-strong);
@@ -1538,6 +1511,12 @@ html[data-ruler-scrub="on"] {
 @media (max-width: 680px) {
   .topbar-nav {
     display: none;
+  }
+
+  .hero-emblem {
+    width: 96px;
+    height: 96px;
+    margin-bottom: 20px;
   }
 
   .hairline-grid,

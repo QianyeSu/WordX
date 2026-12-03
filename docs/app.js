@@ -545,13 +545,6 @@
 
     var isDark = state.theme === 'dark';
 
-    var wordmark = document.getElementById('hero-wordmark');
-    if (wordmark) {
-      wordmark.src = isDark
-        ? 'assets/wordx-wordmark-dark.svg'
-        : 'assets/wordx-wordmark.svg';
-    }
-
     var whyPlate = document.getElementById('why-wordx-plate');
     if (whyPlate) {
       whyPlate.src = isDark
