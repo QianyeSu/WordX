@@ -3,6 +3,8 @@ use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 use wordx_span::{ByteSpan, PatchSet, SpanError, escape_xml_attr};
 
+use crate::OmmlError;
+
 /// Issue detected inside an OMML math fragment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmmlIssue {
@@ -29,7 +31,7 @@ impl Default for MathFormatOptions {
     }
 }
 
-/// Summary report emitted by `normalize_omml_xml`.
+/// Summary report emitted by `normalize_omml_xml` / `normalize_omml_xml_in_spans`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MathFormatReport {
     pub font: String,
@@ -40,6 +42,8 @@ pub struct MathFormatReport {
     pub sty_normalized: usize,
     pub minus_fixed: usize,
     pub total_patches: usize,
+    #[serde(default)]
+    pub patched_paras: Vec<usize>,
 }
 
 fn attr_is_on(e: &BytesStart<'_>) -> bool {
@@ -141,6 +145,12 @@ fn collect_non_cambria_fonts(e: &BytesStart<'_>, skip_east_asia: bool) -> Vec<St
     bad
 }
 
+#[derive(Clone, Copy, Default)]
+struct FState {
+    in_fpr: bool,
+    is_lin: bool,
+}
+
 /// Checks an OMML XML fragment for slash-degraded fractions (`OMML001`),
 /// non-`Cambria Math` fonts (`OMML002`), and ASCII `-` minus signs (`OMML003`).
 pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
@@ -153,6 +163,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
     let mut mr_is_nor = false;
     let mut in_ctrl_pr: usize = 0;
     let mut in_mt = false;
+    let mut f_stack: Vec<FState> = Vec::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -180,6 +191,22 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     continue;
                 }
                 match qn.as_ref() {
+                    "m:f" => {
+                        f_stack.push(FState::default());
+                    }
+                    "m:fPr" => {
+                        if let Some(f) = f_stack.last_mut() {
+                            f.in_fpr = true;
+                        }
+                    }
+                    "m:type" => {
+                        if let Some(f) = f_stack.last_mut()
+                            && f.in_fpr
+                            && extract_m_val(e).as_deref().map(str::trim) == Some("lin")
+                        {
+                            f.is_lin = true;
+                        }
+                    }
                     "m:r" => {
                         in_mr = true;
                         mr_is_nor = false;
@@ -220,6 +247,14 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     continue;
                 }
                 match e.name().as_ref() {
+                    "m:type" => {
+                        if let Some(f) = f_stack.last_mut()
+                            && f.in_fpr
+                            && extract_m_val(e).as_deref().map(str::trim) == Some("lin")
+                        {
+                            f.is_lin = true;
+                        }
+                    }
                     "m:nor" if in_mr => {
                         if attr_is_on(e) {
                             mr_is_nor = true;
@@ -258,6 +293,14 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     continue;
                 }
                 match qn.as_ref() {
+                    "m:fPr" => {
+                        if let Some(f) = f_stack.last_mut() {
+                            f.in_fpr = false;
+                        }
+                    }
+                    "m:f" => {
+                        f_stack.pop();
+                    }
                     "m:r" => {
                         in_mr = false;
                         mr_is_nor = false;
@@ -274,7 +317,8 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
             }
             Event::Text(ref e) if in_mt && fallback_depth == 0 && rpr_change_depth == 0 => {
                 let text = e.xml10_content().into_owned();
-                if text.contains('/') {
+                let in_lin_frac = f_stack.last().is_some_and(|f| f.is_lin);
+                if !mr_is_nor && !in_lin_frac && text.contains('/') {
                     issues.push(OmmlIssue {
                         code: "OMML001".to_string(),
                         message: "slash '/' found inside <m:t>; use stacked <m:f> fraction instead"
@@ -293,7 +337,8 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
             Event::GeneralRef(ref e) if in_mt && fallback_depth == 0 && rpr_change_depth == 0 => {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
                     let text = t.into_owned();
-                    if text.contains('/') {
+                    let in_lin_frac = f_stack.last().is_some_and(|f| f.is_lin);
+                    if !mr_is_nor && !in_lin_frac && text.contains('/') {
                         issues.push(OmmlIssue {
                             code: "OMML001".to_string(),
                             message:
@@ -569,6 +614,44 @@ fn handle_wrpr_empty(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParaFrame {
+    index: usize,
+    start: usize,
+}
+
+fn sort_target_paras(target_paras: Option<&[(usize, ByteSpan)]>) -> Option<Vec<(usize, ByteSpan)>> {
+    target_paras.map(|targets| {
+        let mut sorted = targets.to_vec();
+        sorted.sort_unstable_by_key(|(idx, s)| (s.start, s.len(), *idx));
+        sorted
+    })
+}
+
+fn resolve_target_para(
+    targets: &[(usize, ByteSpan)],
+    math_start: usize,
+    current_p: Option<ParaFrame>,
+    xml: &str,
+) -> Option<usize> {
+    let prefix_end = targets.partition_point(|(_, s)| s.start <= math_start);
+    let (matched_idx, matched_span) = targets[..prefix_end]
+        .iter()
+        .filter(|(_, s)| s.start <= math_start && math_start < s.end)
+        .min_by_key(|(_, s)| s.len())
+        .copied()?;
+
+    if let Some(cur_p) = current_p
+        && cur_p.start > matched_span.start
+    {
+        let tail = xml.as_bytes().get(matched_span.start..).unwrap_or(&[]);
+        if tail.starts_with(b"<w:p>") || tail.starts_with(b"<w:p ") {
+            return None;
+        }
+    }
+    Some(matched_idx)
+}
+
 /// Normalizes OMML math runs and `<m:ctrlPr>` elements inside `xml` using
 /// byte-span `PatchSet` operations:
 /// - Ensures `<w:rFonts>` uses `opts.font` (default `"Cambria Math"`);
@@ -578,12 +661,32 @@ pub fn normalize_omml_xml(
     xml: &str,
     opts: &MathFormatOptions,
 ) -> Result<(String, MathFormatReport), SpanError> {
+    match normalize_omml_xml_in_spans(xml, opts, None) {
+        Ok(res) => Ok(res),
+        Err(OmmlError::Span(err)) => Err(err),
+        Err(other) => Err(SpanError::XmlParse {
+            offset: 0,
+            detail: other.to_string(),
+        }),
+    }
+}
+
+/// Scoped variant of [`normalize_omml_xml`] that restricts normalization to
+/// `<m:oMath>` / `<m:oMathPara>` elements inside `target_paras` (when `Some`)
+/// and populates [`MathFormatReport::patched_paras`] with the sorted,
+/// deduplicated indices of paragraphs that received at least one patch.
+pub fn normalize_omml_xml_in_spans(
+    xml: &str,
+    opts: &MathFormatOptions,
+    target_paras: Option<&[(usize, ByteSpan)]>,
+) -> Result<(String, MathFormatReport), OmmlError> {
     let target_font = if opts.font.trim().is_empty() {
         "Cambria Math"
     } else {
         opts.font.trim()
     };
 
+    let sorted_targets = sort_target_paras(target_paras);
     let mut rep = MathFormatReport {
         font: target_font.to_string(),
         ..Default::default()
@@ -596,6 +699,10 @@ pub fn normalize_omml_xml(
     let mut fallback_depth: usize = 0;
     let mut rpr_change_depth: usize = 0;
     let mut math_depth: usize = 0;
+    let mut active_math_in_scope = false;
+    let mut active_math_para: Option<usize> = None;
+    let mut next_para_idx: usize = 0;
+    let mut p_stack: Vec<ParaFrame> = Vec::new();
     let mut cur_ctrl: Option<CtrlPrScan> = None;
     let mut cur_mr: Option<MrScan> = None;
 
@@ -618,6 +725,15 @@ pub fn normalize_omml_xml(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:p" {
+                    let idx = next_para_idx;
+                    next_para_idx += 1;
+                    p_stack.push(ParaFrame {
+                        index: idx,
+                        start: ev_start,
+                    });
+                    continue;
+                }
                 if qn.as_ref() == "w:rPrChange" {
                     rpr_change_depth += 1;
                     continue;
@@ -627,19 +743,27 @@ pub fn normalize_omml_xml(
                 }
 
                 match qn.as_ref() {
-                    "m:oMathPara" => {
+                    "m:oMathPara" | "m:oMath" => {
                         if math_depth == 0 {
-                            rep.math_blocks_scanned += 1;
+                            if let Some(targets) = sorted_targets.as_deref() {
+                                active_math_para = resolve_target_para(
+                                    targets,
+                                    ev_start,
+                                    p_stack.last().copied(),
+                                    xml,
+                                );
+                                active_math_in_scope = active_math_para.is_some();
+                            } else {
+                                active_math_in_scope = true;
+                                active_math_para = p_stack.last().map(|p| p.index);
+                            }
+                            if active_math_in_scope {
+                                rep.math_blocks_scanned += 1;
+                            }
                         }
                         math_depth += 1;
                     }
-                    "m:oMath" => {
-                        if math_depth == 0 {
-                            rep.math_blocks_scanned += 1;
-                        }
-                        math_depth += 1;
-                    }
-                    _ if math_depth > 0 => match qn.as_ref() {
+                    _ if math_depth > 0 && active_math_in_scope => match qn.as_ref() {
                         "m:ctrlPr" if cur_mr.is_none() => {
                             cur_ctrl = Some(CtrlPrScan {
                                 open_tag_end: ev_end,
@@ -715,7 +839,14 @@ pub fn normalize_omml_xml(
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 || rpr_change_depth > 0 || math_depth == 0 {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if e.name().as_ref() == "w:p" {
+                    next_para_idx += 1;
+                    continue;
+                }
+                if rpr_change_depth > 0 || math_depth == 0 || !active_math_in_scope {
                     continue;
                 }
                 if e.name().as_ref() == "w:rPrChange" {
@@ -734,6 +865,9 @@ pub fn normalize_omml_xml(
                             ),
                         );
                         rep.fonts_inserted += 1;
+                        if let Some(p_idx) = active_math_para {
+                            rep.patched_paras.push(p_idx);
+                        }
                     }
                     "m:rPr" => {
                         if let Some(mr) = cur_mr.as_mut() {
@@ -804,7 +938,10 @@ pub fn normalize_omml_xml(
                 }
             }
             Event::Text(ref e)
-                if fallback_depth == 0 && rpr_change_depth == 0 && math_depth > 0 =>
+                if fallback_depth == 0
+                    && rpr_change_depth == 0
+                    && math_depth > 0
+                    && active_math_in_scope =>
             {
                 if let Some(mr) = cur_mr.as_mut()
                     && mr.in_mt
@@ -825,7 +962,10 @@ pub fn normalize_omml_xml(
                 }
             }
             Event::GeneralRef(ref e)
-                if fallback_depth == 0 && rpr_change_depth == 0 && math_depth > 0 =>
+                if fallback_depth == 0
+                    && rpr_change_depth == 0
+                    && math_depth > 0
+                    && active_math_in_scope =>
             {
                 if let Some(mr) = cur_mr.as_mut()
                     && mr.in_mt
@@ -854,6 +994,10 @@ pub fn normalize_omml_xml(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:p" {
+                    p_stack.pop();
+                    continue;
+                }
                 if qn.as_ref() == "w:rPrChange" {
                     rpr_change_depth = rpr_change_depth.saturating_sub(1);
                     continue;
@@ -865,8 +1009,14 @@ pub fn normalize_omml_xml(
                 match qn.as_ref() {
                     "m:oMathPara" | "m:oMath" => {
                         math_depth = math_depth.saturating_sub(1);
+                        if math_depth == 0 {
+                            active_math_in_scope = false;
+                            active_math_para = None;
+                            cur_ctrl = None;
+                            cur_mr = None;
+                        }
                     }
-                    _ if math_depth > 0 => match qn.as_ref() {
+                    _ if math_depth > 0 && active_math_in_scope => match qn.as_ref() {
                         "m:rPr" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_mrpr = false;
@@ -926,6 +1076,7 @@ pub fn normalize_omml_xml(
                         }
                         "m:ctrlPr" if cur_mr.is_none() => {
                             if let Some(ctrl) = cur_ctrl.take() {
+                                let before = patches.len();
                                 if let Some(wrpr) = ctrl.wrpr.as_ref() {
                                     process_wrpr(wrpr, target_font, &mut patches, &mut rep);
                                 } else {
@@ -938,10 +1089,16 @@ pub fn normalize_omml_xml(
                                     );
                                     rep.fonts_inserted += 1;
                                 }
+                                if patches.len() > before
+                                    && let Some(p_idx) = active_math_para
+                                {
+                                    rep.patched_paras.push(p_idx);
+                                }
                             }
                         }
                         "m:r" => {
                             if let Some(mr) = cur_mr.take() {
+                                let before = patches.len();
                                 let desired_sty: Option<&'static str> =
                                     if opts.normalize_sty && !mr.has_nor && mr.sty_span.is_none() {
                                         if let Some(wrpr) = mr.wrpr.as_ref() {
@@ -1062,6 +1219,11 @@ pub fn normalize_omml_xml(
                                         rep.minus_fixed += *minus_cnt;
                                     }
                                 }
+                                if patches.len() > before
+                                    && let Some(p_idx) = active_math_para
+                                {
+                                    rep.patched_paras.push(p_idx);
+                                }
                             }
                         }
                         _ => {}
@@ -1073,6 +1235,8 @@ pub fn normalize_omml_xml(
         }
     }
 
+    rep.patched_paras.sort_unstable();
+    rep.patched_paras.dedup();
     rep.total_patches = patches.len();
     if patches.is_empty() {
         return Ok((xml.to_string(), rep));
@@ -1330,5 +1494,73 @@ mod tests {
             .filter(|i| i.code == "OMML003")
             .collect();
         assert_eq!(arithmetic_issues.len(), 5, "{arithmetic_issues:?}");
+    }
+
+    #[test]
+    fn lint_omml_skips_omml001_inside_nor_and_linear_fraction() {
+        let exempt_xml = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>km/h</m:t></m:r>"#,
+            r#"<m:f><m:fPr><m:type m:val="lin"/></m:fPr><m:num><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>a/b</m:t></m:r></m:num><m:den><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>c</m:t></m:r></m:den></m:f>"#,
+            r#"</m:oMath>"#,
+        );
+        let exempt_issues = lint_omml(exempt_xml);
+        assert!(
+            exempt_issues.iter().all(|i| i.code != "OMML001"),
+            "nor and linear fraction should not trigger OMML001: {exempt_issues:?}"
+        );
+
+        let bare_slash = r#"<m:oMath><m:r><m:t>dE/dt</m:t></m:r></m:oMath>"#;
+        let bare_issues = lint_omml(bare_slash);
+        assert_eq!(
+            bare_issues.iter().filter(|i| i.code == "OMML001").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn normalize_omml_xml_in_spans_scopes_patches_and_populates_patched_paras() {
+        let p0 = r#"<w:p><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><m:t>x-1</m:t></m:r></m:oMath></w:p>"#;
+        let p1 = r#"<w:p><w:r><w:t>clean prose</w:t></w:r><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>1</m:t></m:r></m:oMath></w:p>"#;
+        let p2 = r#"<w:p><m:oMath><m:r><m:t>y-2</m:t></m:r></m:oMath></w:p>"#;
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>{p0}{p1}{p2}</w:body></w:document>"#
+        );
+
+        let idx = wordx_span::DocumentIndex::parse(&xml).unwrap();
+        assert_eq!(idx.paragraphs.len(), 3);
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+        };
+
+        // Scope strictly to paragraphs 1 (already clean) and 2 (dirty): paragraph 0 must remain untouched.
+        let targets = [
+            (idx.paragraphs[1].index, idx.paragraphs[1].span),
+            (idx.paragraphs[2].index, idx.paragraphs[2].span),
+        ];
+        let (scoped, rep) = normalize_omml_xml_in_spans(&xml, &opts, Some(&targets)).unwrap();
+        assert_eq!(rep.math_blocks_scanned, 2);
+        assert_eq!(rep.patched_paras, vec![2]);
+        assert!(scoped.contains("<m:t>x-1</m:t>"));
+        assert!(scoped.contains("<m:t>y\u{2212}2</m:t>"));
+
+        // Second pass on same scope is a 0-patch no-op.
+        let idx2 = wordx_span::DocumentIndex::parse(&scoped).unwrap();
+        let targets2 = [
+            (idx2.paragraphs[1].index, idx2.paragraphs[1].span),
+            (idx2.paragraphs[2].index, idx2.paragraphs[2].span),
+        ];
+        let (scoped2, rep2) = normalize_omml_xml_in_spans(&scoped, &opts, Some(&targets2)).unwrap();
+        assert_eq!(scoped2, scoped);
+        assert_eq!(rep2.total_patches, 0);
+        assert!(rep2.patched_paras.is_empty());
+
+        // Whole-doc target_paras populates all dirty paragraph indices cleanly.
+        let all_targets: Vec<_> = idx.paragraphs.iter().map(|p| (p.index, p.span)).collect();
+        let (_full, rep_full) =
+            normalize_omml_xml_in_spans(&xml, &opts, Some(&all_targets)).unwrap();
+        assert_eq!(rep_full.patched_paras, vec![0, 2]);
     }
 }

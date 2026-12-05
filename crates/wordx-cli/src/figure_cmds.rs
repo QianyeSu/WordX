@@ -6,23 +6,25 @@ use serde::Serialize;
 use wordx_cite::redact_home_path;
 use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex, validate_part_name};
 use wordx_review::{
-    CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions, FigureAuditExtendedOptions,
-    FigureAuditReport, FigureHAlign, FigureOverflowFixReport, FigurePropsReport, FigurePropsUpdate,
+    AlignKind, CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions,
+    FigureAuditExtendedOptions, FigureAuditReport, FigureCaptionOptions, FigureHAlign,
+    FigureInsertOptions, FigureOverflowFixReport, FigurePropsReport, FigurePropsUpdate,
     FigureReorderReport, FigureScope, FigureSelector, FigureSyncReport, FigureWrapMode,
-    ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport, RenumberRule,
-    RichMode, SourceMediaCandidate, TocSyncReport, XrefOptions, XrefSyncReport,
-    append_image_relationship, audit_figures_with_opts, build_drawing_xml,
-    build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, ensure_image_content_type,
-    ensure_svg_content_type, fix_figure_margin_overflows, insert_figure_paragraph,
-    link_figure_xrefs_with_opts, list_figures, list_xrefs, next_doc_pr_id_across_parts,
-    next_media_paths, patch_drawing_dimensions, patch_figure_properties, read_image_info,
-    renumber_cross_doc_mentions, renumber_figures, reorder_figures_by_label,
-    replace_figure_media_in_drawing, resolve_paragraph, section_textwidth_emu,
-    sync_figures_auto_with_opts, sync_native_xrefs, sync_toc_fields,
+    ImageFormat, LinkXrefReport, NumberingMode, ParaScope, ParaSelector, RenumberReport,
+    RenumberRule, RichMode, SourceMediaCandidate, TextFormatSpec, TocSyncReport, XrefOptions,
+    XrefSyncReport, append_image_relationship, audit_figures_with_opts, build_drawing_xml,
+    build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, deduplicate_drawing_name,
+    ensure_image_content_type, ensure_svg_content_type, fix_figure_margin_overflows, format_text,
+    insert_figure_paragraph_with_opts, link_figure_xrefs_with_opts, list_figures, list_xrefs,
+    next_drawing_ids_across_parts, next_media_paths, parse_font_size_pt, patch_drawing_dimensions,
+    patch_figure_properties, read_image_info, renumber_cross_doc_mentions, renumber_figures,
+    reorder_figures_by_label, replace_figure_media_in_drawing, resolve_paragraph,
+    section_textwidth_emu, sync_figures_auto_with_opts, sync_native_xrefs, sync_toc_fields,
 };
 use wordx_span::{DocumentIndex, ensure_update_fields};
 
 use crate::commands::{CommitOptions, commit_package};
+use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
 
 #[derive(Debug, Serialize)]
 pub struct FigureListItem {
@@ -275,6 +277,22 @@ pub fn apply_figure_insert(
     )
 }
 
+/// Extended CLI options for `wordx figure insert`.
+#[derive(Debug, Clone, Default)]
+pub struct FigureInsertCliOptions<'a> {
+    pub wrap: FigureWrapMode,
+    pub h_align: FigureHAlign,
+    pub name: Option<&'a str>,
+    pub keep_with_caption: bool,
+    pub caption_style: Option<&'a str>,
+    pub caption_font: Option<&'a str>,
+    pub caption_font_ea: Option<&'a str>,
+    pub caption_size: Option<&'a str>,
+    pub caption_bold: Option<bool>,
+    pub caption_italic: Option<bool>,
+    pub caption_align: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_figure_insert_with_opts(
     pkg: &mut DocxPackage,
@@ -288,6 +306,63 @@ pub fn apply_figure_insert_with_opts(
     wrap: FigureWrapMode,
     h_align: FigureHAlign,
 ) -> Result<FigureActionReport, String> {
+    apply_figure_insert_extended(
+        pkg,
+        image_path,
+        para,
+        anchor,
+        width_cm,
+        height_cm,
+        caption,
+        descr,
+        &FigureInsertCliOptions {
+            wrap,
+            h_align,
+            keep_with_caption: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_figure_insert_extended(
+    pkg: &mut DocxPackage,
+    image_path: &Path,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+    caption: Option<&str>,
+    descr: Option<&str>,
+    cli_opts: &FigureInsertCliOptions<'_>,
+) -> Result<FigureActionReport, String> {
+    let wrap = cli_opts.wrap;
+    let h_align = cli_opts.h_align;
+    let caption_align = cli_opts
+        .caption_align
+        .map(AlignKind::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(AlignKind::Left);
+    let caption_size_half_pt = cli_opts
+        .caption_size
+        .map(parse_font_size_pt)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .map(|pt| (pt * 2.0).round() as u16);
+    let insert_opts = FigureInsertOptions {
+        wrap,
+        h_align,
+        keep_with_caption: cli_opts.keep_with_caption,
+        caption: FigureCaptionOptions {
+            align: caption_align,
+            style_id: cli_opts.caption_style.map(str::to_string),
+            font: cli_opts.caption_font.map(str::to_string),
+            east_asia: cli_opts.caption_font_ea.map(str::to_string),
+            size_half_pt: caption_size_half_pt,
+        },
+    };
+
     let image_bytes = fs::read(image_path)
         .map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
     let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
@@ -298,6 +373,9 @@ pub fn apply_figure_insert_with_opts(
         "word/_rels/document.xml.rels",
         "[Content_Types].xml",
     ];
+    if pkg.has_part("word/styles.xml") {
+        batch_targets.push("word/styles.xml");
+    }
     for part_name in &names {
         if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
             && part_name.ends_with(".xml")
@@ -317,6 +395,7 @@ pub fn apply_figure_insert_with_opts(
     let ct_xml = batch
         .remove("[Content_Types].xml")
         .ok_or_else(|| "missing required OOXML part: [Content_Types].xml".to_string())?;
+    let styles_xml = batch.remove("word/styles.xml");
 
     let after_para_idx = if para.is_some() || anchor.is_some() {
         let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
@@ -360,23 +439,65 @@ pub fn apply_figure_insert_with_opts(
     for s in &extra_parts {
         part_refs.push(s.as_str());
     }
-    let doc_pr_id = next_doc_pr_id_across_parts(&part_refs);
-    let fig_name = image_path
-        .file_stem()
-        .and_then(|s| s.to_str())
+    let (doc_pr_id, _pic_id) = next_drawing_ids_across_parts(&part_refs);
+    let requested_name = cli_opts
+        .name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| image_path.file_stem().and_then(|s| s.to_str()))
         .unwrap_or("Figure");
+    let fig_name = deduplicate_drawing_name(&part_refs, requested_name);
     let drawing_xml = if info.format == ImageFormat::Svg {
         build_svg_drawing_xml_with_wrap(
-            None, &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr, wrap, h_align,
+            None,
+            &rid,
+            cx_emu,
+            cy_emu,
+            u64::from(doc_pr_id),
+            &fig_name,
+            descr,
+            wrap,
+            h_align,
         )
     } else {
         build_drawing_xml(
-            &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr, wrap, h_align,
+            &rid,
+            cx_emu,
+            cy_emu,
+            u64::from(doc_pr_id),
+            &fig_name,
+            descr,
+            wrap,
+            h_align,
         )
     };
-    let (final_doc, inserted_para_idx) =
-        insert_figure_paragraph(&doc_xml, &drawing_xml, caption, after_para_idx)
-            .map_err(|e| e.to_string())?;
+    let (mut final_doc, inserted_para_idx) = insert_figure_paragraph_with_opts(
+        &doc_xml,
+        &drawing_xml,
+        caption,
+        after_para_idx,
+        styles_xml.as_deref(),
+        &insert_opts,
+    )
+    .map_err(|e| e.to_string())?;
+    if caption.is_some_and(|c| !c.trim().is_empty())
+        && (cli_opts.caption_bold.is_some() || cli_opts.caption_italic.is_some())
+    {
+        let idx_cap = DocumentIndex::parse(&final_doc).map_err(|e| e.to_string())?;
+        let cap_spec = TextFormatSpec {
+            bold: cli_opts.caption_bold,
+            italic: cli_opts.caption_italic,
+            ..Default::default()
+        };
+        let (styled_doc, _) = format_text(
+            &final_doc,
+            &idx_cap,
+            &ParaScope::Single(ParaSelector::Index(inserted_para_idx + 1)),
+            &cap_spec,
+        )
+        .map_err(|e| e.to_string())?;
+        final_doc = styled_doc;
+    }
     pkg.set_part_string("word/document.xml", &final_doc);
 
     let figs_now = list_figures(&final_doc, Some(&rels2)).map_err(|e| e.to_string())?;
@@ -479,17 +600,17 @@ pub fn cmd_figure_replace(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut rep = apply_figure_replace(&mut pkg, figure_idx, image_path, width_cm, height_cm)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
-    rep.dry_run = commit.dry_run;
-    rep.destination = save_rep.map(|r| r.destination.display().to_string());
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    rep.dry_run = dry_run;
+    rep.destination = save_rep
+        .as_ref()
+        .map(|r| r.destination.display().to_string());
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -505,7 +626,7 @@ pub fn cmd_figure_replace(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_figure_insert(
     input: &Path,
     output: Option<&Path>,
@@ -521,22 +642,86 @@ pub fn cmd_figure_insert(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_figure_insert_with_opts(
+        input,
+        output,
+        image_path,
+        para,
+        anchor,
+        width_cm,
+        height_cm,
+        caption,
+        descr,
+        wrap_raw,
+        h_align_raw,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_insert_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    image_path: &Path,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+    caption: Option<&str>,
+    descr: Option<&str>,
+    wrap_raw: &str,
+    h_align_raw: &str,
+    name: Option<&str>,
+    no_keep_with_caption: bool,
+    caption_style: Option<&str>,
+    caption_font: Option<&str>,
+    caption_font_ea: Option<&str>,
+    caption_size: Option<&str>,
+    caption_bold: Option<bool>,
+    caption_italic: Option<bool>,
+    caption_align: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let wrap = FigureWrapMode::parse(wrap_raw).map_err(|e| e.to_string())?;
     let h_align = FigureHAlign::parse(h_align_raw).map_err(|e| e.to_string())?;
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut rep = apply_figure_insert_with_opts(
-        &mut pkg, image_path, para, anchor, width_cm, height_cm, caption, descr, wrap, h_align,
+    let cli_opts = FigureInsertCliOptions {
+        wrap,
+        h_align,
+        name,
+        keep_with_caption: !no_keep_with_caption,
+        caption_style,
+        caption_font,
+        caption_font_ea,
+        caption_size,
+        caption_bold,
+        caption_italic,
+        caption_align,
+    };
+    let mut rep = apply_figure_insert_extended(
+        &mut pkg, image_path, para, anchor, width_cm, height_cm, caption, descr, &cli_opts,
     )?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
-    rep.dry_run = commit.dry_run;
-    rep.destination = save_rep.map(|r| r.destination.display().to_string());
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    rep.dry_run = dry_run;
+    rep.destination = save_rep
+        .as_ref()
+        .map(|r| r.destination.display().to_string());
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -681,7 +866,7 @@ pub fn cmd_figure_renumber(
         .map_err(|e| e.to_string())?;
     let pairs = rule_to_old_new_pairs(&rule, &pre_doc_xml);
     let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
     let cross_reports = if cross_docs.is_empty() {
         Vec::new()
     } else {
@@ -700,19 +885,17 @@ pub fn cmd_figure_renumber(
 
     if json_out {
         if cross_reports.is_empty() {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-            );
+            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
         } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&WithCrossDocsReport {
+            emit_write_json(
+                &WithCrossDocsReport {
                     primary: &rep,
                     cross_docs: &cross_reports,
-                })
-                .map_err(|e| e.to_string())?
-            );
+                },
+                dest,
+                commit.dry_run,
+                save_rep.as_ref(),
+            )?;
         }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
@@ -844,7 +1027,7 @@ pub fn cmd_figure_sync(
         track,
         author,
     )?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
     let cross_reports = if cross_docs.is_empty() {
         Vec::new()
     } else {
@@ -869,19 +1052,17 @@ pub fn cmd_figure_sync(
 
     if json_out {
         if cross_reports.is_empty() {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-            );
+            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
         } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&WithCrossDocsReport {
+            emit_write_json(
+                &WithCrossDocsReport {
                     primary: &rep,
                     cross_docs: &cross_reports,
-                })
-                .map_err(|e| e.to_string())?
-            );
+                },
+                dest,
+                commit.dry_run,
+                save_rep.as_ref(),
+            )?;
         }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
@@ -1002,7 +1183,7 @@ pub fn cmd_figure_reorder(
         track,
         author,
     )?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
     let cross_reports = if cross_docs.is_empty() {
         Vec::new()
     } else {
@@ -1028,19 +1209,17 @@ pub fn cmd_figure_reorder(
 
     if json_out {
         if cross_reports.is_empty() {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-            );
+            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
         } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&WithCrossDocsReport {
+            emit_write_json(
+                &WithCrossDocsReport {
                     primary: &rep,
                     cross_docs: &cross_reports,
-                })
-                .map_err(|e| e.to_string())?
-            );
+                },
+                dest,
+                commit.dry_run,
+                save_rep.as_ref(),
+            )?;
         }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
@@ -1099,13 +1278,10 @@ pub fn cmd_figure_link(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_figure_link(&mut pkg, scope, numbering, custom_label)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1190,7 +1366,7 @@ pub fn cmd_xref_sync(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let (rep, toc) = apply_xref_sync_with_opts(&mut pkg, update_fields_on_open)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
         #[derive(Serialize)]
@@ -1205,10 +1381,7 @@ pub fn cmd_xref_sync(
             toc,
             update_fields_enabled: update_fields_on_open,
         };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, commit.dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let open_mode = if update_fields_on_open {
@@ -1405,14 +1578,13 @@ pub fn cmd_figure_props(
     let out = FigurePropsCliReport {
         report: rep,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else if !out.report.modified && out.destination.is_none() {
         println!(
             "[OK] Figure {} (p{}) already matches requested properties (zero-touch).",
@@ -1537,10 +1709,12 @@ pub fn cmd_figure_audit_with_opts(
         } else {
             None
         };
+        let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
         Some((
             fix_rep,
             dry_run,
             save_rep.map(|r| r.destination.display().to_string()),
+            hashes,
         ))
     } else {
         None
@@ -1549,7 +1723,7 @@ pub fn cmd_figure_audit_with_opts(
     let rep = apply_figure_audit_with_opts(&pkg, source_dir, &ext_opts)?;
 
     if json_out {
-        if let Some((overflow_fix, dry_run, destination)) = fix_meta {
+        if let Some((overflow_fix, dry_run, destination, hashes)) = fix_meta {
             #[derive(Serialize)]
             struct FigureAuditFixCliReport {
                 #[serde(flatten)]
@@ -1564,10 +1738,7 @@ pub fn cmd_figure_audit_with_opts(
                 dry_run,
                 destination,
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
+            emit_write_json_with_hashes(&out, &hashes)?;
         } else {
             println!(
                 "{}",
@@ -1575,7 +1746,7 @@ pub fn cmd_figure_audit_with_opts(
             );
         }
     } else {
-        if let Some((ref fix_rep, dry_run, ref destination)) = fix_meta {
+        if let Some((ref fix_rep, dry_run, ref destination, _)) = fix_meta {
             let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
             let tail = destination
                 .as_deref()
@@ -1943,5 +2114,70 @@ mod tests {
         assert_eq!(audit2.margin_overflow_count, 0);
         let val = crate::commands::build_validate_report(&doc_path).unwrap();
         assert!(val.ok, "expected valid docx: {val:?}");
+    }
+
+    #[test]
+    fn issue_318_figure_insert_extended_wires_caption_style_align_and_dedup_name() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_figure_insert_ext_test");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("fig_ext.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", None, None, true).unwrap();
+
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&600u32.to_be_bytes());
+        png_bytes.extend_from_slice(&300u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let png_path = dir.join("plot.png");
+        fs::write(&png_path, &png_bytes).unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let opts = FigureInsertCliOptions {
+            wrap: FigureWrapMode::Inline,
+            h_align: FigureHAlign::Left,
+            name: Some("plot"),
+            keep_with_caption: true,
+            caption_style: Some("Caption"),
+            caption_font: Some("Georgia"),
+            caption_font_ea: Some("黑体"),
+            caption_size: Some("10pt"),
+            caption_bold: Some(true),
+            caption_italic: Some(false),
+            caption_align: Some("center"),
+        };
+        let rep1 = apply_figure_insert_extended(
+            &mut pkg,
+            &png_path,
+            None,
+            None,
+            Some(8.0),
+            None,
+            Some("Fig. 1 | First panel."),
+            Some("First panel"),
+            &opts,
+        )
+        .unwrap();
+        let rep2 = apply_figure_insert_extended(
+            &mut pkg,
+            &png_path,
+            None,
+            None,
+            Some(8.0),
+            None,
+            Some("Fig. 2 | Second panel."),
+            Some("Second panel"),
+            &opts,
+        )
+        .unwrap();
+        assert_ne!(rep1.para_index, rep2.para_index);
+
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains(r#"name="plot""#), "{doc_xml}");
+        assert!(doc_xml.contains(r#"name="plot_2""#), "{doc_xml}");
+        assert!(doc_xml.contains(r#"<w:jc w:val="left"/>"#), "{doc_xml}");
+        assert!(doc_xml.contains("<w:keepNext/>"), "{doc_xml}");
+        assert!(doc_xml.contains(r#"w:ascii="Georgia""#), "{doc_xml}");
+        assert!(doc_xml.contains(r#"<w:sz w:val="20"/>"#), "{doc_xml}");
+        assert!(doc_xml.contains("<w:b/>"), "{doc_xml}");
+        assert!(doc_xml.contains(r#"<w:jc w:val="center"/>"#), "{doc_xml}");
     }
 }

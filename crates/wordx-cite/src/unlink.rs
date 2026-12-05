@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
-use wordx_span::{ByteSpan, DocumentIndex, PatchSet};
+use wordx_span::{ByteSpan, DocumentIndex, PatchSet, RunBuilder};
 
 use crate::CiteError;
 use crate::detect::{CitationKind, classify_instr};
@@ -68,7 +68,7 @@ pub fn unlink_citations(
 ) -> Result<(String, UnlinkReport), CiteError> {
     let mut patches = PatchSet::new();
     let mut occupied = Vec::new();
-    let fields_unlinked = collect_field_patches(index, scope, &mut patches, &mut occupied)?;
+    let fields_unlinked = collect_field_patches(xml, index, scope, &mut patches, &mut occupied)?;
     let mut sdt_unlinked = 0usize;
 
     if scope.matches(CitationKind::MendeleySdt) {
@@ -101,7 +101,8 @@ pub fn unlink_citations_full(
 ) -> Result<(String, UnlinkFullReport), CiteError> {
     let mut patches = PatchSet::new();
     let mut occupied_spans = Vec::new();
-    let fields_unlinked = collect_field_patches(index, scope, &mut patches, &mut occupied_spans)?;
+    let fields_unlinked =
+        collect_field_patches(xml, index, scope, &mut patches, &mut occupied_spans)?;
 
     let unlink_brefs = matches!(scope, UnlinkScope::Zotero | UnlinkScope::All);
     let mut bref_scan = if unlink_brefs {
@@ -157,6 +158,7 @@ pub fn unlink_citations_full(
 }
 
 fn collect_field_patches(
+    xml: &str,
     index: &DocumentIndex,
     scope: UnlinkScope,
     patches: &mut PatchSet,
@@ -185,7 +187,21 @@ fn collect_field_patches(
                 fields_unlinked += 1;
             }
             (None, Some(_)) => {
-                patches.delete(field.full_span);
+                let recovered = if kind == CitationKind::EndNoteCite {
+                    recover_endnote_display_text_for_unlink(xml, field)
+                } else {
+                    None
+                };
+                if let Some((text, is_sup)) = recovered {
+                    let run_style =
+                        crate::bib_sync::extract_field_run_style(field.full_span.slice(xml));
+                    let run_xml = RunBuilder::from_style(&text, &run_style)
+                        .superscript(is_sup)
+                        .build_xml();
+                    patches.replace(field.full_span, run_xml);
+                } else {
+                    patches.delete(field.full_span);
+                }
                 deleted_spans.push(field.full_span);
                 fields_unlinked += 1;
             }
@@ -193,6 +209,102 @@ fn collect_field_patches(
         }
     }
     Ok(fields_unlinked)
+}
+
+fn recover_endnote_display_text_for_unlink(
+    xml: &str,
+    field: &wordx_span::FieldSpan,
+) -> Option<(String, bool)> {
+    let (visible, visible_sup) = extract_visible_wt_text(field.full_span.slice(xml));
+    if !visible.trim().is_empty() {
+        return Some((visible, visible_sup));
+    }
+    let parsed =
+        crate::endnote::parse_endnote_en_cite_field(&field.instr_text, field.fld_data.as_deref())
+            .ok()?;
+    crate::endnote::synthesize_endnote_display_text(&parsed).map(|t| (t, false))
+}
+
+fn extract_visible_wt_text(fragment: &str) -> (String, bool) {
+    let wrapped = format!("<w:p>{fragment}</w:p>");
+    let mut reader = Reader::from_str(&wrapped);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+    let mut out = String::new();
+    let mut any_sup = false;
+    let mut in_run = false;
+    let mut run_is_sup = false;
+    let mut run_has_wt = false;
+    let mut in_wt = false;
+    let mut del_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth += 1,
+                "w:del" if fallback_depth == 0 => del_depth += 1,
+                "w:r" if fallback_depth == 0 && del_depth == 0 => {
+                    in_run = true;
+                    run_is_sup = false;
+                    run_has_wt = false;
+                }
+                "w:vertAlign" if in_run && fallback_depth == 0 && del_depth == 0 => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w:val"
+                            && attr.value.trim().eq_ignore_ascii_case("superscript")
+                        {
+                            run_is_sup = true;
+                        }
+                    }
+                }
+                "w:t" if in_run && fallback_depth == 0 && del_depth == 0 => {
+                    in_wt = true;
+                    run_has_wt = true;
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if in_run
+                    && fallback_depth == 0
+                    && del_depth == 0
+                    && e.name().as_ref() == "w:vertAlign"
+                {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w:val"
+                            && attr.value.trim().eq_ignore_ascii_case("superscript")
+                        {
+                            run_is_sup = true;
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                "w:del" if fallback_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                "w:t" => in_wt = false,
+                "w:r" if in_run => {
+                    if run_has_wt && run_is_sup {
+                        any_sup = true;
+                    }
+                    in_run = false;
+                    run_is_sup = false;
+                    run_has_wt = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+                out.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
+                    out.push_str(&t);
+                }
+            }
+            _ => {}
+        }
+    }
+    (out, any_sup)
 }
 
 #[derive(Default)]
@@ -550,5 +662,43 @@ mod tests {
         assert!(!doc_out.contains("ZOTERO_BREF_"));
         assert!(!custom_out.contains("ZOTERO_PREF_1"));
         assert!(custom_out.contains("KeepProp"));
+    }
+
+    #[test]
+    fn issue_323_unlink_recovers_endnote_display_when_separate_missing() {
+        let doc = wrap_doc(concat!(
+            "<w:body>",
+            // Case 1: missing separate with inline <w:t>(NoSep, 2022)</w:t>
+            r#"<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;NoSep&lt;/Author&gt;&lt;Year&gt;2022&lt;/Year&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>(NoSep, 2022)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t>.</w:t></w:r></w:p>"#,
+            // Case 2: missing separate and no <w:t>, recovers <DisplayText> (with <style>)
+            r#"<w:p><w:r><w:t xml:space="preserve">Ref </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2024&lt;/Year&gt;&lt;DisplayText&gt;&lt;style face="superscript"&gt;1&lt;/style&gt;&lt;/DisplayText&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t>.</w:t></w:r></w:p>"#,
+            // Case 3: missing separate and genuinely empty metadata deletes cleanly
+            r#"<w:p><w:r><w:t xml:space="preserve">Empty </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.CITE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t>end.</w:t></w:r></w:p>"#,
+            "</w:body>",
+        ));
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let (unlinked, rep) = unlink_citations(&doc, &idx, UnlinkScope::EndNote).unwrap();
+        assert_eq!(rep.fields_unlinked, 3);
+        assert!(!unlinked.contains("ADDIN EN.CITE"));
+
+        let idx2 = DocumentIndex::parse(&unlinked).unwrap();
+        assert_eq!(idx2.fields.len(), 0);
+        assert_eq!(idx2.paragraphs[0].plain_text, "See (NoSep, 2022).");
+        assert!(unlinked.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert_eq!(idx2.paragraphs[1].plain_text, "Ref 1.");
+        assert_eq!(idx2.paragraphs[2].plain_text, "Empty end.");
     }
 }

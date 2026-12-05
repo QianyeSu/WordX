@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -515,27 +515,184 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
+#[derive(Clone, Copy)]
+enum Sha256Backend {
+    #[cfg(target_arch = "aarch64")]
+    Aarch64Sha2,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    X86Sha,
+    Scalar,
 }
 
-impl Sha256 {
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+unsafe fn compress_blocks_aarch64(state: &mut [u32; 8], blocks: &[u8]) {
+    #[cfg(target_endian = "little")]
+    use std::arch::aarch64::vrev32q_u8;
+    use std::arch::aarch64::{
+        vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vsha256h2q_u32, vsha256hq_u32,
+        vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    };
+
+    if blocks.len() < 64 {
+        return;
     }
 
-    fn compress(state: &mut [u32; 8], block: &[u8]) {
+    // SAFETY: `sha2` target feature is enabled; `state` is `[u32; 8]` (4-byte aligned),
+    // `SHA256_K` is `[u32; 64]` (4-byte aligned), and each `block` from `chunks_exact(64)`
+    // provides 64 readable bytes.
+    unsafe {
+        let mut abcd = vld1q_u32(state.as_ptr());
+        let mut efgh = vld1q_u32(state.as_ptr().add(4));
+
+        macro_rules! load_be {
+            ($ptr:expr) => {{
+                let raw = vld1q_u8($ptr);
+                #[cfg(target_endian = "little")]
+                {
+                    vreinterpretq_u32_u8(vrev32q_u8(raw))
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    vreinterpretq_u32_u8(raw)
+                }
+            }};
+        }
+
+        macro_rules! rounds4 {
+            ($w:expr, $k_idx:expr) => {{
+                let k = vld1q_u32(SHA256_K.as_ptr().add($k_idx));
+                let wk = vaddq_u32($w, k);
+                let abcd_prev = abcd;
+                abcd = vsha256hq_u32(abcd_prev, efgh, wk);
+                efgh = vsha256h2q_u32(efgh, abcd_prev, wk);
+            }};
+        }
+
+        macro_rules! step4 {
+            ($w0:expr, $w1:expr, $w2:expr, $w3:expr, $k_idx:expr) => {{
+                rounds4!($w0, $k_idx);
+                $w0 = vsha256su1q_u32(vsha256su0q_u32($w0, $w1), $w2, $w3);
+            }};
+        }
+
+        for block in blocks.chunks_exact(64) {
+            let abcd_save = abcd;
+            let efgh_save = efgh;
+
+            let ptr = block.as_ptr();
+            let mut w0 = load_be!(ptr);
+            let mut w1 = load_be!(ptr.add(16));
+            let mut w2 = load_be!(ptr.add(32));
+            let mut w3 = load_be!(ptr.add(48));
+
+            for base in [0usize, 16, 32] {
+                step4!(w0, w1, w2, w3, base);
+                step4!(w1, w2, w3, w0, base + 4);
+                step4!(w2, w3, w0, w1, base + 8);
+                step4!(w3, w0, w1, w2, base + 12);
+            }
+            rounds4!(w0, 48);
+            rounds4!(w1, 52);
+            rounds4!(w2, 56);
+            rounds4!(w3, 60);
+
+            abcd = vaddq_u32(abcd, abcd_save);
+            efgh = vaddq_u32(efgh, efgh_save);
+        }
+
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sha,sse4.1,ssse3")]
+unsafe fn compress_blocks_x86_sha(state: &mut [u32; 8], blocks: &[u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_loadu_si128, _mm_set_epi8,
+        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8,
+        _mm_shuffle_epi32, _mm_storeu_si128, _mm_unpackhi_epi64, _mm_unpacklo_epi64,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_loadu_si128, _mm_set_epi8,
+        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8,
+        _mm_shuffle_epi32, _mm_storeu_si128, _mm_unpackhi_epi64, _mm_unpacklo_epi64,
+    };
+
+    if blocks.len() < 64 {
+        return;
+    }
+
+    // SAFETY: `sha`, `sse4.1`, and `ssse3` target features are enabled; `_mm_loadu_si128`
+    // and `_mm_storeu_si128` accept unaligned pointers, `state` is `[u32; 8]`, `SHA256_K`
+    // is `[u32; 64]`, and each `block` from `chunks_exact(64)` provides 64 readable bytes.
+    unsafe {
+        // Pack [A, B, C, D] and [E, F, G, H] into SHA-NI lane layout:
+        // abef = [F, E, B, A] and cdgh = [H, G, D, C].
+        let abcd_in = _mm_loadu_si128(state.as_ptr().cast::<__m128i>());
+        let efgh_in = _mm_loadu_si128(state.as_ptr().add(4).cast::<__m128i>());
+        let abcd_rev = _mm_shuffle_epi32(abcd_in, 0x1B);
+        let efgh_rev = _mm_shuffle_epi32(efgh_in, 0x1B);
+        let mut abef = _mm_unpackhi_epi64(efgh_rev, abcd_rev);
+        let mut cdgh = _mm_unpacklo_epi64(efgh_rev, abcd_rev);
+
+        let bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+
+        macro_rules! rounds4 {
+            ($w:expr, $k_idx:expr) => {{
+                let k = _mm_loadu_si128(SHA256_K.as_ptr().add($k_idx).cast::<__m128i>());
+                let wk = _mm_add_epi32($w, k);
+                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+                abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0x0E));
+            }};
+        }
+
+        macro_rules! step4 {
+            ($w0:expr, $w1:expr, $w2:expr, $w3:expr, $k_idx:expr) => {{
+                rounds4!($w0, $k_idx);
+                let tmp =
+                    _mm_add_epi32(_mm_sha256msg1_epu32($w0, $w1), _mm_alignr_epi8($w3, $w2, 4));
+                $w0 = _mm_sha256msg2_epu32(tmp, $w3);
+            }};
+        }
+
+        for block in blocks.chunks_exact(64) {
+            let abef_save = abef;
+            let cdgh_save = cdgh;
+
+            let ptr = block.as_ptr();
+            let mut w0 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.cast::<__m128i>()), bswap);
+            let mut w1 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(16).cast::<__m128i>()), bswap);
+            let mut w2 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(32).cast::<__m128i>()), bswap);
+            let mut w3 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(48).cast::<__m128i>()), bswap);
+
+            for base in [0usize, 16, 32] {
+                step4!(w0, w1, w2, w3, base);
+                step4!(w1, w2, w3, w0, base + 4);
+                step4!(w2, w3, w0, w1, base + 8);
+                step4!(w3, w0, w1, w2, base + 12);
+            }
+            rounds4!(w0, 48);
+            rounds4!(w1, 52);
+            rounds4!(w2, 56);
+            rounds4!(w3, 60);
+
+            abef = _mm_add_epi32(abef, abef_save);
+            cdgh = _mm_add_epi32(cdgh, cdgh_save);
+        }
+
+        let abcd_out = _mm_shuffle_epi32(_mm_unpackhi_epi64(cdgh, abef), 0x1B);
+        let efgh_out = _mm_shuffle_epi32(_mm_unpacklo_epi64(cdgh, abef), 0x1B);
+        _mm_storeu_si128(state.as_mut_ptr().cast::<__m128i>(), abcd_out);
+        _mm_storeu_si128(state.as_mut_ptr().add(4).cast::<__m128i>(), efgh_out);
+    }
+}
+
+fn compress_blocks_scalar(state: &mut [u32; 8], blocks: &[u8]) {
+    for block in blocks.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -586,6 +743,70 @@ impl Sha256 {
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(hh);
     }
+}
+
+fn compress_blocks_with(backend: Sha256Backend, state: &mut [u32; 8], blocks: &[u8]) {
+    if blocks.len() < 64 {
+        return;
+    }
+    match backend {
+        #[cfg(target_arch = "aarch64")]
+        Sha256Backend::Aarch64Sha2 => {
+            // SAFETY: `Sha256::new` detected the `sha2` target feature on this aarch64 CPU.
+            unsafe { compress_blocks_aarch64(state, blocks) }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Sha256Backend::X86Sha => {
+            // SAFETY: `Sha256::new` detected `sha`, `sse4.1`, and `ssse3` on this x86/x86_64 CPU.
+            unsafe { compress_blocks_x86_sha(state, blocks) }
+        }
+        Sha256Backend::Scalar => compress_blocks_scalar(state, blocks),
+    }
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+    backend: Sha256Backend,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let backend = if std::arch::is_aarch64_feature_detected!("sha2") {
+            Sha256Backend::Aarch64Sha2
+        } else {
+            Sha256Backend::Scalar
+        };
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let backend = if std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+        {
+            Sha256Backend::X86Sha
+        } else {
+            Sha256Backend::Scalar
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+        let backend = Sha256Backend::Scalar;
+
+        Self::with_backend(backend)
+    }
+
+    fn with_backend(backend: Sha256Backend) -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+            backend,
+        }
+    }
 
     fn update(&mut self, mut data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
@@ -597,17 +818,17 @@ impl Sha256 {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 64 {
-                Self::compress(&mut self.state, &self.buf);
+                compress_blocks_with(self.backend, &mut self.state, &self.buf);
                 self.buf_len = 0;
             }
         }
 
-        let mut chunks = data.chunks_exact(64);
-        for block in &mut chunks {
-            Self::compress(&mut self.state, block);
+        let aligned_len = (data.len() / 64) * 64;
+        if aligned_len > 0 {
+            compress_blocks_with(self.backend, &mut self.state, &data[..aligned_len]);
         }
 
-        let rem = chunks.remainder();
+        let rem = &data[aligned_len..];
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();
@@ -623,9 +844,7 @@ impl Sha256 {
         let bit_len = self.total_bytes.wrapping_mul(8);
         tail[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
 
-        for block in tail[..pad_len].chunks_exact(64) {
-            Self::compress(&mut self.state, block);
-        }
+        compress_blocks_with(self.backend, &mut self.state, &tail[..pad_len]);
 
         let mut out = String::with_capacity(64);
         for word in self.state {
@@ -644,22 +863,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
-/// Streams a file through a 64 KiB `BufReader` loop to compute its lowercase
-/// hexadecimal SHA-256 digest without loading the file into memory.
-pub fn sha256_file_hex(path: &Path) -> Result<String, PkgError> {
-    let file = fs::File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+/// Streams any `Read` source through a fixed 256 KiB buffer to compute its
+/// lowercase hexadecimal SHA-256 digest in `O(1)` memory.
+pub(crate) fn sha256_reader_hex<R: Read>(reader: &mut R) -> Result<String, PkgError> {
     let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            break;
-        }
-        let len = chunk.len();
-        hasher.update(chunk);
-        reader.consume(len);
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize_hex())
+}
+
+/// Streams a file through a fixed 256 KiB buffer to compute its lowercase
+/// hexadecimal SHA-256 digest without loading the file into memory.
+pub fn sha256_file_hex(path: &Path) -> Result<String, PkgError> {
+    let mut file = fs::File::open(path)?;
+    sha256_reader_hex(&mut file)
 }
 
 #[cfg(test)]
@@ -800,6 +1025,109 @@ mod tests {
         let tmp = _tmp_guard.path().join("payload.bin");
         fs::write(&tmp, &p130k).unwrap();
         assert_eq!(sha256_file_hex(&tmp).unwrap(), sha256_hex(&p130k));
+    }
+
+    fn sha256_scalar_hex(bytes: &[u8]) -> String {
+        let mut hasher = super::Sha256::with_backend(super::Sha256Backend::Scalar);
+        hasher.update(bytes);
+        hasher.finalize_hex()
+    }
+
+    struct SmallChunkReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl std::io::Read for SmallChunkReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let take = buf
+                .len()
+                .min(self.chunk_size)
+                .min(self.data.len() - self.pos);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn hardware_sha256_matches_scalar_parity_across_nist_boundaries_and_2mib_stream() {
+        let nist_vectors: &[(&[u8], &str)] = &[
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ];
+
+        for &(input, expected) in nist_vectors {
+            assert_eq!(sha256_scalar_hex(input), expected);
+            assert_eq!(sha256_hex(input), expected);
+            let mut cursor = std::io::Cursor::new(input);
+            assert_eq!(super::sha256_reader_hex(&mut cursor).unwrap(), expected);
+        }
+
+        // Exact block & padding boundary lengths.
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129] {
+            let buf: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131)).wrapping_add(17) & 0xff) as u8)
+                .collect();
+            let scalar = sha256_scalar_hex(&buf);
+            assert_eq!(sha256_hex(&buf), scalar, "mismatch at boundary len={len}");
+            let mut small = SmallChunkReader {
+                data: &buf,
+                pos: 0,
+                chunk_size: 7,
+            };
+            assert_eq!(
+                super::sha256_reader_hex(&mut small).unwrap(),
+                scalar,
+                "reader mismatch at boundary len={len}"
+            );
+        }
+
+        // 2 MiB pseudo-random byte slice covering multi-block SIMD loops and 256 KiB reader chunks.
+        let mut payload = vec![0u8; 2 * 1024 * 1024 + 37];
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        for byte in &mut payload {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *byte = (rng >> 24) as u8;
+        }
+        let expected_scalar = sha256_scalar_hex(&payload);
+        assert_eq!(sha256_hex(&payload), expected_scalar);
+
+        let mut full_cursor = std::io::Cursor::new(&payload);
+        assert_eq!(
+            super::sha256_reader_hex(&mut full_cursor).unwrap(),
+            expected_scalar
+        );
+
+        let mut small_reader = SmallChunkReader {
+            data: &payload,
+            pos: 0,
+            chunk_size: 37,
+        };
+        assert_eq!(
+            super::sha256_reader_hex(&mut small_reader).unwrap(),
+            expected_scalar
+        );
     }
 
     #[test]

@@ -1,12 +1,14 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text,
-    extract_para_style_template, verify_well_formed_xml,
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_attr, escape_xml_text,
+    extract_para_style_template, is_valid_xml_1_0_char, space_preserve_attr,
+    verify_well_formed_xml,
 };
 
 use crate::CiteError;
@@ -122,6 +124,70 @@ pub struct CiteMergeReport {
     pub warnings: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Options controlling `remove_zotero_citation_fields`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiteRemoveOptions {
+    #[serde(default)]
+    pub field_ids: Vec<String>,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub track: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default = "default_true")]
+    pub sync_previews: bool,
+    #[serde(default)]
+    pub style_mode: Option<PreviewCiteStyle>,
+    #[serde(default = "default_true")]
+    pub trim_whitespace: bool,
+}
+
+impl Default for CiteRemoveOptions {
+    fn default() -> Self {
+        Self {
+            field_ids: Vec::new(),
+            keys: Vec::new(),
+            track: false,
+            author: None,
+            sync_previews: true,
+            style_mode: None,
+            trim_whitespace: true,
+        }
+    }
+}
+
+/// Summary of one removed or shrunk Zotero citation field.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiteRemovedField {
+    pub part: String,
+    pub field_index: usize,
+    pub para_idx: Option<usize>,
+    pub citation_id: Option<String>,
+    pub whole_field_removed: bool,
+    pub removed_keys: Vec<String>,
+    pub remaining_keys: Vec<String>,
+    pub display_before: String,
+    pub display_after: String,
+}
+
+/// Report returned by `remove_zotero_citation_fields`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CiteRemoveReport {
+    pub style: Option<PreviewCiteStyle>,
+    pub fields_removed: usize,
+    pub fields_shrunk: usize,
+    pub bookmarks_removed: usize,
+    pub tracked_deletions: usize,
+    pub previews_updated: usize,
+    pub fields: Vec<CiteRemovedField>,
+    pub warnings: Vec<String>,
+}
+
 /// Warning emitted when Track Changes (`<w:ins>`/`<w:del>`) wraps or overlaps
 /// a live Zotero citation/bibliography field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,9 +199,9 @@ pub struct ZoteroTrackChangeHazard {
     pub snippet: String,
 }
 
-/// Detects live Zotero fields (`ADDIN ZOTERO_ITEM` / `ADDIN ZOTERO_BIBL`) wrapped
-/// inside or touched by Track Changes (`<w:ins>` / `<w:del>`), which risks field
-/// corruption on Zotero Refresh in Microsoft Word.
+/// Detects live Zotero and EndNote fields (`ADDIN ZOTERO_ITEM`, `ADDIN ZOTERO_BIBL`,
+/// `ADDIN EN.CITE`, `ADDIN EN.REFLIST`) wrapped inside or touched by Track Changes
+/// (`<w:ins>` / `<w:del>`), which risks field corruption on Refresh in Microsoft Word.
 pub fn detect_zotero_track_changes_hazards(
     doc_xml: &str,
     index: &DocumentIndex,
@@ -143,7 +209,13 @@ pub fn detect_zotero_track_changes_hazards(
     let mut hazards = Vec::new();
     for field in &index.fields {
         let kind = classify_instr(&field.instr_text);
-        if !matches!(kind, CitationKind::ZoteroItem | CitationKind::ZoteroBibl) {
+        if !matches!(
+            kind,
+            CitationKind::ZoteroItem
+                | CitationKind::ZoteroBibl
+                | CitationKind::EndNoteCite
+                | CitationKind::EndNoteReflist
+        ) {
             continue;
         }
         let citation_id = if kind == CitationKind::ZoteroItem {
@@ -161,18 +233,25 @@ pub fn detect_zotero_track_changes_hazards(
         let slice = field.full_span.slice(doc_xml);
         let touches_internal_rev = contains_revision_tag(slice);
         if field.in_revision || touches_internal_rev {
+            let mgr = kind.manager_name();
             let reason = if field.in_revision && touches_internal_rev {
-                "Zotero field is wrapped inside and also overlaps <w:ins>/<w:del> revision markup"
+                format!(
+                    "{mgr} citation field is wrapped inside and also overlaps <w:ins>/<w:del> revision markup"
+                )
             } else if field.in_revision {
-                "Zotero field starts or resides inside <w:ins>/<w:del> revision markup"
+                format!(
+                    "{mgr} citation field starts or resides inside <w:ins>/<w:del> revision markup"
+                )
             } else {
-                "Track Changes (<w:ins>/<w:del>) overlaps inside Zotero field boundaries"
+                format!(
+                    "Track Changes (<w:ins>/<w:del>) overlaps inside {mgr} citation field boundaries"
+                )
             };
             hazards.push(ZoteroTrackChangeHazard {
                 field_index: field.index,
                 para_idx: field.para_idx,
                 citation_id,
-                reason: reason.to_string(),
+                reason,
                 snippet: field.display_text.chars().take(80).collect(),
             });
         }
@@ -241,6 +320,28 @@ pub fn mutate_zotero_citation_items_with_specs(
     remove_keys: &[String],
     update_specs: &[CitationItemSpec],
     style: &RunStyle,
+) -> Result<MutateCitationResult, CiteError> {
+    mutate_zotero_citation_items_with_opts(
+        doc_xml,
+        field_index_or_cid,
+        append_items,
+        remove_keys,
+        update_specs,
+        style,
+        false,
+    )
+}
+
+/// Same as `mutate_zotero_citation_items_with_specs`, with `allow_delete` permitting full
+/// field removal when `remove_keys` empties all `citationItems`.
+pub fn mutate_zotero_citation_items_with_opts(
+    doc_xml: &str,
+    field_index_or_cid: &str,
+    append_items: &[ResolvedCitationItem],
+    remove_keys: &[String],
+    update_specs: &[CitationItemSpec],
+    style: &RunStyle,
+    allow_delete: bool,
 ) -> Result<MutateCitationResult, CiteError> {
     let index = DocumentIndex::parse(doc_xml)?;
     let target_num = field_index_or_cid.trim().parse::<usize>().ok();
@@ -339,8 +440,42 @@ pub fn mutate_zotero_citation_items_with_specs(
         }
     }
 
+    let citation_id = payload
+        .get("citationID")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
     if items.is_empty() {
-        return Err(CiteError::EmptyEntries);
+        if !allow_delete {
+            return Err(CiteError::EmptyEntries);
+        }
+        let selector = citation_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| field.index.to_string());
+        let (mut updated_parts, _) = remove_zotero_citation_fields(
+            &[("word/document.xml", doc_xml)],
+            &CiteRemoveOptions {
+                field_ids: vec![selector],
+                keys: Vec::new(),
+                track: false,
+                author: None,
+                sync_previews: false,
+                style_mode: None,
+                trim_whitespace: true,
+            },
+        )?;
+        let updated_doc_xml = updated_parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc_xml.to_string());
+        return Ok(MutateCitationResult {
+            field_index: field.index,
+            citation_id,
+            item_keys: Vec::new(),
+            display_text: String::new(),
+            updated_doc_xml,
+        });
     }
 
     let is_superscript = payload
@@ -405,17 +540,14 @@ pub fn mutate_zotero_citation_items_with_specs(
     let updated_doc_xml = patches.apply(doc_xml)?;
     verify_well_formed_xml(&updated_doc_xml)?;
 
-    let citation_id = payload
-        .get("citationID")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let plain_display = strip_csl_inline_html(&display_text);
     let item_keys = extract_item_keys(&items);
 
     Ok(MutateCitationResult {
         field_index: field.index,
         citation_id,
         item_keys,
-        display_text,
+        display_text: plain_display,
         updated_doc_xml,
     })
 }
@@ -1297,11 +1429,8 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
             ),
         };
 
-        let expected_formatted = if superscript {
-            format!(r"\super {new_label}\nosupersub{{}}")
-        } else {
-            new_label.clone()
-        };
+        let plain_label = strip_csl_inline_html(&new_label);
+        let expected_formatted = csl_html_to_rtf_with_base(&new_label, superscript);
 
         let cur_plain = pf
             .payload
@@ -1321,8 +1450,8 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
             .slice(part_xml)
             .contains(r#"w:val="superscript""#);
 
-        let needs_update = pf.field.display_text != new_label
-            || cur_plain != new_label
+        let needs_update = pf.field.display_text != plain_label
+            || cur_plain != plain_label
             || cur_formatted != expected_formatted
             || cur_has_super != superscript;
 
@@ -1346,7 +1475,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                 field_index: pf.field.index,
                 citation_id,
                 before: pf.field.display_text.clone(),
-                after: new_label,
+                after: plain_label,
             });
         }
     }
@@ -1433,12 +1562,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
             } else {
                 let runs: Vec<String> = bib_lines
                     .iter()
-                    .map(|line| {
-                        format!(
-                            "<w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r>",
-                            escape_xml_text(line)
-                        )
-                    })
+                    .map(|line| csl_html_to_ooxml_runs(line, &run_style, false))
                     .collect();
                 if multi_para {
                     let joiner = format!("</w:p><w:p>{para_ppr}");
@@ -1959,17 +2083,35 @@ fn contains_cjk(s: &str) -> bool {
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ParsedAuthor {
     family: String,
     given: String,
+    dropping_particle: String,
+    non_dropping_particle: String,
+    suffix: String,
+    #[allow(dead_code)]
+    comma_suffix: bool,
+    is_literal: bool,
     is_cjk: bool,
 }
 
 impl ParsedAuthor {
+    fn full_family_with_ndp(&self) -> String {
+        if self.non_dropping_particle.is_empty() {
+            self.family.clone()
+        } else {
+            format!("{} {}", self.non_dropping_particle, self.family)
+        }
+    }
+
     fn in_text_name(&self) -> String {
-        if self.is_cjk && !self.given.is_empty() {
+        if self.is_literal {
+            self.family.clone()
+        } else if self.is_cjk && !self.given.is_empty() {
             format!("{}{}", self.family, self.given)
+        } else if !self.non_dropping_particle.is_empty() {
+            format!("{} {}", self.non_dropping_particle, self.family)
         } else {
             self.family.clone()
         }
@@ -1987,24 +2129,78 @@ fn extract_parsed_authors(item: &Value) -> Vec<ParsedAuthor> {
     };
     arr.iter()
         .filter_map(|a| {
-            let family = a
+            if let Some(fam) = a
                 .get("family")
                 .and_then(|v| v.as_str())
-                .or_else(|| a.get("literal").and_then(|v| v.as_str()))
-                .or_else(|| a.get("name").and_then(|v| v.as_str()))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())?;
-            let given = a
-                .get("given")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            let is_cjk = contains_cjk(&family) || contains_cjk(&given);
-            Some(ParsedAuthor {
-                family,
-                given,
-                is_cjk,
-            })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let raw_given = a
+                    .get("given")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let dropping_particle = a
+                    .get("dropping-particle")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let non_dropping_particle = a
+                    .get("non-dropping-particle")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let mut suffix = a
+                    .get("suffix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let mut comma_suffix = a
+                    .get("comma-suffix")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let given = if suffix.is_empty() && raw_given.contains(',') {
+                    let (g_opt, s_opt, cs) =
+                        crate::zotero_db::parse_zotero_firstname_suffix(raw_given);
+                    if let Some(s) = s_opt {
+                        suffix = s;
+                        comma_suffix = cs;
+                        g_opt.unwrap_or_default()
+                    } else {
+                        raw_given.to_string()
+                    }
+                } else {
+                    raw_given.to_string()
+                };
+                let is_cjk = contains_cjk(fam) || contains_cjk(&given);
+                Some(ParsedAuthor {
+                    family: fam.to_string(),
+                    given,
+                    dropping_particle,
+                    non_dropping_particle,
+                    suffix,
+                    comma_suffix,
+                    is_literal: false,
+                    is_cjk,
+                })
+            } else {
+                let lit = a
+                    .get("literal")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| a.get("name").and_then(|v| v.as_str()))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())?;
+                let is_cjk = contains_cjk(&lit);
+                Some(ParsedAuthor {
+                    family: lit,
+                    is_literal: true,
+                    is_cjk,
+                    ..Default::default()
+                })
+            }
         })
         .collect()
 }
@@ -2153,8 +2349,10 @@ fn build_year_disambiguation(
             continue;
         }
         indices.sort_by(|&a, &b| {
-            let ta = extract_title(&unique_refs[a].item).to_ascii_lowercase();
-            let tb = extract_title(&unique_refs[b].item).to_ascii_lowercase();
+            let ta =
+                strip_csl_inline_html(&extract_title(&unique_refs[a].item)).to_ascii_lowercase();
+            let tb =
+                strip_csl_inline_html(&extract_title(&unique_refs[b].item)).to_ascii_lowercase();
             ta.cmp(&tb)
                 .then_with(|| unique_refs[a].first_num.cmp(&unique_refs[b].first_num))
         });
@@ -2274,32 +2472,77 @@ fn format_surname_with_case(family: &str, author_case: AuthorCase) -> String {
 }
 
 fn format_gbt_author(a: &ParsedAuthor, author_case: AuthorCase) -> String {
-    if a.is_cjk {
-        a.in_text_name()
-    } else {
-        let fam = format_surname_with_case(&a.family, author_case);
-        if a.given.is_empty() {
-            fam
-        } else {
-            format!("{fam} {}", format_initials(&a.given, false))
-        }
+    if a.is_literal {
+        return a.family.clone();
     }
+    if a.is_cjk {
+        return a.in_text_name();
+    }
+    let fam = format_surname_with_case(&a.full_family_with_ndp(), author_case);
+    let initials = format_initials(&a.given, false);
+    let mut out = if initials.is_empty() {
+        fam
+    } else {
+        format!("{fam} {initials}")
+    };
+    if !a.dropping_particle.is_empty() {
+        out.push(' ');
+        out.push_str(&a.dropping_particle);
+    }
+    if !a.suffix.is_empty() {
+        out.push_str(", ");
+        out.push_str(&a.suffix);
+    }
+    out
 }
 
 fn format_apa_author(a: &ParsedAuthor) -> String {
-    if a.is_cjk || a.given.is_empty() {
-        a.in_text_name()
-    } else {
-        format!("{}, {}", a.family, format_initials(&a.given, true))
+    if a.is_literal {
+        return a.family.clone();
     }
+    if a.is_cjk {
+        return a.in_text_name();
+    }
+    let fam = a.full_family_with_ndp();
+    let initials = format_initials(&a.given, true);
+    let mut out = if initials.is_empty() {
+        fam
+    } else {
+        format!("{fam}, {initials}")
+    };
+    if !a.dropping_particle.is_empty() {
+        out.push(' ');
+        out.push_str(&a.dropping_particle);
+    }
+    if !a.suffix.is_empty() {
+        out.push_str(", ");
+        out.push_str(&a.suffix);
+    }
+    out
 }
 
 fn format_ieee_author(a: &ParsedAuthor) -> String {
-    if a.is_cjk || a.given.is_empty() {
-        a.in_text_name()
-    } else {
-        format!("{} {}", format_initials(&a.given, true), a.family)
+    if a.is_literal {
+        return a.family.clone();
     }
+    if a.is_cjk {
+        return a.in_text_name();
+    }
+    let mut parts = Vec::new();
+    let initials = format_initials(&a.given, true);
+    if !initials.is_empty() {
+        parts.push(initials);
+    }
+    if !a.dropping_particle.is_empty() {
+        parts.push(a.dropping_particle.clone());
+    }
+    parts.push(a.full_family_with_ndp());
+    let mut out = parts.join(" ");
+    if !a.suffix.is_empty() {
+        out.push_str(", ");
+        out.push_str(&a.suffix);
+    }
+    out
 }
 
 fn gbt_doc_type_marker(data: &Value) -> &'static str {
@@ -2427,8 +2670,8 @@ fn format_bibliography_entries(
                 .get(&b.key)
                 .cloned()
                 .unwrap_or_else(|| extract_year_label(&b.item));
-            let ta = extract_title(&a.item).to_ascii_lowercase();
-            let tb = extract_title(&b.item).to_ascii_lowercase();
+            let ta = strip_csl_inline_html(&extract_title(&a.item)).to_ascii_lowercase();
+            let tb = strip_csl_inline_html(&extract_title(&b.item)).to_ascii_lowercase();
             aa.cmp(&ab)
                 .then_with(|| ya.cmp(&yb))
                 .then_with(|| ta.cmp(&tb))
@@ -2619,17 +2862,14 @@ pub(crate) fn update_payload_properties(
     display_text: &str,
     superscript: bool,
 ) {
-    let formatted = if superscript {
-        format!(r"\super {display_text}\nosupersub{{}}")
-    } else {
-        display_text.to_string()
-    };
+    let plain = strip_csl_inline_html(display_text);
+    let formatted = csl_html_to_rtf_with_base(display_text, superscript);
     if let Some(obj) = payload.as_object_mut() {
         let props = obj
             .entry("properties".to_string())
             .or_insert_with(|| json!({}));
         if let Some(p_obj) = props.as_object_mut() {
-            p_obj.insert("plainCitation".to_string(), json!(display_text));
+            p_obj.insert("plainCitation".to_string(), json!(plain));
             p_obj.insert("formattedCitation".to_string(), json!(formatted));
         }
     }
@@ -2644,9 +2884,7 @@ pub(crate) fn build_field_xml_from_payload(
     let json_str = serde_json::to_string(payload)?;
     let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_str} ");
     let field_rpr = RunBuilder::from_style("", style).build_rpr_xml();
-    let display_run = RunBuilder::from_style(display_text, style)
-        .superscript(superscript)
-        .build_xml();
+    let display_run = csl_html_to_ooxml_runs(display_text, style, superscript);
 
     let chars: Vec<char> = full_instr.chars().collect();
     let mut instr_runs = String::new();
@@ -3140,17 +3378,28 @@ fn format_original_author_token(token: &str, author_case: AuthorCase) -> Option<
             family: eff_family.to_string(),
             given: eff_given.to_string(),
             is_cjk: contains_cjk(eff_family) || contains_cjk(eff_given),
+            ..Default::default()
         };
         return Some(format_gbt_author(&parsed, author_case));
     }
-    if let Some((raw_family, raw_given)) = trimmed.split_once(',') {
+    if let Some((raw_family, raw_rest)) = trimmed.split_once(',') {
         let family = raw_family.trim();
-        let given = raw_given.trim();
-        if !family.is_empty() && !given.is_empty() && !given.contains(',') {
+        let (given_opt, suffix_opt, comma_suffix) =
+            crate::zotero_db::parse_zotero_firstname_suffix(raw_rest);
+        let given = given_opt.unwrap_or_default();
+        let suffix = suffix_opt.unwrap_or_default();
+        if !family.is_empty()
+            && (!given.is_empty() || !suffix.is_empty())
+            && !given.contains(',')
+            && !suffix.contains(',')
+        {
             let parsed = ParsedAuthor {
                 family: family.to_string(),
-                given: given.to_string(),
-                is_cjk: contains_cjk(family) || contains_cjk(given),
+                given: given.clone(),
+                suffix,
+                comma_suffix,
+                is_cjk: contains_cjk(family) || contains_cjk(&given),
+                ..Default::default()
             };
             return Some(format_gbt_author(&parsed, author_case));
         }
@@ -3368,6 +3617,2008 @@ fn parse_color(e: &quick_xml::events::BytesStart<'_>, style: &mut RunStyle) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// #313: Spec-compliant CSL 1.0.2 inline-HTML parser & OOXML / RTF renderers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CslVertAlign {
+    Sub,
+    Super,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CslStyleState {
+    bold: bool,
+    italic: bool,
+    small_caps: bool,
+    vert: Option<CslVertAlign>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CslTagKind {
+    Italic,
+    Bold,
+    Sub,
+    Sup,
+    SmallCaps,
+    Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CslSpanEffect {
+    NoCase,
+    Css {
+        bold: Option<bool>,
+        italic: Option<bool>,
+        small_caps: Option<bool>,
+        vert: Option<Option<CslVertAlign>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CslTagToken {
+    start: usize,
+    end: usize,
+    is_close: bool,
+    kind: CslTagKind,
+    span_effect: Option<CslSpanEffect>,
+}
+
+#[derive(Debug, Clone)]
+struct CslStyledSegment {
+    text: String,
+    style: CslStyleState,
+}
+
+fn parse_csl_tag_kind(name: &str) -> Option<CslTagKind> {
+    if name.eq_ignore_ascii_case("i") || name.eq_ignore_ascii_case("em") {
+        Some(CslTagKind::Italic)
+    } else if name.eq_ignore_ascii_case("b") || name.eq_ignore_ascii_case("strong") {
+        Some(CslTagKind::Bold)
+    } else if name.eq_ignore_ascii_case("sub") {
+        Some(CslTagKind::Sub)
+    } else if name.eq_ignore_ascii_case("sup") {
+        Some(CslTagKind::Sup)
+    } else if name.eq_ignore_ascii_case("sc") {
+        Some(CslTagKind::SmallCaps)
+    } else if name.eq_ignore_ascii_case("span") {
+        Some(CslTagKind::Span)
+    } else {
+        None
+    }
+}
+
+fn parse_csl_span_css(raw_css: &str) -> Option<CslSpanEffect> {
+    let mut bold = None;
+    let mut italic = None;
+    let mut small_caps = None;
+    let mut vert = None;
+
+    for decl in raw_css.split(';') {
+        let trimmed = decl.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (raw_prop, raw_val) = trimmed.split_once(':')?;
+        let prop = raw_prop.trim();
+        let val = raw_val.trim();
+        if prop.is_empty() || !prop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return None;
+        }
+        if prop.eq_ignore_ascii_case("font-style") {
+            if val.eq_ignore_ascii_case("italic") || val.eq_ignore_ascii_case("oblique") {
+                italic = Some(true);
+            } else if val.eq_ignore_ascii_case("normal") {
+                italic = Some(false);
+            }
+        } else if prop.eq_ignore_ascii_case("font-weight") {
+            if val.eq_ignore_ascii_case("bold")
+                || val.eq_ignore_ascii_case("bolder")
+                || matches!(val, "700" | "800" | "900")
+            {
+                bold = Some(true);
+            } else if val.eq_ignore_ascii_case("normal") || val == "400" {
+                bold = Some(false);
+            }
+        } else if prop.eq_ignore_ascii_case("font-variant")
+            || prop.eq_ignore_ascii_case("font-variant-caps")
+        {
+            if val.eq_ignore_ascii_case("small-caps") {
+                small_caps = Some(true);
+            } else if val.eq_ignore_ascii_case("normal") {
+                small_caps = Some(false);
+            }
+        } else if prop.eq_ignore_ascii_case("vertical-align") {
+            if val.eq_ignore_ascii_case("sub") {
+                vert = Some(Some(CslVertAlign::Sub));
+            } else if val.eq_ignore_ascii_case("super") {
+                vert = Some(Some(CslVertAlign::Super));
+            } else if val.eq_ignore_ascii_case("baseline") {
+                vert = Some(None);
+            }
+        }
+    }
+
+    Some(CslSpanEffect::Css {
+        bold,
+        italic,
+        small_caps,
+        vert,
+    })
+}
+
+fn try_parse_csl_tag(bytes: &[u8], start: usize) -> Option<CslTagToken> {
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let mut pos = start + 1;
+    let is_close = if bytes.get(pos) == Some(&b'/') {
+        pos += 1;
+        true
+    } else {
+        false
+    };
+
+    let name_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+        pos += 1;
+    }
+    if pos == name_start {
+        return None;
+    }
+    let name_str = std::str::from_utf8(&bytes[name_start..pos]).ok()?;
+    let kind = parse_csl_tag_kind(name_str)?;
+
+    if is_close || kind != CslTagKind::Span {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'>') {
+            return Some(CslTagToken {
+                start,
+                end: pos + 1,
+                is_close,
+                kind,
+                span_effect: None,
+            });
+        }
+        return None;
+    }
+
+    // Opening <span ...>: requires whitespace before attributes.
+    if !bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let mut css_effect: Option<CslSpanEffect> = None;
+    let mut attr_count = 0usize;
+
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'>') {
+            if attr_count == 0 {
+                return None;
+            }
+            let effect = css_effect.unwrap_or(CslSpanEffect::NoCase);
+            return Some(CslTagToken {
+                start,
+                end: pos + 1,
+                is_close: false,
+                kind: CslTagKind::Span,
+                span_effect: Some(effect),
+            });
+        }
+        let attr_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        if pos == attr_start {
+            return None;
+        }
+        let attr_name = std::str::from_utf8(&bytes[attr_start..pos]).ok()?;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&b'=') {
+            return None;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let quote = match bytes.get(pos) {
+            Some(&b'"') => b'"',
+            Some(&b'\'') => b'\'',
+            _ => return None,
+        };
+        pos += 1;
+        let val_start = pos;
+        while pos < bytes.len() && bytes[pos] != quote && bytes[pos] != b'<' {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&quote) {
+            return None;
+        }
+        let attr_val = std::str::from_utf8(&bytes[val_start..pos]).ok()?;
+        pos += 1;
+        attr_count += 1;
+
+        if attr_name.eq_ignore_ascii_case("class") {
+            if !attr_val.trim().eq_ignore_ascii_case("nocase") {
+                return None;
+            }
+        } else if attr_name.eq_ignore_ascii_case("style") {
+            css_effect = Some(parse_csl_span_css(attr_val)?);
+        } else {
+            return None;
+        }
+        // Require whitespace or immediate '>' after attribute closing quote.
+        if !bytes
+            .get(pos)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            return None;
+        }
+    }
+}
+
+/// Single-pass HTML entity decoder for CSL text segments (`&amp;`, `&lt;`, `&gt;`,
+/// `&quot;`, `&apos;`, `&nbsp;`, `&#NNN;`, `&#xHHH;`). Never double-decodes.
+fn decode_csl_html_entities(segment: &str) -> String {
+    if !segment.contains('&') {
+        return segment.to_string();
+    }
+    let bytes = segment.as_bytes();
+    let mut out = String::with_capacity(segment.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let max_scan = (i + 16).min(bytes.len());
+            let mut semi_pos = None;
+            let mut j = i + 1;
+            while j < max_scan {
+                let b = bytes[j];
+                if b == b';' {
+                    semi_pos = Some(j);
+                    break;
+                }
+                if b == b'&' || b == b'<' || b.is_ascii_whitespace() {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(semi) = semi_pos {
+                let entity = &segment[i + 1..semi];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some('\u{00A0}'),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        let hex = &entity[2..];
+                        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            u32::from_str_radix(hex, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .filter(|c| is_valid_xml_1_0_char(*c))
+                        } else {
+                            None
+                        }
+                    }
+                    _ if entity.starts_with('#') => {
+                        let dec = &entity[1..];
+                        if !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()) {
+                            dec.parse::<u32>()
+                                .ok()
+                                .and_then(char::from_u32)
+                                .filter(|c| is_valid_xml_1_0_char(*c))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+            out.push('&');
+            i += 1;
+        } else {
+            let ch = segment[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn apply_csl_tag(base: CslStyleState, tok: CslTagToken) -> CslStyleState {
+    let mut next = base;
+    match tok.kind {
+        CslTagKind::Italic => next.italic = true,
+        CslTagKind::Bold => next.bold = true,
+        CslTagKind::SmallCaps => next.small_caps = true,
+        CslTagKind::Sub => next.vert = Some(CslVertAlign::Sub),
+        CslTagKind::Sup => next.vert = Some(CslVertAlign::Super),
+        CslTagKind::Span => {
+            if let Some(CslSpanEffect::Css {
+                bold,
+                italic,
+                small_caps,
+                vert,
+            }) = tok.span_effect
+            {
+                if let Some(b) = bold {
+                    next.bold = b;
+                }
+                if let Some(it) = italic {
+                    next.italic = it;
+                }
+                if let Some(sc) = small_caps {
+                    next.small_caps = sc;
+                }
+                if let Some(v) = vert {
+                    next.vert = v;
+                }
+            }
+        }
+    }
+    next
+}
+
+fn parse_csl_inline_segments(text: &str, base: CslStyleState) -> Vec<CslStyledSegment> {
+    let bytes = text.as_bytes();
+    let mut raw_tokens: Vec<CslTagToken> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            if let Some(tok) = try_parse_csl_tag(bytes, pos) {
+                pos = tok.end;
+                raw_tokens.push(tok);
+                continue;
+            }
+            pos += 1;
+        } else {
+            let ch = text[pos..].chars().next().unwrap();
+            pos += ch.len_utf8();
+        }
+    }
+
+    // Match open and close tokens using an explicit stack; unmatched tags remain literal text.
+    let mut matched = vec![false; raw_tokens.len()];
+    let mut stack: Vec<(usize, CslTagKind)> = Vec::new();
+    for (idx, tok) in raw_tokens.iter().enumerate() {
+        if !tok.is_close {
+            stack.push((idx, tok.kind));
+        } else if let Some(stack_pos) = stack.iter().rposition(|&(_, k)| k == tok.kind) {
+            let (open_idx, _) = stack[stack_pos];
+            stack.truncate(stack_pos);
+            matched[open_idx] = true;
+            matched[idx] = true;
+        }
+    }
+
+    let mut segments: Vec<CslStyledSegment> = Vec::new();
+    let mut push_slice = |slice: &str, style: CslStyleState| {
+        if slice.is_empty() {
+            return;
+        }
+        let decoded = decode_csl_html_entities(slice);
+        if decoded.is_empty() {
+            return;
+        }
+        if let Some(last) = segments.last_mut()
+            && last.style == style
+        {
+            last.text.push_str(&decoded);
+        } else {
+            segments.push(CslStyledSegment {
+                text: decoded,
+                style,
+            });
+        }
+    };
+
+    let mut style_stack = vec![base];
+    let mut cursor = 0usize;
+    for (idx, tok) in raw_tokens.iter().enumerate() {
+        if !matched[idx] {
+            continue;
+        }
+        if tok.start > cursor {
+            let cur_style = *style_stack.last().unwrap_or(&base);
+            push_slice(&text[cursor..tok.start], cur_style);
+        }
+        if !tok.is_close {
+            let cur = *style_stack.last().unwrap_or(&base);
+            style_stack.push(apply_csl_tag(cur, *tok));
+        } else if style_stack.len() > 1 {
+            style_stack.pop();
+        }
+        cursor = tok.end;
+    }
+    if cursor < text.len() {
+        let cur_style = *style_stack.last().unwrap_or(&base);
+        push_slice(&text[cursor..], cur_style);
+    }
+
+    segments
+}
+
+/// Renders CSL/Zotero inline HTML (`<i>`/`<em>`, `<b>`/`<strong>`, `<sub>`, `<sup>`,
+/// `<sc>`, `<span class="nocase">`, `<span style="...">`) into formatted WordprocessingML
+/// `<w:r>` runs inheriting `base_style` and `base_superscript`, while preserving literal `<`
+/// (e.g. `p < 0.01`, `T < 25 °C`) and decoding HTML entities once before XML escaping.
+pub fn csl_html_to_ooxml_runs(text: &str, base_style: &RunStyle, base_superscript: bool) -> String {
+    let base_state = CslStyleState {
+        bold: false,
+        italic: false,
+        small_caps: false,
+        vert: if base_superscript {
+            Some(CslVertAlign::Super)
+        } else {
+            None
+        },
+    };
+    let segments = parse_csl_inline_segments(text, base_state);
+    if segments.is_empty() {
+        return RunBuilder::from_style("", base_style)
+            .superscript(base_superscript)
+            .build_xml();
+    }
+
+    let mut out = String::new();
+    for seg in segments {
+        let mut rb = RunBuilder::from_style(seg.text, base_style)
+            .bold(seg.style.bold)
+            .italic(seg.style.italic)
+            .small_caps(seg.style.small_caps);
+        match seg.style.vert {
+            Some(CslVertAlign::Super) => rb = rb.superscript(true),
+            Some(CslVertAlign::Sub) => rb = rb.subscript(true),
+            None => {}
+        }
+        out.push_str(&rb.build_xml());
+    }
+    out
+}
+
+/// Strips supported CSL inline HTML tags and decodes HTML entities into clean plain text,
+/// preserving literal mathematical `<` / `>` and unbalanced tags verbatim.
+pub fn strip_csl_inline_html(text: &str) -> String {
+    let segments = parse_csl_inline_segments(text, CslStyleState::default());
+    let mut out = String::with_capacity(text.len());
+    for seg in segments {
+        out.push_str(&seg.text);
+    }
+    out
+}
+
+fn push_rtf_escaped_text(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '{' => out.push_str(r"\{"),
+            '}' => out.push_str(r"\}"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+pub(crate) fn csl_html_to_rtf_with_base(text: &str, base_superscript: bool) -> String {
+    let base_state = CslStyleState {
+        bold: false,
+        italic: false,
+        small_caps: false,
+        vert: if base_superscript {
+            Some(CslVertAlign::Super)
+        } else {
+            None
+        },
+    };
+    let segments = parse_csl_inline_segments(text, base_state);
+    if segments.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut active = CslStyleState::default();
+
+    for seg in segments {
+        if active.vert.is_some() && active.vert != seg.style.vert {
+            out.push_str(r"\nosupersub{}");
+        }
+        if active.small_caps && !seg.style.small_caps {
+            out.push_str(r"\scaps0{}");
+        }
+        if active.italic && !seg.style.italic {
+            out.push_str(r"\i0{}");
+        }
+        if active.bold && !seg.style.bold {
+            out.push_str(r"\b0{}");
+        }
+
+        let mut opened_any = false;
+        if !active.bold && seg.style.bold {
+            out.push_str(r"\b");
+            opened_any = true;
+        }
+        if !active.italic && seg.style.italic {
+            out.push_str(r"\i");
+            opened_any = true;
+        }
+        if !active.small_caps && seg.style.small_caps {
+            out.push_str(r"\scaps");
+            opened_any = true;
+        }
+        if active.vert != seg.style.vert
+            && let Some(v) = seg.style.vert
+        {
+            out.push_str(match v {
+                CslVertAlign::Sub => r"\sub",
+                CslVertAlign::Super => r"\super",
+            });
+            opened_any = true;
+        }
+
+        if opened_any {
+            if seg.text.starts_with(' ') {
+                out.push_str("{}");
+            } else {
+                out.push(' ');
+            }
+        }
+        push_rtf_escaped_text(&mut out, &seg.text);
+        active = seg.style;
+    }
+
+    if active.vert.is_some() {
+        out.push_str(r"\nosupersub{}");
+    }
+    if active.small_caps {
+        out.push_str(r"\scaps0{}");
+    }
+    if active.italic {
+        out.push_str(r"\i0{}");
+    }
+    if active.bold {
+        out.push_str(r"\b0{}");
+    }
+    out
+}
+
+/// Converts CSL/Zotero inline HTML to Zotero `formattedCitation` RTF markup.
+pub fn csl_html_to_rtf(text: &str) -> String {
+    csl_html_to_rtf_with_base(text, false)
+}
+
+// ---------------------------------------------------------------------------
+// #317: Citation removal across body / footnotes / endnotes
+// ---------------------------------------------------------------------------
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+fn utc_now_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+struct EnclosingRevision {
+    is_del: bool,
+    author: String,
+    outer_span: ByteSpan,
+}
+
+fn find_enclosing_revision_for_span(
+    xml: &str,
+    para_span: ByteSpan,
+    target: ByteSpan,
+) -> Option<EnclosingRevision> {
+    let para_xml = para_span.slice(xml);
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    struct OpenRev {
+        is_del: bool,
+        author: String,
+        abs_start: usize,
+    }
+    let mut rev_stack: Vec<OpenRev> = Vec::new();
+    let mut best: Option<EnclosingRevision> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
+                let is_del = e.name().as_ref() == "w:del";
+                let mut author = String::new();
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == "w:author"
+                        && let Ok(val) = wordx_span::decode_attr_value(&attr)
+                    {
+                        author = val.into_owned();
+                    }
+                }
+                rev_stack.push(OpenRev {
+                    is_del,
+                    author,
+                    abs_start: para_span.start + ev_start,
+                });
+            }
+            Event::End(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
+                if let Some(open) = rev_stack.pop() {
+                    let abs_end = para_span.start + ev_end;
+                    if open.abs_start <= target.start && target.end <= abs_end {
+                        best = Some(EnclosingRevision {
+                            is_del: open.is_del,
+                            author: open.author,
+                            outer_span: ByteSpan {
+                                start: open.abs_start,
+                                end: abs_end,
+                            },
+                        });
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn spans_overlap_bytes(a: ByteSpan, b: ByteSpan) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn collect_non_bref_bookmark_tags(xml_fragment: &str) -> String {
+    if !xml_fragment.contains("w:bookmark") {
+        return String::new();
+    }
+    let mut reader = Reader::from_str(xml_fragment);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+    let mut zotero_bref_ids: HashSet<String> = HashSet::new();
+    let mut events_meta: Vec<(bool, Option<String>, ByteSpan)> = Vec::new();
+    let mut open_start: Option<(usize, Option<String>, bool)> = None;
+    let mut open_end: Option<(usize, Option<String>)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) if e.local_name().as_ref() == "bookmarkStart" => {
+                let mut id = None;
+                let mut is_bref = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        "w:id" => id = Some(attr.value.to_string()),
+                        "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
+                        _ => {}
+                    }
+                }
+                open_start = Some((ev_start, id, is_bref));
+            }
+            Event::End(ref e) if e.local_name().as_ref() == "bookmarkStart" => {
+                if let Some((s, id, is_bref)) = open_start.take() {
+                    if is_bref && let Some(ref bm_id) = id {
+                        zotero_bref_ids.insert(bm_id.clone());
+                    }
+                    if !is_bref {
+                        events_meta.push((
+                            true,
+                            id,
+                            ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            },
+                        ));
+                    }
+                }
+            }
+            Event::Empty(ref e) if e.local_name().as_ref() == "bookmarkStart" => {
+                let mut id = None;
+                let mut is_bref = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        "w:id" => id = Some(attr.value.to_string()),
+                        "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
+                        _ => {}
+                    }
+                }
+                if is_bref && let Some(ref bm_id) = id {
+                    zotero_bref_ids.insert(bm_id.clone());
+                }
+                if !is_bref {
+                    events_meta.push((
+                        true,
+                        id,
+                        ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                    ));
+                }
+            }
+            Event::Start(ref e) if e.local_name().as_ref() == "bookmarkEnd" => {
+                let id = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == "w:id")
+                    .map(|a| a.value.to_string());
+                open_end = Some((ev_start, id));
+            }
+            Event::End(ref e) if e.local_name().as_ref() == "bookmarkEnd" => {
+                if let Some((s, id)) = open_end.take() {
+                    events_meta.push((
+                        false,
+                        id,
+                        ByteSpan {
+                            start: s,
+                            end: ev_end,
+                        },
+                    ));
+                }
+            }
+            Event::Empty(ref e) if e.local_name().as_ref() == "bookmarkEnd" => {
+                let id = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == "w:id")
+                    .map(|a| a.value.to_string());
+                events_meta.push((
+                    false,
+                    id,
+                    ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = String::new();
+    for (is_start, id, span) in events_meta {
+        if !is_start
+            && let Some(ref bm_id) = id
+            && zotero_bref_ids.contains(bm_id)
+        {
+            continue;
+        }
+        out.push_str(span.slice(xml_fragment));
+    }
+    out
+}
+
+fn convert_display_slice_to_del_runs(display_slice: &str) -> (String, String) {
+    let wrapped = format!("<w:p>{display_slice}</w:p>");
+    let mut reader = Reader::from_str(&wrapped);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+
+    let mut del_runs = String::new();
+    let mut zotero_bref_ids: HashSet<String> = HashSet::new();
+    let mut preserved_bms = String::new();
+
+    let mut in_run = false;
+    let mut run_rpr = String::new();
+    let mut run_del_segments = String::new();
+    let mut in_rpr = false;
+    let mut rpr_start = 0usize;
+    let mut in_wt = false;
+    let mut cur_wt_text = String::new();
+    let mut open_bm_start: Option<(usize, Option<String>, bool)> = None;
+    let mut open_bm_end: Option<(usize, Option<String>)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Start(ref e) => match e.name().as_ref() {
+                "w:r" if !in_run => {
+                    in_run = true;
+                    run_rpr.clear();
+                    run_del_segments.clear();
+                }
+                "w:rPr" if in_run && !in_rpr => {
+                    in_rpr = true;
+                    rpr_start = ev_start;
+                }
+                "w:t" if in_run => {
+                    in_wt = true;
+                    cur_wt_text.clear();
+                }
+                "w:bookmarkStart" => {
+                    let mut id = None;
+                    let mut is_bref = false;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "w:id" => id = Some(attr.value.to_string()),
+                            "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
+                            _ => {}
+                        }
+                    }
+                    open_bm_start = Some((ev_start, id, is_bref));
+                }
+                "w:bookmarkEnd" => {
+                    let id = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "w:id")
+                        .map(|a| a.value.to_string());
+                    open_bm_end = Some((ev_start, id));
+                }
+                _ => {}
+            },
+            Event::Empty(ref e) => match e.name().as_ref() {
+                "w:rPr" if in_run && !in_rpr => {
+                    run_rpr = wrapped[ev_start..ev_end].to_string();
+                }
+                "w:bookmarkStart" => {
+                    let mut id = None;
+                    let mut is_bref = false;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "w:id" => id = Some(attr.value.to_string()),
+                            "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
+                            _ => {}
+                        }
+                    }
+                    if is_bref && let Some(bm_id) = id {
+                        zotero_bref_ids.insert(bm_id);
+                    } else if !is_bref {
+                        preserved_bms.push_str(&wrapped[ev_start..ev_end]);
+                    }
+                }
+                "w:bookmarkEnd" => {
+                    let id = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "w:id")
+                        .map(|a| a.value.to_string());
+                    if !id.as_ref().is_some_and(|i| zotero_bref_ids.contains(i)) {
+                        preserved_bms.push_str(&wrapped[ev_start..ev_end]);
+                    }
+                }
+                _ => {}
+            },
+            Event::End(ref e) => match e.name().as_ref() {
+                "w:rPr" if in_run && in_rpr => {
+                    in_rpr = false;
+                    run_rpr = wrapped[rpr_start..ev_end].to_string();
+                }
+                "w:t" if in_run && in_wt => {
+                    in_wt = false;
+                    if !cur_wt_text.is_empty() {
+                        run_del_segments.push_str(&format!(
+                            "<w:delText{}>{}</w:delText>",
+                            space_preserve_attr(&cur_wt_text),
+                            escape_xml_text(&cur_wt_text)
+                        ));
+                    }
+                }
+                "w:r" if in_run => {
+                    in_run = false;
+                    in_rpr = false;
+                    in_wt = false;
+                    if !run_del_segments.is_empty() {
+                        del_runs.push_str(&format!("<w:r>{run_rpr}{run_del_segments}</w:r>"));
+                    }
+                }
+                "w:bookmarkStart" => {
+                    if let Some((s, id, is_bref)) = open_bm_start.take() {
+                        if is_bref && let Some(bm_id) = id {
+                            zotero_bref_ids.insert(bm_id);
+                        } else if !is_bref {
+                            preserved_bms.push_str(&wrapped[s..ev_end]);
+                        }
+                    }
+                }
+                "w:bookmarkEnd" => {
+                    if let Some((s, id)) = open_bm_end.take()
+                        && !id.as_ref().is_some_and(|i| zotero_bref_ids.contains(i))
+                    {
+                        preserved_bms.push_str(&wrapped[s..ev_end]);
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(ref e) if in_wt => {
+                cur_wt_text.push_str(&e.xml10_content());
+            }
+            Event::GeneralRef(ref e) if in_wt => {
+                if let Ok(dec) = wordx_span::decode_general_ref(e) {
+                    cur_wt_text.push_str(&dec);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (del_runs, preserved_bms)
+}
+
+fn pick_unique_del_sentinel(xml: &str) -> String {
+    let base = "wordx-cite-del-marker";
+    if !xml.contains(base) {
+        return format!("<!--{base}-->");
+    }
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{base}-{n}");
+        if !xml.contains(&cand) {
+            return format!("<!--{cand}-->");
+        }
+        n += 1;
+    }
+}
+
+fn is_closing_cite_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
+            | '。'
+            | '，'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+            | '）'
+            | '」'
+            | '》'
+    )
+}
+
+fn is_opening_cite_punct(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '（' | '「' | '《')
+}
+
+fn is_cite_space_char(ch: char) -> bool {
+    ch == ' ' || ch == '\u{00A0}'
+}
+
+fn trim_trailing_cite_spaces(s: &str) -> String {
+    s.trim_end_matches(is_cite_space_char).to_string()
+}
+
+fn trim_leading_cite_spaces(s: &str) -> String {
+    s.trim_start_matches(is_cite_space_char).to_string()
+}
+
+fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String, CiteError> {
+    #[derive(Clone)]
+    struct TextSlot {
+        wt_span: ByteSpan,
+        run_span: ByteSpan,
+        run_pure_single_wt: bool,
+        text: String,
+        dirty: bool,
+    }
+    enum SlotKind {
+        Text(usize),
+        Marker(ByteSpan),
+        Barrier,
+    }
+
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut text_slots: Vec<TextSlot> = Vec::new();
+    let mut slots: Vec<SlotKind> = Vec::new();
+
+    let mut ppr_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut in_run = false;
+    let mut run_start = 0usize;
+    let mut run_wt_count = 0usize;
+    let mut run_has_non_wt = false;
+    let mut run_slot_indices: Vec<usize> = Vec::new();
+    let mut in_rpr = false;
+    let mut in_wt = false;
+    let mut wt_start = 0usize;
+    let mut wt_text = String::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| wordx_span::SpanError::XmlParse {
+                offset: ev_start,
+                detail: e.to_string(),
+            })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Comment(ref c) => {
+                if c.as_ref().trim() == marker_body {
+                    slots.push(SlotKind::Marker(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    }));
+                }
+            }
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if ppr_depth > 0 {
+                    ppr_depth += 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
+                        del_depth += 1;
+                    }
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:pPr" => ppr_depth = 1,
+                    "w:del" | "w:moveFrom" => {
+                        del_depth = 1;
+                        slots.push(SlotKind::Barrier);
+                    }
+                    "m:oMath" | "m:oMathPara" | "w:drawing" | "w:pict" | "w:object" => {
+                        if in_run {
+                            run_has_non_wt = true;
+                        }
+                        slots.push(SlotKind::Barrier);
+                    }
+                    "w:r" if !in_run => {
+                        in_run = true;
+                        run_start = ev_start;
+                        run_wt_count = 0;
+                        run_has_non_wt = false;
+                        run_slot_indices.clear();
+                    }
+                    "w:rPr" if in_run && !in_rpr => in_rpr = true,
+                    "w:t" if in_run && !in_rpr => {
+                        in_wt = true;
+                        wt_start = ev_start;
+                        wt_text.clear();
+                    }
+                    _ if in_run && !in_rpr => {
+                        run_has_non_wt = true;
+                        if matches!(
+                            qn.as_ref(),
+                            "w:tab" | "w:br" | "w:cr" | "w:sym" | "w:fldChar"
+                        ) {
+                            slots.push(SlotKind::Barrier);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if ppr_depth > 0 || del_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                if in_run && !in_rpr {
+                    if qn.as_ref() == "w:t" {
+                        run_wt_count += 1;
+                        let ts_idx = text_slots.len();
+                        text_slots.push(TextSlot {
+                            wt_span: ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            },
+                            run_span: ByteSpan { start: 0, end: 0 },
+                            run_pure_single_wt: false,
+                            text: String::new(),
+                            dirty: false,
+                        });
+                        run_slot_indices.push(ts_idx);
+                        slots.push(SlotKind::Text(ts_idx));
+                    } else {
+                        run_has_non_wt = true;
+                        if matches!(
+                            qn.as_ref(),
+                            "w:tab" | "w:br" | "w:cr" | "w:sym" | "w:fldChar" | "w:drawing"
+                        ) {
+                            slots.push(SlotKind::Barrier);
+                        }
+                    }
+                } else if matches!(qn.as_ref(), "m:oMath" | "w:drawing" | "w:tab" | "w:br") {
+                    slots.push(SlotKind::Barrier);
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if ppr_depth > 0 {
+                    ppr_depth -= 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
+                        del_depth -= 1;
+                    }
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:rPr" if in_run && in_rpr => in_rpr = false,
+                    "w:t" if in_run && in_wt => {
+                        in_wt = false;
+                        run_wt_count += 1;
+                        let ts_idx = text_slots.len();
+                        text_slots.push(TextSlot {
+                            wt_span: ByteSpan {
+                                start: wt_start,
+                                end: ev_end,
+                            },
+                            run_span: ByteSpan { start: 0, end: 0 },
+                            run_pure_single_wt: false,
+                            text: std::mem::take(&mut wt_text),
+                            dirty: false,
+                        });
+                        run_slot_indices.push(ts_idx);
+                        slots.push(SlotKind::Text(ts_idx));
+                    }
+                    "w:r" if in_run => {
+                        in_run = false;
+                        in_rpr = false;
+                        in_wt = false;
+                        let pure_single = !run_has_non_wt && run_wt_count == 1;
+                        let span = ByteSpan {
+                            start: run_start,
+                            end: ev_end,
+                        };
+                        for &ts_idx in &run_slot_indices {
+                            text_slots[ts_idx].run_span = span;
+                            text_slots[ts_idx].run_pure_single_wt = pure_single;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(ref e) if in_wt => {
+                wt_text.push_str(&e.xml10_content());
+            }
+            Event::GeneralRef(ref e) if in_wt => {
+                if let Ok(dec) = wordx_span::decode_general_ref(e) {
+                    wt_text.push_str(&dec);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Step 1: Collapse pure-whitespace runs trapped strictly between two markers.
+    let marker_indices: Vec<usize> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| matches!(s, SlotKind::Marker(_)).then_some(idx))
+        .collect();
+    for pair in marker_indices.windows(2) {
+        let left = pair[0];
+        let right = pair[1];
+        let mut only_spaces = true;
+        for slot in &slots[left + 1..right] {
+            match slot {
+                SlotKind::Text(ts_idx) => {
+                    if !text_slots[*ts_idx].text.chars().all(is_cite_space_char) {
+                        only_spaces = false;
+                        break;
+                    }
+                }
+                SlotKind::Barrier | SlotKind::Marker(_) => {
+                    only_spaces = false;
+                    break;
+                }
+            }
+        }
+        if only_spaces {
+            for slot in &slots[left + 1..right] {
+                if let SlotKind::Text(ts_idx) = slot
+                    && !text_slots[*ts_idx].text.is_empty()
+                {
+                    text_slots[*ts_idx].text.clear();
+                    text_slots[*ts_idx].dirty = true;
+                }
+            }
+        }
+    }
+
+    // Step 2: Clean boundary whitespace around each marker in document order.
+    for &m_idx in &marker_indices {
+        let mut prev_slot: Option<usize> = None;
+        let mut prev_hit_barrier = false;
+        for slot in slots[..m_idx].iter().rev() {
+            match slot {
+                SlotKind::Text(ts_idx) if !text_slots[*ts_idx].text.is_empty() => {
+                    prev_slot = Some(*ts_idx);
+                    break;
+                }
+                SlotKind::Barrier => {
+                    prev_hit_barrier = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let mut next_slot: Option<usize> = None;
+        let mut next_hit_barrier = false;
+        for slot in &slots[m_idx + 1..] {
+            match slot {
+                SlotKind::Text(ts_idx) if !text_slots[*ts_idx].text.is_empty() => {
+                    next_slot = Some(*ts_idx);
+                    break;
+                }
+                SlotKind::Barrier => {
+                    next_hit_barrier = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let prev_ends_space = prev_slot
+            .and_then(|idx| text_slots[idx].text.chars().last())
+            .is_some_and(is_cite_space_char);
+        let prev_ends_open = prev_slot
+            .and_then(|idx| text_slots[idx].text.chars().last())
+            .is_some_and(is_opening_cite_punct);
+        let next_first_char = next_slot.and_then(|idx| text_slots[idx].text.chars().next());
+        let next_starts_space = next_first_char.is_some_and(is_cite_space_char);
+        let next_starts_close = next_first_char.is_some_and(is_closing_cite_punct);
+
+        if prev_ends_space && next_starts_close {
+            if let Some(p_idx) = prev_slot {
+                text_slots[p_idx].text = trim_trailing_cite_spaces(&text_slots[p_idx].text);
+                text_slots[p_idx].dirty = true;
+            }
+        } else if prev_ends_space && next_starts_space {
+            if let Some(p_idx) = prev_slot {
+                text_slots[p_idx].text = trim_trailing_cite_spaces(&text_slots[p_idx].text);
+                text_slots[p_idx].dirty = true;
+            }
+            if let Some(n_idx) = next_slot {
+                let trimmed = trim_leading_cite_spaces(&text_slots[n_idx].text);
+                let normalized = format!(" {trimmed}");
+                if text_slots[n_idx].text != normalized {
+                    text_slots[n_idx].text = normalized;
+                    text_slots[n_idx].dirty = true;
+                }
+            }
+        } else if prev_slot.is_none()
+            && !prev_hit_barrier
+            && next_starts_space
+            && let Some(n_idx) = next_slot
+        {
+            text_slots[n_idx].text = trim_leading_cite_spaces(&text_slots[n_idx].text);
+            text_slots[n_idx].dirty = true;
+        } else if next_slot.is_none()
+            && !next_hit_barrier
+            && prev_ends_space
+            && let Some(p_idx) = prev_slot
+        {
+            text_slots[p_idx].text = trim_trailing_cite_spaces(&text_slots[p_idx].text);
+            text_slots[p_idx].dirty = true;
+        } else if prev_ends_open
+            && next_starts_space
+            && let Some(n_idx) = next_slot
+        {
+            text_slots[n_idx].text = trim_leading_cite_spaces(&text_slots[n_idx].text);
+            text_slots[n_idx].dirty = true;
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    for slot in &slots {
+        if let SlotKind::Marker(span) = slot {
+            patches.delete(*span);
+        }
+    }
+    for ts in text_slots {
+        if !ts.dirty {
+            continue;
+        }
+        if ts.text.is_empty() && ts.run_pure_single_wt {
+            patches.delete(ts.run_span);
+        } else {
+            let replacement = if ts.text.is_empty() {
+                "<w:t></w:t>".to_string()
+            } else {
+                format!(
+                    "<w:t{}>{}</w:t>",
+                    space_preserve_attr(&ts.text),
+                    escape_xml_text(&ts.text)
+                )
+            };
+            patches.replace(ts.wt_span, replacement);
+        }
+    }
+
+    Ok(patches.apply(para_xml)?)
+}
+
+fn collapse_empty_ins_wrappers(xml: &str) -> Result<String, CiteError> {
+    if !xml.contains("<w:ins") {
+        return Ok(xml.to_string());
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut patches = PatchSet::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) if e.name().as_ref() == "w:ins" => {
+                stack.push((ev_start, false));
+            }
+            Event::End(ref e) if e.name().as_ref() == "w:ins" => {
+                if let Some((start, has_content)) = stack.pop()
+                    && !has_content
+                {
+                    patches.delete(ByteSpan { start, end: ev_end });
+                }
+            }
+            Event::Start(_) | Event::Empty(_) => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
+            }
+            Event::Text(ref e) => {
+                if let Some(top) = stack.last_mut()
+                    && !e.xml10_content().trim().is_empty()
+                {
+                    top.1 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if patches.is_empty() {
+        Ok(xml.to_string())
+    } else {
+        Ok(patches.apply(xml)?)
+    }
+}
+
+fn infer_preview_style_from_parts(parts: &[(&str, &str)]) -> PreviewCiteStyle {
+    for &(name, xml) in parts {
+        if name == "word/styles.xml" {
+            continue;
+        }
+        let Ok(index) = DocumentIndex::parse(xml) else {
+            continue;
+        };
+        for field in &index.fields {
+            if classify_instr(&field.instr_text) != CitationKind::ZoteroItem {
+                continue;
+            }
+            let trimmed = field.display_text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let slice = field.full_span.slice(xml);
+            let is_super = slice.contains(r#"w:val="superscript""#)
+                || extract_zotero_json_slice(&field.instr_text)
+                    .is_some_and(|s| s.contains(r"\super"));
+            if is_super && trimmed.starts_with('[') {
+                return PreviewCiteStyle::Gbt7714Numeric;
+            }
+            if is_super && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return PreviewCiteStyle::NatureNumeric;
+            }
+            if !is_super
+                && trimmed.starts_with('[')
+                && trimmed[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            {
+                return PreviewCiteStyle::IeeeNumeric;
+            }
+            if trimmed.starts_with('(') {
+                return PreviewCiteStyle::AuthorYear;
+            }
+        }
+    }
+    PreviewCiteStyle::NatureNumeric
+}
+
+/// Removes or shrinks `ADDIN ZOTERO_ITEM CSL_CITATION` fields across OOXML parts
+/// (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`).
+///
+/// - When `opts.field_ids` is specified alone, removes matching fields completely.
+/// - When `opts.keys` is specified alone, strips matching items across all citations (removing
+///   fields whose `citationItems` become empty, shrinking multi-item fields otherwise).
+/// - When both `opts.field_ids` and `opts.keys` are specified, restricts key removal to those fields.
+/// - Deletes only `ZOTERO_BREF_*` bookmarks exclusively tied to removed fields while preserving
+///   `_GoBack`, `_Ref*`, and other fields' bookmarks.
+/// - Optionally cleans surrounding whitespace (`opts.trim_whitespace`), emits Track Changes
+///   `<w:del><w:r><w:delText>` (`opts.track`), and re-syncs remaining citation previews (`opts.sync_previews`).
+pub fn remove_zotero_citation_fields(
+    parts: &[(&str, &str)],
+    opts: &CiteRemoveOptions,
+) -> Result<(Vec<(String, String)>, CiteRemoveReport), CiteError> {
+    let cleaned_ids: Vec<String> = opts
+        .field_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cleaned_keys: Vec<String> = opts
+        .keys
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if cleaned_ids.is_empty() && cleaned_keys.is_empty() {
+        return Err(CiteError::BibParse(
+            "specify at least one field selector or item key to remove".to_string(),
+        ));
+    }
+
+    struct ParsedPart {
+        name: String,
+        xml: String,
+        is_style_part: bool,
+        index: Option<DocumentIndex>,
+        zotero_fields: Vec<MergeTargetField>,
+    }
+
+    let mut parsed_parts: Vec<ParsedPart> = Vec::with_capacity(parts.len());
+    for &(name, xml) in parts {
+        if name == "word/styles.xml" {
+            parsed_parts.push(ParsedPart {
+                name: name.to_string(),
+                xml: xml.to_string(),
+                is_style_part: true,
+                index: None,
+                zotero_fields: Vec::new(),
+            });
+            continue;
+        }
+        let index = DocumentIndex::parse(xml)?;
+        let mut zotero_fields = Vec::new();
+        for f in &index.fields {
+            if classify_instr(&f.instr_text) == CitationKind::ZoteroItem {
+                zotero_fields.push(parse_zotero_merge_field(xml, f)?);
+            }
+        }
+        parsed_parts.push(ParsedPart {
+            name: name.to_string(),
+            xml: xml.to_string(),
+            is_style_part: false,
+            index: Some(index),
+            zotero_fields,
+        });
+    }
+
+    // Step 1: Resolve target fields by explicit field_ids if provided.
+    let mut selected_positions: Vec<HashSet<usize>> = vec![HashSet::new(); parsed_parts.len()];
+    if !cleaned_ids.is_empty() {
+        for sel in &cleaned_ids {
+            let is_numeric = sel.parse::<usize>().is_ok();
+            let mut matched = None;
+            let mut saw_non_zotero = false;
+            // For numeric selectors, inspect word/document.xml first if present.
+            let mut search_order: Vec<usize> = (0..parsed_parts.len()).collect();
+            if is_numeric {
+                search_order
+                    .sort_by_key(|&i| usize::from(parsed_parts[i].name != "word/document.xml"));
+            }
+            for p_idx in search_order {
+                let part = &parsed_parts[p_idx];
+                if part.is_style_part {
+                    continue;
+                }
+                if let Some(pos) = part
+                    .zotero_fields
+                    .iter()
+                    .position(|zf| field_matches_selector(zf, sel))
+                {
+                    matched = Some((p_idx, pos));
+                    break;
+                }
+                if let Ok(num) = sel.parse::<usize>()
+                    && let Some(ref idx) = part.index
+                    && idx.fields.iter().any(|f| {
+                        f.index == num && classify_instr(&f.instr_text) != CitationKind::ZoteroItem
+                    })
+                {
+                    saw_non_zotero = true;
+                }
+            }
+            if let Some((p_idx, pos)) = matched {
+                selected_positions[p_idx].insert(pos);
+            } else if saw_non_zotero {
+                return Err(CiteError::BibParse(format!(
+                    "field '{sel}' is not a live Zotero CSL citation field"
+                )));
+            } else {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero citation field '{sel}' not found"
+                )));
+            }
+        }
+    }
+
+    // Step 2: Determine action per field (remove completely vs shrink vs untouched).
+    #[derive(Clone)]
+    struct PlannedFieldOp {
+        zf_pos: usize,
+        whole_field_removed: bool,
+        remaining_items: Vec<Value>,
+        removed_keys: Vec<String>,
+        remaining_keys: Vec<String>,
+        same_author_ins: Option<ByteSpan>,
+    }
+
+    let mut matched_requested_keys: HashSet<String> = HashSet::new();
+    let track_author = opts
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wordx");
+    let now_iso = utc_now_iso8601();
+
+    let mut part_ops: Vec<Vec<PlannedFieldOp>> = vec![Vec::new(); parsed_parts.len()];
+    for (p_idx, part) in parsed_parts.iter().enumerate() {
+        if part.is_style_part {
+            continue;
+        }
+        let Some(ref idx) = part.index else {
+            continue;
+        };
+        for (zf_pos, zf) in part.zotero_fields.iter().enumerate() {
+            if !cleaned_ids.is_empty() && !selected_positions[p_idx].contains(&zf_pos) {
+                continue;
+            }
+            let (whole_field_removed, remaining_items, removed_keys, remaining_keys) =
+                if cleaned_keys.is_empty() {
+                    let rem_keys = extract_item_keys(&zf.items);
+                    (true, Vec::new(), rem_keys, Vec::new())
+                } else {
+                    let mut kept = Vec::new();
+                    let mut removed = Vec::new();
+                    for item in &zf.items {
+                        if citation_item_matches_any_key(item, &cleaned_keys) {
+                            for k in &cleaned_keys {
+                                if citation_item_matches_any_key(item, std::slice::from_ref(k)) {
+                                    matched_requested_keys.insert(k.clone());
+                                }
+                            }
+                            removed.push(item.clone());
+                        } else {
+                            kept.push(item.clone());
+                        }
+                    }
+                    if removed.is_empty() {
+                        continue;
+                    }
+                    let rem_k = extract_item_keys(&removed);
+                    let keep_k = extract_item_keys(&kept);
+                    (kept.is_empty(), kept, rem_k, keep_k)
+                };
+
+            let f = &zf.field;
+            if !f.balanced {
+                return Err(CiteError::UnbalancedField(f.index));
+            }
+            let Some(para_idx) = f.para_idx else {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero citation field {} is not inside a paragraph",
+                    f.index
+                )));
+            };
+            if f.end_para_idx != Some(para_idx) {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero citation field {} spans multiple paragraphs and cannot be safely removed",
+                    f.index
+                )));
+            }
+            let field_slice = f.full_span.slice(&part.xml);
+            if contains_revision_tag(field_slice) {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero citation field {} contains internal Track Changes markup (<w:ins>/<w:del>); resolve Track Changes before removing",
+                    f.index
+                )));
+            }
+
+            let enc = if f.in_revision {
+                find_enclosing_revision_for_span(
+                    &part.xml,
+                    idx.paragraphs[para_idx].span,
+                    f.full_span,
+                )
+            } else {
+                None
+            };
+            let same_author_ins = if !opts.track {
+                if f.in_revision {
+                    return Err(CiteError::BibParse(format!(
+                        "Zotero citation field {} overlaps Track Changes (<w:ins>/<w:del>); resolve Track Changes or use track=true",
+                        f.index
+                    )));
+                }
+                None
+            } else {
+                if enc.as_ref().is_some_and(|e| e.is_del) {
+                    return Err(CiteError::BibParse(format!(
+                        "Zotero citation field {} is already inside a <w:del> deletion",
+                        f.index
+                    )));
+                }
+                if whole_field_removed
+                    && let Some(ref e) = enc
+                    && !e.is_del
+                    && e.author == track_author
+                {
+                    Some(e.outer_span)
+                } else {
+                    None
+                }
+            };
+
+            part_ops[p_idx].push(PlannedFieldOp {
+                zf_pos,
+                whole_field_removed,
+                remaining_items,
+                removed_keys,
+                remaining_keys,
+                same_author_ins,
+            });
+        }
+    }
+
+    if !cleaned_keys.is_empty() {
+        for k in &cleaned_keys {
+            if !matched_requested_keys.contains(k) {
+                return Err(CiteError::ItemKeyNotFound(k.clone()));
+            }
+        }
+    }
+
+    // Step 3: Apply field deletions/shrinks, exclusive ZOTERO_BREF_* bookmark removal,
+    // and per-paragraph whitespace cleanup.
+    let mut report = CiteRemoveReport::default();
+    let mut working_parts: HashMap<String, String> = HashMap::new();
+    let mut modified_order: HashSet<String> = HashSet::new();
+
+    for (p_idx, ops) in part_ops.iter().enumerate() {
+        if ops.is_empty() {
+            continue;
+        }
+        let part = &parsed_parts[p_idx];
+        let Some(ref idx) = part.index else {
+            continue;
+        };
+
+        let mut wholly_removed_field_indices: HashSet<usize> = HashSet::new();
+        for op in ops {
+            if op.whole_field_removed {
+                wholly_removed_field_indices.insert(part.zotero_fields[op.zf_pos].field.index);
+            }
+        }
+
+        let needs_marker_cleanup =
+            opts.trim_whitespace && !opts.track && ops.iter().any(|op| op.whole_field_removed);
+        let marker = if needs_marker_cleanup {
+            pick_unique_del_sentinel(&part.xml)
+        } else {
+            String::new()
+        };
+        let marker_body = marker
+            .strip_prefix("<!--")
+            .and_then(|s| s.strip_suffix("-->"))
+            .unwrap_or("")
+            .to_string();
+
+        let mut patches = PatchSet::new();
+        let mut occupied_spans: Vec<ByteSpan> = Vec::new();
+        let mut extra_bm_deletes: Vec<ByteSpan> = Vec::new();
+        let mut next_rev_id = idx.revision_stats.max_id + 1;
+        let mut touched_same_author_ins = false;
+
+        for op in ops {
+            let zf = &part.zotero_fields[op.zf_pos];
+            let f = &zf.field;
+            let field_slice = f.full_span.slice(&part.xml);
+            let run_style = extract_field_run_style(field_slice);
+            let non_bref_bms = collect_non_bref_bookmark_tags(field_slice);
+
+            if !op.whole_field_removed {
+                if opts.track {
+                    report.warnings.push(format!(
+                        "{}: field {} was shrunk (partial key removal) rather than wholly removed; live Zotero field preserved without internal <w:del>",
+                        part.name, f.index
+                    ));
+                }
+                let is_superscript = payload_wants_super(&zf.payload, field_slice);
+                let mut new_payload = zf.payload.clone();
+                if let Some(obj) = new_payload.as_object_mut() {
+                    obj.insert(
+                        "citationItems".to_string(),
+                        Value::Array(op.remaining_items.clone()),
+                    );
+                }
+                let raw_display = if is_superscript {
+                    "?".to_string()
+                } else {
+                    format_author_year_items(&op.remaining_items)
+                };
+                update_payload_properties(&mut new_payload, &raw_display, is_superscript);
+                let rebuilt = build_field_xml_from_payload(
+                    &new_payload,
+                    &raw_display,
+                    is_superscript,
+                    &run_style,
+                )?;
+                let replacement = format!("{non_bref_bms}{rebuilt}");
+                patches.replace(f.full_span, replacement);
+                occupied_spans.push(f.full_span);
+                report.fields_shrunk += 1;
+                report.fields.push(CiteRemovedField {
+                    part: part.name.clone(),
+                    field_index: f.index,
+                    para_idx: f.para_idx,
+                    citation_id: zf.citation_id.clone(),
+                    whole_field_removed: false,
+                    removed_keys: op.removed_keys.clone(),
+                    remaining_keys: op.remaining_keys.clone(),
+                    display_before: f.display_text.clone(),
+                    display_after: strip_csl_inline_html(&raw_display),
+                });
+                continue;
+            }
+
+            // Collect exclusive ZOTERO_BREF_* bookmarks associated with this wholly removed field.
+            for bm in &idx.bookmarks {
+                if !bm.name.starts_with("ZOTERO_BREF_") {
+                    continue;
+                }
+                let bm_start = bm.start_span.start;
+                let bm_end = bm.end_span.map(|e| e.end).unwrap_or(bm.start_span.end);
+                let bm_extent = ByteSpan {
+                    start: bm_start,
+                    end: bm_end,
+                };
+                if bm_start > f.full_span.end || bm_end < f.full_span.start {
+                    continue;
+                }
+                let touches_surviving_field = idx.fields.iter().any(|other| {
+                    other.index != f.index
+                        && !wholly_removed_field_indices.contains(&other.index)
+                        && spans_overlap_bytes(bm_extent, other.full_span)
+                });
+                if touches_surviving_field {
+                    continue;
+                }
+                report.bookmarks_removed += 1;
+                if bm.start_span.end <= f.full_span.start || bm.start_span.start >= f.full_span.end
+                {
+                    extra_bm_deletes.push(bm.start_span);
+                }
+                if let Some(end_sp) = bm.end_span
+                    && (end_sp.end <= f.full_span.start || end_sp.start >= f.full_span.end)
+                {
+                    extra_bm_deletes.push(end_sp);
+                }
+            }
+
+            let mut display_after = String::new();
+            let replacement = if !opts.track || op.same_author_ins.is_some() {
+                if op.same_author_ins.is_some() {
+                    touched_same_author_ins = true;
+                    non_bref_bms
+                } else {
+                    format!("{non_bref_bms}{marker}")
+                }
+            } else {
+                let is_simple = field_slice.trim_start().starts_with("<w:fldSimple");
+                let disp_slice = if is_simple {
+                    let start = f.begin_run_span.end;
+                    let end = f.end_run_span.map(|s| s.start).unwrap_or(start);
+                    if start <= end {
+                        &part.xml[start..end]
+                    } else {
+                        ""
+                    }
+                } else if let (Some(sep), Some(end)) = (f.separate_run_span, f.end_run_span)
+                    && sep.end <= end.start
+                {
+                    &part.xml[sep.end..end.start]
+                } else {
+                    ""
+                };
+                let (del_runs, _) = convert_display_slice_to_del_runs(disp_slice);
+                if del_runs.is_empty() {
+                    non_bref_bms
+                } else {
+                    let rev_id = next_rev_id;
+                    next_rev_id += 1;
+                    let escaped_author = escape_xml_attr(track_author);
+                    let del_el = format!(
+                        r#"<w:del w:id="{rev_id}" w:author="{escaped_author}" w:date="{now_iso}">{del_runs}</w:del>"#
+                    );
+                    display_after = f.display_text.clone();
+                    report.tracked_deletions += 1;
+                    format!("{non_bref_bms}{del_el}")
+                }
+            };
+
+            patches.replace(f.full_span, replacement);
+            occupied_spans.push(f.full_span);
+            report.fields_removed += 1;
+            report.fields.push(CiteRemovedField {
+                part: part.name.clone(),
+                field_index: f.index,
+                para_idx: f.para_idx,
+                citation_id: zf.citation_id.clone(),
+                whole_field_removed: true,
+                removed_keys: op.removed_keys.clone(),
+                remaining_keys: Vec::new(),
+                display_before: f.display_text.clone(),
+                display_after,
+            });
+        }
+
+        extra_bm_deletes.sort_by_key(|s| (s.start, s.end));
+        extra_bm_deletes.dedup();
+        for bm_sp in extra_bm_deletes {
+            if !occupied_spans
+                .iter()
+                .any(|o| spans_overlap_bytes(*o, bm_sp))
+            {
+                patches.delete(bm_sp);
+                occupied_spans.push(bm_sp);
+            }
+        }
+
+        let mut updated_xml = patches.apply(&part.xml)?;
+        if needs_marker_cleanup && updated_xml.contains(&marker) {
+            let inter_idx = DocumentIndex::parse(&updated_xml)?;
+            let mut para_patches = PatchSet::new();
+            for para in &inter_idx.paragraphs {
+                let p_slice = para.span.slice(&updated_xml);
+                if p_slice.contains(&marker) {
+                    let cleaned = cleanup_marked_paragraph(p_slice, &marker_body)?;
+                    para_patches.replace(para.span, cleaned);
+                }
+            }
+            if !para_patches.is_empty() {
+                updated_xml = para_patches.apply(&updated_xml)?;
+            }
+        }
+        if touched_same_author_ins {
+            updated_xml = collapse_empty_ins_wrappers(&updated_xml)?;
+        }
+
+        verify_well_formed_xml(&updated_xml)?;
+        working_parts.insert(part.name.clone(), updated_xml);
+        modified_order.insert(part.name.clone());
+    }
+
+    // Step 4: Optionally re-sync remaining previews (renumbering numeric [2] -> [1], updating bib).
+    if opts.sync_previews {
+        let combined_refs: Vec<(&str, &str)> = parsed_parts
+            .iter()
+            .map(|p| {
+                let xml = working_parts
+                    .get(&p.name)
+                    .map(String::as_str)
+                    .unwrap_or(p.xml.as_str());
+                (p.name.as_str(), xml)
+            })
+            .collect();
+        let style_mode = opts
+            .style_mode
+            .unwrap_or_else(|| infer_preview_style_from_parts(&combined_refs));
+        report.style = Some(style_mode);
+        let has_bib = combined_refs
+            .iter()
+            .any(|(name, xml)| *name != "word/styles.xml" && xml.contains("ADDIN ZOTERO_BIBL"));
+        let (synced_updates, sync_rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &combined_refs,
+            style_mode,
+            SyncPreviewOptions {
+                with_bib: has_bib,
+                ..Default::default()
+            },
+        )?;
+        report.previews_updated = sync_rep.fields_updated + sync_rep.bib_entries_updated;
+        for (name, xml) in synced_updates {
+            working_parts.insert(name.clone(), xml);
+            modified_order.insert(name);
+        }
+    }
+
+    // Step 5: Validate all modified parts and collect output in input order.
+    let mut updated_parts = Vec::new();
+    for p in &parsed_parts {
+        if modified_order.contains(&p.name)
+            && let Some(final_xml) = working_parts.get(&p.name)
+        {
+            verify_well_formed_xml(final_xml)?;
+            if !p.is_style_part {
+                let idx = DocumentIndex::parse(final_xml)?;
+                let val = validate_citations(final_xml, &idx);
+                if !val.is_ok() {
+                    return Err(CiteError::BibParse(format!(
+                        "post-remove citation validation failed in {}: {}",
+                        p.name, val.errors[0].message
+                    )));
+                }
+            }
+            updated_parts.push((p.name.clone(), final_xml.clone()));
+        }
+    }
+
+    Ok((updated_parts, report))
+}
+
+fn payload_wants_super(payload: &Value, field_slice: &str) -> bool {
+    payload
+        .get("properties")
+        .and_then(|p| p.get("formattedCitation"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.contains(r"\super"))
+        || field_slice.contains(r#"w:val="superscript""#)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3465,13 +5716,23 @@ mod tests {
     fn detects_track_changes_touching_zotero_fields() {
         let e1 = sample_entry("K1", &["Smith"], "2024");
         let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "1", true).unwrap();
+        let en1 = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Lee&lt;/Author&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>(Lee)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
         let doc = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="5" w:author="Reviewer" w:date="2026-11-30T00:00:00Z">{f1}</w:ins></w:p></w:body></w:document>"#
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="5" w:author="Reviewer" w:date="2026-11-30T00:00:00Z">{f1}{en1}</w:ins></w:p></w:body></w:document>"#
         );
         let idx = DocumentIndex::parse(&doc).unwrap();
         let hazards = detect_zotero_track_changes_hazards(&doc, &idx);
-        assert_eq!(hazards.len(), 1);
+        assert_eq!(hazards.len(), 2);
         assert_eq!(hazards[0].citation_id.as_deref(), Some("cid1"));
+        assert!(hazards[0].reason.contains("zotero"));
+        assert_eq!(hazards[1].citation_id, None);
+        assert!(hazards[1].reason.contains("endnote"));
     }
 
     #[test]
@@ -4890,5 +7151,448 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn renders_csl_inline_html_to_ooxml_rtf_and_strips_strictly() {
+        let style = RunStyle::default();
+
+        // Supported CSL tags, nested stack, and CSS span attributes
+        let html = concat!(
+            "<b><i>BoldItalic</i></b> ",
+            "<em>Emph</em> <strong>Strong</strong> ",
+            "CO<sub>2</sub> H<sup>+</sup> ",
+            "<sc>Nasa</sc> ",
+            r#"<span class="nocase">DNA</span> "#,
+            r#"<span style="font-variant: small-caps">Isotope</span> "#,
+            r#"<span style="font-style: italic; font-weight: bold; vertical-align: super">Note</span>"#
+        );
+        let xml = csl_html_to_ooxml_runs(html, &style, false);
+        let wrapped = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{xml}</w:p></w:body></w:document>"#
+        );
+        verify_well_formed_xml(&wrapped).unwrap();
+        assert!(xml.contains("<w:b/><w:bCs/><w:i/><w:iCs/>"));
+        assert!(xml.contains(r#"<w:vertAlign w:val="subscript"/>"#));
+        assert!(xml.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(xml.contains("<w:smallCaps/>"));
+        assert_eq!(
+            strip_csl_inline_html(html),
+            "BoldItalic Emph Strong CO2 H+ Nasa DNA Isotope Note"
+        );
+
+        let rtf = csl_html_to_rtf("<i>see</i> CO<sub>2</sub> &amp; {test}");
+        assert_eq!(rtf, r"\i see\i0{} CO\sub 2\nosupersub{} & \{test\}");
+
+        // HTML entities decoded once before XML escaping (never double-decoded!)
+        let ent =
+            "A &amp; B &amp;lt; C &lt; 0.05 &#x2013; &#8212; &nbsp;&quot;q&quot; &apos;s&apos;";
+        let ent_plain = strip_csl_inline_html(ent);
+        assert_eq!(
+            ent_plain,
+            "A & B &lt; C < 0.05 \u{2013} \u{2014} \u{00A0}\"q\" 's'"
+        );
+        let ent_xml = csl_html_to_ooxml_runs(ent, &style, false);
+        assert!(ent_xml.contains("A &amp; B &amp;lt; C &lt; 0.05"));
+
+        // Strict literal '<' preservation for math, comparisons, unknown tags, and unbalanced tags
+        let literal =
+            "p < 0.01, T < 25 °C, a < b > c, <unknown>x</unknown>, </i>orphan, <i>unclosed";
+        assert_eq!(strip_csl_inline_html(literal), literal);
+        let lit_xml = csl_html_to_ooxml_runs(literal, &style, false);
+        assert!(!lit_xml.contains("<w:i/>"));
+        assert!(lit_xml.contains("p &lt; 0.01"));
+        assert!(lit_xml.contains("&lt;unknown&gt;x&lt;/unknown&gt;"));
+        assert!(lit_xml.contains("&lt;/i&gt;orphan"));
+        assert!(lit_xml.contains("&lt;i&gt;unclosed"));
+
+        // End-to-end sync_zotero_citation_previews_in_parts_with_options with inline HTML in prefix + title
+        let mut entry = sample_entry("HTML1", &["Smith"], "2024");
+        entry.title = "Rising CO<sub>2</sub> in <i>Escherichia coli</i> with p < 0.01".to_string();
+        entry.csl_json["title"] = json!(entry.title);
+        let field = ZoteroLiveBuilder::build_field_xml_with_specs(
+            "cidHtml1",
+            &[ResolvedCitationItem {
+                entry,
+                spec: CitationItemSpec {
+                    key: "HTML1".to_string(),
+                    prefix: Some("<i>see</i> ".to_string()),
+                    ..Default::default()
+                },
+            }],
+            "?",
+            false,
+            &style,
+        )
+        .unwrap();
+        let bibl = build_zotero_bib_field_xml(&style);
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{field}</w:p><w:p>{bibl}</w:p></w:body></w:document>"#
+        );
+        let (parts_out, rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::Apa7,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.fields_updated, 1);
+        assert_eq!(rep.bib_entries_updated, 1);
+        let synced = &parts_out[0].1;
+        let idx = DocumentIndex::parse(synced).unwrap();
+        assert!(validate_citations(synced, &idx).is_ok());
+        assert_eq!(idx.fields[0].display_text, "(see Smith, 2024)");
+        assert!(synced.contains(
+            r#"<w:i/><w:iCs/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>see</w:t>"#
+        ));
+        assert!(synced.contains(r#"<w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t>"#));
+        assert!(synced.contains("p &lt; 0.01"));
+        assert!(
+            idx.fields[1]
+                .display_text
+                .contains("Rising CO2 in Escherichia coli with p < 0.01")
+        );
+        let payload: Value =
+            serde_json::from_str(extract_zotero_json_slice(&idx.fields[0].instr_text).unwrap())
+                .unwrap();
+        assert_eq!(payload["properties"]["plainCitation"], "(see Smith, 2024)");
+        assert_eq!(
+            payload["properties"]["formattedCitation"],
+            r"(\i see\i0{} Smith, 2024)"
+        );
+
+        // Second sync is strictly idempotent
+        let (again, rep2) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", synced)],
+            PreviewCiteStyle::Apa7,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(again.is_empty());
+        assert_eq!(rep2.fields_updated, 0);
+        assert_eq!(rep2.bib_entries_updated, 0);
+    }
+
+    #[test]
+    fn renders_author_suffixes_particles_and_literals_across_styles() {
+        let make_custom_entry = |key: &str, authors: Value, year: &str| BibEntry {
+            key: key.to_string(),
+            uri: format!("http://zotero.org/users/999/items/{key}"),
+            title: format!("Study {key}"),
+            first_author: "Author".to_string(),
+            year: year.to_string(),
+            csl_json: json!({
+                "id": key,
+                "type": "article-journal",
+                "title": format!("Study {key}"),
+                "author": authors,
+                "container-title": "Nature",
+                "issued": { "date-parts": [[year.parse::<i64>().unwrap_or(2020)]] }
+            }),
+        };
+
+        let e_lee = make_custom_entry(
+            "LEE3",
+            json!([{ "family": "Lee", "given": "Robert B.", "suffix": "III" }]),
+            "2020",
+        );
+        let e_van = make_custom_entry(
+            "VAN1",
+            json!([{ "family": "Beethoven", "given": "Ludwig", "non-dropping-particle": "van" }]),
+            "1808",
+        );
+        let e_org = make_custom_entry(
+            "ORG1",
+            json!([{ "literal": "World Health Organization" }]),
+            "2021",
+        );
+
+        let f_lee = ZoteroLiveBuilder::build_field_xml("cLee", &[e_lee], "?", false).unwrap();
+        let f_van = ZoteroLiveBuilder::build_field_xml("cVan", &[e_van], "?", false).unwrap();
+        let f_org = ZoteroLiveBuilder::build_field_xml("cOrg", &[e_org], "?", false).unwrap();
+        let bibl = build_zotero_bib_field_xml(&RunStyle::default());
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f_lee}{f_van}{f_org}</w:p><w:p>{bibl}</w:p></w:body></w:document>"#
+        );
+
+        // GB/T 7714: LEE R B, III; VAN BEETHOVEN L; World Health Organization (literal preserved verbatim)
+        let (gbt_out, _) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gbt_idx = DocumentIndex::parse(&gbt_out[0].1).unwrap();
+        let gbt_bib = &gbt_idx.fields[3].display_text;
+        assert!(gbt_bib.contains("[1] LEE R B, III."), "gbt_bib={gbt_bib}");
+        assert!(
+            gbt_bib.contains("[2] VAN BEETHOVEN L."),
+            "gbt_bib={gbt_bib}"
+        );
+        assert!(
+            gbt_bib.contains("[3] World Health Organization."),
+            "gbt_bib={gbt_bib}"
+        );
+
+        // APA 7: in-text omits suffix/given; bibliography has Lee, R. B., III & van Beethoven, L.
+        let (apa_out, _) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::Apa7,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let apa_idx = DocumentIndex::parse(&apa_out[0].1).unwrap();
+        assert_eq!(apa_idx.fields[0].display_text, "(Lee, 2020)");
+        assert_eq!(apa_idx.fields[1].display_text, "(van Beethoven, 1808)");
+        assert_eq!(
+            apa_idx.fields[2].display_text,
+            "(World Health Organization, 2021)"
+        );
+        let apa_bib = &apa_idx.fields[3].display_text;
+        assert!(
+            apa_bib.contains("Lee, R. B., III (2020)."),
+            "apa_bib={apa_bib}"
+        );
+        assert!(
+            apa_bib.contains("van Beethoven, L. (1808)."),
+            "apa_bib={apa_bib}"
+        );
+        assert!(
+            apa_bib.contains("World Health Organization (2021)."),
+            "apa_bib={apa_bib}"
+        );
+
+        // IEEE: R. B. Lee, III & L. van Beethoven
+        let (ieee_out, _) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::IeeeNumeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ieee_idx = DocumentIndex::parse(&ieee_out[0].1).unwrap();
+        let ieee_bib = &ieee_idx.fields[3].display_text;
+        assert!(
+            ieee_bib.contains("[1] R. B. Lee, III,"),
+            "ieee_bib={ieee_bib}"
+        );
+        assert!(
+            ieee_bib.contains("[2] L. van Beethoven,"),
+            "ieee_bib={ieee_bib}"
+        );
+        assert!(
+            ieee_bib.contains("[3] World Health Organization,"),
+            "ieee_bib={ieee_bib}"
+        );
+
+        // Nature: Lee, R. B., III
+        let (nat_out, _) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::NatureNumeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let nat_idx = DocumentIndex::parse(&nat_out[0].1).unwrap();
+        let nat_bib = &nat_idx.fields[3].display_text;
+        assert!(nat_bib.contains("1. Lee, R. B., III."), "nat_bib={nat_bib}");
+
+        // Bilingual original-author token with comma suffix
+        assert_eq!(
+            format_original_author_token("Lee, Robert B., III", AuthorCase::Upper).as_deref(),
+            Some("LEE R B, III")
+        );
+    }
+
+    #[test]
+    fn removes_citations_across_parts_cleaning_brefs_whitespace_and_tracking() {
+        let e1 = sample_entry("K1", &["Smith"], "2020");
+        let e2 = sample_entry("K2", &["Jones"], "2021");
+        let e3 = sample_entry("K3", &["Lee"], "2022");
+
+        // 1. mutate_zotero_citation_items_with_opts: allow_delete=false errors, allow_delete=true deletes sole key
+        let f1_sole =
+            ZoteroLiveBuilder::build_field_xml("cidSole", &[e1.clone()], "[1]", true).unwrap();
+        let sole_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Claim </w:t></w:r>{f1_sole}<w:r><w:t>.</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let err = mutate_zotero_citation_items_with_opts(
+            &sole_doc,
+            "cidSole",
+            &[],
+            &["K1".to_string()],
+            &[],
+            &RunStyle::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CiteError::EmptyEntries));
+        let del_res = mutate_zotero_citation_items_with_opts(
+            &sole_doc,
+            "cidSole",
+            &[],
+            &["K1".to_string()],
+            &[],
+            &RunStyle::default(),
+            true,
+        )
+        .unwrap();
+        assert!(del_res.item_keys.is_empty());
+        let sole_idx = DocumentIndex::parse(&del_res.updated_doc_xml).unwrap();
+        assert_eq!(sole_idx.fields.len(), 0);
+        assert_eq!(sole_idx.paragraphs[0].plain_text, "Claim.");
+
+        // 2. Multi-part removal across body + footnotes, fldSimple, ZOTERO_BREF_* cleanup, _GoBack/_Ref preservation, whitespace, and numeric renumbering
+        let f_k1 =
+            ZoteroLiveBuilder::build_field_xml("cidBody1", &[e1.clone()], "[1]", true).unwrap();
+        let f_k2 =
+            ZoteroLiveBuilder::build_field_xml("cidBody2", &[e2.clone()], "[2]", true).unwrap();
+        let f_k1_k2 = ZoteroLiveBuilder::build_field_xml(
+            "cidMulti",
+            &[e1.clone(), e2.clone()],
+            "[1,2]",
+            true,
+        )
+        .unwrap();
+        let f_k3 =
+            ZoteroLiveBuilder::build_field_xml("cidFoot3", &[e3.clone()], "[3]", true).unwrap();
+        let bibl = build_zotero_bib_field_xml(&RunStyle::default());
+
+        let simple_instr = escape_xml_attr(
+            r#" ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"cidSimple","properties":{"plainCitation":"[1]"},"citationItems":[{"id":"K1","uris":["http://zotero.org/users/999/items/K1"],"itemData":{"id":"K1","type":"article-journal","title":"Title K1","author":[{"family":"Smith"}],"issued":{"date-parts":[[2020]]}}}]} "#,
+        );
+        let fld_simple = format!(
+            r#"<w:fldSimple w:instr="{simple_instr}"><w:r><w:t>[1]</w:t></w:r></w:fldSimple>"#
+        );
+
+        let body_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:bookmarkStart w:id="1" w:name="_RefKeep1"/><w:bookmarkStart w:id="2" w:name="ZOTERO_BREF_rm1"/><w:r><w:t xml:space="preserve">First text </w:t></w:r>{f_k1}<w:bookmarkEnd w:id="2"/><w:r><w:t>.</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Mid word </w:t></w:r>{fld_simple}<w:r><w:t xml:space="preserve"> next.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:bookmarkStart w:id="3" w:name="ZOTERO_BREF_keep2"/>{f_k2}<w:bookmarkEnd w:id="3"/><w:r><w:t xml:space="preserve"> survives.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Mixed </w:t></w:r>{f_k1_k2}<w:r><w:t>.</w:t></w:r><w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/></w:p>"#,
+                r#"<w:p>{bibl}</w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            f_k1 = f_k1,
+            fld_simple = fld_simple,
+            f_k2 = f_k2,
+            f_k1_k2 = f_k1_k2,
+            bibl = bibl,
+        );
+        let fn_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p>{f_k3}<w:r><w:t xml:space="preserve"> note tail.</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+        );
+
+        let (updated_parts, rem_rep) = remove_zotero_citation_fields(
+            &[
+                ("word/document.xml", &body_xml),
+                ("word/footnotes.xml", &fn_xml),
+            ],
+            &CiteRemoveOptions {
+                field_ids: Vec::new(),
+                keys: vec!["K1".to_string(), "K3".to_string()],
+                track: false,
+                author: None,
+                sync_previews: true,
+                style_mode: Some(PreviewCiteStyle::Gbt7714Numeric),
+                trim_whitespace: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rem_rep.fields_removed, 3); // cidBody1, cidSimple, cidFoot3
+        assert_eq!(rem_rep.fields_shrunk, 1); // cidMulti shrunk to K2 only
+        assert_eq!(rem_rep.bookmarks_removed, 1); // ZOTERO_BREF_rm1
+
+        let new_body = &updated_parts
+            .iter()
+            .find(|(n, _)| n == "word/document.xml")
+            .unwrap()
+            .1;
+        let new_fn = &updated_parts
+            .iter()
+            .find(|(n, _)| n == "word/footnotes.xml")
+            .unwrap()
+            .1;
+        verify_well_formed_xml(new_body).unwrap();
+        verify_well_formed_xml(new_fn).unwrap();
+
+        let b_idx = DocumentIndex::parse(new_body).unwrap();
+        assert!(validate_citations(new_body, &b_idx).is_ok());
+        assert_eq!(b_idx.paragraphs[0].plain_text, "First text.");
+        assert_eq!(b_idx.paragraphs[1].plain_text, "Mid word next.");
+        assert_eq!(b_idx.paragraphs[2].plain_text, "[1] survives."); // renumbered [2] -> [1]
+        assert_eq!(b_idx.paragraphs[3].plain_text, "Mixed [1].");
+        assert!(!new_body.contains("ZOTERO_BREF_rm1"));
+        assert!(new_body.contains("ZOTERO_BREF_keep2"));
+        assert!(new_body.contains("_RefKeep1"));
+        assert!(new_body.contains("_GoBack"));
+
+        let f_idx = DocumentIndex::parse(new_fn).unwrap();
+        assert!(validate_citations(new_fn, &f_idx).is_ok());
+        assert_eq!(f_idx.paragraphs[0].plain_text, "note tail.");
+
+        // 3. --track mode: deletes field codes & ZOTERO_BREF_* and wraps visible text in <w:del><w:r><w:delText>,
+        //    plus direct excision inside same-author <w:ins>
+        let f_t1 =
+            ZoteroLiveBuilder::build_field_xml("cidTrk1", &[e1.clone()], "[1]", true).unwrap();
+        let f_t2 =
+            ZoteroLiveBuilder::build_field_xml("cidTrk2", &[e2.clone()], "[2]", true).unwrap();
+        let trk_doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:bookmarkStart w:id="4" w:name="ZOTERO_BREF_trk1"/><w:r><w:t xml:space="preserve">Alpha </w:t></w:r>{f_t1}<w:bookmarkEnd w:id="4"/><w:r><w:t>.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:ins w:id="10" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:r><w:t xml:space="preserve">Beta </w:t></w:r>{f_t2}</w:ins><w:r><w:t>.</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            f_t1 = f_t1,
+            f_t2 = f_t2,
+        );
+        let (trk_out, trk_rep) = remove_zotero_citation_fields(
+            &[("word/document.xml", &trk_doc)],
+            &CiteRemoveOptions {
+                field_ids: vec!["cidTrk1".to_string(), "cidTrk2".to_string()],
+                keys: Vec::new(),
+                track: true,
+                author: Some("Editor".to_string()),
+                sync_previews: true,
+                style_mode: Some(PreviewCiteStyle::Gbt7714Numeric),
+                trim_whitespace: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(trk_rep.fields_removed, 2);
+        assert_eq!(trk_rep.tracked_deletions, 1); // cidTrk1 wrapped in <w:del>, cidTrk2 directly excised from same-author <w:ins>
+        assert_eq!(trk_rep.bookmarks_removed, 1);
+        let trk_xml = &trk_out[0].1;
+        verify_well_formed_xml(trk_xml).unwrap();
+        let trk_idx = DocumentIndex::parse(trk_xml).unwrap();
+        assert!(validate_citations(trk_xml, &trk_idx).is_ok());
+        assert_eq!(trk_idx.fields.len(), 0);
+        assert!(!trk_xml.contains("ZOTERO_BREF_trk1"));
+        assert!(trk_xml.contains(r#"<w:del w:id="11" w:author="Editor""#));
+        assert!(trk_xml.contains("<w:delText>[1]</w:delText>"));
+        assert_eq!(trk_idx.paragraphs[0].final_text, "Alpha .");
+        assert_eq!(trk_idx.paragraphs[0].original_text, "Alpha [1].");
+        assert!(!trk_xml.contains("cidTrk2"));
     }
 }

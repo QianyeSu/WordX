@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use crate::CiteError;
 use crate::backend::BibEntry;
 use crate::bib_file::{csl_object_to_bib_entry, parse_csl_json, parse_csl_value};
+use crate::zotero_db::parse_zotero_firstname_suffix;
 
 pub const DEFAULT_BBT_ENDPOINT: &str = "127.0.0.1:23119";
 pub const DEFAULT_BBT_RPC_PATH: &str = "/better-bibtex/json-rpc";
@@ -705,6 +706,15 @@ fn normalize_bbt_search_item(raw: &Value) -> Result<Map<String, Value>, CiteErro
                     .filter(|s| !s.trim().is_empty())
                 {
                     authors.push(json!({ "literal": name.trim() }));
+                } else if c.get("fieldMode").and_then(|v| v.as_i64()) == Some(1) {
+                    let fam = c
+                        .get("lastName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !fam.is_empty() {
+                        authors.push(json!({ "literal": fam }));
+                    }
                 } else {
                     let fam = c
                         .get("lastName")
@@ -716,10 +726,21 @@ fn normalize_bbt_search_item(raw: &Value) -> Result<Map<String, Value>, CiteErro
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .trim();
-                    if !fam.is_empty() && !giv.is_empty() {
-                        authors.push(json!({ "family": fam, "given": giv }));
-                    } else if !fam.is_empty() {
-                        authors.push(json!({ "family": fam }));
+                    if !fam.is_empty() {
+                        let (given_opt, suffix_opt, comma_suffix) =
+                            parse_zotero_firstname_suffix(giv);
+                        let mut person = Map::new();
+                        person.insert("family".to_string(), json!(fam));
+                        if let Some(g) = given_opt {
+                            person.insert("given".to_string(), json!(g));
+                        }
+                        if let Some(s) = suffix_opt {
+                            person.insert("suffix".to_string(), json!(s));
+                        }
+                        if comma_suffix {
+                            person.insert("comma-suffix".to_string(), json!(true));
+                        }
+                        authors.push(Value::Object(person));
                     }
                 }
             }

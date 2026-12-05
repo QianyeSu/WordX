@@ -738,6 +738,8 @@ pub struct BatchSummary {
     pub destination: Option<String>,
     pub raw_copied_entries: Option<usize>,
     pub rewritten_entries: Option<usize>,
+    pub sha256_before: Option<String>,
+    pub sha256_after: Option<String>,
     pub details: Vec<String>,
 }
 
@@ -2029,6 +2031,7 @@ pub fn execute_batch_script(
 
     let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track_used, commit)?;
+    let hashes = crate::output::WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     Ok(BatchSummary {
         ops_executed: details.len(),
         track_changes_enabled: track_used,
@@ -2038,6 +2041,8 @@ pub fn execute_batch_script(
             .map(|r| r.destination.display().to_string()),
         raw_copied_entries: save_rep.as_ref().map(|r| r.raw_copied_entries),
         rewritten_entries: save_rep.as_ref().map(|r| r.rewritten_entries),
+        sha256_before: hashes.sha256_before,
+        sha256_after: hashes.sha256_after,
         details,
     })
 }
@@ -2411,7 +2416,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        execute_batch_script(
+        let pre_res = execute_batch_script(
             &src,
             Some(&out_preserve),
             preserve_script,
@@ -2421,6 +2426,11 @@ mod tests {
             CommitOptions::default(),
         )
         .unwrap();
+        assert!(pre_res.sha256_before.is_none());
+        assert_eq!(
+            pre_res.sha256_after.as_deref(),
+            Some(wordx_pkg::sha256_file_hex(&out_preserve).unwrap().as_str())
+        );
         let pkg_pre = DocxPackage::open(&out_preserve).unwrap();
         let xml_pre = pkg_pre.read_part_string("word/document.xml").unwrap();
         let idx_pre = DocumentIndex::parse(&xml_pre).unwrap();

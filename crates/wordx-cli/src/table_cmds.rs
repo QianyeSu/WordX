@@ -19,6 +19,7 @@ use crate::commands::{CommitOptions, commit_package};
 use crate::figure_cmds::{
     CrossDocUpdateOutcome, apply_cross_docs_renumber, build_xref_opts, parse_label_list,
 };
+use crate::output::emit_write_json;
 
 #[derive(Debug, Serialize)]
 struct TableWithCrossDocsReport<'a, T: Serialize> {
@@ -84,7 +85,7 @@ pub fn cmd_table_sync(
         track,
         author,
     )?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
     let cross_reports = if cross_docs.is_empty() {
         Vec::new()
     } else {
@@ -109,19 +110,17 @@ pub fn cmd_table_sync(
 
     if json_out {
         if cross_reports.is_empty() {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-            );
+            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
         } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&TableWithCrossDocsReport {
+            emit_write_json(
+                &TableWithCrossDocsReport {
                     primary: &rep,
                     cross_docs: &cross_reports,
-                })
-                .map_err(|e| e.to_string())?
-            );
+                },
+                dest,
+                commit.dry_run,
+                save_rep.as_ref(),
+            )?;
         }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
@@ -242,7 +241,7 @@ pub fn cmd_table_reorder(
         track,
         author,
     )?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
     let cross_reports = if cross_docs.is_empty() {
         Vec::new()
     } else {
@@ -268,19 +267,17 @@ pub fn cmd_table_reorder(
 
     if json_out {
         if cross_reports.is_empty() {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-            );
+            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
         } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&TableWithCrossDocsReport {
+            emit_write_json(
+                &TableWithCrossDocsReport {
                     primary: &rep,
                     cross_docs: &cross_reports,
-                })
-                .map_err(|e| e.to_string())?
-            );
+                },
+                dest,
+                commit.dry_run,
+                save_rep.as_ref(),
+            )?;
         }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
@@ -339,13 +336,10 @@ pub fn cmd_table_link(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_link(&mut pkg, scope, numbering, custom_label)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -393,15 +387,13 @@ pub fn cmd_table_style(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_style_with_opts(&mut pkg, table_idx, preset, repeat_header, cant_split)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Styled table {table_idx} with preset '{preset}' ({} cells updated) -> {}",
@@ -464,6 +456,7 @@ pub fn cmd_table_insert_row(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let cells: Vec<String> = cells_raw.split(delimiter).map(str::to_string).collect();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_insert_row(
@@ -472,10 +465,7 @@ pub fn cmd_table_insert_row(
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Inserted row before row {before_row} ({} cells) into table {table_idx} -> {}",
@@ -546,6 +536,7 @@ pub fn cmd_table_delete_row_tracked(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_delete_row_tracked(
         &mut pkg,
@@ -558,10 +549,7 @@ pub fn cmd_table_delete_row_tracked(
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         let verb = if track { "Marked deleted" } else { "Deleted" };
         println!(
@@ -635,15 +623,13 @@ pub fn cmd_table_convert_to_text(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_convert_to_text(&mut pkg, table_idx)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Converted table {table_idx} to {} paragraph(s) -> {}",
@@ -698,13 +684,10 @@ pub fn cmd_eq_sync(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_eq_sync(&mut pkg, numbering, track, author)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -762,13 +745,10 @@ pub fn cmd_eq_link(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_eq_link(&mut pkg, numbering)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -832,13 +812,12 @@ pub fn cmd_table_merge(
         r2,
         c2,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -896,13 +875,12 @@ pub fn cmd_table_split(
         row,
         col,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -980,13 +958,12 @@ pub fn cmd_table_widths(
         widths,
         percent: is_percent,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1189,13 +1166,12 @@ pub fn cmd_table_props(
         table: table_idx,
         updates: rep.replacements,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1253,14 +1229,13 @@ pub fn cmd_table_set_formula(
     let out = TableFormulaCliReport {
         report: rep,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1440,14 +1415,13 @@ pub fn cmd_table_from_csv(
     let out = TableFromCsvCliOut {
         report: rep,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(

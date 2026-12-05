@@ -149,8 +149,8 @@ fn piped_cli_commands_exit_zero_without_panic_on_stdout_broken_pipe() {
         5,
     );
     assert!(
-        lint_json_head.trim_start().starts_with('['),
-        "expected JSON array prefix, got: {lint_json_head:?}"
+        lint_json_head.trim_start().starts_with('{'),
+        "expected JSON object prefix, got: {lint_json_head:?}"
     );
 
     // 2. `wordx lint <doc> --profile nature | head -n 5`

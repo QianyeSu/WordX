@@ -245,11 +245,9 @@ impl ZoteroLiveBuilder {
             return Err(CiteError::EmptyEntries);
         }
 
-        let formatted_citation = if superscript {
-            format!(r"\super {display_text}\nosupersub{{}}")
-        } else {
-            display_text.to_string()
-        };
+        let plain_citation = crate::bib_sync::strip_csl_inline_html(display_text);
+        let formatted_citation =
+            crate::bib_sync::csl_html_to_rtf_with_base(display_text, superscript);
 
         let items: Vec<Value> = items_with_specs
             .iter()
@@ -262,7 +260,7 @@ impl ZoteroLiveBuilder {
             "properties": {
                 "unsorted": false,
                 "formattedCitation": formatted_citation,
-                "plainCitation": display_text,
+                "plainCitation": plain_citation,
                 "noteIndex": note_index
             },
             "citationItems": items,
@@ -272,9 +270,7 @@ impl ZoteroLiveBuilder {
         let json_str = serde_json::to_string(&payload)?;
         let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_str} ");
         let field_rpr = RunBuilder::from_style("", style).build_rpr_xml();
-        let display_run = RunBuilder::from_style(display_text, style)
-            .superscript(superscript)
-            .build_xml();
+        let display_run = crate::bib_sync::csl_html_to_ooxml_runs(display_text, style, superscript);
 
         // Chunk instruction text at <= 512 chars per <w:instrText> run, matching native Word behavior.
         let chars: Vec<char> = full_instr.chars().collect();

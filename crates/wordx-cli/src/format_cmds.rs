@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -12,13 +12,14 @@ use wordx_review::{
     HardenTocStylesReport, HeaderFooterKind, HeaderFooterListReport, HeaderFooterSlot, IndentSpec,
     LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, MathFormatOptions, MathFormatReport,
     OrientationKind, PageBorderResult, PageBorderSpec, PageBorderStyle, PageLayoutSpec,
-    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SectionBreakKind,
-    SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec, TextFormatSpec,
-    TocInsertOptions, TocKind, UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec,
-    apply_paragraph_style, apply_watermark, audit_font_table, clean_stray_outline_levels,
-    clean_unused_fonts_in_font_table, clear_direct_formatting, create_or_update_style,
-    default_minimal_styles_xml, ensure_styles_in_content_types, ensure_styles_in_rels, format_math,
-    format_para, format_preset, format_text, harden_bibliography_paragraphs_with_opts,
+    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, ScopeQuery,
+    SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec,
+    TextFormatSpec, TocInsertOptions, TocKind, UnlinkHeaderFooterResult, WatermarkResult,
+    WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
+    clean_stray_outline_levels, clean_unused_fonts_in_font_table, clear_direct_formatting,
+    create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
+    ensure_styles_in_rels, format_math, format_math_in_scope, format_para_with_clear_tabs,
+    format_preset, format_text, harden_bibliography_paragraphs_with_opts,
     harden_bibliography_styles, harden_toc_styles, insert_or_refresh_toc_field_with_opts,
     insert_section_break, inspect_formatting, list_headers_footers, list_sections, list_styles,
     normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value, parse_toc_level_range,
@@ -27,9 +28,62 @@ use wordx_review::{
     unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
+use wordx_span::settings::{parse_compatibility_mode, upgrade_compatibility_mode_in_settings};
 
 use crate::commands::{CommitOptions, commit_package, parse_range};
+use crate::doc_cmds::ensure_settings_part_registered;
 use crate::figure_cmds::enable_update_fields_in_settings;
+use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_format_scope(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    idx: &DocumentIndex,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    anchor: Option<&str>,
+    scope_query: &ScopeQuery,
+) -> Result<ParaScope, String> {
+    let has_scope_query = !scope_query.is_empty();
+    let flags = [all, range.is_some(), anchor.is_some(), has_scope_query]
+        .into_iter()
+        .filter(|b| *b)
+        .count();
+    if flags == 0 {
+        return Err(
+            "must specify one scope: --all, --range, --para, --anchor, --section, --style, --contains, --body-only, --headings-only, or --tables-only".to_string(),
+        );
+    }
+    if flags > 1 {
+        return Err(
+            "specify only one scope among --all, --range, --anchor, and scope filters (--para/--section/--style/--contains/--body-only/--headings-only/--tables-only)".to_string(),
+        );
+    }
+    if all {
+        Ok(ParaScope::All { include_tables })
+    } else if let Some(r) = range {
+        let (s, e) = parse_range(Some(r), idx.paragraphs.len())?;
+        Ok(ParaScope::Range(s, e))
+    } else if let Some(a) = anchor {
+        let sel = ParaSelector::from_args(None, Some(a)).map_err(|e| e.to_string())?;
+        Ok(ParaScope::Single(sel))
+    } else {
+        scope_query
+            .to_para_scope(doc_xml, styles_xml, idx)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "empty scope filter".to_string())
+    }
+}
+
+fn scope_query_from_para_style(para: Option<&str>, style: Option<&str>) -> ScopeQuery {
+    ScopeQuery {
+        paras: para.map(|p| vec![p.to_string()]).unwrap_or_default(),
+        style: style.map(str::to_string),
+        ..Default::default()
+    }
+}
 
 pub fn build_para_scope(
     total: usize,
@@ -93,11 +147,28 @@ pub fn build_para_scope(
     }
 }
 
+#[allow(dead_code)]
 pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> Result<(), String> {
+    cmd_format_inspect_with_scope(path, range, &ScopeQuery::default(), json_out)
+}
+
+pub fn cmd_format_inspect_with_scope(
+    path: &Path,
+    range: Option<&str>,
+    scope_query: &ScopeQuery,
+    json_out: bool,
+) -> Result<(), String> {
+    if range.is_some() && !scope_query.is_empty() {
+        return Err(
+            "specify either --range or scope filters (--para/--section/--style/--contains/--body-only/--headings-only/--tables-only), not both"
+                .to_string(),
+        );
+    }
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
+    let styles_xml = pkg.read_part_string("word/styles.xml").ok();
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let range_tuple = if range.is_some() {
         Some(parse_range(range, idx.paragraphs.len())?)
@@ -105,7 +176,15 @@ pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> R
         None
     };
 
-    let rep = inspect_formatting(&doc_xml, &idx, range_tuple).map_err(|e| e.to_string())?;
+    let mut rep = inspect_formatting(&doc_xml, &idx, range_tuple).map_err(|e| e.to_string())?;
+    if !scope_query.is_empty() {
+        let target_set: BTreeSet<usize> = scope_query
+            .resolve(&doc_xml, styles_xml.as_deref(), &idx)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        rep.paragraphs.retain(|p| target_set.contains(&p.index));
+    }
     if json_out {
         println!(
             "{}",
@@ -337,6 +416,7 @@ pub fn cmd_format_text(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_text_with_opts(
     input: &Path,
     output: Option<&Path>,
@@ -361,14 +441,69 @@ pub fn cmd_format_text_with_opts(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    if para.is_some() && style.is_some() {
+        return Err(
+            "specify only one scope among --all, --range, --para/--anchor, and --style".to_string(),
+        );
+    }
+    let scope_query = scope_query_from_para_style(para, style);
+    cmd_format_text_with_scope(
+        input,
+        output,
+        all,
+        include_tables,
+        range,
+        anchor,
+        &scope_query,
+        font,
+        east_asia,
+        size,
+        color,
+        bold,
+        italic,
+        caps,
+        underline,
+        highlight,
+        clear_char_spacing,
+        sync_numbering,
+        replace_font,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_text_with_scope(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    anchor: Option<&str>,
+    scope_query: &ScopeQuery,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size: Option<&str>,
+    color: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    caps: Option<&str>,
+    underline: Option<&str>,
+    highlight: Option<&str>,
+    clear_char_spacing: bool,
+    sync_numbering: bool,
+    replace_font: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     if let Some(rf_spec) = replace_font {
         let has_other_text_flags = all
             || include_tables
             || range.is_some()
-            || para.is_some()
             || anchor.is_some()
-            || style.is_some()
+            || !scope_query.is_empty()
             || font.is_some()
             || east_asia.is_some()
             || size.is_some()
@@ -387,7 +522,6 @@ pub fn cmd_format_text_with_opts(
             );
         }
         let (from, to) = parse_replace_font_spec(rf_spec)?;
-        let dry_run = commit.dry_run;
         let has_if_match = commit.expected_sha256.is_some();
         let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
         let mut rep = apply_replace_font(&mut pkg, &from, &to, dry_run)?;
@@ -396,12 +530,10 @@ pub fn cmd_format_text_with_opts(
         } else {
             None
         };
+        let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
         rep.destination = save_rep.map(|sr| sr.destination.display().to_string());
         if json_out {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-            );
+            emit_write_json_with_hashes(&rep, &hashes)?;
         } else if let Some(ref d) = rep.destination {
             println!(
                 "[OK] Replaced font '{}' -> '{}' ({} element(s), {} attr(s) across {} part(s)) -> {}",
@@ -433,15 +565,17 @@ pub fn cmd_format_text_with_opts(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
+    let styles_xml = pkg.read_part_string("word/styles.xml").ok();
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let scope = build_para_scope(
-        idx.paragraphs.len(),
+    let scope = resolve_format_scope(
+        &doc_xml,
+        styles_xml.as_deref(),
+        &idx,
         all,
         include_tables,
         range,
-        para,
         anchor,
-        style,
+        scope_query,
     )?;
     let target_paras = resolve_scope(&idx, &scope).map_err(|e| e.to_string())?;
 
@@ -486,20 +620,12 @@ pub fn cmd_format_text_with_opts(
         let numbering_xml = pkg
             .read_part_string("word/numbering.xml")
             .map_err(|e| e.to_string())?;
-        let styles_xml = if pkg.has_part("word/styles.xml") {
-            Some(
-                pkg.read_part_string("word/styles.xml")
-                    .map_err(|e| e.to_string())?,
-            )
-        } else {
-            None
-        };
         let (updated_nxml, sync_rep) = sync_heading_numbering_fonts(
             &updated,
             &numbering_xml,
             styles_xml.as_deref(),
             &target_paras,
-            style,
+            scope_query.style.as_deref(),
             &spec,
         )
         .map_err(|e| e.to_string())?;
@@ -512,10 +638,7 @@ pub fn cmd_format_text_with_opts(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         let sync_note = if synced_levels > 0 {
             format!(" (synced {synced_levels} numbering level(s))")
@@ -598,7 +721,7 @@ pub fn cmd_format_para(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_para_with_opts(
     input: &Path,
     output: Option<&Path>,
@@ -630,20 +753,94 @@ pub fn cmd_format_para_with_opts(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    if para.is_some() && style.is_some() {
+        return Err(
+            "specify only one scope among --all, --range, --para/--anchor, and --style".to_string(),
+        );
+    }
+    let scope_query = scope_query_from_para_style(para, style);
+    cmd_format_para_with_scope(
+        input,
+        output,
+        all,
+        include_tables,
+        range,
+        anchor,
+        &scope_query,
+        align,
+        line_spacing,
+        space_before,
+        space_after,
+        first_line,
+        hanging,
+        left_indent,
+        right_indent,
+        set_style,
+        keep_next,
+        keep_lines,
+        page_break_before,
+        widow_control,
+        auto_space_cjk,
+        kinsoku,
+        overflow_punct,
+        bidi,
+        suppress_line_numbers,
+        outline_lvl,
+        false,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_para_with_scope(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    anchor: Option<&str>,
+    scope_query: &ScopeQuery,
+    align: Option<&str>,
+    line_spacing: Option<&str>,
+    space_before: Option<&str>,
+    space_after: Option<&str>,
+    first_line: Option<&str>,
+    hanging: Option<&str>,
+    left_indent: Option<&str>,
+    right_indent: Option<&str>,
+    set_style: Option<&str>,
+    keep_next: Option<bool>,
+    keep_lines: Option<bool>,
+    page_break_before: Option<bool>,
+    widow_control: Option<bool>,
+    auto_space_cjk: Option<bool>,
+    kinsoku: Option<bool>,
+    overflow_punct: Option<bool>,
+    bidi: Option<bool>,
+    suppress_line_numbers: Option<bool>,
+    outline_lvl: Option<&str>,
+    clear_tabs: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
+    let styles_xml = pkg.read_part_string("word/styles.xml").ok();
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let scope = build_para_scope(
-        idx.paragraphs.len(),
+    let scope = resolve_format_scope(
+        &doc_xml,
+        styles_xml.as_deref(),
+        &idx,
         all,
         include_tables,
         range,
-        para,
         anchor,
-        style,
+        scope_query,
     )?;
 
     let spec = ParaFormatSpec {
@@ -692,15 +889,13 @@ pub fn cmd_format_para_with_opts(
         outline_lvl: outline_lvl.map(parse_outline_level_opt).transpose()?,
     };
 
-    let (updated, rep) = format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
+    let (updated, rep) = format_para_with_clear_tabs(&doc_xml, &idx, &scope, &spec, clear_tabs)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Formatted {} paragraph(s) -> {}",
@@ -849,14 +1044,12 @@ pub fn cmd_format_page(
         col_sep,
     };
 
+    let dry_run = commit.dry_run;
     let rep = apply_format_page_pkg(&mut pkg, section, &spec)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Updated {} section(s) page layout -> {}",
@@ -886,15 +1079,13 @@ pub fn cmd_format_preset(
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
 
+    let dry_run = commit.dry_run;
     let (updated, rep) = format_preset(&doc_xml, preset).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Applied preset '{preset_name}' ({} updates) -> {}",
@@ -990,6 +1181,7 @@ pub fn cmd_format_break(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let rep = BreakReport {
         after: after.to_string(),
         kind: SectionBreakKind::parse(kind)
@@ -999,10 +1191,7 @@ pub fn cmd_format_break(
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let tail = rep
@@ -1037,16 +1226,14 @@ pub fn cmd_format_page_break(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let rep = PageBreakReport {
         after: after.to_string(),
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1103,6 +1290,7 @@ pub fn cmd_format_landscape(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let rep = LandscapeReport {
         start_para: start_p,
         end_para: end_p,
@@ -1110,10 +1298,7 @@ pub fn cmd_format_landscape(
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1173,6 +1358,7 @@ pub fn cmd_format_page_num(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let rep = PageNumReport {
         section: section_idx,
         format: format.map(str::to_string),
@@ -1182,10 +1368,7 @@ pub fn cmd_format_page_num(
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1361,16 +1544,14 @@ pub fn cmd_format_fonts_clean(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = CleanUnusedFontsCliReport {
         report: rep,
         dry_run,
         destination: save_rep.map(|sr| sr.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1671,14 +1852,12 @@ pub fn cmd_format_style_set_with_opts(
         sync_numbering,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     rep.dry_run = dry_run;
     rep.destination = save_rep.map(|r| r.destination.display().to_string());
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let sync_note = if rep.numbering_levels_synced > 0 {
@@ -1712,6 +1891,7 @@ pub fn apply_format_clear(pkg: &mut DocxPackage, range: &str) -> Result<usize, S
     Ok(e.saturating_sub(s))
 }
 
+#[allow(dead_code)]
 pub fn cmd_format_clear(
     input: &Path,
     output: Option<&Path>,
@@ -1719,10 +1899,64 @@ pub fn cmd_format_clear(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_format_clear_with_scope(
+        input,
+        output,
+        false,
+        false,
+        Some(range),
+        None,
+        &ScopeQuery::default(),
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_clear_with_scope(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    anchor: Option<&str>,
+    scope_query: &ScopeQuery,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let count = apply_format_clear(&mut pkg, range)?;
+    let mut doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let styles_xml = pkg.read_part_string("word/styles.xml").ok();
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let scope = resolve_format_scope(
+        &doc_xml,
+        styles_xml.as_deref(),
+        &idx,
+        all,
+        include_tables,
+        range,
+        anchor,
+        scope_query,
+    )?;
+    let indices = resolve_scope(&idx, &scope).map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    let mut run_idx = 0usize;
+    while run_idx < indices.len() {
+        let start = indices[run_idx];
+        let mut end = start + 1;
+        while run_idx + 1 < indices.len() && indices[run_idx + 1] == end {
+            run_idx += 1;
+            end += 1;
+        }
+        doc_xml = clear_direct_formatting(&doc_xml, start, end).map_err(|e| e.to_string())?;
+        count += end - start;
+        run_idx += 1;
+    }
+    pkg.set_part_string("word/document.xml", &doc_xml);
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     #[derive(Serialize)]
@@ -1732,17 +1966,17 @@ pub fn cmd_format_clear(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let rep = ClearReport {
-        range: range.to_string(),
+        range: range
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{count} paragraph(s)")),
         paragraphs_cleared: count,
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1954,16 +2188,14 @@ pub fn cmd_format_toc_with_opts(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let rep = TocCliReport {
         report: toc_rep,
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let open_mode = if rep.report.update_fields_enabled {
@@ -2166,6 +2398,7 @@ pub fn cmd_format_bib_style(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let full = apply_format_bib_style_full(&mut pkg, opts)?;
@@ -2182,15 +2415,13 @@ pub fn cmd_format_bib_style(
         report: FormatBibStyleFullReport,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = BibStyleCliReport {
         report: full,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.report.styles.dry_run {
             "[DRY-RUN]"
@@ -2249,16 +2480,14 @@ pub fn cmd_format_toc_styles(
         styles_updated: usize,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = TocStylesCliReport {
         report: rep,
         styles_updated,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.report.dry_run {
             "[DRY-RUN]"
@@ -2322,15 +2551,13 @@ pub fn cmd_format_clean_outline(
         report: CleanOutlineReport,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = CleanOutlineCliReport {
         report: rep,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.report.dry_run {
             "[DRY-RUN]"
@@ -2599,6 +2826,7 @@ pub fn cmd_header_footer_set(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = SetCliReport {
         section_idx: res.section_idx,
         slot: res.slot,
@@ -2612,10 +2840,7 @@ pub fn cmd_header_footer_set(
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2662,6 +2887,7 @@ pub fn cmd_header_footer_unlink(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = UnlinkCliReport {
         section_idx: res.section_idx,
         slot: res.slot,
@@ -2674,10 +2900,7 @@ pub fn cmd_header_footer_unlink(
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2696,6 +2919,7 @@ pub fn cmd_header_footer_unlink(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn apply_format_math(
     pkg: &mut DocxPackage,
     font: &str,
@@ -2715,7 +2939,7 @@ pub fn apply_format_math(
     Ok(rep)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_math(
     input: &Path,
     output: Option<&Path>,
@@ -2725,10 +2949,68 @@ pub fn cmd_format_math(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_format_math_with_scope(
+        input,
+        output,
+        false,
+        false,
+        None,
+        None,
+        &ScopeQuery::default(),
+        font,
+        fix_minus,
+        normalize_sty,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_math_with_scope(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    anchor: Option<&str>,
+    scope_query: &ScopeQuery,
+    font: &str,
+    fix_minus: bool,
+    normalize_sty: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let report = apply_format_math(&mut pkg, font, fix_minus, normalize_sty)?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let styles_xml = pkg.read_part_string("word/styles.xml").ok();
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let scope = if !all && range.is_none() && anchor.is_none() && scope_query.is_empty() {
+        None
+    } else {
+        Some(resolve_format_scope(
+            &doc_xml,
+            styles_xml.as_deref(),
+            &idx,
+            all,
+            include_tables,
+            range,
+            anchor,
+            scope_query,
+        )?)
+    };
+    let opts = MathFormatOptions {
+        font: font.to_string(),
+        fix_minus,
+        normalize_sty,
+    };
+    let (updated, report) =
+        format_math_in_scope(&doc_xml, styles_xml.as_deref(), scope.as_ref(), &opts)
+            .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     #[derive(Serialize)]
@@ -2737,20 +3019,29 @@ pub fn cmd_format_math(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = MathCliReport {
         report,
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let patched_note = if out.report.patched_paras.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = out
+                .report
+                .patched_paras
+                .iter()
+                .map(|p| format!("p{p}"))
+                .collect();
+            format!(", patched_paras=[{}]", list.join(","))
+        };
         println!(
-            "{prefix} Normalized math ({} block(s), {} run(s)): font='{}' (updated={}, inserted={}), sty={}, minus_fixed={}{}",
+            "{prefix} Normalized math ({} block(s), {} run(s)): font='{}' (updated={}, inserted={}), sty={}, minus_fixed={}{}{}",
             out.report.math_blocks_scanned,
             out.report.runs_scanned,
             out.report.font,
@@ -2758,7 +3049,100 @@ pub fn cmd_format_math(
             out.report.fonts_inserted,
             out.report.sty_normalized,
             out.report.minus_fixed,
+            patched_note,
             out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FormatCompatReport {
+    pub mode_before: Option<u32>,
+    pub mode_after: Option<u32>,
+    pub changed: bool,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_format_compat(
+    input: &Path,
+    output: Option<&Path>,
+    upgrade: Option<u32>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let settings_existed = pkg.has_part("word/settings.xml");
+    let settings_xml = if settings_existed {
+        Some(
+            pkg.read_part_string("word/settings.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let Some(target_mode) = upgrade else {
+        let mode_before = settings_xml.as_deref().and_then(parse_compatibility_mode);
+        let rep = FormatCompatReport {
+            mode_before,
+            mode_after: mode_before,
+            changed: false,
+            dry_run: false,
+            destination: None,
+        };
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else if let Some(m) = rep.mode_before {
+            println!("[OK] Word compatibilityMode={m}");
+        } else {
+            println!("[OK] Word compatibilityMode is unset");
+        }
+        return Ok(());
+    };
+
+    let (updated_settings, mode_before, changed) =
+        upgrade_compatibility_mode_in_settings(settings_xml.as_deref(), target_mode)
+            .map_err(|e| e.to_string())?;
+    if !dry_run && changed {
+        pkg.set_part_string("word/settings.xml", &updated_settings);
+        if !settings_existed {
+            ensure_settings_part_registered(&mut pkg)?;
+        }
+    }
+    let save_rep = if changed || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
+    let rep = FormatCompatReport {
+        mode_before,
+        mode_after: Some(target_mode),
+        changed,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        emit_write_json_with_hashes(&rep, &hashes)?;
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} compatibilityMode: {:?} -> {:?} (changed={}){}",
+            rep.mode_before,
+            rep.mode_after,
+            rep.changed,
+            rep.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
@@ -2855,16 +3239,14 @@ pub fn cmd_format_watermark(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = WatermarkCliReport {
         report,
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2950,16 +3332,14 @@ pub fn cmd_format_page_border(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = PageBorderCliReport {
         report,
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -3466,5 +3846,108 @@ mod tests {
         let full2 = apply_format_bib_style_full(&mut pkg_bib, &bib_opts).unwrap();
         assert_eq!(full2.total_changes(), 0, "{full2:?}");
         assert!(pkg_bib.modified_part_names().is_empty());
+    }
+
+    #[test]
+    fn issues_307_316_320_compat_clear_tabs_and_scoped_math() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_307_316_320");
+        let dir = _dir_guard.path();
+        let path = dir.join("doc.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Compat"), Some("Tester"), false)
+            .unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Tab para</w:t></w:r></w:p>"#,
+                r#"<w:p><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+                r#"<w:p><m:oMath><m:r><m:t>y-z</m:t></m:r></m:oMath></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        // #316: --clear-tabs + atleast:18pt + 560tw indent
+        let sq_tab = ScopeQuery {
+            paras: vec!["p0".to_string()],
+            ..Default::default()
+        };
+        cmd_format_para_with_scope(
+            &path,
+            None,
+            false,
+            false,
+            None,
+            None,
+            &sq_tab,
+            None,
+            Some("atleast:18pt"),
+            None,
+            None,
+            Some("560tw"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        // #320: scoped format math on p2 only leaves p1 untouched
+        let sq_math = ScopeQuery {
+            paras: vec!["p2".to_string()],
+            ..Default::default()
+        };
+        cmd_format_math_with_scope(
+            &path,
+            None,
+            false,
+            false,
+            None,
+            None,
+            &sq_math,
+            "Cambria Math",
+            true,
+            true,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        // #307: compat upgrade -> 15
+        cmd_format_compat(&path, None, Some(15), CommitOptions::default(), false).unwrap();
+
+        let pkg_after = DocxPackage::open(&path).unwrap();
+        let doc_after = pkg_after.read_part_string("word/document.xml").unwrap();
+        assert!(!doc_after.contains("<w:tabs>"), "{doc_after}");
+        assert!(doc_after.contains(r#"w:lineRule="atLeast""#), "{doc_after}");
+        assert!(doc_after.contains(r#"w:line="360""#), "{doc_after}");
+        assert!(doc_after.contains(r#"w:firstLine="560""#), "{doc_after}");
+        // p1 still has m:sty="p" because only p2 was scoped
+        assert!(doc_after.contains(r#"<m:sty m:val="p"/>"#), "{doc_after}");
+        // p2 got U+2212 minus and Cambria Math
+        assert!(doc_after.contains("y\u{2212}z"), "{doc_after}");
+        assert!(
+            doc_after.contains(r#"w:ascii="Cambria Math""#),
+            "{doc_after}"
+        );
+        let settings_after = pkg_after.read_part_string("word/settings.xml").unwrap();
+        assert_eq!(parse_compatibility_mode(&settings_after), Some(15));
     }
 }

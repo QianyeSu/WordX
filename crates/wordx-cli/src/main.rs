@@ -17,58 +17,61 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cite_cmds::{
     CiteSwitchStyleOptions, cmd_cite_audit_in_library_with_options, cmd_cite_bib_init,
-    cmd_cite_db_info_with_opts, cmd_cite_edit_in_library, cmd_cite_export_bib,
+    cmd_cite_db_info_with_opts, cmd_cite_edit_in_library_with_opts, cmd_cite_export_bib,
     cmd_cite_import_with_opts, cmd_cite_inject_with_bbt_and_library, cmd_cite_list_libraries,
-    cmd_cite_merge, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_relink,
+    cmd_cite_merge, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_relink, cmd_cite_remove,
     cmd_cite_repair_with_options, cmd_cite_search_with_bbt_and_library, cmd_cite_styles_info,
     cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_switch_style,
     cmd_cite_sync_itemdata, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
     cmd_cite_upgrade_temp_in_library, parse_citation_mode,
 };
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use commands::{
     CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadSliceOptions, ReadView,
     classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink_with_opts,
-    cmd_comments_list, cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge,
-    cmd_new_full, cmd_outline, cmd_read_with_opts, cmd_stats_with_opts, cmd_template_fill,
-    cmd_template_inspect, cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_undo,
-    cmd_validate, cmd_validate_with_opts,
+    cmd_comments_list, cmd_doctor, cmd_inspect, cmd_lint_with_scope,
+    cmd_locate_with_scope_and_bridge, cmd_math_render_with_mode, cmd_merge, cmd_new_full,
+    cmd_outline, cmd_read_with_scope, cmd_stats_with_opts, cmd_template_fill, cmd_template_inspect,
+    cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_undo, cmd_validate,
+    cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
-    cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_chart_inspect, cmd_chart_list,
-    cmd_chart_update_data, cmd_export_md_with_opts, cmd_export_pages, cmd_export_pdf,
-    cmd_footnote_add, cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list,
-    cmd_footnote_props, cmd_link_add, cmd_link_check, cmd_link_list, cmd_link_update, cmd_list_add,
-    cmd_list_ls, cmd_list_restart, cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set,
-    cmd_sanitize, cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import,
-    cmd_sync_fields, cmd_sync_frontmatter, parse_custom_kv_args,
+    SanitizeOptions, SanitizeSecurityOptions, cmd_bookmark_add, cmd_bookmark_delete,
+    cmd_bookmark_list, cmd_chart_inspect, cmd_chart_list, cmd_chart_update_data,
+    cmd_export_md_with_opts, cmd_export_pages, cmd_export_pdf, cmd_footnote_add,
+    cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props, cmd_link_add,
+    cmd_link_check, cmd_link_list, cmd_link_update, cmd_list_add, cmd_list_ls, cmd_list_restart,
+    cmd_math_delete, cmd_math_insert_numbered, cmd_math_list, cmd_math_replace, cmd_meta_get,
+    cmd_meta_set, cmd_sanitize_with_options, cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_split,
+    cmd_style_import, cmd_sync_fields, cmd_sync_frontmatter, parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md, cmd_edit_delete,
-    cmd_edit_insert, cmd_edit_replace, cmd_review_accept_all, cmd_review_accept_all_with_part,
-    cmd_review_stats, cmd_search_with_section, cmd_table_append_row, cmd_table_checkbox,
-    cmd_table_list, cmd_table_read, cmd_table_set_cell,
+    cmd_edit_insert, cmd_edit_replace, cmd_edit_split_para, cmd_review_accept_all,
+    cmd_review_accept_all_with_part, cmd_review_stats, cmd_search_with_scope, cmd_table_append_row,
+    cmd_table_checkbox, cmd_table_list, cmd_table_read, cmd_table_set_cell,
 };
 use figure_cmds::{
-    cmd_figure_audit_with_opts, cmd_figure_insert, cmd_figure_link, cmd_figure_list,
+    cmd_figure_audit_with_opts, cmd_figure_insert_with_opts, cmd_figure_link, cmd_figure_list,
     cmd_figure_props, cmd_figure_renumber, cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync,
     cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, cmd_format_bib_style, cmd_format_break,
-    cmd_format_clean_outline, cmd_format_clear, cmd_format_fonts, cmd_format_fonts_clean,
-    cmd_format_inspect, cmd_format_landscape, cmd_format_math, cmd_format_page,
-    cmd_format_page_border, cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts,
-    cmd_format_preset, cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
-    cmd_format_text_with_opts, cmd_format_toc_styles, cmd_format_toc_with_opts,
-    cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
+    cmd_format_clean_outline, cmd_format_clear_with_scope, cmd_format_compat, cmd_format_fonts,
+    cmd_format_fonts_clean, cmd_format_inspect_with_scope, cmd_format_landscape,
+    cmd_format_math_with_scope, cmd_format_page, cmd_format_page_border, cmd_format_page_break,
+    cmd_format_page_num, cmd_format_para_with_scope, cmd_format_preset, cmd_format_sections,
+    cmd_format_style_set_with_opts, cmd_format_styles, cmd_format_text_with_scope,
+    cmd_format_toc_styles, cmd_format_toc_with_opts, cmd_format_watermark, cmd_header_footer_list,
+    cmd_header_footer_set, cmd_header_footer_unlink,
 };
 use review_cmds::{
     cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept,
-    cmd_review_accept_with_part, cmd_review_export_clean, cmd_review_list,
-    cmd_review_list_with_part, cmd_review_merge_feedback, cmd_review_reject, cmd_review_reject_all,
+    cmd_review_accept_with_part, cmd_review_export_clean, cmd_review_list_with_scope,
+    cmd_review_merge_feedback, cmd_review_reject, cmd_review_reject_all,
     cmd_review_reject_with_part, cmd_review_summary, cmd_review_summary_with_part,
 };
 use table_cmds::{
@@ -78,7 +81,7 @@ use table_cmds::{
     cmd_table_sync, cmd_table_widths,
 };
 use wordx_cite::{CitationAuditOptions, ZoteroSearchFilter};
-use wordx_review::{HeaderFooterSlot, StatsFilterOptions};
+use wordx_review::{HeaderFooterSlot, ScopeQuery, StatsFilterOptions};
 
 use crate::batch::cmd_batch;
 use crate::commands::ProfileArg;
@@ -112,6 +115,121 @@ impl From<CompletionShell> for Shell {
             CompletionShell::Zsh => Shell::Zsh,
             CompletionShell::Fish => Shell::Fish,
             CompletionShell::Powershell => Shell::PowerShell,
+        }
+    }
+}
+
+/// Shared write-commit flags (`-o/--output`, `--dry-run`, `--no-backup`, `--word-sync`, `--if-match`;
+/// `--diff` is accepted globally across all subcommands).
+#[derive(Debug, Clone, Default, Args)]
+struct CommitArgs {
+    /// Write modified .docx to a separate output path instead of overwriting the input file
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Simulate edits and emit the report without writing any changes to disk
+    #[arg(long)]
+    dry_run: bool,
+    /// Disable creating/updating the single rolling *.backup_session.docx backup for this write
+    #[arg(long)]
+    no_backup: bool,
+    /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
+    #[arg(long)]
+    word_sync: bool,
+    /// Require the destination file's current SHA-256 hex digest to match before writing
+    #[arg(long)]
+    if_match: Option<String>,
+}
+
+/// Shared Track Changes flags (`--track` and `--author`).
+#[derive(Debug, Clone, Default, Args)]
+struct TrackArgs {
+    /// Emit Word Track Changes (<w:ins> / <w:del> / <w:pPrChange>) instead of silent edits
+    #[arg(long)]
+    track: bool,
+    /// Author name recorded on Track Changes elements (defaults to configured wordx author)
+    #[arg(long)]
+    author: Option<String>,
+}
+
+/// Composable paragraph scope filters shared across `read`, `search`, `lint`, `locate`, `review list`, and `math list`.
+#[derive(Debug, Clone, Default, Args)]
+struct ScopeFilterArgs {
+    /// Select paragraphs (`p10`, `p10,p14`, `p20-p22`, `p20..p22`, `id:<paraId>`, `bm:<name>`; repeatable)
+    #[arg(long = "para")]
+    para: Vec<String>,
+    /// Restrict to paragraphs within a section whose heading contains this text (case-insensitive)
+    #[arg(long)]
+    section: Option<String>,
+    /// Restrict to paragraphs with this style ID or display name
+    #[arg(long)]
+    style: Option<String>,
+    /// Restrict to paragraphs whose text contains this substring
+    #[arg(long)]
+    contains: Option<String>,
+    /// Restrict to non-heading, non-table body paragraphs
+    #[arg(long)]
+    body_only: bool,
+    /// Restrict to heading paragraphs
+    #[arg(long)]
+    headings_only: bool,
+    /// Restrict to paragraphs inside tables
+    #[arg(long)]
+    tables_only: bool,
+}
+
+impl ScopeFilterArgs {
+    fn to_scope_query(&self) -> ScopeQuery {
+        ScopeQuery {
+            paras: self.para.clone(),
+            section: self.section.clone(),
+            style: self.style.clone(),
+            contains: self.contains.clone(),
+            body_only: self.body_only,
+            headings_only: self.headings_only,
+            tables_only: self.tables_only,
+        }
+    }
+}
+
+/// Composable paragraph scope filters plus `--all` for `format` subcommands.
+#[derive(Debug, Clone, Default, Args)]
+struct FormatScopeArgs {
+    /// Target all body paragraphs (combine with `--include-tables` to include table cells)
+    #[arg(long)]
+    all: bool,
+    /// Select paragraphs (`p10`, `p10,p14`, `p20-p22`, `p20..p22`, `id:<paraId>`, `bm:<name>`; repeatable)
+    #[arg(long = "para")]
+    para: Vec<String>,
+    /// Restrict to paragraphs within a section whose heading contains this text (case-insensitive)
+    #[arg(long)]
+    section: Option<String>,
+    /// Restrict to paragraphs with this style ID or display name
+    #[arg(long)]
+    style: Option<String>,
+    /// Restrict to paragraphs whose text contains this substring
+    #[arg(long)]
+    contains: Option<String>,
+    /// Restrict to non-heading, non-table body paragraphs
+    #[arg(long)]
+    body_only: bool,
+    /// Restrict to heading paragraphs
+    #[arg(long)]
+    headings_only: bool,
+    /// Restrict to paragraphs inside tables
+    #[arg(long)]
+    tables_only: bool,
+}
+
+impl FormatScopeArgs {
+    fn to_scope_query(&self) -> ScopeQuery {
+        ScopeQuery {
+            paras: self.para.clone(),
+            section: self.section.clone(),
+            style: self.style.clone(),
+            contains: self.contains.clone(),
+            body_only: self.body_only,
+            headings_only: self.headings_only,
+            tables_only: self.tables_only,
         }
     }
 }
@@ -192,52 +310,68 @@ enum Commands {
     },
     /// Read paragraphs with compact folded math and citation markers
     Read {
+        /// Path to .docx file
         file: PathBuf,
-        /// Select specific paragraphs (`p10`, `p10,p14`, `p20-p22`, `p20..p22`, `id:<paraId>`, `bm:<name>`)
-        #[arg(long, conflicts_with_all = ["range", "section"])]
-        para: Option<String>,
+        #[command(flatten)]
+        scope: ScopeFilterArgs,
+        /// Inclusive paragraph index range (`p0..p10` or `p0-p10`)
         #[arg(long)]
         range: Option<String>,
-        #[arg(long)]
-        section: Option<String>,
+        /// Target OOXML part (`body`, `header1`, `footer1`, `footnotes`, `endnotes`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Output format (`md` or `json`)
         #[arg(long, value_enum, default_value_t = ReadFormat::Md)]
         format: ReadFormat,
+        /// Revision view (`final`, `original`, or `markup`)
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
         view: ReadView,
+        /// Render table rows inline as Markdown pipe rows instead of per-cell paragraphs
         #[arg(long)]
         inline_tables: bool,
+        /// Include footnote/endnote annotations inline
         #[arg(long)]
         include_notes: bool,
+        /// Include comment annotations inline
         #[arg(long)]
         include_comments: bool,
+        /// Maximum number of items to return
         #[arg(long)]
         limit: Option<usize>,
+        /// Number of leading items to skip
         #[arg(long)]
         offset: Option<usize>,
+        /// Soft character budget for paginated output
         #[arg(long)]
         max_chars: Option<usize>,
     },
     /// Search paragraphs by text or regex with compact output
     Search {
+        /// Path to .docx file
         file: PathBuf,
+        /// Literal substring or regex pattern (with `--regex`)
         pattern: String,
         /// Target part (`body`, `all`, `header1`, `footer1`, `footnotes`, `endnotes`, `comments`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
-        #[arg(long)]
-        section: Option<String>,
+        #[command(flatten)]
+        scope: ScopeFilterArgs,
+        /// Interpret `pattern` as a Rust regular expression
         #[arg(long)]
         regex: bool,
+        /// Revision view (`final`, `original`, or `markup`)
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
         view: ReadView,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
+        /// Maximum number of hits to return
         #[arg(long)]
         limit: Option<usize>,
+        /// Number of leading hits to skip
         #[arg(long)]
         offset: Option<usize>,
+        /// Soft character budget for paginated output
         #[arg(long)]
         max_chars: Option<usize>,
     },
@@ -251,11 +385,23 @@ enum Commands {
     },
     /// Run academic and OOXML hygiene checks (spacing, dashes, p-values, math slashes)
     Lint {
+        /// Path to .docx file
         file: PathBuf,
+        /// Rule profile (`academic`, `chinese-thesis`, or `general`)
         #[arg(long, value_enum)]
         profile: Option<ProfileArg>,
+        /// Exit non-zero on findings at or above this severity
         #[arg(long, value_enum, default_value_t = FailOn::None)]
         fail_on: FailOn,
+        /// Optional paragraph index range (`p0..p10` or `p0-p10`)
+        #[arg(long)]
+        range: Option<String>,
+        #[command(flatten)]
+        scope: ScopeFilterArgs,
+        /// Include document-level findings (`para_idx: null`) when scope filters are active
+        #[arg(long)]
+        include_doc_issues: bool,
+        /// Emit unified JSON report `{ profile, summary, findings }`
         #[arg(long)]
         json: bool,
     },
@@ -338,11 +484,17 @@ enum Commands {
     },
     /// Query live Microsoft Word for exact rendered page and line number
     Locate {
+        /// Path to .docx file
         file: PathBuf,
-        #[arg(long)]
+        /// Literal phrase to locate in Microsoft Word (alias `--text`)
+        #[arg(long, alias = "text")]
         query: Option<String>,
+        /// Paragraph range (`p0..p10` or `p0-p10`)
         #[arg(long)]
-        para: Option<String>,
+        range: Option<String>,
+        #[command(flatten)]
+        scope: ScopeFilterArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -440,35 +592,47 @@ enum Commands {
     },
     /// Inspect or strip identifying metadata, anonymize authors, strip rsid attributes, prune media, or fix docPr IDs
     Sanitize {
+        /// Path to .docx file
         file: PathBuf,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
+        /// Inspect security and metadata risks without modifying the document
         #[arg(long)]
         inspect_only: bool,
+        /// Replace reviewer/comment author names with this generic label
         #[arg(long)]
         anonymize_authors: Option<String>,
+        /// Strip `w:rsid*` revision-session attributes across XML parts
         #[arg(long)]
         strip_rsids: bool,
+        /// Remove unreferenced files from `word/media/`
         #[arg(long)]
         prune_unused_media: bool,
+        /// Reassign duplicate `<wp:docPr>` and `<pic:cNvPr>` IDs to unique positive integers
         #[arg(long)]
         fix_docpr_ids: bool,
+        /// Strip VBA macro (`vbaProject.bin`) and ActiveX parts/relationships
         #[arg(long)]
         strip_macros: bool,
+        /// Strip external attached template relationships (`attachedTemplate`)
         #[arg(long)]
         strip_external_templates: bool,
+        /// Strip external tracking relationships (e.g. external image/media links)
         #[arg(long)]
         strip_tracking_links: bool,
+        /// Remove hidden text runs (`<w:vanish/>`)
         #[arg(long)]
         strip_hidden: bool,
+        /// Remove `<w:updateFields/>` from `word/settings.xml`
         #[arg(long)]
         clear_update_fields: bool,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        word_sync: bool,
-        #[arg(long)]
-        if_match: Option<String>,
+        /// Force scrubbing identifying metadata (`core.xml` / `app.xml`) even when running structural cleanup flags
+        #[arg(long, conflicts_with = "keep_metadata")]
+        strip_metadata: bool,
+        /// Preserve identifying metadata (`core.xml` / `app.xml`) when sanitizing other properties
+        #[arg(long, conflicts_with = "strip_metadata")]
+        keep_metadata: bool,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -740,6 +904,42 @@ enum EditCmd {
         word_sync: bool,
         #[arg(long)]
         if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Split a paragraph at an anchor or character offset while preserving run styles, bookmarks, and Track Changes
+    SplitPara {
+        /// Path to .docx file
+        file: PathBuf,
+        /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
+        #[arg(long)]
+        part: Option<String>,
+        /// Target paragraph selector (`p3`, `id:HEX`, or `bm:NAME`)
+        #[arg(long)]
+        para: Option<String>,
+        /// Target paragraph by unique substring anchor
+        #[arg(long)]
+        anchor: Option<String>,
+        /// Split immediately after this substring inside the target paragraph
+        #[arg(long, conflicts_with_all = ["before", "at_char"])]
+        after: Option<String>,
+        /// Split immediately before this substring inside the target paragraph
+        #[arg(long, conflicts_with_all = ["after", "at_char"])]
+        before: Option<String>,
+        /// Split at this 0-based Unicode character offset in the paragraph's text
+        #[arg(long, conflicts_with_all = ["after", "before"])]
+        at_char: Option<usize>,
+        /// 1-based occurrence index when `--after` or `--before` appears multiple times
+        #[arg(long)]
+        occurrence: Option<usize>,
+        /// Preserve cloned heading layout properties (`<w:keepNext/>` / `<w:outlineLvl>`) on the second paragraph
+        #[arg(long)]
+        preserve_heading_props: bool,
+        #[command(flatten)]
+        track_args: TrackArgs,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1180,9 +1380,14 @@ enum ReviewCmd {
     },
     /// List every Track Changes revision with id, kind, author, date, paragraph, and text
     List {
+        /// Path to .docx file
         file: PathBuf,
+        /// Target OOXML part (`body`, `all`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        #[command(flatten)]
+        scope: ScopeFilterArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1635,41 +1840,80 @@ enum CiteCmd {
     },
     /// Append or remove keys inside an existing ADDIN ZOTERO_ITEM citation field
     Edit {
+        /// Path to .docx file
         file: PathBuf,
+        /// Target Zotero field index (0-based) or `citationID`
         #[arg(long)]
         field: String,
+        /// Zotero item keys to append (comma-separated or repeated)
         #[arg(long = "append-keys", value_delimiter = ',')]
         append_keys: Vec<String>,
+        /// Zotero item keys to remove from this field (comma-separated or repeated)
         #[arg(long = "remove-keys", value_delimiter = ',')]
         remove_keys: Vec<String>,
+        /// Locator label (`page`, `chapter`, `figure`, etc.)
         #[arg(long)]
         label: Option<String>,
+        /// Locator value (e.g. `42` or `12-18`)
         #[arg(long)]
         locator: Option<String>,
+        /// Text prefix inside the citation
         #[arg(long)]
         prefix: Option<String>,
+        /// Text suffix inside the citation
         #[arg(long)]
         suffix: Option<String>,
+        /// Suppress author name in formatted citation
         #[arg(long)]
         suppress_author: bool,
+        /// JSON array of per-item `{ key, locator, label, prefix, suffix, suppress_author }` specs
         #[arg(long)]
         item_specs: Option<String>,
+        /// JSON object of citation item attributes to update
         #[arg(long)]
         update_attrs: Option<String>,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// External `.bib` or `.ris` reference file
         #[arg(long)]
         bib: Option<PathBuf>,
+        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
+        /// Allow deleting the entire citation field when removing its last remaining item
         #[arg(long)]
-        dry_run: bool,
+        allow_delete: bool,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
-        word_sync: bool,
+        json: bool,
+    },
+    /// Remove whole Zotero citation fields or specific item keys across body, footnotes, and endnotes
+    Remove {
+        /// Path to .docx file
+        file: PathBuf,
+        /// Target citation field indices (`0`) or `citationID`s to remove completely (comma-separated or repeated)
+        #[arg(long = "field", value_delimiter = ',')]
+        fields: Vec<String>,
+        /// Item keys to strip from matching citations (comma-separated or repeated; deletes empty fields)
+        #[arg(long = "key", value_delimiter = ',')]
+        keys: Vec<String>,
+        #[command(flatten)]
+        track_args: TrackArgs,
+        /// Skip renumbering/updating remaining citation previews after removal
         #[arg(long)]
-        if_match: Option<String>,
+        no_sync_previews: bool,
+        /// Keep surrounding whitespace untouched instead of collapsing double spaces or space before punctuation
+        #[arg(long)]
+        no_trim_whitespace: bool,
+        /// Preview style when updating remaining citations (`nature`, `author-year`, `gbt7714-numeric`, `gbt7714-author-year`, `ieee`, `apa7`)
+        #[arg(long)]
+        style: Option<String>,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1983,33 +2227,80 @@ enum FigureCmd {
     },
     /// Insert a new DrawingML figure (full 4-piece package wiring) after a paragraph
     Insert {
+        /// Path to .docx file
         file: PathBuf,
+        /// Path to source image file (PNG, JPEG, or SVG)
         #[arg(long)]
         image: PathBuf,
+        /// Anchor paragraph selector (`p3`, `id:HEX`, or `bm:NAME`)
         #[arg(long)]
         para: Option<String>,
+        /// Anchor paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Target image width in centimeters (preserves aspect ratio if height omitted)
         #[arg(long)]
         width_cm: Option<f64>,
+        /// Target image height in centimeters (preserves aspect ratio if width omitted)
         #[arg(long)]
         height_cm: Option<f64>,
+        /// Optional caption text inserted immediately below the figure
         #[arg(long)]
         caption: Option<String>,
+        /// Alt-text (`descr`) attached to `<wp:docPr>`
         #[arg(long)]
         descr: Option<String>,
+        /// Drawing wrap mode (`inline`, `top-bottom`, `square`, `tight`, `through`, `behind`, `in-front`)
         #[arg(long, default_value = "inline")]
         wrap: String,
-        #[arg(long, default_value = "center")]
-        h_align: String,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
+        /// Horizontal alignment (`left`, `center`, `right`) for both inline `<w:jc>` and floating `<wp:align>`
         #[arg(long)]
-        dry_run: bool,
+        align: Option<String>,
+        /// Legacy alias for `--align` (defaults to `center` if neither `--align` nor `--h-align` is set)
+        #[arg(long, conflicts_with = "align")]
+        h_align: Option<String>,
+        /// Requested drawing name (`<wp:docPr name="...">`); auto-deduplicated (`name_2`, ...) across parts
         #[arg(long)]
-        word_sync: bool,
+        name: Option<String>,
+        /// Do not add `<w:keepNext/>` on the figure paragraph when `--caption` is present
         #[arg(long)]
-        if_match: Option<String>,
+        no_keep_with_caption: bool,
+        /// Style ID or name applied to the inserted caption paragraph (defaults to `Caption` style if defined)
+        #[arg(long)]
+        caption_style: Option<String>,
+        /// Latin font family for the caption run
+        #[arg(long)]
+        caption_font: Option<String>,
+        /// East Asia font family for the caption run
+        #[arg(long)]
+        caption_font_ea: Option<String>,
+        /// Caption font size (e.g. `10pt` or `五号`)
+        #[arg(long)]
+        caption_size: Option<String>,
+        /// Force caption bold (`--caption-bold` or `--caption-bold=false`)
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        caption_bold: Option<bool>,
+        /// Force caption italic (`--caption-italic` or `--caption-italic=false`)
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        caption_italic: Option<bool>,
+        /// Caption paragraph alignment (`left`, `center`, `right`, `justify`, `distribute`)
+        #[arg(long)]
+        caption_align: Option<String>,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2461,11 +2752,16 @@ enum ExportCmd {
 
 #[derive(Subcommand)]
 enum MathCmd {
-    /// Compile a LaTeX math expression into <m:oMath> / <m:oMathPara>
+    /// Compile a LaTeX math expression (or `$...$` / `$$...$$`) into `<m:oMath>` / `<m:oMathPara>`
     Render {
+        /// LaTeX expression (outer `$$...$$` selects display and `$...$` selects inline unless overridden)
         latex: String,
-        #[arg(long)]
+        /// Force display-mode (`<m:oMathPara>`) output regardless of outer delimiters
+        #[arg(long, conflicts_with = "inline")]
         display: bool,
+        /// Force inline-mode (`<m:oMath>`) output regardless of outer `$$...$$` delimiters
+        #[arg(long, conflicts_with = "display")]
+        inline: bool,
     },
     /// Insert a section-aware numbered display equation (tab stops or borderless 3-column table)
     InsertNumbered {
@@ -2493,133 +2789,234 @@ enum MathCmd {
         #[arg(long)]
         json: bool,
     },
+    /// List `<m:oMath>` / `<m:oMathPara>` spans with index, paragraph location, display mode, and readable text
+    List {
+        /// Path to .docx file
+        file: PathBuf,
+        /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
+        #[arg(long)]
+        part: Option<String>,
+        #[command(flatten)]
+        scope: ScopeFilterArgs,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Surgically replace an existing `<m:oMath>` / `<m:oMathPara>` span from LaTeX (with `W007`-safe `--track`)
+    Replace {
+        /// Path to .docx file
+        file: PathBuf,
+        /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
+        #[arg(long)]
+        part: Option<String>,
+        /// Global 0-based math span index from `wordx math list`
+        #[arg(long)]
+        index: Option<usize>,
+        /// Target paragraph selector (`p3`, `id:HEX`, or `bm:NAME`)
+        #[arg(long)]
+        para: Option<String>,
+        /// 0-based equation index within `--para` (defaults to `0`)
+        #[arg(long)]
+        nth: Option<usize>,
+        /// Match equation by readable text substring
+        #[arg(long)]
+        find: Option<String>,
+        /// Replacement LaTeX expression (outer `$...$` / `$$...$$` stripped automatically; alias `--new`)
+        #[arg(long, alias = "new")]
+        latex: String,
+        /// Force display-mode (`<m:oMathPara>`) output
+        #[arg(long, conflicts_with = "inline")]
+        display: bool,
+        /// Force inline-mode (`<m:oMath>`) output
+        #[arg(long, conflicts_with = "display")]
+        inline: bool,
+        #[command(flatten)]
+        track_args: TrackArgs,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Surgically delete an existing `<m:oMath>` / `<m:oMathPara>` span (with `W007`-safe `--track`)
+    Delete {
+        /// Path to .docx file
+        file: PathBuf,
+        /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
+        #[arg(long)]
+        part: Option<String>,
+        /// Global 0-based math span index from `wordx math list`
+        #[arg(long)]
+        index: Option<usize>,
+        /// Target paragraph selector (`p3`, `id:HEX`, or `bm:NAME`)
+        #[arg(long)]
+        para: Option<String>,
+        /// 0-based equation index within `--para` (defaults to `0`)
+        #[arg(long)]
+        nth: Option<usize>,
+        /// Match equation by readable text substring
+        #[arg(long)]
+        find: Option<String>,
+        #[command(flatten)]
+        track_args: TrackArgs,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum FormatCmd {
     /// Inspect page margins, font/size/color distribution, and paragraph spacing
     Inspect {
+        /// Path to .docx file
         file: PathBuf,
+        /// Paragraph range (`p0..p10` or `p0-p10`)
         #[arg(long)]
         range: Option<String>,
+        #[command(flatten)]
+        scope: FormatScopeArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Surgically update fonts, sizes (pt or 小四/五号), colors, and styles (preserves OMML & Zotero)
     Text {
+        /// Path to .docx file
         file: PathBuf,
-        #[arg(long)]
-        all: bool,
+        #[command(flatten)]
+        scope: FormatScopeArgs,
         /// Include paragraphs inside tables when using --all (--para and --range already target table paragraphs)
         #[arg(long)]
         include_tables: bool,
+        /// Paragraph range (`p0..p10` or `p0-p10`)
         #[arg(long)]
         range: Option<String>,
-        #[arg(long)]
-        para: Option<String>,
+        /// Target a single paragraph by substring anchor
         #[arg(long)]
         anchor: Option<String>,
-        #[arg(long)]
-        style: Option<String>,
+        /// Latin/ASCII font family (e.g. `Times New Roman`)
         #[arg(long)]
         font: Option<String>,
+        /// East Asia font family (e.g. `宋体`, `黑体`)
         #[arg(long)]
         east_asia: Option<String>,
+        /// Font size in points (`12pt`, `10.5`) or Chinese sizes (`小四`, `五号`)
         #[arg(long)]
         size: Option<String>,
+        /// Hex RGB text color (`000000`, `#FF0000`, or `auto`)
         #[arg(long)]
         color: Option<String>,
+        /// Set bold (`true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         bold: Option<bool>,
+        /// Set italic (`true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         italic: Option<bool>,
+        /// Set all-caps (`true`, `false`, or `none`)
         #[arg(long)]
         caps: Option<String>,
+        /// Set underline (`single`, `double`, or `none`)
         #[arg(long)]
         underline: Option<String>,
+        /// Set highlight color (`yellow`, `cyan`, or `none`)
         #[arg(long)]
         highlight: Option<String>,
         /// Strip explicit character spacing (<w:spacing>) and width scaling (<w:w>) from matched runs
         #[arg(long)]
         clear_char_spacing: bool,
+        /// Synchronize font changes onto associated `word/numbering.xml` heading levels
         #[arg(long)]
         sync_numbering: bool,
         /// Package-wide exact font rename (`FROM=TO`) across body, styles, headers/footers, notes, and word/fontTable.xml
         #[arg(long)]
         replace_font: Option<String>,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        word_sync: bool,
-        #[arg(long)]
-        if_match: Option<String>,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Surgically update paragraph alignment, line spacing, indents, and style IDs
     Para {
+        /// Path to .docx file
         file: PathBuf,
-        #[arg(long)]
-        all: bool,
+        #[command(flatten)]
+        scope: FormatScopeArgs,
         /// Include paragraphs inside tables when using --all (--para and --range already target table paragraphs)
         #[arg(long)]
         include_tables: bool,
+        /// Paragraph range (`p0..p10` or `p0-p10`)
         #[arg(long)]
         range: Option<String>,
-        #[arg(long)]
-        para: Option<String>,
+        /// Target a single paragraph by substring anchor
         #[arg(long)]
         anchor: Option<String>,
-        #[arg(long)]
-        style: Option<String>,
+        /// Paragraph horizontal alignment (`left`, `center`, `right`, `justify`, `distribute`)
         #[arg(long)]
         align: Option<String>,
+        /// Line spacing (`1.5`, `24pt`, `exact:20pt`, or `atleast:20pt` / `>=20pt`)
         #[arg(long)]
         line_spacing: Option<String>,
+        /// Space before paragraph (`0pt`, `12pt`, `240tw`, `1line`)
         #[arg(long)]
         space_before: Option<String>,
+        /// Space after paragraph (`6pt`, `120tw`, `0.5line`)
         #[arg(long)]
         space_after: Option<String>,
+        /// First-line indent (`2ch`, `0.5in`, `1.0cm`, `24pt`, `480tw`)
         #[arg(long, conflicts_with = "hanging")]
         first_line: Option<String>,
+        /// Hanging indent (`2ch`, `0.5in`, `1.0cm`, `24pt`, `480tw`)
         #[arg(long, conflicts_with = "first_line")]
         hanging: Option<String>,
+        /// Left indent (`0pt`, `2ch`, `720tw`)
         #[arg(long)]
         left_indent: Option<String>,
+        /// Right indent (`0pt`, `2ch`, `720tw`)
         #[arg(long)]
         right_indent: Option<String>,
+        /// Set paragraph style ID (`<w:pStyle>`)
         #[arg(long)]
         set_style: Option<String>,
+        /// Keep paragraph with next paragraph (`<w:keepNext/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         keep_next: Option<bool>,
+        /// Keep lines of paragraph together on one page (`<w:keepLines/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         keep_lines: Option<bool>,
+        /// Insert page break before paragraph (`<w:pageBreakBefore/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         page_break_before: Option<bool>,
+        /// Enable/disable widow & orphan control (`<w:widowControl/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         widow_control: Option<bool>,
+        /// Auto-adjust spacing between Latin and CJK (`<w:autoSpaceDE>` / `<w:autoSpaceDN>`)
         #[arg(long, action = clap::ArgAction::Set)]
         auto_space_cjk: Option<bool>,
+        /// Enable/disable CJK line-breaking rules (`<w:kinsoku/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         kinsoku: Option<bool>,
+        /// Allow hanging punctuation (`<w:overflowPunct/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         overflow_punct: Option<bool>,
+        /// Enable/disable right-to-left paragraph direction (`<w:bidi/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         bidi: Option<bool>,
+        /// Suppress line numbering on matched paragraphs (`<w:suppressLineNumbers/>`)
         #[arg(long, action = clap::ArgAction::Set)]
         suppress_line_numbers: Option<bool>,
+        /// Set or clear inline `<w:outlineLvl>` (`0`–`8`, `1`-`9`, or `none`)
         #[arg(long, alias = "outline-level")]
         outline_lvl: Option<String>,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
+        /// Remove explicit `<w:tabs>` elements from matched `<w:pPr>` blocks
         #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        word_sync: bool,
-        #[arg(long)]
-        if_match: Option<String>,
+        clear_tabs: bool,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2806,19 +3203,24 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Clear direct run formatting overrides across a paragraph range (keeps math/fields/superscript)
+    /// Clear direct run formatting overrides across targeted paragraphs (keeps math/fields/superscript)
     Clear {
+        /// Path to .docx file
         file: PathBuf,
+        #[command(flatten)]
+        scope: FormatScopeArgs,
+        /// Include paragraphs inside tables when using `--all`
         #[arg(long)]
-        range: String,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
+        include_tables: bool,
+        /// Paragraph range (`p0..p10` or `p0-p10`)
         #[arg(long)]
-        dry_run: bool,
+        range: Option<String>,
+        /// Target a single paragraph by substring anchor
         #[arg(long)]
-        word_sync: bool,
-        #[arg(long)]
-        if_match: Option<String>,
+        anchor: Option<String>,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2926,21 +3328,44 @@ enum FormatCmd {
     },
     /// Normalize OMML equation fonts (default Cambria Math), <m:sty>, and Unicode U+2212 minus signs
     Math {
+        /// Path to .docx file
         file: PathBuf,
+        #[command(flatten)]
+        scope: FormatScopeArgs,
+        /// Include equations inside table cells when using `--all`
+        #[arg(long)]
+        include_tables: bool,
+        /// Paragraph range (`p0..p10` or `p0-p10`)
+        #[arg(long)]
+        range: Option<String>,
+        /// Target a single paragraph by substring anchor
+        #[arg(long)]
+        anchor: Option<String>,
+        /// Target OMML math font family
         #[arg(long, default_value = "Cambria Math")]
         font: String,
+        /// Replace ASCII `-` inside `<m:t>` with Unicode minus U+2212 (`−`)
         #[arg(long)]
         fix_minus: bool,
+        /// Normalize `<m:sty>` style tags on math runs
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         normalize_sty: bool,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
-        dry_run: bool,
+        json: bool,
+    },
+    /// Inspect or upgrade Word `compatibilityMode` in `word/settings.xml` (e.g. `--upgrade 15` for Word 2013+/OMML)
+    Compat {
+        /// Path to .docx file
+        file: PathBuf,
+        /// Target compatibilityMode value (e.g. `15` for Word 2013+); omit to inspect current mode
         #[arg(long)]
-        word_sync: bool,
-        #[arg(long)]
-        if_match: Option<String>,
+        upgrade: Option<u32>,
+        #[command(flatten)]
+        commit: CommitArgs,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3468,6 +3893,16 @@ fn make_commit(
     }
 }
 
+fn make_commit_args(args: &CommitArgs, cfg: &WordxConfig) -> CommitOptions {
+    CommitOptions {
+        dry_run: args.dry_run,
+        word_sync: args.word_sync,
+        session_backup: !args.no_backup && cfg.session_backup,
+        expected_sha256: args.if_match.clone(),
+        diff: CLI_DIFF_PREVIEW.load(Ordering::Relaxed),
+    }
+}
+
 pub(crate) fn render_completions(shell: Shell) -> Vec<u8> {
     let builder = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
     if let Ok(handle) = builder.spawn(move || {
@@ -3600,9 +4035,8 @@ fn run_main() -> u8 {
             }),
         Commands::Read {
             file,
-            para,
+            scope,
             range,
-            section,
             part,
             format,
             view,
@@ -3612,16 +4046,17 @@ fn run_main() -> u8 {
             limit,
             offset,
             max_chars,
-        } => cmd_read_with_opts(
+        } => cmd_read_with_scope(
             &file,
             &ReadSliceOptions {
-                para: para.as_deref(),
+                para: None,
                 range: range.as_deref(),
-                section: section.as_deref(),
+                section: None,
                 inline_tables,
                 include_notes,
                 include_comments,
             },
+            &scope.to_scope_query(),
             part.as_deref(),
             format,
             view,
@@ -3633,18 +4068,18 @@ fn run_main() -> u8 {
             file,
             pattern,
             part,
-            section,
+            scope,
             regex,
             view,
             json,
             limit,
             offset,
             max_chars,
-        } => cmd_search_with_section(
+        } => cmd_search_with_scope(
             &file,
             &pattern,
             part.as_deref(),
-            section.as_deref(),
+            &scope.to_scope_query(),
             regex,
             view,
             json,
@@ -3657,10 +4092,21 @@ fn run_main() -> u8 {
             file,
             profile,
             fail_on,
+            range,
+            scope,
+            include_doc_issues,
             json,
         } => {
             let prof = profile.map(Into::into).unwrap_or(cfg.default_profile);
-            cmd_lint(&file, prof, fail_on, json)
+            cmd_lint_with_scope(
+                &file,
+                prof,
+                fail_on,
+                range.as_deref(),
+                &scope.to_scope_query(),
+                include_doc_issues,
+                json,
+            )
         }
         Commands::CheckDir {
             target,
@@ -3811,19 +4257,58 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-        },
-        Commands::Format { action } => match action {
-            FormatCmd::Inspect { file, range, json } => {
-                cmd_format_inspect(&file, range.as_deref(), json)
-            }
-            FormatCmd::Text {
+            EditCmd::SplitPara {
                 file,
-                all,
-                include_tables,
-                range,
+                part,
                 para,
                 anchor,
-                style,
+                after,
+                before,
+                at_char,
+                occurrence,
+                preserve_heading_props,
+                track_args,
+                commit,
+                json,
+            } => {
+                let is_before = before.is_some();
+                let split_anchor = before.or(after);
+                cmd_edit_split_para(
+                    &file,
+                    commit.output.as_deref(),
+                    part.as_deref(),
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    split_anchor.as_deref(),
+                    occurrence,
+                    is_before,
+                    at_char,
+                    track_args.track,
+                    track_args.author.as_deref().unwrap_or(&cfg.author),
+                    preserve_heading_props,
+                    make_commit_args(&commit, &cfg),
+                    json,
+                )
+            }
+        },
+        Commands::Format { action } => match action {
+            FormatCmd::Inspect {
+                file,
+                range,
+                scope,
+                json,
+            } => cmd_format_inspect_with_scope(
+                &file,
+                range.as_deref(),
+                &scope.to_scope_query(),
+                json,
+            ),
+            FormatCmd::Text {
+                file,
+                scope,
+                include_tables,
+                range,
+                anchor,
                 font,
                 east_asia,
                 size,
@@ -3836,20 +4321,16 @@ fn run_main() -> u8 {
                 clear_char_spacing,
                 sync_numbering,
                 replace_font,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
+                commit,
                 json,
-            } => cmd_format_text_with_opts(
+            } => cmd_format_text_with_scope(
                 &file,
-                output.as_deref(),
-                all,
+                commit.output.as_deref(),
+                scope.all,
                 include_tables,
                 range.as_deref(),
-                para.as_deref(),
                 anchor.as_deref(),
-                style.as_deref(),
+                &scope.to_scope_query(),
                 font.as_deref(),
                 east_asia.as_deref(),
                 size.as_deref(),
@@ -3862,17 +4343,15 @@ fn run_main() -> u8 {
                 clear_char_spacing,
                 sync_numbering,
                 replace_font.as_deref(),
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                make_commit_args(&commit, &cfg),
                 json,
             ),
             FormatCmd::Para {
                 file,
-                all,
+                scope,
                 include_tables,
                 range,
-                para,
                 anchor,
-                style,
                 align,
                 line_spacing,
                 space_before,
@@ -3892,20 +4371,17 @@ fn run_main() -> u8 {
                 bidi,
                 suppress_line_numbers,
                 outline_lvl,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
+                clear_tabs,
+                commit,
                 json,
-            } => cmd_format_para_with_opts(
+            } => cmd_format_para_with_scope(
                 &file,
-                output.as_deref(),
-                all,
+                commit.output.as_deref(),
+                scope.all,
                 include_tables,
                 range.as_deref(),
-                para.as_deref(),
                 anchor.as_deref(),
-                style.as_deref(),
+                &scope.to_scope_query(),
                 align.as_deref(),
                 line_spacing.as_deref(),
                 space_before.as_deref(),
@@ -3925,7 +4401,8 @@ fn run_main() -> u8 {
                 bidi,
                 suppress_line_numbers,
                 outline_lvl.as_deref(),
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                clear_tabs,
+                make_commit_args(&commit, &cfg),
                 json,
             ),
             FormatCmd::Page {
@@ -4097,17 +4574,21 @@ fn run_main() -> u8 {
             ),
             FormatCmd::Clear {
                 file,
+                scope,
+                include_tables,
                 range,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
+                anchor,
+                commit,
                 json,
-            } => cmd_format_clear(
+            } => cmd_format_clear_with_scope(
                 &file,
-                output.as_deref(),
-                &range,
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                commit.output.as_deref(),
+                scope.all,
+                include_tables,
+                range.as_deref(),
+                anchor.as_deref(),
+                &scope.to_scope_query(),
+                make_commit_args(&commit, &cfg),
                 json,
             ),
             FormatCmd::Toc {
@@ -4217,21 +4698,39 @@ fn run_main() -> u8 {
             ),
             FormatCmd::Math {
                 file,
+                scope,
+                include_tables,
+                range,
+                anchor,
                 font,
                 fix_minus,
                 normalize_sty,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
+                commit,
                 json,
-            } => cmd_format_math(
+            } => cmd_format_math_with_scope(
                 &file,
-                output.as_deref(),
+                commit.output.as_deref(),
+                scope.all,
+                include_tables,
+                range.as_deref(),
+                anchor.as_deref(),
+                &scope.to_scope_query(),
                 &font,
                 fix_minus,
                 normalize_sty,
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                make_commit_args(&commit, &cfg),
+                json,
+            ),
+            FormatCmd::Compat {
+                file,
+                upgrade,
+                commit,
+                json,
+            } => cmd_format_compat(
+                &file,
+                commit.output.as_deref(),
+                upgrade,
+                make_commit_args(&commit, &cfg),
                 json,
             ),
             FormatCmd::Watermark {
@@ -4724,10 +5223,12 @@ fn run_main() -> u8 {
         ),
         Commands::Review { action } => match action {
             ReviewCmd::Stats { file, json } => cmd_review_stats(&file, json),
-            ReviewCmd::List { file, part, json } => match part.as_deref() {
-                Some(p) => cmd_review_list_with_part(&file, Some(p), json),
-                None => cmd_review_list(&file, json),
-            },
+            ReviewCmd::List {
+                file,
+                part,
+                scope,
+                json,
+            } => cmd_review_list_with_scope(&file, part.as_deref(), &scope.to_scope_query(), json),
             ReviewCmd::Accept {
                 file,
                 ids,
@@ -5243,14 +5744,12 @@ fn run_main() -> u8 {
                 db,
                 bib,
                 library,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
+                allow_delete,
+                commit,
                 json,
-            } => cmd_cite_edit_in_library(
+            } => cmd_cite_edit_in_library_with_opts(
                 &file,
-                output.as_deref(),
+                commit.output.as_deref(),
                 &field,
                 &append_keys,
                 &remove_keys,
@@ -5265,7 +5764,31 @@ fn run_main() -> u8 {
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),
                 library.as_deref(),
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                allow_delete,
+                make_commit_args(&commit, &cfg),
+                json,
+            ),
+            CiteCmd::Remove {
+                file,
+                fields,
+                keys,
+                track_args,
+                no_sync_previews,
+                no_trim_whitespace,
+                style,
+                commit,
+                json,
+            } => cmd_cite_remove(
+                &file,
+                commit.output.as_deref(),
+                &fields,
+                &keys,
+                track_args.track,
+                track_args.author.as_deref().unwrap_or(&cfg.author),
+                no_sync_previews,
+                no_trim_whitespace,
+                style.as_deref(),
+                make_commit_args(&commit, &cfg),
                 json,
             ),
             CiteCmd::SyncPreview {
@@ -5510,7 +6033,20 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Math { action } => match action {
-            MathCmd::Render { latex, display } => cmd_math_render(&latex, display),
+            MathCmd::Render {
+                latex,
+                display,
+                inline,
+            } => {
+                let mode = if display {
+                    Some(true)
+                } else if inline {
+                    Some(false)
+                } else {
+                    None
+                };
+                cmd_math_render_with_mode(&latex, mode)
+            }
             MathCmd::InsertNumbered {
                 file,
                 after,
@@ -5536,13 +6072,79 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            MathCmd::List {
+                file,
+                part,
+                scope,
+                json,
+            } => cmd_math_list(&file, part.as_deref(), &scope.to_scope_query(), json),
+            MathCmd::Replace {
+                file,
+                part,
+                index,
+                para,
+                nth,
+                find,
+                latex,
+                display,
+                inline,
+                track_args,
+                commit,
+                json,
+            } => cmd_math_replace(
+                &file,
+                commit.output.as_deref(),
+                part.as_deref(),
+                index,
+                para.as_deref(),
+                nth,
+                find.as_deref(),
+                &latex,
+                display,
+                inline,
+                track_args.track,
+                track_args.author.as_deref().unwrap_or(&cfg.author),
+                make_commit_args(&commit, &cfg),
+                json,
+            ),
+            MathCmd::Delete {
+                file,
+                part,
+                index,
+                para,
+                nth,
+                find,
+                track_args,
+                commit,
+                json,
+            } => cmd_math_delete(
+                &file,
+                commit.output.as_deref(),
+                part.as_deref(),
+                index,
+                para.as_deref(),
+                nth,
+                find.as_deref(),
+                track_args.track,
+                track_args.author.as_deref().unwrap_or(&cfg.author),
+                make_commit_args(&commit, &cfg),
+                json,
+            ),
         },
         Commands::Locate {
             file,
             query,
-            para,
+            range,
+            scope,
             json,
-        } => cmd_locate(&file, query.as_deref(), para.as_deref(), json),
+        } => cmd_locate_with_scope_and_bridge(
+            &file,
+            query.as_deref(),
+            range.as_deref(),
+            &scope.to_scope_query(),
+            json,
+            None,
+        ),
         Commands::Figure { action } => match action {
             FigureCmd::List { file, json } => cmd_figure_list(&file, json),
             FigureCmd::Replace {
@@ -5576,15 +6178,22 @@ fn run_main() -> u8 {
                 caption,
                 descr,
                 wrap,
+                align,
                 h_align,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
+                name,
+                no_keep_with_caption,
+                caption_style,
+                caption_font,
+                caption_font_ea,
+                caption_size,
+                caption_bold,
+                caption_italic,
+                caption_align,
+                commit,
                 json,
-            } => cmd_figure_insert(
+            } => cmd_figure_insert_with_opts(
                 &file,
-                output.as_deref(),
+                commit.output.as_deref(),
                 &image,
                 para.as_deref(),
                 anchor.as_deref(),
@@ -5593,8 +6202,17 @@ fn run_main() -> u8 {
                 caption.as_deref(),
                 descr.as_deref(),
                 &wrap,
-                &h_align,
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                align.as_deref().or(h_align.as_deref()).unwrap_or("center"),
+                name.as_deref(),
+                no_keep_with_caption,
+                caption_style.as_deref(),
+                caption_font.as_deref(),
+                caption_font_ea.as_deref(),
+                caption_size.as_deref(),
+                caption_bold,
+                caption_italic,
+                caption_align.as_deref(),
+                make_commit_args(&commit, &cfg),
                 json,
             ),
             FigureCmd::Renumber {
@@ -5965,7 +6583,6 @@ fn run_main() -> u8 {
         },
         Commands::Sanitize {
             file,
-            output,
             inspect_only,
             anonymize_authors,
             strip_rsids,
@@ -5976,26 +6593,40 @@ fn run_main() -> u8 {
             strip_tracking_links,
             strip_hidden,
             clear_update_fields,
-            dry_run,
-            word_sync,
-            if_match,
+            strip_metadata,
+            keep_metadata,
+            commit,
             json,
-        } => cmd_sanitize(
-            &file,
-            output.as_deref(),
-            inspect_only,
-            anonymize_authors.as_deref(),
-            strip_rsids,
-            prune_unused_media,
-            fix_docpr_ids,
-            strip_macros,
-            strip_external_templates,
-            strip_tracking_links,
-            strip_hidden,
-            clear_update_fields,
-            make_commit(dry_run, word_sync, &cfg, if_match),
-            json,
-        ),
+        } => {
+            let strip_metadata_opt = if strip_metadata {
+                Some(true)
+            } else if keep_metadata {
+                Some(false)
+            } else {
+                None
+            };
+            cmd_sanitize_with_options(
+                &file,
+                commit.output.as_deref(),
+                inspect_only,
+                SanitizeOptions {
+                    anonymize_authors: anonymize_authors.as_deref(),
+                    strip_rsids,
+                    prune_unused_media,
+                    fix_docpr_ids,
+                    security: SanitizeSecurityOptions {
+                        strip_macros,
+                        strip_external_templates,
+                        strip_tracking_links,
+                        strip_hidden_text: strip_hidden,
+                        clear_update_fields,
+                    },
+                    strip_metadata: strip_metadata_opt,
+                },
+                make_commit_args(&commit, &cfg),
+                json,
+            )
+        }
         Commands::Link { action } => match action {
             LinkCmd::List { file, part, json } => cmd_link_list(&file, part.as_deref(), json),
             LinkCmd::Add {
@@ -6739,12 +7370,12 @@ mod tests {
                     Commands::Format {
                         action:
                             FormatCmd::Text {
-                                para,
+                                scope,
                                 clear_char_spacing,
                                 ..
                             },
                     } => {
-                        assert_eq!(para.as_deref(), Some("p0,p2"));
+                        assert_eq!(scope.para, vec!["p0,p2".to_string()]);
                         assert!(clear_char_spacing);
                     }
                     _ => panic!("expected FormatCmd::Text"),
@@ -6919,47 +7550,29 @@ mod tests {
                     _ => panic!("expected EditCmd::InsertBefore"),
                 }
 
-                // Issue #275: read --para parses and conflicts with --range and --section
+                // Issue #275 / #310: read --para parses and composes cleanly with --range and --section
                 let read_para = Cli::try_parse_from([
                     "wordx",
                     "read",
                     "paper.docx",
                     "--para",
                     "p10,p14,p20-p22",
+                    "--range",
+                    "p0-p30",
+                    "--section",
+                    "Methods",
                     "--format",
                     "json",
                 ])
                 .unwrap();
                 match read_para.command {
-                    Commands::Read { para, .. } => {
-                        assert_eq!(para.as_deref(), Some("p10,p14,p20-p22"));
+                    Commands::Read { scope, range, .. } => {
+                        assert_eq!(scope.para, vec!["p10,p14,p20-p22".to_string()]);
+                        assert_eq!(scope.section.as_deref(), Some("Methods"));
+                        assert_eq!(range.as_deref(), Some("p0-p30"));
                     }
                     _ => panic!("expected Commands::Read"),
                 }
-                assert!(
-                    Cli::try_parse_from([
-                        "wordx",
-                        "read",
-                        "paper.docx",
-                        "--para",
-                        "p0",
-                        "--range",
-                        "p0-p2",
-                    ])
-                    .is_err()
-                );
-                assert!(
-                    Cli::try_parse_from([
-                        "wordx",
-                        "read",
-                        "paper.docx",
-                        "--para",
-                        "p0",
-                        "--section",
-                        "Methods",
-                    ])
-                    .is_err()
-                );
 
                 // Issue #276: format text --replace-font, format fonts --clean-unused,
                 // format bib-style --size/--keep-next-bilingual, cite sync-preview --author-case,
@@ -6979,12 +7592,12 @@ mod tests {
                         action:
                             FormatCmd::Text {
                                 replace_font,
-                                dry_run,
+                                commit,
                                 ..
                             },
                     } => {
                         assert_eq!(replace_font.as_deref(), Some("OldFont=SimSun"));
-                        assert!(dry_run);
+                        assert!(commit.dry_run);
                     }
                     _ => panic!("expected FormatCmd::Text"),
                 }
@@ -7130,6 +7743,350 @@ mod tests {
                         assert!(json);
                     }
                     _ => panic!("expected CiteCmd::SyncItemdata"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cli_parses_v17_issues_306_to_320_and_validates_command_tree() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                use clap::CommandFactory;
+
+                // Validate entire clap Command tree (no duplicate flags or invalid conflicts).
+                Cli::command().debug_assert();
+
+                // #306: sanitize --strip-metadata / --keep-metadata mutual exclusion
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "sanitize",
+                        "paper.docx",
+                        "--strip-metadata",
+                        "--keep-metadata",
+                    ])
+                    .is_err()
+                );
+                let san_cli = Cli::try_parse_from([
+                    "wordx",
+                    "sanitize",
+                    "paper.docx",
+                    "--prune-unused-media",
+                    "--keep-metadata",
+                    "--no-backup",
+                ])
+                .unwrap();
+                match san_cli.command {
+                    Commands::Sanitize {
+                        keep_metadata,
+                        strip_metadata,
+                        commit,
+                        ..
+                    } => {
+                        assert!(keep_metadata);
+                        assert!(!strip_metadata);
+                        assert!(commit.no_backup);
+                    }
+                    _ => panic!("expected Commands::Sanitize"),
+                }
+
+                // #307: format compat
+                let compat_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "compat",
+                    "paper.docx",
+                    "--upgrade",
+                    "15",
+                    "--dry-run",
+                    "--json",
+                ])
+                .unwrap();
+                match compat_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Compat {
+                                upgrade,
+                                commit,
+                                json,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(upgrade, Some(15));
+                        assert!(commit.dry_run);
+                        assert!(json);
+                    }
+                    _ => panic!("expected FormatCmd::Compat"),
+                }
+
+                // #316: format para --clear-tabs + --help mentions atleast:<N>pt & tw
+                let fp_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "para",
+                    "paper.docx",
+                    "--section",
+                    "Methods",
+                    "--clear-tabs",
+                    "--line-spacing",
+                    "atleast:20pt",
+                ])
+                .unwrap();
+                match fp_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Para {
+                                scope,
+                                clear_tabs,
+                                line_spacing,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(scope.section.as_deref(), Some("Methods"));
+                        assert!(clear_tabs);
+                        assert_eq!(line_spacing.as_deref(), Some("atleast:20pt"));
+                    }
+                    _ => panic!("expected FormatCmd::Para"),
+                }
+                let mut cmd = Cli::command();
+                let para_help = cmd
+                    .find_subcommand_mut("format")
+                    .unwrap()
+                    .find_subcommand_mut("para")
+                    .unwrap()
+                    .render_help()
+                    .to_string();
+                assert!(para_help.contains("atleast:"), "{para_help}");
+                assert!(para_help.contains("tw"), "{para_help}");
+
+                // #310 / #320: format math, search, lint, locate, review list ScopeFilterArgs
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "format",
+                        "math",
+                        "paper.docx",
+                        "--para",
+                        "p1..p4",
+                        "--section",
+                        "Model",
+                        "--fix-minus",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "search",
+                        "paper.docx",
+                        "signal",
+                        "--para",
+                        "p0",
+                        "--para",
+                        "p2",
+                        "--body-only",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "lint",
+                        "paper.docx",
+                        "--section",
+                        "Discussion",
+                        "--headings-only",
+                        "--json",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "locate",
+                        "paper.docx",
+                        "--para",
+                        "p1,p3",
+                        "--tables-only",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "review",
+                        "list",
+                        "paper.docx",
+                        "--para",
+                        "p0..p5",
+                        "--contains",
+                        "flux",
+                    ])
+                    .is_ok()
+                );
+
+                // #315 & #317: math render/list/replace/delete, cite remove/edit --allow-delete, edit split-para
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "math",
+                        "render",
+                        "x^2",
+                        "--display",
+                        "--inline",
+                    ])
+                    .is_err()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "math",
+                        "replace",
+                        "paper.docx",
+                        "--para",
+                        "p1",
+                        "--nth",
+                        "0",
+                        "--latex",
+                        "$y^2$",
+                        "--track",
+                        "--author",
+                        "Reviewer",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "math",
+                        "delete",
+                        "paper.docx",
+                        "--index",
+                        "0",
+                        "--track",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "cite",
+                        "remove",
+                        "paper.docx",
+                        "--field",
+                        "0",
+                        "--key",
+                        "KEY1",
+                        "--track",
+                        "--no-sync-previews",
+                        "--no-trim-whitespace",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "cite",
+                        "edit",
+                        "paper.docx",
+                        "--field",
+                        "0",
+                        "--remove-keys",
+                        "KEY1",
+                        "--allow-delete",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "edit",
+                        "split-para",
+                        "paper.docx",
+                        "--para",
+                        "p0",
+                        "--after",
+                        "First.",
+                        "--before",
+                        "Second.",
+                    ])
+                    .is_err()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "edit",
+                        "split-para",
+                        "paper.docx",
+                        "--para",
+                        "p0",
+                        "--after",
+                        "First.",
+                        "--occurrence",
+                        "1",
+                        "--track",
+                        "--author",
+                        "Editor",
+                    ])
+                    .is_ok()
+                );
+
+                // #318: figure insert extended caption/align/name flags
+                let fig_cli = Cli::try_parse_from([
+                    "wordx",
+                    "figure",
+                    "insert",
+                    "paper.docx",
+                    "--image",
+                    "fig1.png",
+                    "--caption",
+                    "Fig. 1 | Overview.",
+                    "--caption-style",
+                    "Caption",
+                    "--caption-font",
+                    "Times New Roman",
+                    "--caption-font-ea",
+                    "宋体",
+                    "--caption-size",
+                    "10pt",
+                    "--caption-bold",
+                    "--caption-italic=false",
+                    "--caption-align",
+                    "center",
+                    "--align",
+                    "left",
+                    "--name",
+                    "plot",
+                    "--no-keep-with-caption",
+                ])
+                .unwrap();
+                match fig_cli.command {
+                    Commands::Figure {
+                        action:
+                            FigureCmd::Insert {
+                                align,
+                                name,
+                                no_keep_with_caption,
+                                caption_style,
+                                caption_bold,
+                                caption_italic,
+                                caption_align,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(align.as_deref(), Some("left"));
+                        assert_eq!(name.as_deref(), Some("plot"));
+                        assert!(no_keep_with_caption);
+                        assert_eq!(caption_style.as_deref(), Some("Caption"));
+                        assert_eq!(caption_bold, Some(true));
+                        assert_eq!(caption_italic, Some(false));
+                        assert_eq!(caption_align.as_deref(), Some("center"));
+                    }
+                    _ => panic!("expected FigureCmd::Insert"),
                 }
             })
             .unwrap()

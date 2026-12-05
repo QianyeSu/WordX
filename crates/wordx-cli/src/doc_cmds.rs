@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,33 +11,35 @@ use wordx_cite::{
     PreviewCiteStyle, SyncPreviewReport, read_zotero_prefs, redact_home_path,
     resolve_journal_style, resolve_zotero_port, validate_citations,
 };
+use wordx_omml::strip_outer_math_delimiters;
 use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
     ChartInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec, ConvertNotesResult,
     DeleteBookmarkResult, ExportMarkdownExtOptions, ExportMarkdownOptions, FrontMatterSyncOptions,
-    FrontMatterSyncReport, LintProfile, ListItemInput, ListKind, MarkdownView, MediaAuditReport,
-    MergePackageRead, MergePackageWrite, MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport,
-    NestedXlsxPackage, NoteKind, NoteNumberFormat, NotePropsSpec, NoteRestart, NumberedEqLayout,
-    NumberedEqOptions, NumberedEqReport, ParaSelector, RestartListResult, ReviewError,
-    SanitizeReport, SdtSelector, SdtSetReport, SecurityAuditReport, SetNotePropsResult,
-    SplitByKind, SplitOptions, SplitPackageWrite, SplitReport, StyleImportOptions,
-    StyleImportReport, TocSyncReport, UpdateHyperlinkOptions, UpdateHyperlinkResult,
-    XrefSyncReport, add_bookmark, add_hyperlink, add_list_items_with_opts, add_note,
-    anonymize_authors_in_xml, apply_meta_set, audit_media_references, audit_package_security,
-    convert_note, delete_bookmark, delete_note_with_opts, ensure_notes_in_content_types,
-    ensure_notes_in_rels, ensure_styles_in_content_types, ensure_styles_in_rels,
-    ensure_theme_in_content_types, ensure_theme_in_rels, export_markdown_with_ext_opts,
-    fix_duplicate_docpr_ids_in_parts, import_styles_xml, insert_numbered_equation, inspect_chart,
-    inspect_full_metadata, inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts,
-    list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    FrontMatterSyncReport, LintProfile, ListItemInput, ListKind, MarkdownView, MathEditReport,
+    MathEntry, MathSelector, MediaAuditReport, MergePackageRead, MergePackageWrite, MetaGetReport,
+    MetaSetResult, MetaSetSpec, MetadataReport, NestedXlsxPackage, NoteKind, NoteNumberFormat,
+    NotePropsSpec, NoteRestart, NumberedEqLayout, NumberedEqOptions, NumberedEqReport,
+    ParaSelector, RestartListResult, ReviewError, SanitizeReport, ScopeQuery, SdtSelector,
+    SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
+    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, TocSyncReport,
+    UpdateHyperlinkOptions, UpdateHyperlinkResult, XrefSyncReport, add_bookmark, add_hyperlink,
+    add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
+    audit_media_references, audit_package_security, convert_note, delete_bookmark,
+    delete_math_span, delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
+    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
+    ensure_theme_in_rels, export_markdown_with_ext_opts, fix_duplicate_docpr_ids_in_parts,
+    import_styles_xml, insert_numbered_equation, inspect_chart, inspect_full_metadata,
+    inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks,
+    list_math_spans, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
     parse_csv_f64_values, parse_csv_strings, prune_content_type_overrides_for_parts,
-    prune_unused_media_rels_in_xml, resolve_section_para_range, restart_list_range,
-    sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
-    source_part_for_rels, split_package, strip_external_template_in_settings,
-    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
-    strip_security_rels_in_xml, sync_front_matter_paragraphs, sync_native_xrefs, sync_toc_fields,
-    update_chart_data, update_hyperlink,
+    prune_unused_media_rels_in_xml, replace_math_span, resolve_paragraph,
+    resolve_section_para_range, restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get,
+    sdt_list, sdt_set, set_note_props, source_part_for_rels, split_package,
+    strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
+    strip_security_refs_in_xml, strip_security_rels_in_xml, sync_front_matter_paragraphs,
+    sync_native_xrefs, sync_toc_fields, update_chart_data, update_hyperlink,
 };
 use wordx_span::{
     DocumentIndex, PatchSet, ensure_update_fields, remove_update_fields, strip_dirty_field_attrs,
@@ -48,6 +50,7 @@ use crate::commands::{
     resolve_part_path,
 };
 use crate::figure_cmds::enable_update_fields_in_settings;
+use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes, write_stdout_str};
 
 pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
     let kind = if endnote {
@@ -171,6 +174,7 @@ pub fn cmd_footnote_add(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let res = apply_footnote_add(&mut pkg, para, anchor, after, text, endnote)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -186,10 +190,7 @@ pub fn cmd_footnote_add(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let label = if endnote { "endnote" } else { "footnote" };
@@ -253,6 +254,7 @@ pub fn cmd_footnote_delete(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -271,10 +273,7 @@ pub fn cmd_footnote_delete(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let label = if endnote { "endnote" } else { "footnote" };
@@ -435,6 +434,7 @@ pub fn cmd_footnote_convert(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let res = apply_footnote_convert(&mut pkg, id, all, to_raw)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -450,10 +450,7 @@ pub fn cmd_footnote_convert(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -549,6 +546,7 @@ pub fn cmd_footnote_props(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let res = apply_footnote_props(
         &mut pkg,
@@ -574,10 +572,7 @@ pub fn cmd_footnote_props(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -689,6 +684,7 @@ pub fn cmd_link_add(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let res = apply_link_add(&mut pkg, para, anchor, target_text, url)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -705,10 +701,7 @@ pub fn cmd_link_add(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -813,6 +806,7 @@ pub fn cmd_link_update(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let applied = apply_link_update(
         &mut pkg,
@@ -841,10 +835,7 @@ pub fn cmd_link_update(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1075,6 +1066,21 @@ pub struct SanitizeSecurityOptions {
     pub clear_update_fields: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SanitizeOptions<'a> {
+    pub anonymize_authors: Option<&'a str>,
+    pub strip_rsids: bool,
+    pub prune_unused_media: bool,
+    pub fix_docpr_ids: bool,
+    pub security: SanitizeSecurityOptions,
+    /// Metadata scrubbing policy:
+    /// - `None` (default): scrub `core.xml`/`app.xml` unless only structural maintenance flags
+    ///   (`prune_unused_media`, `fix_docpr_ids`, `clear_update_fields`) are set.
+    /// - `Some(true)`: always scrub `core.xml`/`app.xml`.
+    /// - `Some(false)`: always preserve `core.xml`/`app.xml`.
+    pub strip_metadata: Option<bool>,
+}
+
 fn count_truthy_dirty_attrs(xml: &str) -> usize {
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -1173,9 +1179,44 @@ pub fn apply_sanitize_with_security(
     fix_docpr_ids: bool,
     security: SanitizeSecurityOptions,
 ) -> Result<SanitizeReport, String> {
+    apply_sanitize_with_options(
+        pkg,
+        SanitizeOptions {
+            anonymize_authors,
+            strip_rsids,
+            prune_unused_media,
+            fix_docpr_ids,
+            security,
+            strip_metadata: None,
+        },
+    )
+}
+
+pub fn apply_sanitize_with_options(
+    pkg: &mut DocxPackage,
+    opts: SanitizeOptions<'_>,
+) -> Result<SanitizeReport, String> {
+    let SanitizeOptions {
+        anonymize_authors,
+        strip_rsids,
+        prune_unused_media,
+        fix_docpr_ids,
+        security,
+        strip_metadata,
+    } = opts;
+    let has_maintenance_flags = prune_unused_media || fix_docpr_ids || security.clear_update_fields;
+    let has_privacy_flags = anonymize_authors.is_some()
+        || strip_rsids
+        || security.strip_macros
+        || security.strip_external_templates
+        || security.strip_tracking_links
+        || security.strip_hidden_text;
+    let maintenance_only = has_maintenance_flags && !has_privacy_flags;
+    let should_strip_metadata = strip_metadata.unwrap_or(!maintenance_only);
+
     let mut rep = SanitizeReport::default();
 
-    if pkg.has_part("docProps/core.xml") {
+    if should_strip_metadata && pkg.has_part("docProps/core.xml") {
         let core_xml = pkg
             .read_part_string("docProps/core.xml")
             .map_err(|e| e.to_string())?;
@@ -1186,7 +1227,7 @@ pub fn apply_sanitize_with_security(
         }
     }
 
-    if pkg.has_part("docProps/app.xml") {
+    if should_strip_metadata && pkg.has_part("docProps/app.xml") {
         let app_xml = pkg
             .read_part_string("docProps/app.xml")
             .map_err(|e| e.to_string())?;
@@ -1471,7 +1512,7 @@ pub struct SanitizeCliReport {
     pub destination: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_sanitize(
     input: &Path,
     output: Option<&Path>,
@@ -1485,6 +1526,37 @@ pub fn cmd_sanitize(
     strip_tracking_links: bool,
     strip_hidden_text: bool,
     clear_update_fields: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    cmd_sanitize_with_options(
+        input,
+        output,
+        inspect_only,
+        SanitizeOptions {
+            anonymize_authors,
+            strip_rsids,
+            prune_unused_media,
+            fix_docpr_ids,
+            security: SanitizeSecurityOptions {
+                strip_macros,
+                strip_external_templates,
+                strip_tracking_links,
+                strip_hidden_text,
+                clear_update_fields,
+            },
+            strip_metadata: None,
+        },
+        commit,
+        json_out,
+    )
+}
+
+pub fn cmd_sanitize_with_options(
+    input: &Path,
+    output: Option<&Path>,
+    inspect_only: bool,
+    opts: SanitizeOptions<'_>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1524,21 +1596,9 @@ pub fn cmd_sanitize(
     }
 
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_sanitize_with_security(
-        &mut pkg,
-        anonymize_authors,
-        strip_rsids,
-        prune_unused_media,
-        fix_docpr_ids,
-        SanitizeSecurityOptions {
-            strip_macros,
-            strip_external_templates,
-            strip_tracking_links,
-            strip_hidden_text,
-            clear_update_fields,
-        },
-    )?;
+    let rep = apply_sanitize_with_options(&mut pkg, opts)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     let out_rep = SanitizeCliReport {
@@ -1564,10 +1624,7 @@ pub fn cmd_sanitize(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2160,14 +2217,13 @@ pub fn cmd_list_add(
         first_para_idx: res.first_para_idx,
         kind,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2242,14 +2298,13 @@ pub fn cmd_list_restart(
         start: res.start,
         paragraphs_updated: res.paragraphs_updated,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2399,14 +2454,13 @@ pub fn cmd_sdt_set(
     let out = SdtSetCliReport {
         report: rep,
         dry_run,
-        destination: save_rep.map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2510,14 +2564,13 @@ pub fn cmd_bookmark_add(
         name: res.name,
         para_idx: res.para_idx,
         dry_run,
-        destination: save_rep.map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2577,14 +2630,13 @@ pub fn cmd_bookmark_delete(
         ids: res.ids,
         names: res.names,
         dry_run,
-        destination: save_rep.map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2848,6 +2900,7 @@ pub fn cmd_meta_set(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let res = apply_meta_set_pkg(&mut pkg, &spec)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -2862,10 +2915,7 @@ pub fn cmd_meta_set(
             .map(|s| s.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2903,6 +2953,7 @@ pub fn cmd_style_import(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let ref_pkg = DocxPackage::open(from_path).map_err(|e| e.to_string())?;
     let rep = apply_style_import_pkg(&mut pkg, &ref_pkg, style_ids, include_theme, overwrite)?;
@@ -2915,10 +2966,7 @@ pub fn cmd_style_import(
             .map(|s| s.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -3116,6 +3164,7 @@ pub fn cmd_split(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    let sha256_before = sha256_file_hex(input).ok();
     let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_split_and_write(
         input,
@@ -3130,10 +3179,11 @@ pub fn cmd_split(
     )?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        let hashes = WriteHashes {
+            sha256_before: sha256_before.clone(),
+            sha256_after: if rep.dry_run { None } else { sha256_before },
+        };
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let tag = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -3191,6 +3241,7 @@ pub fn apply_math_insert_numbered(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
+    let (clean_latex, _) = strip_outer_math_delimiters(latex).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -3198,7 +3249,7 @@ pub fn apply_math_insert_numbered(
         &doc_xml,
         &selector,
         is_before,
-        latex,
+        clean_latex,
         &NumberedEqOptions {
             layout,
             label: label.map(str::to_string),
@@ -3240,6 +3291,7 @@ pub fn cmd_math_insert_numbered(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_math_insert_numbered(&mut pkg, after, before, latex, label, layout_raw, seq)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -3252,10 +3304,7 @@ pub fn cmd_math_insert_numbered(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let tag = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let tail = out
@@ -3270,6 +3319,248 @@ pub fn cmd_math_insert_numbered(
             out.report.seq,
             out.report.printable_width_dxa,
             out.report.para_idx,
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MathEditCliReport {
+    #[serde(flatten)]
+    pub report: MathEditReport,
+    pub part: String,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn parse_math_selector(
+    index: Option<usize>,
+    para: Option<&str>,
+    nth: Option<usize>,
+    find: Option<&str>,
+    doc_xml: &str,
+) -> Result<MathSelector, String> {
+    if let Some(idx) = index {
+        if para.is_some() || nth.is_some() || find.is_some() {
+            return Err("--index cannot be combined with --para, --nth, or --find".to_string());
+        }
+        return Ok(MathSelector::Index(idx));
+    }
+    if let Some(expr) = find {
+        if nth.is_some() {
+            return Err("--find cannot be combined with --nth".to_string());
+        }
+        let para_idx = if let Some(p_raw) = para {
+            let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
+            let psel = ParaSelector::from_flexible(p_raw).map_err(|e| e.to_string())?;
+            Some(
+                resolve_paragraph(&idx, &psel)
+                    .map_err(|e| e.to_string())?
+                    .index,
+            )
+        } else {
+            None
+        };
+        return Ok(MathSelector::Find {
+            expr: expr.to_string(),
+            para_idx,
+        });
+    }
+    if let Some(p_raw) = para {
+        let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
+        let psel = ParaSelector::from_flexible(p_raw).map_err(|e| e.to_string())?;
+        let p = resolve_paragraph(&idx, &psel).map_err(|e| e.to_string())?;
+        return Ok(MathSelector::ParaNth {
+            para_idx: p.index,
+            nth: nth.unwrap_or(0),
+        });
+    }
+    if nth.is_some() {
+        return Err("--nth requires --para <SELECTOR>".to_string());
+    }
+    Err("specify --index <N>, --para <SEL> [--nth <K>], or --find <EXPR>".to_string())
+}
+
+pub fn list_math_entries_with_scope(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+    scope_query: &ScopeQuery,
+) -> Result<Vec<MathEntry>, String> {
+    let part_path = resolve_part_path(part);
+    let xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let mut entries = list_math_spans(&xml).map_err(|e| e.to_string())?;
+    if !scope_query.is_empty() {
+        let styles_xml = if pkg.has_part("word/styles.xml") {
+            pkg.read_part_string("word/styles.xml").ok()
+        } else {
+            None
+        };
+        let idx = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
+        let allowed: HashSet<usize> = scope_query
+            .resolve(&xml, styles_xml.as_deref(), &idx)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        entries.retain(|e| e.para_idx.is_some_and(|p| allowed.contains(&p)));
+    }
+    Ok(entries)
+}
+
+pub fn cmd_math_list(
+    path: &Path,
+    part: Option<&str>,
+    scope_query: &ScopeQuery,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let entries = list_math_entries_with_scope(&pkg, part, scope_query)?;
+    if json_out {
+        let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
+        write_stdout_str(&format!("{json}\n")).map_err(|e| format!("stdout write error: {e}"))?;
+    } else if entries.is_empty() {
+        println!("No OMML math spans found.");
+    } else {
+        for entry in entries {
+            let loc = entry
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "detached".to_string());
+            let kind = if entry.is_display {
+                "display"
+            } else {
+                "inline"
+            };
+            let rev = if entry.wrapped_in_revision {
+                " [REV]"
+            } else {
+                ""
+            };
+            println!(
+                "[m{} | {loc} | {kind}{rev}] {}",
+                entry.index, entry.readable
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_math_replace(
+    input: &Path,
+    output: Option<&Path>,
+    part: Option<&str>,
+    index: Option<usize>,
+    para: Option<&str>,
+    nth: Option<usize>,
+    find: Option<&str>,
+    new_latex: &str,
+    display: bool,
+    inline: bool,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    if display && inline {
+        return Err("--display and --inline are mutually exclusive".to_string());
+    }
+    let display_override = if display {
+        Some(true)
+    } else if inline {
+        Some(false)
+    } else {
+        None
+    };
+    let part_path = resolve_part_path(part);
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let selector = parse_math_selector(index, para, nth, find, &xml)?;
+    let (updated, rep) =
+        replace_math_span(&xml, &selector, new_latex, display_override, track, author)
+            .map_err(|e| e.to_string())?;
+    pkg.set_part_string(&part_path, &updated);
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let out = MathEditCliReport {
+        report: rep,
+        part: part_path,
+        dry_run: save_rep.is_none(),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
+    } else {
+        let tag = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = out
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{tag} Replaced math span m{} ({}): '{}' -> '{}'{}",
+            out.report.index,
+            out.part,
+            out.report.old_readable,
+            out.report.new_readable.as_deref().unwrap_or(""),
+            tail
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_math_delete(
+    input: &Path,
+    output: Option<&Path>,
+    part: Option<&str>,
+    index: Option<usize>,
+    para: Option<&str>,
+    nth: Option<usize>,
+    find: Option<&str>,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let part_path = resolve_part_path(part);
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let selector = parse_math_selector(index, para, nth, find, &xml)?;
+    let (updated, rep) =
+        delete_math_span(&xml, &selector, track, author).map_err(|e| e.to_string())?;
+    pkg.set_part_string(&part_path, &updated);
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let out = MathEditCliReport {
+        report: rep,
+        part: part_path,
+        dry_run: save_rep.is_none(),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
+    } else {
+        let tag = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = out
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{tag} Deleted math span m{} ({}): '{}'{}",
+            out.report.index, out.part, out.report.old_readable, tail
         );
     }
     Ok(())
@@ -3431,14 +3722,11 @@ pub fn cmd_chart_update_data(
     let cli_rep = ChartUpdateCliReport {
         report,
         dry_run,
-        destination: sr.map(|r| r.destination.display().to_string()),
+        destination: sr.as_ref().map(|r| r.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&cli_rep, dest, dry_run, sr.as_ref())?;
     } else {
         let tag = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -3822,6 +4110,11 @@ pub fn cmd_sync_fields(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let sha256_before = if dest.exists() {
+        sha256_file_hex(dest).ok()
+    } else {
+        None
+    };
     let opts = SyncFieldsOptions {
         offline_cite_preview,
         cite_style: cite_style.map(ToString::to_string),
@@ -3831,12 +4124,20 @@ pub fn cmd_sync_fields(
         update_fields_on_open,
     };
     let rep = apply_sync_fields_full(input, dest, &opts, commit)?;
+    let sha256_after = if rep.dry_run {
+        None
+    } else {
+        sha256_file_hex(dest).ok()
+    };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(
+            &rep,
+            &WriteHashes {
+                sha256_before,
+                sha256_after,
+            },
+        )?;
     } else {
         let tag = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let open_mode = if rep.update_fields_enabled {
@@ -3894,6 +4195,8 @@ pub struct SyncFrontMatterTargetReport {
     pub dry_run: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    pub sha256_before: Option<String>,
+    pub sha256_after: Option<String>,
     pub report: FrontMatterSyncReport,
 }
 
@@ -3933,6 +4236,11 @@ pub fn apply_sync_frontmatter(
     let mut results = Vec::with_capacity(targets.len());
     let mut all_in_sync = true;
     for tgt_path in targets {
+        let pre_sha = if tgt_path.exists() {
+            sha256_file_hex(tgt_path).ok()
+        } else {
+            None
+        };
         let mut tgt_pkg = DocxPackage::open(tgt_path).map_err(|e| e.to_string())?;
         let tgt_xml = tgt_pkg
             .read_part_string("word/document.xml")
@@ -3952,10 +4260,23 @@ pub fn apply_sync_frontmatter(
         } else {
             None
         };
+        let sha256_before = save_rep
+            .as_ref()
+            .and_then(|r| r.sha256_before.clone())
+            .or_else(|| pre_sha.clone());
+        let sha256_after = if commit.dry_run || check_only {
+            None
+        } else if let Some(ref sr) = save_rep {
+            Some(sr.sha256_after.clone())
+        } else {
+            pre_sha
+        };
         results.push(SyncFrontMatterTargetReport {
             target: redact_home_path(&tgt_path.display().to_string()),
             dry_run: commit.dry_run || check_only,
             destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
+            sha256_before,
+            sha256_after,
             report: rep,
         });
     }
@@ -3980,10 +4301,25 @@ pub fn cmd_sync_frontmatter(
 ) -> Result<(), String> {
     let rep = apply_sync_frontmatter(source, targets, paragraphs, check_only, commit)?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if rep.check_only {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            let hashes = if rep.targets.len() == 1 {
+                WriteHashes {
+                    sha256_before: rep.targets[0].sha256_before.clone(),
+                    sha256_after: rep.targets[0].sha256_after.clone(),
+                }
+            } else {
+                WriteHashes {
+                    sha256_before: None,
+                    sha256_after: None,
+                }
+            };
+            emit_write_json_with_hashes(&rep, &hashes)?;
+        }
     } else {
         let tag = if rep.check_only {
             "[CHECK]"
@@ -5801,5 +6137,300 @@ mod tests {
         assert!(md_text.contains("Check Methods sample size."));
         assert!(!md_text.contains("Intro background text."));
         assert!(!md_text.contains("Final results excluded"));
+    }
+
+    fn build_metadata_test_pkg() -> DocxPackage {
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "docProps/core.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+                r#"<dc:title>Manuscript Title</dc:title>"#,
+                r#"<dc:creator>Alice Researcher</dc:creator>"#,
+                r#"<cp:lastPrinted>2026-01-01T00:00:00Z</cp:lastPrinted>"#,
+                r#"</cp:coreProperties>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "docProps/app.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">"#,
+                r#"<Template>Nature.dotx</Template>"#,
+                r#"<Company>Research Institute</Company>"#,
+                r#"</Properties>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">"#,
+                r#"<w:body>"#,
+                r#"<w:p w:rsidR="00AA1122"><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig2"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_bytes("word/media/unused.png", vec![1u8; 32]);
+        pkg
+    }
+
+    #[test]
+    fn sanitize_preserves_metadata_for_targeted_flags_and_respects_overrides() {
+        // 1. Targeted --prune-unused-media preserves core.xml and app.xml metadata.
+        let mut pkg_media = build_metadata_test_pkg();
+        let rep_media = apply_sanitize_with_opts(&mut pkg_media, None, false, true, false).unwrap();
+        assert!(rep_media.core_fields_cleared.is_empty());
+        assert!(rep_media.app_fields_cleared.is_empty());
+        assert_eq!(
+            rep_media.pruned_media_parts,
+            vec!["word/media/unused.png".to_string()]
+        );
+        let meta_media = inspect_package_metadata(&pkg_media).unwrap();
+        assert_eq!(meta_media.creator.as_deref(), Some("Alice Researcher"));
+        assert_eq!(meta_media.title.as_deref(), Some("Manuscript Title"));
+        assert_eq!(meta_media.template.as_deref(), Some("Nature.dotx"));
+        assert_eq!(meta_media.company.as_deref(), Some("Research Institute"));
+
+        // 2. Targeted --fix-docpr-ids preserves core.xml and app.xml metadata.
+        let mut pkg_docpr = build_metadata_test_pkg();
+        let rep_docpr = apply_sanitize_with_opts(&mut pkg_docpr, None, false, false, true).unwrap();
+        assert!(rep_docpr.core_fields_cleared.is_empty());
+        assert!(rep_docpr.app_fields_cleared.is_empty());
+        assert_eq!(rep_docpr.docpr_ids_reassigned, 1);
+        let meta_docpr = inspect_package_metadata(&pkg_docpr).unwrap();
+        assert_eq!(meta_docpr.creator.as_deref(), Some("Alice Researcher"));
+        assert_eq!(meta_docpr.title.as_deref(), Some("Manuscript Title"));
+        assert_eq!(meta_docpr.template.as_deref(), Some("Nature.dotx"));
+        assert_eq!(meta_docpr.company.as_deref(), Some("Research Institute"));
+
+        // 2b. Targeted --clear-update-fields alone also preserves core.xml and app.xml metadata.
+        let mut pkg_uf = build_metadata_test_pkg();
+        let rep_uf = apply_sanitize_with_security(
+            &mut pkg_uf,
+            None,
+            false,
+            false,
+            false,
+            SanitizeSecurityOptions {
+                clear_update_fields: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_uf.core_fields_cleared.is_empty());
+        assert!(rep_uf.app_fields_cleared.is_empty());
+        let meta_uf = inspect_package_metadata(&pkg_uf).unwrap();
+        assert_eq!(meta_uf.creator.as_deref(), Some("Alice Researcher"));
+        assert_eq!(meta_uf.company.as_deref(), Some("Research Institute"));
+
+        // 2c. Privacy/submission scrubbing flags (e.g. strip_rsids / strip_hidden_text) still scrub metadata by default.
+        let mut pkg_privacy = build_metadata_test_pkg();
+        let rep_privacy = apply_sanitize_with_security(
+            &mut pkg_privacy,
+            None,
+            true,
+            false,
+            false,
+            SanitizeSecurityOptions {
+                strip_hidden_text: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            rep_privacy
+                .core_fields_cleared
+                .contains(&"creator".to_string())
+        );
+        assert!(
+            rep_privacy
+                .app_fields_cleared
+                .contains(&"Company".to_string())
+        );
+        assert!(rep_privacy.rsids_removed > 0);
+        let meta_privacy = inspect_package_metadata(&pkg_privacy).unwrap();
+        assert!(!meta_privacy.has_identifying_metadata);
+
+        // 3. Bare sanitize (no targeted flags) still scrubs metadata and deletes lastPrinted.
+        let mut pkg_bare = build_metadata_test_pkg();
+        let rep_bare = apply_sanitize(&mut pkg_bare, None, false).unwrap();
+        assert!(
+            rep_bare
+                .core_fields_cleared
+                .contains(&"creator".to_string())
+        );
+        assert!(rep_bare.core_fields_cleared.contains(&"title".to_string()));
+        assert!(
+            rep_bare
+                .core_fields_cleared
+                .contains(&"lastPrinted".to_string())
+        );
+        assert!(
+            rep_bare
+                .app_fields_cleared
+                .contains(&"Template".to_string())
+        );
+        assert!(rep_bare.app_fields_cleared.contains(&"Company".to_string()));
+        let meta_bare = inspect_package_metadata(&pkg_bare).unwrap();
+        assert!(!meta_bare.has_identifying_metadata);
+        let core_bare = pkg_bare.read_part_string("docProps/core.xml").unwrap();
+        assert!(!core_bare.contains("lastPrinted"));
+
+        // 4. Explicit strip_metadata = Some(true) scrubs metadata alongside targeted flags.
+        let mut pkg_force_strip = build_metadata_test_pkg();
+        let rep_force_strip = apply_sanitize_with_options(
+            &mut pkg_force_strip,
+            SanitizeOptions {
+                prune_unused_media: true,
+                strip_metadata: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep_force_strip.core_fields_cleared.is_empty());
+        assert!(!rep_force_strip.app_fields_cleared.is_empty());
+        assert_eq!(rep_force_strip.pruned_media_parts.len(), 1);
+        let meta_force_strip = inspect_package_metadata(&pkg_force_strip).unwrap();
+        assert!(!meta_force_strip.has_identifying_metadata);
+
+        // 5. Explicit strip_metadata = Some(false) preserves metadata even on bare or privacy-scrub sanitize.
+        let mut pkg_force_keep = build_metadata_test_pkg();
+        let rep_force_keep = apply_sanitize_with_options(
+            &mut pkg_force_keep,
+            SanitizeOptions {
+                strip_rsids: true,
+                strip_metadata: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_force_keep.core_fields_cleared.is_empty());
+        assert!(rep_force_keep.app_fields_cleared.is_empty());
+        assert!(rep_force_keep.rsids_removed > 0);
+        let meta_force_keep = inspect_package_metadata(&pkg_force_keep).unwrap();
+        assert_eq!(meta_force_keep.creator.as_deref(), Some("Alice Researcher"));
+        assert_eq!(
+            meta_force_keep.company.as_deref(),
+            Some("Research Institute")
+        );
+    }
+
+    #[test]
+    fn issue_315_math_insert_numbered_strips_outer_delimiters() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue315_num");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("eq_strip.docx");
+        crate::commands::apply_new(&path, "nature", "a4", Some("Eq"), Some("Author"), false)
+            .unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let r = apply_math_insert_numbered(
+            &mut pkg,
+            Some("p0"),
+            None,
+            r"$$E = m c^2$$",
+            Some("1"),
+            Some("tabs"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.label, "(1)");
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("<m:oMath"));
+        assert!(!doc_xml.contains("<m:t>$$"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_317_math_list_replace_and_delete_roundtrip() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue317_math_crud");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("math_crud.docx");
+        crate::commands::apply_new(&path, "blank", "a4", None, None, true).unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+            let o1 = wordx_omml::compile_latex_to_omml("x^2", false).unwrap();
+            let o2 = wordx_omml::compile_latex_to_omml(r"\alpha + \beta", false).unwrap();
+            let body = format!(
+                r#"<w:body><w:p><w:r><w:t>First </w:t></w:r>{o1}<w:r><w:t> and </w:t></w:r>{o2}</w:p><w:sectPr/></w:body>"#
+            );
+            let start = doc_xml.find("<w:body>").unwrap();
+            let end = doc_xml.find("</w:body>").unwrap() + "</w:body>".len();
+            let mut updated = String::new();
+            updated.push_str(&doc_xml[..start]);
+            updated.push_str(&body);
+            updated.push_str(&doc_xml[end..]);
+            let updated =
+                wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
+                    .unwrap();
+            pkg.set_part_string("word/document.xml", &updated);
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        let pkg = DocxPackage::open(&path).unwrap();
+        let entries = list_math_entries_with_scope(&pkg, None, &ScopeQuery::default()).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        cmd_math_replace(
+            &path,
+            None,
+            None,
+            None,
+            Some("p0"),
+            Some(1),
+            None,
+            "y^3",
+            false,
+            false,
+            true,
+            "Reviewer",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_after_rep = DocxPackage::open(&path).unwrap();
+        let entries_after_rep =
+            list_math_entries_with_scope(&pkg_after_rep, None, &ScopeQuery::default()).unwrap();
+        assert_eq!(entries_after_rep.len(), 2);
+        assert!(entries_after_rep[1].readable.contains('y'));
+        let doc_after_rep = pkg_after_rep.read_part_string("word/document.xml").unwrap();
+        assert!(doc_after_rep.contains("<w:delText"));
+
+        cmd_math_delete(
+            &path,
+            None,
+            None,
+            Some(0),
+            None,
+            None,
+            None,
+            true,
+            "Reviewer",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_after_del = DocxPackage::open(&path).unwrap();
+        let entries_after_del =
+            list_math_entries_with_scope(&pkg_after_del, None, &ScopeQuery::default()).unwrap();
+        assert_eq!(entries_after_del.len(), 1);
+        let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

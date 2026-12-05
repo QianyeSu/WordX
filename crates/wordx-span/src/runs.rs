@@ -40,6 +40,7 @@ pub struct RunBuilder {
     pub color: Option<String>,
     pub bold: bool,
     pub italic: bool,
+    pub small_caps: bool,
     pub superscript: bool,
     pub subscript: bool,
     pub highlight: Option<String>,
@@ -55,6 +56,7 @@ impl Default for RunBuilder {
             color: None,
             bold: false,
             italic: false,
+            small_caps: false,
             superscript: false,
             subscript: false,
             highlight: None,
@@ -79,6 +81,7 @@ impl RunBuilder {
             color: style.color.clone(),
             bold: false,
             italic: false,
+            small_caps: false,
             superscript: false,
             subscript: false,
             highlight: None,
@@ -92,6 +95,11 @@ impl RunBuilder {
 
     pub fn italic(mut self, val: bool) -> Self {
         self.italic = val;
+        self
+    }
+
+    pub fn small_caps(mut self, val: bool) -> Self {
+        self.small_caps = val;
         self
     }
 
@@ -137,6 +145,11 @@ impl RunBuilder {
             .unwrap_or_default();
         let b_tag = if self.bold { "<w:b/><w:bCs/>" } else { "" };
         let i_tag = if self.italic { "<w:i/><w:iCs/>" } else { "" };
+        let sc_tag = if self.small_caps {
+            "<w:smallCaps/>"
+        } else {
+            ""
+        };
         let color_tag = self
             .color
             .as_ref()
@@ -156,7 +169,7 @@ impl RunBuilder {
         };
 
         format!(
-            r#"<w:rPr><w:rFonts w:ascii="{font}"{ea} w:hAnsi="{font}" w:cs="{font}"/>{b_tag}{i_tag}{color_tag}{hl_tag}<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>{vert_tag}</w:rPr>"#,
+            r#"<w:rPr><w:rFonts w:ascii="{font}"{ea} w:hAnsi="{font}" w:cs="{font}"/>{b_tag}{i_tag}{sc_tag}{color_tag}{hl_tag}<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>{vert_tag}</w:rPr>"#,
             sz = self.size_half_pt
         )
     }
@@ -179,5 +192,23 @@ pub fn space_preserve_attr(text: &str) -> &'static str {
         r#" xml:space="preserve""#
     } else {
         ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_builder_emits_small_caps_in_ooxml_rpr_order() {
+        let xml = RunBuilder::new("Nocase")
+            .bold(true)
+            .italic(true)
+            .small_caps(true)
+            .build_xml();
+        assert!(xml.contains("<w:b/><w:bCs/><w:i/><w:iCs/><w:smallCaps/><w:sz"));
+
+        let plain = RunBuilder::new("Plain").small_caps(false).build_xml();
+        assert!(!plain.contains("<w:smallCaps/>"));
     }
 }

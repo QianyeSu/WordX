@@ -3,6 +3,9 @@ use quick_xml::events::Event;
 
 use crate::{ByteSpan, SpanError};
 
+/// OOXML Office Math Markup Language (OMML) namespace URI.
+pub const OMML_NS_URI: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+
 /// A single byte-span mutation to splice onto the original XML string.
 #[derive(Debug, Clone)]
 pub struct PatchOp {
@@ -199,6 +202,7 @@ fn validate_element_attributes(
 }
 
 /// Checks XML well-formedness via `quick-xml` without altering bytes.
+/// Remains fragment-compatible (accepts headless multi-element fragments such as `<w:r/>`).
 pub fn verify_well_formed_xml(xml: &str) -> Result<(), SpanError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -247,6 +251,258 @@ pub fn verify_well_formed_xml(xml: &str) -> Result<(), SpanError> {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail: format!("unclosed XML element(s) at EOF (depth={open_depth})"),
+                    });
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(SpanError::XmlParse {
+                    offset: pos,
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures the root element opening (or empty) tag of an XML part declares `attr_name="uri"`.
+///
+/// Uses XML attribute parsing (not raw substring matching) on the first root element so
+/// attributes such as `data-xmlns:m="..."` do not trigger false positives. Preserves all
+/// existing root attributes and `mc:Ignorable` verbatim via byte insertion before `>` / `/>`.
+pub fn ensure_part_xmlns(xml: &str, attr_name: &str, uri: &str) -> Result<String, SpanError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => return Ok(xml.to_string()),
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                for attr_res in e.attributes() {
+                    let attr = attr_res.map_err(|err| SpanError::XmlParse {
+                        offset: ev_start,
+                        detail: err.to_string(),
+                    })?;
+                    if attr.key.as_ref() == attr_name {
+                        return Ok(xml.to_string());
+                    }
+                }
+                let tag = &xml[ev_start..ev_end];
+                let insert_at = if tag.ends_with("/>") {
+                    ev_end - 2
+                } else if tag.ends_with('>') {
+                    ev_end - 1
+                } else {
+                    return Err(SpanError::XmlParse {
+                        offset: ev_start,
+                        detail: "malformed root opening tag terminator".to_string(),
+                    });
+                };
+                let ins = format!(r#" {attr_name}="{}""#, crate::escape_xml_attr(uri));
+                let mut out = String::with_capacity(xml.len() + ins.len());
+                out.push_str(&xml[..insert_at]);
+                out.push_str(&ins);
+                out.push_str(&xml[insert_at..]);
+                verify_well_formed_xml(&out)?;
+                return Ok(out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_prefix_bound(ns_stack: &[Vec<String>], prefix: &str) -> bool {
+    ns_stack
+        .iter()
+        .rev()
+        .any(|scope| scope.iter().any(|p| p == prefix))
+}
+
+fn validate_and_collect_scope(
+    e: &quick_xml::events::BytesStart<'_>,
+    pos: usize,
+) -> Result<Vec<String>, SpanError> {
+    let mut scope = Vec::new();
+    for attr_res in e.attributes() {
+        let attr = attr_res.map_err(|err| SpanError::XmlParse {
+            offset: pos,
+            detail: err.to_string(),
+        })?;
+        let decoded = crate::decode_attr_value(&attr).map_err(|err| SpanError::XmlParse {
+            offset: pos,
+            detail: err.to_string(),
+        })?;
+        if let Some(bad) = decoded.chars().find(|&c| !crate::is_valid_xml_1_0_char(c)) {
+            return Err(SpanError::XmlParse {
+                offset: pos,
+                detail: format!(
+                    "illegal XML 1.0 character U+{:04X} in attribute value",
+                    bad as u32
+                ),
+            });
+        }
+        let key = attr.key.as_ref();
+        if let Some(prefix) = key.strip_prefix("xmlns:") {
+            if prefix.is_empty() {
+                return Err(SpanError::XmlParse {
+                    offset: pos,
+                    detail: "empty prefix in `xmlns:` namespace declaration".to_string(),
+                });
+            }
+            if decoded.trim().is_empty() {
+                return Err(SpanError::XmlParse {
+                    offset: pos,
+                    detail: format!("illegal empty namespace declaration `{key}=\"\"` in XML 1.0"),
+                });
+            }
+            scope.push(prefix.to_string());
+        }
+    }
+    Ok(scope)
+}
+
+fn validate_qnames_in_scope(
+    e: &quick_xml::events::BytesStart<'_>,
+    ns_stack: &[Vec<String>],
+    pos: usize,
+) -> Result<(), SpanError> {
+    let elem_qname = e.name();
+    let elem_qname_str = elem_qname.as_ref();
+    if let Some((prefix, _local)) = elem_qname_str.split_once(':')
+        && (prefix.is_empty() || prefix == "xmlns" || !is_prefix_bound(ns_stack, prefix))
+    {
+        return Err(SpanError::XmlParse {
+            offset: pos,
+            detail: format!("unbound namespace prefix '{prefix}' on element <{elem_qname_str}>"),
+        });
+    }
+    for attr_res in e.attributes() {
+        let attr = attr_res.map_err(|err| SpanError::XmlParse {
+            offset: pos,
+            detail: err.to_string(),
+        })?;
+        let attr_qname = attr.key.as_ref();
+        if attr_qname == "xmlns" || attr_qname.starts_with("xmlns:") {
+            continue;
+        }
+        if let Some((prefix, _local)) = attr_qname.split_once(':')
+            && (prefix.is_empty() || !is_prefix_bound(ns_stack, prefix))
+        {
+            return Err(SpanError::XmlParse {
+                offset: pos,
+                detail: format!(
+                    "unbound namespace prefix '{prefix}' on attribute '{attr_qname}' on <{elem_qname_str}>"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates full-part XML well-formedness AND generic lexical namespace scoping.
+///
+/// Tracks `xmlns:*` declarations lexically across `Event::Start` / `Event::End` (and transiently
+/// for `Event::Empty`), pre-seeding only XML 1.0 built-ins (`xml`, `xmlns`). Rejects empty
+/// documents, mismatched/unclosed tags, illegal `xmlns:prefix=""`, and any prefixed element or
+/// attribute whose prefix is not bound in the current lexical scope.
+pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut open_tags: Vec<String> = Vec::new();
+    let mut ns_stack: Vec<Vec<String>> = vec![vec!["xml".to_string(), "xmlns".to_string()]];
+    let mut saw_root = false;
+    loop {
+        let pos = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                if saw_root && open_tags.is_empty() {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: format!("unexpected second root element <{}>", e.name().as_ref()),
+                    });
+                }
+                saw_root = true;
+                let scope = validate_and_collect_scope(e, pos)?;
+                ns_stack.push(scope);
+                validate_qnames_in_scope(e, &ns_stack, pos)?;
+                open_tags.push(e.name().as_ref().to_string());
+            }
+            Ok(Event::Empty(ref e)) => {
+                if saw_root && open_tags.is_empty() {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: format!("unexpected second root element <{}/>", e.name().as_ref()),
+                    });
+                }
+                saw_root = true;
+                let scope = validate_and_collect_scope(e, pos)?;
+                ns_stack.push(scope);
+                let check_res = validate_qnames_in_scope(e, &ns_stack, pos);
+                ns_stack.pop();
+                check_res?;
+            }
+            Ok(Event::End(ref e)) => {
+                let qname = e.name();
+                let got = qname.as_ref();
+                match open_tags.pop() {
+                    Some(ref expected) if expected == got => {
+                        ns_stack.pop();
+                    }
+                    Some(expected) => {
+                        return Err(SpanError::XmlParse {
+                            offset: pos,
+                            detail: format!(
+                                "mismatched closing tag </{got}> (expected </{expected}>)"
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(SpanError::XmlParse {
+                            offset: pos,
+                            detail: format!("unexpected closing tag </{got}>"),
+                        });
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                let text = e.xml10_content();
+                if text.contains("]]>") {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "illegal `]]>` sequence in XML text".to_string(),
+                    });
+                }
+                if let Some(bad) = text.chars().find(|&c| !crate::is_valid_xml_1_0_char(c)) {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: format!("illegal XML 1.0 character U+{:04X} in text", bad as u32),
+                    });
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
+                    offset: pos,
+                    detail: err.to_string(),
+                })?;
+            }
+            Ok(Event::Eof) => {
+                if !saw_root {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "empty XML document".to_string(),
+                    });
+                }
+                if !open_tags.is_empty() {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: format!("unclosed XML tag(s): {}", open_tags.join(", ")),
                     });
                 }
                 break;
@@ -413,5 +669,102 @@ mod tests {
         assert!(!crate::is_valid_xml_1_0_char('\x0B'));
         assert!(!crate::is_valid_xml_1_0_char('\u{FFFE}'));
         assert!(!crate::is_valid_xml_1_0_char('\u{FFFF}'));
+    }
+
+    #[test]
+    fn ensure_part_xmlns_checks_exact_attribute_boundaries_and_preserves_ignorable() {
+        let base = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+            r#"xmlns:data-xmlns="urn:decoy" data-xmlns:m="decoy" data-note="xmlns:m=" mc:Ignorable="w14"><w:body/></w:document>"#,
+        );
+        let updated = ensure_part_xmlns(base, "xmlns:m", OMML_NS_URI).unwrap();
+        assert!(updated.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
+        assert!(updated.contains(r#"data-xmlns:m="decoy""#));
+        assert!(updated.contains(r#"data-note="xmlns:m=""#));
+        assert!(updated.contains(r#"mc:Ignorable="w14""#));
+        verify_well_formed_part_xml(&updated).unwrap();
+
+        // Calling again is a byte-identical no-op.
+        assert_eq!(
+            ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI).unwrap(),
+            updated
+        );
+
+        // Self-closing root element inserts before `/>`.
+        let empty_root =
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let empty_updated = ensure_part_xmlns(empty_root, "xmlns:m", OMML_NS_URI).unwrap();
+        assert!(empty_updated.ends_with(&format!(r#" xmlns:m="{OMML_NS_URI}"/>"#)));
+        verify_well_formed_part_xml(&empty_updated).unwrap();
+    }
+
+    #[test]
+    fn verify_well_formed_part_xml_enforces_lexical_namespace_scope() {
+        // Valid part with built-in xml:space, same-tag out-of-order attr xmlns, and nested scope.
+        let valid = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p w14:paraId="11111111" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+            r#"<w:r><w:t xml:space="preserve"> hi </w:t></w:r>"#,
+            r#"<p:custom xmlns:p="urn:example:p"><p:empty p:attr="1"/></p:custom>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        verify_well_formed_part_xml(valid).unwrap();
+
+        // Unbound element prefix <m:oMath>
+        let unbound_math = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><m:oMath/></w:p></w:body></w:document>"#;
+        let err = verify_well_formed_part_xml(unbound_math).unwrap_err();
+        assert!(
+            err.to_string().contains("unbound namespace prefix 'm'"),
+            "{err}"
+        );
+
+        // Unbound element prefix <wp:docPr>
+        let unbound_wp = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:drawing><wp:docPr id="1" name="A"/></w:drawing></w:r></w:p></w:body></w:document>"#;
+        let err = verify_well_formed_part_xml(unbound_wp).unwrap_err();
+        assert!(
+            err.to_string().contains("unbound namespace prefix 'wp'"),
+            "{err}"
+        );
+
+        // Unbound attribute prefix w14:paraId
+        let unbound_attr = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p w14:paraId="11111111"/></w:body></w:document>"#;
+        let err = verify_well_formed_part_xml(unbound_attr).unwrap_err();
+        assert!(
+            err.to_string().contains("unbound namespace prefix 'w14'"),
+            "{err}"
+        );
+
+        // Scope popped after child exits (including Event::Empty scope)
+        let leaked_scope = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><p:ok xmlns:p="urn:example:p"/></w:p>"#,
+            r#"<w:p><p:escaped/></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let err = verify_well_formed_part_xml(leaked_scope).unwrap_err();
+        assert!(
+            err.to_string().contains("unbound namespace prefix 'p'"),
+            "{err}"
+        );
+
+        // Illegal empty xmlns:x=""
+        let empty_xmlns = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x=""><w:body/></w:document>"#;
+        let err = verify_well_formed_part_xml(empty_xmlns).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("illegal empty namespace declaration"),
+            "{err}"
+        );
+
+        // Mismatched tag & empty doc rejected by part validator
+        assert!(verify_well_formed_part_xml("").is_err());
+        assert!(verify_well_formed_part_xml(r#"<w:p xmlns:w="urn:w"><w:r></w:p>"#).is_err());
+
+        // Fragment-compatible verify_well_formed_xml continues accepting headless <w:r>
+        verify_well_formed_xml("<w:r><w:t>headless</w:t></w:r>").unwrap();
     }
 }

@@ -16,10 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::{BridgeError, escape_ps_single};
+use crate::{BridgeError, PageLine, escape_ps_single, sanitize_locate_query};
 #[cfg(target_os = "windows")]
 use crate::{
-    FieldSyncBridgeReport, PageLine, WordBridge, absolutize_path, export_pdf_libreoffice,
+    FieldSyncBridgeReport, WordBridge, absolutize_path, export_pdf_libreoffice,
     run_command_with_timeout,
 };
 
@@ -31,9 +31,9 @@ pub(crate) const PS_UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Te
 #[cfg(target_os = "windows")]
 const PS_LIVE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(target_os = "windows")]
-const PS_TIMEOUT: Duration = Duration::from_secs(15);
+const PS_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "windows")]
-const PS_SYNC_TIMEOUT: Duration = Duration::from_secs(20);
+const PS_SYNC_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(target_os = "windows")]
 const PS_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "windows")]
@@ -79,10 +79,9 @@ fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
 fn strip_dirty_attr_from_tag(tag: &str, prefix_len: usize) -> Option<String> {
     let (inner, suffix) = if let Some(prefix) = tag.strip_suffix("/>") {
         (&prefix[prefix_len..], "/>")
-    } else if let Some(prefix) = tag.strip_suffix('>') {
-        (&prefix[prefix_len..], ">")
     } else {
-        return None;
+        let prefix = tag.strip_suffix('>')?;
+        (&prefix[prefix_len..], ">")
     };
 
     let bytes = inner.as_bytes();
@@ -432,10 +431,10 @@ pub(crate) fn decode_ps_bytes(bytes: &[u8]) -> String {
             }
             Err(err) => {
                 let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    if let Ok(v) = std::str::from_utf8(&slice[..valid_len]) {
-                        out.push_str(v);
-                    }
+                if valid_len > 0
+                    && let Ok(v) = std::str::from_utf8(&slice[..valid_len])
+                {
+                    out.push_str(v);
                 }
                 out.push('\u{FFFD}');
                 let skip = err.error_len().unwrap_or(1);
@@ -553,7 +552,7 @@ if ($null -eq $doc) {
 
 pub(crate) fn build_is_live_script() -> String {
     format!(
-        "{PS_UTF8_PRELUDE}\ntry {{ [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') | Out-Null; Write-Output 'LIVE' }} catch {{ Write-Output 'NONE' }}"
+        "{PS_UTF8_PRELUDE}\ntry {{ [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') | Out-Null; Write-Output 'LIVE' }} catch {{ Write-Output 'NONE' }}\nexit 0"
     )
 }
 
@@ -604,6 +603,7 @@ $targetName = '{name}'
 $doc = $null
 {find_block}
 if ($null -eq $doc) {{ Write-Output 'NOT_OPEN' }} else {{ Write-Output 'OPEN' }}
+exit 0
 "#,
         full_path = escape_ps_single(abs_str),
         name = escape_ps_single(name),
@@ -641,13 +641,18 @@ try {{
                         throw
                     }}
                 }}
-                try {{ $doc.Close([ref]-1) }} catch {{ try {{ $doc.Close(-1) }} catch {{ $doc.Close() }} }}
+                $closeOpt = -1
+                try {{ $doc.Close([ref]$closeOpt) }} catch {{ try {{ $doc.Close(-1) }} catch {{ $doc.Close() }} }}
             }} else {{
-                try {{ $doc.Close([ref]0) }} catch {{ try {{ $doc.Close(0) }} catch {{ $doc.Close() }} }}
+                $closeOpt = 0
+                try {{ $doc.Close([ref]$closeOpt) }} catch {{ try {{ $doc.Close(0) }} catch {{ $doc.Close() }} }}
             }}
             $result = 'CLOSED'
         }}
     }}
+}} catch {{
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
 }} finally {{
     $d = $null
     if ($null -ne $doc) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) }} catch {{}}; $doc = $null }}
@@ -657,6 +662,7 @@ try {{
     [GC]::Collect()
 }}
 Write-Output $result
+exit 0
 "#,
         full_path = escape_ps_single(abs_str),
         name = escape_ps_single(name),
@@ -672,10 +678,19 @@ $ErrorActionPreference = 'Stop'
 $created = $false
 $word = $null
 $createdWordPids = @()
-{acquire_block}
-$word.Visible = $true
-$word.Documents.Open('{path}') | Out-Null
-$word.Activate()
+try {{
+    {acquire_block}
+    $word.Visible = $true
+    $word.Documents.Open('{path}') | Out-Null
+    try {{ $word.Activate() }} catch {{}}
+    Write-Output 'REOPENED'
+    exit 0
+}} catch {{
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}} finally {{
+    if ($null -ne $word) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) }} catch {{}}; $word = $null }}
+}}
 "#,
         path = escape_ps_single(abs_str)
     )
@@ -683,10 +698,13 @@ $word.Activate()
 
 fn ps_com_finally_block(extra_vars_to_null: &str) -> String {
     format!(
-        r#"finally {{
-    {extra_vars_to_null}if (-not $wasOpen -and $null -ne $doc) {{ try {{ $doc.Close(0) }} catch {{}} }}
+        r#"catch {{
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}} finally {{
+    {extra_vars_to_null}if (-not $wasOpen -and $null -ne $doc) {{ $closeOpt = 0; try {{ $doc.Close([ref]$closeOpt) }} catch {{ try {{ $doc.Close(0) }} catch {{}} }} }}
     if ($null -ne $doc) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) }} catch {{}}; $doc = $null }}
-    if ($created -and $null -ne $word) {{ try {{ $word.Quit([ref]0) }} catch {{ try {{ $word.Quit() }} catch {{}} }} }}
+    if ($created -and $null -ne $word) {{ $quitOpt = 0; try {{ $word.Quit([ref]$quitOpt) }} catch {{ try {{ $word.Quit() }} catch {{}} }} }}
     if ($null -ne $word) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) }} catch {{}}; $word = $null }}
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
@@ -705,6 +723,7 @@ fn ps_com_finally_block(extra_vars_to_null: &str) -> String {
 pub(crate) fn build_locate_phrase_script(abs_str: &str, name: &str, phrase: &str) -> String {
     let acquire_block = ps_acquire_word_block(true);
     let finally_block = ps_com_finally_block("$find = $null; $rng = $null\n    ");
+    let sanitized = sanitize_locate_query(phrase);
     format!(
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
@@ -716,28 +735,181 @@ $find = $null
 $createdWordPids = @()
 $wasOpen = $false
 $result = 'NOT_FOUND'
+$needle = '{phrase}'
 try {{
     {acquire_block}
     $targetFull = '{path}'
     $targetName = '{name}'
     {find_block}
     if ($null -eq $doc) {{ $doc = $word.Documents.Open('{path}', $false, $true) }}
-    $rng = $doc.Range(0, 0)
-    $find = $rng.Find
-    $find.Text = '{phrase}'
-    if ($find.Execute()) {{
-        $page = $rng.Information(3)
-        $line = $rng.Information(10)
-        $result = "$page,$line"
+    if (-not [string]::IsNullOrEmpty($needle)) {{
+        $rng = $doc.Range(0, 0)
+        $find = $rng.Find
+        $find.ClearFormatting()
+        $find.Text = $needle
+        $find.Forward = $true
+        $find.Wrap = 0
+        $find.MatchWildcards = $false
+        $find.MatchCase = $false
+        $find.MatchWholeWord = $false
+        $find.MatchSoundsLike = $false
+        $find.MatchAllWordForms = $false
+        $find.Format = $false
+        if ($find.Execute()) {{
+            $page = $rng.Information(3)
+            $line = $rng.Information(10)
+            $result = "$page,$line"
+        }}
     }}
 }} {finally_block}
 Write-Output $result
+exit 0
 "#,
         name = escape_ps_single(name),
         path = escape_ps_single(abs_str),
-        phrase = escape_ps_single(phrase),
+        phrase = escape_ps_single(&sanitized),
         find_block = ps_find_doc_block(true),
     )
+}
+
+pub(crate) fn build_locate_phrases_script(abs_str: &str, name: &str, phrases: &[&str]) -> String {
+    let acquire_block = ps_acquire_word_block(true);
+    let finally_block = ps_com_finally_block("$find = $null; $rng = $null\n    ");
+    let query_literals: Vec<String> = phrases
+        .iter()
+        .map(|p| {
+            let sanitized = sanitize_locate_query(p);
+            format!("'{}'", escape_ps_single(&sanitized))
+        })
+        .collect();
+    let queries_joined = query_literals.join(", ");
+    format!(
+        r#"{PS_UTF8_PRELUDE}
+$ErrorActionPreference = 'Stop'
+$created = $false
+$word = $null
+$doc = $null
+$rng = $null
+$find = $null
+$createdWordPids = @()
+$wasOpen = $false
+$queries = @({queries_joined})
+$results = @()
+try {{
+    {acquire_block}
+    $targetFull = '{path}'
+    $targetName = '{name}'
+    {find_block}
+    if ($null -eq $doc) {{ $doc = $word.Documents.Open('{path}', $false, $true) }}
+    for ($qi = 0; $qi -lt $queries.Count; $qi++) {{
+        $q = $queries[$qi]
+        if ([string]::IsNullOrEmpty($q)) {{
+            $results += "${{qi}}:NOT_FOUND"
+            continue
+        }}
+        $rng = $doc.Range(0, 0)
+        $find = $rng.Find
+        $find.ClearFormatting()
+        $find.Text = $q
+        $find.Forward = $true
+        $find.Wrap = 0
+        $find.MatchWildcards = $false
+        $find.MatchCase = $false
+        $find.MatchWholeWord = $false
+        $find.MatchSoundsLike = $false
+        $find.MatchAllWordForms = $false
+        $find.Format = $false
+        if ($find.Execute()) {{
+            $page = $rng.Information(3)
+            $line = $rng.Information(10)
+            $results += "${{qi}}:FOUND:$page,$line"
+        }} else {{
+            $results += "${{qi}}:NOT_FOUND"
+        }}
+    }}
+}} {finally_block}
+foreach ($r in $results) {{ Write-Output $r }}
+exit 0
+"#,
+        name = escape_ps_single(name),
+        path = escape_ps_single(abs_str),
+        queries_joined = queries_joined,
+        find_block = ps_find_doc_block(true),
+    )
+}
+
+pub(crate) fn parse_locate_phrase_output(stdout: &str) -> Result<Option<PageLine>, BridgeError> {
+    let trimmed = stdout.trim();
+    if trimmed == "NOT_FOUND" {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if parts.len() == 2
+        && let (Ok(page), Ok(line)) = (parts[0].trim().parse(), parts[1].trim().parse())
+    {
+        return Ok(Some(PageLine { page, line }));
+    }
+    Err(BridgeError::Automation(format!(
+        "unexpected COM locate output: {trimmed}"
+    )))
+}
+
+pub(crate) fn parse_locate_phrases_output(
+    stdout: &str,
+    count: usize,
+) -> Result<Vec<Option<PageLine>>, BridgeError> {
+    let mut out = vec![None; count];
+    let mut seen = vec![false; count];
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((idx_raw, rest)) = line.split_once(':') else {
+            return Err(BridgeError::Automation(format!(
+                "unexpected COM locate_phrases line: {line}"
+            )));
+        };
+        let idx: usize = idx_raw.trim().parse().map_err(|_| {
+            BridgeError::Automation(format!("invalid COM locate_phrases index: {line}"))
+        })?;
+        if idx >= count {
+            return Err(BridgeError::Automation(format!(
+                "out-of-range COM locate_phrases index {idx} (expected 0..{count})"
+            )));
+        }
+        if rest == "NOT_FOUND" {
+            out[idx] = None;
+            seen[idx] = true;
+        } else if let Some(coords) = rest.strip_prefix("FOUND:") {
+            let parts: Vec<&str> = coords.split(',').collect();
+            if parts.len() == 2
+                && let (Ok(page), Ok(line_num)) = (parts[0].trim().parse(), parts[1].trim().parse())
+            {
+                out[idx] = Some(PageLine {
+                    page,
+                    line: line_num,
+                });
+                seen[idx] = true;
+            } else {
+                return Err(BridgeError::Automation(format!(
+                    "unexpected COM locate_phrases coordinates: {line}"
+                )));
+            }
+        } else {
+            return Err(BridgeError::Automation(format!(
+                "unexpected COM locate_phrases output: {line}"
+            )));
+        }
+    }
+    if seen.iter().any(|&s| !s) {
+        return Err(BridgeError::Automation(format!(
+            "incomplete COM locate_phrases output (got {} of {count} results): {}",
+            seen.iter().filter(|&&s| s).count(),
+            stdout.trim()
+        )));
+    }
+    Ok(out)
 }
 
 pub(crate) fn build_export_pdf_script(
@@ -764,6 +936,7 @@ try {{
     $doc.SaveAs2('{out_pdf}', 17)
 }} {finally_block}
 Write-Output 'OK'
+exit 0
 "#,
         name = escape_ps_single(doc_name),
         doc_path = escape_ps_single(abs_doc_str),
@@ -805,16 +978,33 @@ try {{
             $cur = $cur.NextStoryRange
         }}
     }}
-    if (-not [string]::IsNullOrEmpty($doc.Path)) {{
+    if (-not [string]::IsNullOrEmpty($doc.Path) -and -not $doc.Saved) {{
         $doc.Save()
     }}
 }} {finally_block}
 Write-Output "$stories,$fields"
+exit 0
 "#,
         doc_path = escape_ps_single(abs_str),
         name = escape_ps_single(doc_name),
         find_block = ps_find_doc_block(true),
     )
+}
+
+#[cfg(target_os = "windows")]
+fn ps_failure_message(out: &Output) -> String {
+    let err_msg = decode_ps_bytes(&out.stderr);
+    if !err_msg.is_empty() {
+        return err_msg;
+    }
+    let out_msg = decode_ps_bytes(&out.stdout);
+    if !out_msg.is_empty() {
+        return out_msg;
+    }
+    match out.status.code() {
+        Some(code) => format!("PowerShell exited with status {code} and no error output"),
+        None => "PowerShell terminated unexpectedly without error output".to_string(),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -851,6 +1041,44 @@ fn is_wps_running() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn prepare_windows_locate_target(
+    doc_path: &Path,
+) -> Result<(Option<TempDirGuard>, PathBuf, String, String), BridgeError> {
+    let abs = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
+    let abs_str = clean_windows_path(&abs);
+    let name = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?
+        .to_string();
+
+    let mut staged_guard: Option<TempDirGuard> = None;
+    let (target_str, target_name) = if is_doc_open_in_word(&abs_str, &name) {
+        (abs_str, name)
+    } else {
+        if !abs.exists() {
+            return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
+        }
+        match stage_docx_without_dirty_fields(&abs)? {
+            Some((guard, staged_path)) => {
+                staged_guard = Some(guard);
+                let staged_abs = fs::canonicalize(&staged_path)
+                    .unwrap_or_else(|_| absolutize_path(&staged_path));
+                let staged_str = clean_windows_path(&staged_abs);
+                let staged_name = staged_abs
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&name)
+                    .to_string();
+                (staged_str, staged_name)
+            }
+            None => (abs_str, name),
+        }
+    };
+    Ok((staged_guard, abs, target_str, target_name))
+}
+
+#[cfg(target_os = "windows")]
 impl WordBridge for WindowsWordBridge {
     fn is_live(&self) -> bool {
         let ps = build_is_live_script();
@@ -870,7 +1098,7 @@ impl WordBridge for WindowsWordBridge {
         let ps = build_save_and_close_script(&abs_str, name);
         let out = run_powershell(&ps, PS_TIMEOUT)?;
         if !out.status.success() {
-            let err_msg = decode_ps_bytes(&out.stderr);
+            let err_msg = ps_failure_message(&out);
             return Err(classify_windows_error(&err_msg, &abs, is_wps_running()));
         }
         let was_open = decode_ps_bytes(&out.stdout) == "CLOSED";
@@ -904,7 +1132,7 @@ impl WordBridge for WindowsWordBridge {
         let ps = build_reopen_script(&abs_str);
         let out = run_powershell(&ps, PS_TIMEOUT)?;
         if !out.status.success() {
-            let err_msg = decode_ps_bytes(&out.stderr);
+            let err_msg = ps_failure_message(&out);
             return Err(classify_windows_error(&err_msg, &abs, is_wps_running()));
         }
         Ok(())
@@ -915,56 +1143,49 @@ impl WordBridge for WindowsWordBridge {
         doc_path: &Path,
         phrase: &str,
     ) -> Result<Option<PageLine>, BridgeError> {
-        let abs = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
-        let abs_str = clean_windows_path(&abs);
-        let name = abs
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
+        let (_staged_guard, abs, target_str, target_name) =
+            prepare_windows_locate_target(doc_path)?;
+        let sanitized = sanitize_locate_query(phrase);
+        if sanitized.is_empty() {
+            return Ok(None);
+        }
 
-        let mut _staged_guard: Option<TempDirGuard> = None;
-        let (target_str, target_name) = if is_doc_open_in_word(&abs_str, name) {
-            (abs_str.clone(), name.to_string())
-        } else {
-            if !abs.exists() {
-                return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
-            }
-            match stage_docx_without_dirty_fields(&abs)? {
-                Some((guard, staged_path)) => {
-                    _staged_guard = Some(guard);
-                    let staged_abs = fs::canonicalize(&staged_path)
-                        .unwrap_or_else(|_| absolutize_path(&staged_path));
-                    let staged_str = clean_windows_path(&staged_abs);
-                    let staged_name = staged_abs
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(name)
-                        .to_string();
-                    (staged_str, staged_name)
-                }
-                None => (abs_str.clone(), name.to_string()),
-            }
-        };
-
-        let ps = build_locate_phrase_script(&target_str, &target_name, phrase);
+        let ps = build_locate_phrase_script(&target_str, &target_name, &sanitized);
         let out = run_powershell(&ps, PS_TIMEOUT)?;
         if !out.status.success() {
-            let err_msg = decode_ps_bytes(&out.stderr);
+            let err_msg = ps_failure_message(&out);
             return Err(classify_windows_error(&err_msg, &abs, is_wps_running()));
         }
         let stdout = decode_ps_bytes(&out.stdout);
-        if stdout == "NOT_FOUND" || stdout.is_empty() {
-            return Ok(None);
+        parse_locate_phrase_output(&stdout)
+    }
+
+    fn locate_phrases(
+        &self,
+        doc_path: &Path,
+        phrases: &[&str],
+    ) -> Result<Vec<Option<PageLine>>, BridgeError> {
+        if phrases.is_empty() {
+            return Ok(Vec::new());
         }
-        let parts: Vec<&str> = stdout.split(',').collect();
-        if parts.len() == 2 {
-            if let (Ok(page), Ok(line)) = (parts[0].trim().parse(), parts[1].trim().parse()) {
-                return Ok(Some(PageLine { page, line }));
-            }
+        let (_staged_guard, abs, target_str, target_name) =
+            prepare_windows_locate_target(doc_path)?;
+        let sanitized: Vec<String> = phrases.iter().map(|p| sanitize_locate_query(p)).collect();
+        if sanitized.iter().all(|s| s.is_empty()) {
+            return Ok(vec![None; phrases.len()]);
         }
-        Err(BridgeError::Automation(format!(
-            "unexpected COM locate output: {stdout}"
-        )))
+
+        let ps = build_locate_phrases_script(&target_str, &target_name, phrases);
+        let timeout = Duration::from_secs(
+            (PS_TIMEOUT.as_secs() + (phrases.len() as u64).saturating_mul(2)).min(120),
+        );
+        let out = run_powershell(&ps, timeout)?;
+        if !out.status.success() {
+            let err_msg = ps_failure_message(&out);
+            return Err(classify_windows_error(&err_msg, &abs, is_wps_running()));
+        }
+        let stdout = decode_ps_bytes(&out.stdout);
+        parse_locate_phrases_output(&stdout, phrases.len())
     }
 
     fn export_pdf(&self, doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError> {
@@ -1042,7 +1263,7 @@ impl WordBridge for WindowsWordBridge {
         let ps = build_sync_fields_script(&abs_str, doc_name);
         let out = run_powershell(&ps, PS_SYNC_TIMEOUT)?;
         if !out.status.success() {
-            let err_msg = decode_ps_bytes(&out.stderr);
+            let err_msg = ps_failure_message(&out);
             return Err(classify_windows_error(&err_msg, &abs_doc, is_wps_running()));
         }
         let stdout = decode_ps_bytes(&out.stdout);
@@ -1127,26 +1348,30 @@ mod tests {
 
         let s_reopen = build_reopen_script(r"C:\docs\paper.docx");
         assert!(s_reopen.starts_with(PS_UTF8_PRELUDE));
+        assert!(s_reopen.contains("try { $word.Activate() } catch {}"));
+        assert!(s_reopen.contains("exit 0"));
+        assert!(s_reopen.contains("FinalReleaseComObject($word)"));
 
         let s_locate = build_locate_phrase_script(r"C:\docs\paper.docx", "paper.docx", "Fig. 1");
         assert!(s_locate.starts_with(PS_UTF8_PRELUDE));
         assert!(s_locate.contains("$wasOpen"));
         assert!(s_locate.contains("$created"));
-        assert!(s_locate.contains("$doc.Close(0)"));
-        assert!(s_locate.contains("$word.Quit([ref]0)"));
+        assert!(s_locate.contains("$doc.Close([ref]$closeOpt)"));
+        assert!(s_locate.contains("$word.Quit([ref]$quitOpt)"));
+        assert!(s_locate.contains("[Console]::Error.WriteLine($_.Exception.Message)"));
         assert!(s_locate.contains("finally"));
 
         let s_pdf =
             build_export_pdf_script(r"C:\docs\paper.docx", "paper.docx", r"C:\docs\out.pdf");
         assert!(s_pdf.starts_with(PS_UTF8_PRELUDE));
         assert!(s_pdf.contains("SaveAs2"));
-        assert!(s_pdf.contains("$doc.Close(0)"));
+        assert!(s_pdf.contains("$doc.Close([ref]$closeOpt)"));
 
         let s_sync = build_sync_fields_script(r"C:\docs\paper.docx", "paper.docx");
         assert!(s_sync.starts_with(PS_UTF8_PRELUDE));
         assert!(s_sync.contains("$doc.ReadOnly"));
         assert!(s_sync.contains("StoryRanges"));
-        assert!(s_sync.contains("$doc.Close(0)"));
+        assert!(s_sync.contains("$doc.Close([ref]$closeOpt)"));
 
         for (label, script) in [
             ("save_and_close", &s_close),
@@ -1183,8 +1408,8 @@ mod tests {
                 "{label} missing $createdWordPids tracking"
             );
             assert!(
-                script.contains("$word.Quit([ref]0)"),
-                "{label} missing $word.Quit([ref]0)"
+                script.contains("$word.Quit([ref]$quitOpt)"),
+                "{label} missing $word.Quit([ref]$quitOpt)"
             );
             assert!(
                 script.contains("$word.Quit()"),
@@ -1265,15 +1490,16 @@ mod tests {
             "dirty branch must preserve OneDrive lock handling: {dirty_branch}"
         );
         assert!(
-            dirty_branch.contains("$doc.Close([ref]-1)"),
-            "dirty branch must close with [ref]-1 (wdSaveChanges): {dirty_branch}"
+            dirty_branch.contains("$closeOpt = -1")
+                && dirty_branch.contains("$doc.Close([ref]$closeOpt)"),
+            "dirty branch must close with [ref]$closeOpt = -1 (wdSaveChanges): {dirty_branch}"
         );
         assert!(
             dirty_branch.contains("$doc.Close(-1)") && dirty_branch.contains("$doc.Close()"),
             "dirty branch must keep late-bound Close fallbacks: {dirty_branch}"
         );
         assert!(
-            !dirty_branch.contains("$doc.Close([ref]0)") && !dirty_branch.contains("$doc.Close(0)"),
+            !dirty_branch.contains("$closeOpt = 0") && !dirty_branch.contains("$doc.Close(0)"),
             "dirty branch must not pass wdDoNotSaveChanges: {dirty_branch}"
         );
 
@@ -1282,8 +1508,9 @@ mod tests {
             "unmodified branch must not call $doc.Save(): {clean_branch}"
         );
         assert!(
-            clean_branch.contains("$doc.Close([ref]0)"),
-            "unmodified branch must close with [ref]0 (wdDoNotSaveChanges): {clean_branch}"
+            clean_branch.contains("$closeOpt = 0")
+                && clean_branch.contains("$doc.Close([ref]$closeOpt)"),
+            "unmodified branch must close with [ref]$closeOpt = 0 (wdDoNotSaveChanges): {clean_branch}"
         );
         assert!(
             clean_branch.contains("$doc.Close(0)") && clean_branch.contains("$doc.Close()"),
@@ -1304,6 +1531,22 @@ mod tests {
         assert!(script.contains("[GC]::WaitForPendingFinalizers()"));
         assert!(!script.contains("$word.Quit"));
         assert!(!script.contains("New-Object -ComObject Word.Application"));
+    }
+
+    #[test]
+    fn reopen_script_wraps_activate_and_sync_fields_guards_save_on_saved_property() {
+        let reopen = build_reopen_script(r"C:\docs\paper.docx");
+        assert!(
+            reopen.contains("try { $word.Activate() } catch {}"),
+            "reopen script must tolerate non-foreground Activate() COM failures: {reopen}"
+        );
+
+        let sync = build_sync_fields_script(r"C:\OneDrive\paper.docx", "paper.docx");
+        assert!(
+            sync.contains("if (-not [string]::IsNullOrEmpty($doc.Path) -and -not $doc.Saved)"),
+            "sync_fields script must guard $doc.Save() on non-empty Path and -not $doc.Saved: {sync}"
+        );
+        assert_eq!(sync.matches("$doc.Save()").count(), 1);
     }
 
     #[test]
@@ -1535,5 +1778,72 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn locate_phrase_script_resets_find_state_sanitizes_and_caps_255_chars() {
+        let script =
+            build_locate_phrase_script(r"C:\docs\paper.docx", "paper.docx", "alpha\r\nbeta\tgamma");
+        assert!(script.contains("$find.ClearFormatting()"));
+        assert!(script.contains("$find.Forward = $true"));
+        assert!(script.contains("$find.Wrap = 0"));
+        assert!(script.contains("$find.MatchWildcards = $false"));
+        assert!(script.contains("$result = 'NOT_FOUND'"));
+        assert!(script.contains("$needle = 'alpha beta gamma'"));
+
+        // Verify >255-char CJK and ASCII truncation in generated PowerShell script.
+        let cjk_long = "全球变暖导致环流减弱".repeat(30); // 300 CJK chars
+        let cjk_script = build_locate_phrase_script(r"C:\docs\paper.docx", "paper.docx", &cjk_long);
+        let marker = "$needle = '";
+        let start = cjk_script.find(marker).unwrap() + marker.len();
+        let end = start + cjk_script[start..].find('\'').unwrap();
+        assert_eq!(cjk_script[start..end].chars().count(), 200);
+
+        let ascii_long = "circulation ".repeat(30); // 360 chars
+        let ascii_script =
+            build_locate_phrase_script(r"C:\docs\paper.docx", "paper.docx", &ascii_long);
+        let a_start = ascii_script.find(marker).unwrap() + marker.len();
+        let a_end = a_start + ascii_script[a_start..].find('\'').unwrap();
+        let a_needle = &ascii_script[a_start..a_end];
+        assert!(a_needle.chars().count() <= 200);
+        assert!(a_needle.ends_with("circulation"));
+
+        assert_eq!(parse_locate_phrase_output("NOT_FOUND\r\n").unwrap(), None);
+        assert_eq!(
+            parse_locate_phrase_output("4,19\r\n").unwrap(),
+            Some(PageLine { page: 4, line: 19 })
+        );
+        assert!(matches!(
+            parse_locate_phrase_output(""),
+            Err(BridgeError::Automation(_))
+        ));
+    }
+
+    #[test]
+    fn locate_phrases_batch_script_and_parser_handle_multi_queries() {
+        let script = build_locate_phrases_script(
+            r"C:\docs\paper.docx",
+            "paper.docx",
+            &["first\nclause", "O'Brien\tref", ""],
+        );
+        assert!(script.contains("$queries = @('first clause', 'O''Brien ref', '')"));
+        assert!(script.contains("$find.ClearFormatting()"));
+        assert!(script.contains("$find.Forward = $true"));
+        assert!(script.contains("$find.Wrap = 0"));
+        assert!(script.contains("$find.MatchWildcards = $false"));
+        assert!(script.contains("${qi}:FOUND:$page,$line"));
+        assert!(script.contains("${qi}:NOT_FOUND"));
+
+        let parsed =
+            parse_locate_phrases_output("0:FOUND:3,11\r\n1:NOT_FOUND\r\n2:NOT_FOUND\r\n", 3)
+                .unwrap();
+        assert_eq!(
+            parsed,
+            vec![Some(PageLine { page: 3, line: 11 }), None, None]
+        );
+        assert!(matches!(
+            parse_locate_phrases_output("0:FOUND:3,11\r\n", 2),
+            Err(BridgeError::Automation(_))
+        ));
     }
 }

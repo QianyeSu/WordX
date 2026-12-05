@@ -544,6 +544,9 @@ pub fn audit_citations_in_parts_with_options(
                     &field.display_text,
                 );
             } else if !is_bibliography_kind(kind) && kind != CitationKind::ZoteroItem {
+                if kind == CitationKind::EndNoteCite {
+                    hygiene_tracker.record_endnote_field(field, &location);
+                }
                 bib_crosscheck.record_non_zotero_field(kind, field, &location);
             }
 
@@ -1128,24 +1131,83 @@ fn is_ordinal_superscript(sup: &str, preceding_raw: &str) -> bool {
     false
 }
 
+fn has_prose_sup_structure(sup: &str) -> bool {
+    let alpha_words = count_alpha_words(sup);
+    let has_ws = sup.chars().any(char::is_whitespace);
+    let has_clause_punct = sup.chars().any(|c| {
+        matches!(
+            c,
+            ',' | ';'
+                | ':'
+                | '.'
+                | '。'
+                | '，'
+                | '；'
+                | '、'
+                | '？'
+                | '！'
+                | '?'
+                | '!'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+        )
+    });
+    alpha_words >= 2
+        || (has_ws && (alpha_words >= 1 || has_clause_punct))
+        || contains_cjk_ideograph(sup)
+}
+
+fn is_compact_exponent_token(sup: &str) -> bool {
+    let trimmed = sup.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 8
+        || trimmed.chars().any(char::is_whitespace)
+        || contains_cjk_ideograph(trimmed)
+        || count_alpha_words(trimmed) > 0
+    {
+        return false;
+    }
+    let alpha_count = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+    alpha_count <= 1
+        && trimmed.chars().all(|c| {
+            c.is_ascii_digit()
+                || c.is_ascii_alphabetic()
+                || matches!(c, '−' | '-' | '+' | '.' | '/' | '°' | '·')
+        })
+}
+
+fn is_compact_marker_sup(sup: &str) -> bool {
+    let trimmed = sup.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= 8
+        && !trimmed.chars().any(char::is_whitespace)
+        && count_alpha_words(trimmed) == 0
+        && !contains_cjk_ideograph(trimmed)
+}
+
 fn is_unit_or_exponent_context(sup: &str, preceding_raw: &str) -> bool {
+    if has_prose_sup_structure(sup) {
+        return false;
+    }
     if sup.starts_with(['−', '-', '+', '°']) {
-        return true;
+        return is_compact_exponent_token(sup);
     }
     if sup
         .chars()
         .any(|c| matches!(c, '*' | '†' | '‡' | '§' | '#'))
     {
-        return true;
+        return is_compact_marker_sup(sup);
     }
     if is_ordinal_superscript(sup, preceding_raw) {
         return true;
     }
     if let Some(last_ch) = preceding_raw.chars().last() {
         if matches!(last_ch, '^' | '−' | '-' | '×' | '°') {
-            return true;
+            return is_compact_exponent_token(sup);
         }
-        if !last_ch.is_whitespace() {
+        if !last_ch.is_whitespace() && is_compact_exponent_token(sup) {
             let token_start = preceding_raw
                 .rfind(|c: char| {
                     c.is_whitespace() || c.is_ascii_digit() || matches!(c, '(' | '[' | '/' | '·')
@@ -1256,6 +1318,24 @@ pub fn scan_superscript_findings_in_part(
         }
     }
 
+    let mut raw_balanced: Vec<ByteSpan> = index
+        .fields
+        .iter()
+        .filter(|f| f.balanced)
+        .map(|f| f.full_span)
+        .collect();
+    raw_balanced.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
+    let mut balanced_field_spans: Vec<ByteSpan> = Vec::with_capacity(raw_balanced.len());
+    for sp in raw_balanced {
+        if let Some(last) = balanced_field_spans.last_mut()
+            && sp.start <= last.end
+        {
+            last.end = last.end.max(sp.end);
+            continue;
+        }
+        balanced_field_spans.push(sp);
+    }
+
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -1269,9 +1349,10 @@ pub fn scan_superscript_findings_in_part(
     let mut math_depth = 0usize;
     let mut del_depth = 0usize;
     let mut fld_simple_depth = 0usize;
-    let mut fld_char_depth = 0usize;
+    let mut field_cursor = 0usize;
 
     let mut in_run = false;
+    let mut run_start = 0usize;
     let mut run_is_sup = false;
     let mut run_has_note_ref = false;
     let mut run_text = String::new();
@@ -1388,8 +1469,24 @@ pub fn scan_superscript_findings_in_part(
         }
     };
 
+    let push_non_sup_barrier = |stack: &mut Vec<(usize, Option<String>, Vec<RunPiece>)>| {
+        if let Some((_, _, runs)) = stack.last_mut()
+            && runs
+                .last()
+                .is_some_and(|r| r.is_superscript || !r.text.ends_with(char::is_whitespace))
+        {
+            runs.push(RunPiece {
+                text: " ".to_string(),
+                is_superscript: false,
+            });
+        }
+    };
+
     loop {
-        match reader.read_event() {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event();
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
@@ -1416,36 +1513,39 @@ pub fn scan_superscript_findings_in_part(
                         para_stack.push((p_idx, p_id, Vec::new()));
                     }
                     "w:pPr" if !para_stack.is_empty() => ppr_depth += 1,
-                    "m:oMath" | "m:oMathPara" => math_depth += 1,
+                    "m:oMath" | "m:oMathPara" => {
+                        if ppr_depth == 0 && del_depth == 0 {
+                            push_non_sup_barrier(&mut para_stack);
+                        }
+                        math_depth += 1;
+                    }
+                    "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
+                        push_non_sup_barrier(&mut para_stack);
+                    }
                     "w:del" if ppr_depth == 0 => del_depth += 1,
                     "w:fldSimple" => fld_simple_depth += 1,
                     "w:r" if ppr_depth == 0 && del_depth == 0 => {
                         in_run = true;
+                        run_start = ev_start;
                         run_is_sup = false;
                         run_has_note_ref = false;
                         run_text.clear();
                     }
                     "w:vertAlign" if in_run && math_depth == 0 => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:val" {
-                                if attr.value.trim().eq_ignore_ascii_case("superscript") {
-                                    run_is_sup = true;
-                                }
+                            if attr.key.as_ref() == "w:val"
+                                && attr.value.trim().eq_ignore_ascii_case("superscript")
+                            {
+                                run_is_sup = true;
                             }
                         }
                     }
                     "w:footnoteReference" | "w:endnoteReference" if in_run => {
                         run_has_note_ref = true;
                     }
-                    "w:fldChar" if in_run => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:fldCharType" {
-                                match attr.value.trim() {
-                                    "begin" => fld_char_depth += 1,
-                                    "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
-                                    _ => {}
-                                }
-                            }
+                    "w:fldChar" => {
+                        if ppr_depth == 0 && del_depth == 0 {
+                            push_non_sup_barrier(&mut para_stack);
                         }
                     }
                     "w:t" if in_run && ppr_depth == 0 && del_depth == 0 => {
@@ -1462,27 +1562,24 @@ pub fn scan_superscript_findings_in_part(
                     "w:p" => {
                         next_para_idx += 1;
                     }
+                    "m:oMath" | "m:oMathPara" | "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
+                        push_non_sup_barrier(&mut para_stack);
+                    }
                     "w:vertAlign" if in_run && math_depth == 0 => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:val" {
-                                if attr.value.trim().eq_ignore_ascii_case("superscript") {
-                                    run_is_sup = true;
-                                }
+                            if attr.key.as_ref() == "w:val"
+                                && attr.value.trim().eq_ignore_ascii_case("superscript")
+                            {
+                                run_is_sup = true;
                             }
                         }
                     }
                     "w:footnoteReference" | "w:endnoteReference" if in_run => {
                         run_has_note_ref = true;
                     }
-                    "w:fldChar" if in_run => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:fldCharType" {
-                                match attr.value.trim() {
-                                    "begin" => fld_char_depth += 1,
-                                    "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
-                                    _ => {}
-                                }
-                            }
+                    "w:fldChar" => {
+                        if ppr_depth == 0 && del_depth == 0 {
+                            push_non_sup_barrier(&mut para_stack);
                         }
                     }
                     _ => {}
@@ -1509,8 +1606,17 @@ pub fn scan_superscript_findings_in_part(
                     "w:t" => in_wt = false,
                     "w:r" if in_run => {
                         if !run_text.is_empty() {
+                            let run_end = ev_end;
+                            while field_cursor < balanced_field_spans.len()
+                                && balanced_field_spans[field_cursor].end <= run_start
+                            {
+                                field_cursor += 1;
+                            }
+                            let in_balanced_field = balanced_field_spans
+                                .get(field_cursor)
+                                .is_some_and(|sp| sp.start <= run_start && run_end <= sp.end);
                             let is_sup = run_is_sup
-                                && fld_char_depth == 0
+                                && !in_balanced_field
                                 && fld_simple_depth == 0
                                 && math_depth == 0
                                 && !run_has_note_ref;
@@ -1528,6 +1634,9 @@ pub fn scan_superscript_findings_in_part(
                     "w:fldSimple" => fld_simple_depth = fld_simple_depth.saturating_sub(1),
                     "w:pPr" if !para_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
                     "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
+                        push_non_sup_barrier(&mut para_stack);
+                    }
                     "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
                     "w:p" => {
                         if let Some((p_idx, p_id, runs)) = para_stack.pop() {
@@ -1740,9 +1849,10 @@ impl DuplicateWorkTracker {
 }
 
 fn normalize_title_for_dedup(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let stripped = crate::bib_sync::strip_csl_inline_html(raw);
+    let mut out = String::with_capacity(stripped.len());
     let mut prev_space = true;
-    for ch in raw.chars() {
+    for ch in stripped.chars() {
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 out.push(lc);
@@ -1772,6 +1882,159 @@ struct MetadataHygieneTracker {
 
 impl MetadataHygieneTracker {
     #[allow(clippy::too_many_arguments)]
+    fn record_pdf_title_if_placeholder(
+        &mut self,
+        identity: &str,
+        resolved_key: &str,
+        uri: &str,
+        title: &str,
+        source: &str,
+        location: Option<&CitationLocation>,
+    ) {
+        if !is_placeholder_pdf_title(title) {
+            return;
+        }
+        let entry = self
+            .pdf_titles
+            .entry((identity.to_string(), title.to_ascii_lowercase()))
+            .or_insert_with(|| PlaceholderPdfTitleWarning {
+                item_key: resolved_key.to_string(),
+                uri: uri.to_string(),
+                title: title.to_string(),
+                source: source.to_string(),
+                locations: Vec::new(),
+                reason: "bibliographic title appears to be an unresolved .pdf filename placeholder"
+                    .to_string(),
+            });
+        if entry.source != source {
+            entry.source = "cited_and_library".to_string();
+        }
+        if entry.uri.is_empty() && !uri.is_empty() {
+            entry.uri = uri.to_string();
+        }
+        if let Some(loc) = location
+            && !entry.locations.contains(loc)
+        {
+            entry.locations.push(loc.clone());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_unsplit_cjk_warning(
+        &mut self,
+        identity: &str,
+        resolved_key: &str,
+        uri: &str,
+        role: &str,
+        family: &str,
+        resolved_title: Option<&str>,
+        source: &str,
+        location: Option<&CitationLocation>,
+        reason: &str,
+    ) {
+        let entry = self
+            .cjk_creators
+            .entry((identity.to_string(), role.to_string(), family.to_string()))
+            .or_insert_with(|| CjkUnsplitCreatorWarning {
+                item_key: resolved_key.to_string(),
+                uri: uri.to_string(),
+                role: role.to_string(),
+                family: family.to_string(),
+                title: resolved_title.map(str::to_string),
+                source: source.to_string(),
+                locations: Vec::new(),
+                reason: reason.to_string(),
+            });
+        if entry.source != source {
+            entry.source = "cited_and_library".to_string();
+        }
+        if entry.uri.is_empty() && !uri.is_empty() {
+            entry.uri = uri.to_string();
+        }
+        if entry.title.is_none() && resolved_title.is_some() {
+            entry.title = resolved_title.map(str::to_string);
+        }
+        if let Some(loc) = location
+            && !entry.locations.contains(loc)
+        {
+            entry.locations.push(loc.clone());
+        }
+    }
+
+    fn record_endnote_field(&mut self, field: &wordx_span::FieldSpan, location: &CitationLocation) {
+        let Ok(parsed) = crate::endnote::parse_endnote_en_cite_field(
+            &field.instr_text,
+            field.fld_data.as_deref(),
+        ) else {
+            return;
+        };
+        for cite in &parsed.cites {
+            let rec_num = cite.effective_rec_num().unwrap_or("");
+            let identity = if !rec_num.is_empty() {
+                format!("endnote:{rec_num}")
+            } else {
+                format!(
+                    "endnote:{}:{}",
+                    cite.author.as_deref().unwrap_or(""),
+                    cite.year.as_deref().unwrap_or("")
+                )
+            };
+            let resolved_key = if !rec_num.is_empty() {
+                format!("endnote:{rec_num}")
+            } else {
+                identity.clone()
+            };
+            let uri = if !rec_num.is_empty() {
+                format!("urn:wordx:endnote:{rec_num}")
+            } else {
+                String::new()
+            };
+            let resolved_title = cite
+                .record
+                .as_ref()
+                .and_then(|r| r.title.as_deref())
+                .map(crate::bib_sync::strip_csl_inline_html)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(ref title) = resolved_title {
+                self.record_pdf_title_if_placeholder(
+                    &identity,
+                    &resolved_key,
+                    &uri,
+                    title,
+                    "cited_item_data",
+                    Some(location),
+                );
+            }
+
+            let raw_authors: Vec<&str> = cite
+                .record
+                .as_ref()
+                .map(|r| r.authors.iter().map(String::as_str).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| cite.author.as_deref().into_iter().collect());
+
+            for raw_author in raw_authors {
+                let trimmed = raw_author.trim();
+                if is_unsplit_cjk_personal_name(trimmed) {
+                    self.record_unsplit_cjk_warning(
+                        &identity,
+                        &resolved_key,
+                        &uri,
+                        "author",
+                        trimmed,
+                        resolved_title.as_deref(),
+                        "cited_item_data",
+                        Some(location),
+                        "unsplit 2-4 char CJK personal name in EndNote author metadata",
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_csl_metadata(
         &mut self,
         identity: &str,
@@ -1796,31 +2059,14 @@ impl MetadataHygieneTracker {
             .map(str::to_string);
 
         if let Some(ref title) = resolved_title {
-            if is_placeholder_pdf_title(title) {
-                let entry = self
-                    .pdf_titles
-                    .entry((identity.to_string(), title.to_ascii_lowercase()))
-                    .or_insert_with(|| PlaceholderPdfTitleWarning {
-                        item_key: resolved_key.clone(),
-                        uri: uri.to_string(),
-                        title: title.clone(),
-                        source: source.to_string(),
-                        locations: Vec::new(),
-                        reason: "bibliographic title appears to be an unresolved .pdf filename placeholder"
-                            .to_string(),
-                    });
-                if entry.source != source {
-                    entry.source = "cited_and_library".to_string();
-                }
-                if entry.uri.is_empty() && !uri.is_empty() {
-                    entry.uri = uri.to_string();
-                }
-                if let Some(loc) = location {
-                    if !entry.locations.contains(loc) {
-                        entry.locations.push(loc.clone());
-                    }
-                }
-            }
+            self.record_pdf_title_if_placeholder(
+                identity,
+                &resolved_key,
+                uri,
+                title,
+                source,
+                location,
+            );
         }
 
         for role in ["author", "editor", "translator"] {
@@ -1855,38 +2101,17 @@ impl MetadataHygieneTracker {
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
                 if !has_given && !has_literal && !has_name && is_unsplit_cjk_personal_name(family) {
-                    let entry = self
-                        .cjk_creators
-                        .entry((
-                            identity.to_string(),
-                            role.to_string(),
-                            family.to_string(),
-                        ))
-                        .or_insert_with(|| CjkUnsplitCreatorWarning {
-                            item_key: resolved_key.clone(),
-                            uri: uri.to_string(),
-                            role: role.to_string(),
-                            family: family.to_string(),
-                            title: resolved_title.clone(),
-                            source: source.to_string(),
-                            locations: Vec::new(),
-                            reason: "unsplit 2-4 char CJK personal name stored in \"family\" without \"given\" or \"literal\""
-                                .to_string(),
-                        });
-                    if entry.source != source {
-                        entry.source = "cited_and_library".to_string();
-                    }
-                    if entry.uri.is_empty() && !uri.is_empty() {
-                        entry.uri = uri.to_string();
-                    }
-                    if entry.title.is_none() && resolved_title.is_some() {
-                        entry.title = resolved_title.clone();
-                    }
-                    if let Some(loc) = location {
-                        if !entry.locations.contains(loc) {
-                            entry.locations.push(loc.clone());
-                        }
-                    }
+                    self.record_unsplit_cjk_warning(
+                        identity,
+                        &resolved_key,
+                        uri,
+                        role,
+                        family,
+                        resolved_title.as_deref(),
+                        source,
+                        location,
+                        "unsplit 2-4 char CJK personal name stored in \"family\" without \"given\" or \"literal\"",
+                    );
                 }
             }
         }
@@ -3125,17 +3350,26 @@ fn extract_csl_author_names(item_data: &Value) -> Vec<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                let ndp = creator
+                    .get("non-dropping-particle")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let full_fam = match ndp {
+                    Some(p) => format!("{p} {fam}"),
+                    None => fam.to_string(),
+                };
                 let giv = creator
                     .get("given")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(g) = giv
-                    && (!fam.is_ascii() || !g.is_ascii())
+                    && (!full_fam.is_ascii() || !g.is_ascii())
                 {
-                    names.push(format!("{fam}{g}"));
+                    names.push(format!("{full_fam}{g}"));
                 } else {
-                    names.push(fam.to_string());
+                    names.push(full_fam);
                 }
             } else if let Some(lit) = creator
                 .get("literal")
@@ -3231,9 +3465,9 @@ impl BibCrossCheckTracker {
         let title = item_data
             .and_then(|d| d.get("title"))
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(crate::bib_sync::strip_csl_inline_html)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let year = item_data.and_then(extract_csl_year);
         let authors = item_data.map(extract_csl_author_names).unwrap_or_default();
         let doi = item_data
@@ -3310,6 +3544,8 @@ impl BibCrossCheckTracker {
         field: &wordx_span::FieldSpan,
         location: &CitationLocation,
     ) {
+        let numeric_indices = parse_numeric_citation_indices(&field.display_text);
+        let mut recorded_structured = false;
         if kind == CitationKind::EndNoteCite {
             if let Ok(parsed) = crate::endnote::parse_endnote_en_cite_field(
                 &field.instr_text,
@@ -3321,14 +3557,14 @@ impl BibCrossCheckTracker {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
+                        .map(str::to_string)
                         .or_else(|| {
                             cite.record
                                 .as_ref()
                                 .and_then(|r| r.authors.first())
-                                .map(|a| a.split(',').next().unwrap_or(a).trim())
+                                .map(|a| crate::endnote::split_endnote_author_for_csl(a).family)
                                 .filter(|s| !s.is_empty())
-                        })
-                        .map(str::to_string);
+                        });
                     let year = cite
                         .year
                         .as_deref()
@@ -3346,9 +3582,9 @@ impl BibCrossCheckTracker {
                         .record
                         .as_ref()
                         .and_then(|r| r.title.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .map(crate::bib_sync::strip_csl_inline_html)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                     let doi = cite
                         .record
                         .as_ref()
@@ -3367,19 +3603,22 @@ impl BibCrossCheckTracker {
                         .record
                         .as_ref()
                         .and_then(|r| r.secondary_title.as_deref().or(r.publisher.as_deref()))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .map(crate::bib_sync::strip_csl_inline_html)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                     if author.is_some() || title.is_some() {
+                        recorded_structured = true;
+                        for &n in &numeric_indices {
+                            self.all_cited_numeric_indices.insert(n);
+                        }
                         let id = format!(
                             "endnote:{}::{}::{}",
                             author.as_deref().unwrap_or(""),
                             year.as_deref().unwrap_or(""),
                             title.as_deref().unwrap_or("")
                         );
-                        self.cited_items
-                            .entry(id.clone())
-                            .or_insert_with(|| CitedCrossCheckItem {
+                        let entry = self.cited_items.entry(id.clone()).or_insert_with(|| {
+                            CitedCrossCheckItem {
                                 identity: id,
                                 item_key: None,
                                 title,
@@ -3390,13 +3629,19 @@ impl BibCrossCheckTracker {
                                 container_title,
                                 numeric_indices: BTreeSet::new(),
                                 first_location: location.clone(),
-                            });
+                            }
+                        });
+                        for &n in &numeric_indices {
+                            entry.numeric_indices.insert(n);
+                        }
                     }
                 }
             }
         }
 
-        self.record_display_text_citation(&field.display_text, location);
+        if !recorded_structured {
+            self.record_display_text_citation(&field.display_text, location);
+        }
     }
 
     fn record_sdt_citation(&mut self, plain_text: &str, part_name: &str, para_idx: Option<usize>) {
@@ -6760,5 +7005,167 @@ mod tests {
         assert!(extract_parenthetical_author_year("(in January 2020)").is_empty());
         assert!(extract_parenthetical_author_year("(from 1979 to 2020)").is_empty());
         assert!(extract_parenthetical_author_year("(参见2010年数据)").is_empty());
+    }
+
+    #[test]
+    fn issue_311_flags_long_signed_superscripts_and_post_math_leaks_after_units() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            // p0: superscript prose starting with '−' must NOT be exempted
+            r#"<w:p><w:r><w:t xml:space="preserve">Value </w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2 and extra prose leaked here.</w:t></w:r></w:p>"#,
+            // p1: unit token "W" followed by <m:oMath> then superscript prose or naked citation must NOT be exempted
+            r#"<w:p><w:r><w:t>Flux W</w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>this prose leaked</w:t></w:r></w:p>"#,
+            // p2: unit token "W" followed by <m:oMath> then numeric superscript "2" is separated by math barrier -> NakedCitation
+            r#"<w:p><w:r><w:t>Power W</w:t></w:r><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            // p3: unit token "m" followed by <w:drawing/> then short superscript "−2 and prose" -> SuperscriptLeak
+            r#"<w:p><w:r><w:t>Area m</w:t></w:r><w:r><w:drawing/></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2 and prose</w:t></w:r></w:p>"#,
+            // p4: valid compact unit/exponents remain unflagged
+            r#"<w:p><w:r><w:t xml:space="preserve">Valid 5 m s</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−1</w:t></w:r><w:r><w:t xml:space="preserve"> at 10</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r><w:r><w:t xml:space="preserve"> W m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", doc, &idx);
+
+        let leaks: Vec<(Option<usize>, &str)> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::SuperscriptLeak)
+            .map(|f| (f.para_idx, f.text.as_str()))
+            .collect();
+        assert_eq!(
+            leaks,
+            vec![
+                (Some(0), "−2 and extra prose leaked here."),
+                (Some(1), "this prose leaked"),
+                (Some(3), "−2 and prose"),
+            ],
+            "{findings:?}"
+        );
+
+        let naked: Vec<(Option<usize>, &str)> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .map(|f| (f.para_idx, f.text.as_str()))
+            .collect();
+        assert_eq!(naked, vec![(Some(2), "2")], "{findings:?}");
+    }
+
+    #[test]
+    fn crosscheck_strips_csl_inline_html_and_preserves_non_dropping_particle() {
+        let entry = BibEntry {
+            key: "CHEM1".to_string(),
+            uri: "http://zotero.org/users/999/items/CHEM1".to_string(),
+            title: "Rising CO<sub>2</sub> emissions".to_string(),
+            first_author: "van Beethoven".to_string(),
+            year: "2020".to_string(),
+            csl_json: json!({
+                "id": "CHEM1",
+                "type": "article-journal",
+                "title": "Rising CO<sub>2</sub> emissions",
+                "author": [{
+                    "family": "Beethoven",
+                    "given": "Ludwig",
+                    "non-dropping-particle": "van"
+                }],
+                "container-title": "Nature",
+                "issued": { "date-parts": [[2020]] }
+            }),
+        };
+        let f1 = ZoteroLiveBuilder::build_field_xml(
+            "cidChem1",
+            &[entry],
+            "(van Beethoven, 2020)",
+            false,
+        )
+        .unwrap();
+        let doc = format!(
+            concat!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Observed </w:t></w:r>{f1}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>van Beethoven, L. (2020). Rising CO</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> emissions. Nature.</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            f1 = f1,
+        );
+        let rep =
+            audit_citations_in_parts(&[("word/document.xml", &doc)], None, None, None).unwrap();
+        assert!(
+            !rep.findings.iter().any(|f| matches!(
+                f.code.as_str(),
+                "ZOTERO_BIBL_MISSING_CITED"
+                    | "ZOTERO_BIBL_UNCITED_ENTRY"
+                    | "REFERENCES_MISSING_CITED"
+                    | "REFERENCES_UNCITED_ENTRY"
+            )),
+            "unexpected crosscheck findings: {:?}",
+            rep.findings
+        );
+    }
+
+    #[test]
+    fn issue_324_endnote_flags_unsplit_cjk_creators_and_strips_html_in_missing_cited() {
+        let en1 = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;张三&lt;/Author&gt;&lt;Year&gt;2024&lt;/Year&gt;&lt;RecNum&gt;12&lt;/RecNum&gt;&lt;record&gt;&lt;rec-number&gt;12&lt;/rec-number&gt;&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;张三&lt;/author&gt;&lt;author&gt;李 四&lt;/author&gt;&lt;author&gt;World Health Organization,&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;&lt;titles&gt;&lt;title&gt;Second &amp;lt;sup&amp;gt;2&amp;lt;/sup&amp;gt; paper (p &amp;lt; 0.01)&lt;/title&gt;&lt;/titles&gt;&lt;dates&gt;&lt;year&gt;2024&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>(张三, 2024)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
+        let doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r>{en1}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Other, A. (2020). Unrelated study. Journal.</w:t></w:r></w:p>"#,
+                r#"</w:body>"#,
+            ),
+            en1 = en1,
+        ));
+
+        let rep =
+            audit_citations_in_parts(&[("word/document.xml", &doc)], None, None, None).unwrap();
+        assert_eq!(rep.cjk_unsplit_creators.len(), 1);
+        assert_eq!(rep.cjk_unsplit_creators[0].family, "张三");
+
+        let missing = rep
+            .findings
+            .iter()
+            .find(|f| f.code == "REFERENCES_MISSING_CITED")
+            .unwrap();
+        assert_eq!(missing.title.as_deref(), Some("Second 2 paper (p < 0.01)"));
+        assert!(missing.message.contains("Second 2 paper (p < 0.01)"));
+        assert!(!missing.message.contains("<sup>"));
+    }
+
+    #[test]
+    fn issue_325_unclosed_begin_field_does_not_suppress_downstream_superscript_findings() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0: balanced field (suppressed) + unclosed begin field (W002)
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Lee&lt;/Author&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> BROKEN_UNCLOSED </w:instrText></w:r></w:p>"#,
+            // p1: genuine naked superscript citation "99"
+            r#"<w:p><w:r><w:t>Downstream result</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>99</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            // p2: genuine leaked prose superscript
+            r#"<w:p><w:r><w:t xml:space="preserve">Also </w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>leaked prose fragment</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", doc, &idx);
+        let naked: Vec<(Option<usize>, &str)> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .map(|f| (f.para_idx, f.text.as_str()))
+            .collect();
+        let leaks: Vec<(Option<usize>, &str)> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::SuperscriptLeak)
+            .map(|f| (f.para_idx, f.text.as_str()))
+            .collect();
+        assert_eq!(naked, vec![(Some(1), "99")], "{findings:?}");
+        assert_eq!(
+            leaks,
+            vec![(Some(2), "leaked prose fragment")],
+            "{findings:?}"
+        );
     }
 }

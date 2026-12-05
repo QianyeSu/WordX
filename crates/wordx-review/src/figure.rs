@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use quick_xml::Reader;
@@ -6,11 +6,12 @@ use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, RunBuilder, decode_attr_value, escape_xml_attr,
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, decode_attr_value, escape_xml_attr,
     escape_xml_text, extract_editable_clusters, extract_para_style_template, space_preserve_attr,
     verify_well_formed_xml,
 };
 
+use crate::format::AlignKind;
 use crate::{EditOptions, ReviewError, TrackChangeBuilder};
 
 const EMU_PER_INCH: f64 = 914_400.0;
@@ -1676,7 +1677,8 @@ pub fn next_media_paths(existing_entries: &[String], ext: &str) -> (String, Stri
     )
 }
 
-/// Computes the next unused `<wp:docPr id="...">` integer across one or more XML parts
+/// Computes the next unused drawing element ID across `<wp:docPr id="...">` and
+/// `<pic:cNvPr id="...">` / `<wps:cNvPr id="...">` across one or more XML parts
 /// (such as `word/document.xml`, headers, and footers) to prevent cross-part ID collisions.
 pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
     let mut max_id = 0u64;
@@ -1685,11 +1687,64 @@ pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
         loop {
             match reader.read_event() {
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                    if e.local_name().as_ref() == "docPr" {
+                    if matches!(e.local_name().as_ref(), "docPr" | "cNvPr") {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "id" {
-                                if let Ok(id) = attr.value.parse::<u64>() {
-                                    max_id = max_id.max(id);
+                            if attr.key.as_ref() == "id"
+                                && let Ok(id) = attr.value.parse::<u64>()
+                                && id <= u32::MAX as u64
+                            {
+                                max_id = max_id.max(id);
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+    max_id.saturating_add(1).max(1)
+}
+
+/// Allocates a pair of distinct positive `u32` drawing element IDs `(doc_pr_id, pic_cnvpr_id)`
+/// guaranteed not to collide with any existing `docPr@id` or `cNvPr@id` across `xml_parts`.
+pub fn next_drawing_ids_across_parts(xml_parts: &[&str]) -> (u32, u32) {
+    let base = next_doc_pr_id_across_parts(xml_parts);
+    let doc_id = u32::try_from(base).unwrap_or(1).max(1);
+    let pic_id = doc_id.saturating_add(1);
+    (doc_id, pic_id)
+}
+
+/// Computes the next unused `<wp:docPr id="...">` integer inside `document.xml`.
+pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
+    next_doc_pr_id_across_parts(&[doc_xml])
+}
+
+/// Returns a unique drawing name across all existing `<wp:docPr>` and `<pic:cNvPr>`
+/// elements in `xml_parts`, appending `_2`, `_3`, ... on collision (e.g., `plot` -> `plot_2`).
+pub fn deduplicate_drawing_name(xml_parts: &[&str], requested_name: &str) -> String {
+    let trimmed = requested_name.trim();
+    let base = if trimmed.is_empty() {
+        "Figure"
+    } else {
+        trimmed
+    };
+
+    let mut existing: HashSet<String> = HashSet::new();
+    for part_xml in xml_parts {
+        let mut reader = Reader::from_str(part_xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                    if matches!(e.local_name().as_ref(), "docPr" | "cNvPr") {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == "name" {
+                                let decoded = decode_attr_value(&attr)
+                                    .map(|c| c.into_owned())
+                                    .unwrap_or_else(|_| attr.value.to_string());
+                                let name = decoded.trim();
+                                if !name.is_empty() {
+                                    existing.insert(name.to_string());
                                 }
                             }
                         }
@@ -1700,12 +1755,18 @@ pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
             }
         }
     }
-    max_id + 1
-}
 
-/// Computes the next unused `<wp:docPr id="...">` integer inside `document.xml`.
-pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
-    next_doc_pr_id_across_parts(&[doc_xml])
+    if !existing.contains(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 fn build_svg_blip_xml(png_rid: Option<&str>, svg_rid: &str) -> String {
@@ -1750,8 +1811,10 @@ fn build_drawing_with_blip_xml(
     let inner_common = format!(
         r#"<wp:extent cx="{cx_emu}" cy="{cy_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#
     );
+    let doc_id = doc_pr_id.max(1);
+    let pic_id = doc_id.saturating_add(1);
     let doc_pr_and_graphic = format!(
-        r#"<wp:docPr id="{doc_pr_id}" name="{esc_name}"{descr_attr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{esc_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>{blip_xml}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"#
+        r#"<wp:docPr id="{doc_id}" name="{esc_name}"{descr_attr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{pic_id}" name="{esc_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>{blip_xml}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"#
     );
 
     let body_xml = match wrap {
@@ -3261,13 +3324,201 @@ pub fn fix_figure_margin_overflows(
     ))
 }
 
-/// Inserts a new centered paragraph containing an inline `<w:drawing>` after `after_para_idx`
-/// (or appends at the end of `w:body` if `after_para_idx` is `None`).
-pub fn insert_figure_paragraph(
+/// Typography and alignment options for an inserted figure's caption paragraph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FigureCaptionOptions {
+    pub align: AlignKind,
+    pub style_id: Option<String>,
+    pub font: Option<String>,
+    pub east_asia: Option<String>,
+    pub size_half_pt: Option<u16>,
+}
+
+impl Default for FigureCaptionOptions {
+    fn default() -> Self {
+        Self {
+            align: AlignKind::Left,
+            style_id: None,
+            font: None,
+            east_asia: None,
+            size_half_pt: None,
+        }
+    }
+}
+
+/// Layout and caption options for [`insert_figure_paragraph_with_opts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FigureInsertOptions {
+    pub wrap: FigureWrapMode,
+    pub h_align: FigureHAlign,
+    pub keep_with_caption: bool,
+    pub caption: FigureCaptionOptions,
+}
+
+impl Default for FigureInsertOptions {
+    fn default() -> Self {
+        Self {
+            wrap: FigureWrapMode::Inline,
+            h_align: FigureHAlign::Center,
+            keep_with_caption: true,
+            caption: FigureCaptionOptions::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StyleRunOverrides {
+    based_on: Option<String>,
+    font: Option<String>,
+    east_asia_font: Option<String>,
+    size_half_pt: Option<u16>,
+    color: Option<String>,
+}
+
+fn parse_all_style_run_overrides(styles_xml: &str) -> HashMap<String, StyleRunOverrides> {
+    let mut map = HashMap::new();
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut in_style = false;
+    let mut depth = 0usize;
+    let mut in_rpr = false;
+    let mut cur_id = String::new();
+    let mut cur = StyleRunOverrides::default();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if !in_style && qn.as_ref() == "w:style" {
+                    in_style = true;
+                    depth = 1;
+                    in_rpr = false;
+                    cur_id.clear();
+                    cur = StyleRunOverrides::default();
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "w:styleId" {
+                            cur_id = a.value.to_string();
+                        }
+                    }
+                } else if in_style {
+                    depth += 1;
+                    if depth == 2 && qn.as_ref() == "w:rPr" {
+                        in_rpr = true;
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) if in_style => {
+                let qn = e.name();
+                if depth == 1 && qn.as_ref() == "w:basedOn" {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "w:val" && !a.value.is_empty() {
+                            cur.based_on = Some(a.value.to_string());
+                        }
+                    }
+                } else if in_rpr {
+                    match qn.as_ref() {
+                        "w:rFonts" => {
+                            for a in e.attributes().flatten() {
+                                match a.key.as_ref() {
+                                    "w:ascii" | "w:hAnsi" if !a.value.is_empty() => {
+                                        cur.font = Some(a.value.to_string());
+                                    }
+                                    "w:eastAsia" if !a.value.is_empty() => {
+                                        cur.east_asia_font = Some(a.value.to_string());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "w:sz" => {
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == "w:val"
+                                    && let Ok(sz) = a.value.trim().parse::<u16>()
+                                    && sz > 0
+                                {
+                                    cur.size_half_pt = Some(sz);
+                                }
+                            }
+                        }
+                        "w:color" => {
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == "w:val"
+                                    && !a.value.is_empty()
+                                    && !a.value.eq_ignore_ascii_case("auto")
+                                {
+                                    cur.color = Some(a.value.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) if in_style => {
+                if depth == 2 && e.name().as_ref() == "w:rPr" {
+                    in_rpr = false;
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    in_style = false;
+                    if !cur_id.is_empty() {
+                        map.insert(std::mem::take(&mut cur_id), std::mem::take(&mut cur));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn apply_style_run_overrides(styles_xml: &str, style_id: &str, target: &mut RunStyle) {
+    let map = parse_all_style_run_overrides(styles_xml);
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur_id = Some(style_id.to_string());
+    for _ in 0..10 {
+        let Some(sid) = cur_id.take() else {
+            break;
+        };
+        if !seen.insert(sid.clone()) {
+            break;
+        }
+        if let Some(node) = map.get(&sid) {
+            cur_id = node.based_on.clone();
+            chain.push(node);
+        } else {
+            break;
+        }
+    }
+    for node in chain.into_iter().rev() {
+        if let Some(ref f) = node.font {
+            target.font = f.clone();
+        }
+        if let Some(ref ea) = node.east_asia_font {
+            target.east_asia_font = Some(ea.clone());
+        }
+        if let Some(sz) = node.size_half_pt {
+            target.size_half_pt = sz;
+        }
+        if let Some(ref c) = node.color {
+            target.color = Some(c.clone());
+        }
+    }
+}
+
+/// Inserts a new paragraph containing `<w:drawing>` (plus optional styled caption paragraph)
+/// after `after_para_idx` (or appends at the end of `w:body` if `after_para_idx` is `None`),
+/// honoring inline alignment, `<w:keepNext/>` binding with caption, and caption typography.
+pub fn insert_figure_paragraph_with_opts(
     doc_xml: &str,
     drawing_xml: &str,
     caption: Option<&str>,
     after_para_idx: Option<usize>,
+    styles_xml: Option<&str>,
+    opts: &FigureInsertOptions,
 ) -> Result<(String, usize), ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
     let insert_offset = if let Some(idx) = after_para_idx {
@@ -3283,11 +3534,59 @@ pub fn insert_figure_paragraph(
             .ok_or_else(|| ReviewError::Xml("missing <w:sectPr>/<w:body>".into()))?
     };
 
-    let fig_para_xml =
-        format!(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r>{drawing_xml}</w:r></w:p>"#);
-    let cap_para_xml = if let Some(cap) = caption.filter(|c| !c.trim().is_empty()) {
-        let run = RunBuilder::new(cap).build_xml();
-        format!(r#"<w:p><w:pPr><w:jc w:val="left"/></w:pPr>{run}</w:p>"#)
+    let clean_cap = caption.filter(|c| !c.trim().is_empty());
+    let keep_next_xml = if clean_cap.is_some() && opts.keep_with_caption {
+        "<w:keepNext/>"
+    } else {
+        ""
+    };
+    let fig_jc = if opts.wrap == FigureWrapMode::Inline {
+        opts.h_align.as_wp_align()
+    } else {
+        "center"
+    };
+    let fig_para_xml = format!(
+        r#"<w:p><w:pPr>{keep_next_xml}<w:jc w:val="{fig_jc}"/></w:pPr><w:r>{drawing_xml}</w:r></w:p>"#
+    );
+
+    let cap_para_xml = if let Some(cap) = clean_cap {
+        let resolved_style_id = match (&opts.caption.style_id, styles_xml) {
+            (Some(req), Some(sx)) => {
+                Some(crate::styles::resolve_style_id(sx, req).unwrap_or_else(|| req.clone()))
+            }
+            (Some(req), None) => Some(req.clone()),
+            (None, Some(sx)) => crate::styles::resolve_style_id(sx, "Caption"),
+            (None, None) => None,
+        };
+
+        // Fallback order: explicit flags -> Caption style in styles.xml -> anchor paragraph -> RunStyle::default()
+        let mut cap_style = if let Some(anchor_idx) = after_para_idx
+            && let Some(anchor_para) = index.paragraphs.get(anchor_idx)
+        {
+            extract_para_style_template(anchor_para.span.slice(doc_xml)).run_style
+        } else {
+            RunStyle::default()
+        };
+        if let (Some(sid), Some(sx)) = (resolved_style_id.as_deref(), styles_xml) {
+            apply_style_run_overrides(sx, sid, &mut cap_style);
+        }
+        if let Some(ref font) = opts.caption.font {
+            cap_style.font = font.clone();
+        }
+        if let Some(ref ea) = opts.caption.east_asia {
+            cap_style.east_asia_font = Some(ea.clone());
+        }
+        if let Some(sz) = opts.caption.size_half_pt {
+            cap_style.size_half_pt = sz;
+        }
+
+        let pstyle_xml = resolved_style_id
+            .as_deref()
+            .map(|sid| format!(r#"<w:pStyle w:val="{}"/>"#, escape_xml_attr(sid)))
+            .unwrap_or_default();
+        let cap_jc = opts.caption.align.as_w_val();
+        let run = RunBuilder::from_style(cap, &cap_style).build_xml();
+        format!(r#"<w:p><w:pPr>{pstyle_xml}<w:jc w:val="{cap_jc}"/></w:pPr>{run}</w:p>"#)
     } else {
         String::new()
     };
@@ -3301,6 +3600,24 @@ pub fn insert_figure_paragraph(
         None => index.paragraphs.len(),
     };
     Ok((updated, new_para_idx))
+}
+
+/// Inserts a new centered paragraph containing an inline `<w:drawing>` after `after_para_idx`
+/// (or appends at the end of `w:body` if `after_para_idx` is `None`).
+pub fn insert_figure_paragraph(
+    doc_xml: &str,
+    drawing_xml: &str,
+    caption: Option<&str>,
+    after_para_idx: Option<usize>,
+) -> Result<(String, usize), ReviewError> {
+    insert_figure_paragraph_with_opts(
+        doc_xml,
+        drawing_xml,
+        caption,
+        after_para_idx,
+        None,
+        &FigureInsertOptions::default(),
+    )
 }
 
 /// Simultaneous, collision-free renumbering rule for `Figure N` / `Fig. N` references.
@@ -4564,5 +4881,128 @@ mod tests {
         assert!(!fix_rep_noop.modified);
         assert_eq!(fix_rep_noop.fixed_count, 0);
         assert_eq!(fixed_noop, fixed_doc);
+    }
+
+    #[test]
+    fn issue_318_caption_typography_keep_next_inline_align_name_dedup_and_cnvpr_id() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="微软雅黑" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Georgia" w:eastAsia="黑体" w:hAnsi="Georgia"/><w:sz w:val="26"/></w:rPr><w:t>Anchor prose.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        // 1. Unique IDs (docPr != 0, pic:cNvPr != 0, docPr != pic:cNvPr) & name dedup
+        let (id1, pic1) = next_drawing_ids_across_parts(&[doc]);
+        assert!(id1 >= 1 && pic1 >= 1 && id1 != pic1);
+        let name1 = deduplicate_drawing_name(&[doc], "plot");
+        assert_eq!(name1, "plot");
+        let drawing1 = build_drawing_xml(
+            "rId4",
+            3_600_000,
+            1_800_000,
+            id1 as u64,
+            &name1,
+            None,
+            FigureWrapMode::Inline,
+            FigureHAlign::Left,
+        );
+        assert!(!drawing1.contains(r#"id="0""#));
+        assert!(drawing1.contains(&format!(r#"<wp:docPr id="{id1}" name="plot""#)));
+        assert!(drawing1.contains(&format!(r#"<pic:cNvPr id="{pic1}" name="plot""#)));
+
+        // 2. Inline h_align=Left + keepNext + Caption auto-resolve + Caption style fallback
+        let opts1 = FigureInsertOptions {
+            wrap: FigureWrapMode::Inline,
+            h_align: FigureHAlign::Left,
+            keep_with_caption: true,
+            caption: FigureCaptionOptions {
+                align: AlignKind::Center,
+                ..Default::default()
+            },
+        };
+        let (doc1, new_idx) = insert_figure_paragraph_with_opts(
+            doc,
+            &drawing1,
+            Some("Fig. 1 | Inline left."),
+            Some(0),
+            Some(styles),
+            &opts1,
+        )
+        .unwrap();
+        assert_eq!(new_idx, 1);
+        verify_well_formed_xml(&doc1).unwrap();
+        let idx1 = DocumentIndex::parse(&doc1).unwrap();
+        assert_eq!(idx1.paragraphs.len(), 3);
+        let fig_p = idx1.paragraphs[1].span.slice(&doc1);
+        assert!(fig_p.contains("<w:keepNext/>"), "{fig_p}");
+        assert!(fig_p.contains(r#"<w:jc w:val="left"/>"#), "{fig_p}");
+        let cap_p = idx1.paragraphs[2].span.slice(&doc1);
+        assert!(cap_p.contains(r#"<w:pStyle w:val="Caption"/>"#), "{cap_p}");
+        assert!(cap_p.contains(r#"<w:jc w:val="center"/>"#), "{cap_p}");
+        // Inherited Arial 10pt (sz=20) from Caption style (overriding Georgia 13pt from anchor),
+        // while keeping eastAsia="微软雅黑" from Normal->Caption chain over anchor's 黑体!
+        assert!(cap_p.contains(r#"w:ascii="Arial""#), "{cap_p}");
+        assert!(cap_p.contains(r#"<w:sz w:val="20"/>"#), "{cap_p}");
+
+        // 3. Second drawing scans both docPr@id and pic:cNvPr@id + deduplicates name -> plot_2
+        let (id2, pic2) = next_drawing_ids_across_parts(&[&doc1]);
+        assert!(
+            id2 > pic1 && pic2 > id2,
+            "id2={id2} pic2={pic2} pic1={pic1}"
+        );
+        let name2 = deduplicate_drawing_name(&[&doc1], "plot");
+        assert_eq!(name2, "plot_2");
+
+        // 4. Explicit caption overrides + keep_with_caption=false + anchor fallback without styles.xml
+        let drawing2 = build_drawing_xml(
+            "rId5",
+            3_600_000,
+            1_800_000,
+            id2 as u64,
+            &name2,
+            None,
+            FigureWrapMode::Inline,
+            FigureHAlign::Right,
+        );
+        let opts2 = FigureInsertOptions {
+            wrap: FigureWrapMode::Inline,
+            h_align: FigureHAlign::Right,
+            keep_with_caption: false,
+            caption: FigureCaptionOptions {
+                align: AlignKind::Both,
+                style_id: None,
+                font: Some("Courier New".to_string()),
+                east_asia: Some("仿宋".to_string()),
+                size_half_pt: Some(18),
+            },
+        };
+        let (doc2, _) = insert_figure_paragraph_with_opts(
+            &doc1,
+            &drawing2,
+            Some("Fig. 2 | Explicit overrides."),
+            Some(0),
+            None,
+            &opts2,
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc2).unwrap();
+        let idx2 = DocumentIndex::parse(&doc2).unwrap();
+        let fig2_p = idx2.paragraphs[1].span.slice(&doc2);
+        assert!(!fig2_p.contains("<w:keepNext/>"), "{fig2_p}");
+        assert!(fig2_p.contains(r#"<w:jc w:val="right"/>"#), "{fig2_p}");
+        let cap2_p = idx2.paragraphs[2].span.slice(&doc2);
+        assert!(cap2_p.contains(r#"<w:jc w:val="both"/>"#), "{cap2_p}");
+        assert!(cap2_p.contains(r#"w:ascii="Courier New""#), "{cap2_p}");
+        assert!(cap2_p.contains(r#"w:eastAsia="仿宋""#), "{cap2_p}");
+        assert!(cap2_p.contains(r#"<w:sz w:val="18"/>"#), "{cap2_p}");
     }
 }

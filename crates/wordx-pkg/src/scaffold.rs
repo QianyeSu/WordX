@@ -146,6 +146,7 @@ pub struct NewDocReport {
     pub preset: String,
     pub paper: String,
     pub bytes_written: usize,
+    pub sha256_after: String,
 }
 
 fn escape_xml(raw: &str) -> String {
@@ -543,12 +544,14 @@ pub fn create_new_docx_with_ext_opts(
         )));
     }
     let bytes = build_scaffold_bytes_with_ext_opts(opts)?;
+    let sha256_after = crate::sha256_bytes_hex(&bytes);
     atomic::write_bytes_atomic(dest, &bytes, true)?;
     Ok(NewDocReport {
         path: dest.to_path_buf(),
         preset: opts.base.preset.as_str().to_string(),
         paper: opts.base.paper.as_str().to_string(),
         bytes_written: bytes.len(),
+        sha256_after,
     })
 }
 
@@ -984,6 +987,7 @@ pub fn instantiate_from_dotx(
         preset: "dotx".to_string(),
         paper,
         bytes_written: save_rep.bytes_written,
+        sha256_after: save_rep.sha256_after,
     })
 }
 
@@ -1305,5 +1309,83 @@ mod tests {
             trimmed,
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
         );
+    }
+
+    #[test]
+    fn create_new_docx_and_ext_opts_report_accurate_sha256_after() {
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_new_sha");
+        let dir = _dir_guard.path().to_path_buf();
+
+        let p1 = dir.join("basic.docx");
+        let rep1 = create_new_docx(
+            &p1,
+            &NewDocOptions {
+                preset: NewDocPreset::AcademicEn,
+                paper: PaperPreset::A4,
+                title: Some("SHA Check".to_string()),
+                author: Some("Tester".to_string()),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep1.sha256_after.len(), 64);
+        assert_eq!(
+            rep1.sha256_after,
+            crate::sha256_file_hex(&rep1.path).unwrap()
+        );
+
+        let p2 = dir.join("ext.docx");
+        let rep2 = create_new_docx_with_ext_opts(
+            &p2,
+            &NewDocExtOptions {
+                base: NewDocOptions::default(),
+                core: NewDocCoreMetadata {
+                    title: Some("Ext Title".to_string()),
+                    ..Default::default()
+                },
+                no_trailing_empty_para: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.sha256_after.len(), 64);
+        assert_eq!(
+            rep2.sha256_after,
+            crate::sha256_file_hex(&rep2.path).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instantiate_from_dotx_reports_accurate_sha256_after() {
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_dotx_sha");
+        let dir = _dir_guard.path().to_path_buf();
+
+        let dotx_path = dir.join("tmpl.dotx");
+        let base_bytes = build_scaffold_bytes(&NewDocOptions {
+            preset: NewDocPreset::Nature,
+            paper: PaperPreset::Letter,
+            title: Some("Template".to_string()),
+            author: None,
+            force: true,
+        })
+        .unwrap();
+        fs::write(&dotx_path, &base_bytes).unwrap();
+
+        let out_path = dir.join("instantiated.docx");
+        let rep = instantiate_from_dotx(
+            &dotx_path,
+            &out_path,
+            &DotxInstantiateOpts {
+                clear_body: true,
+                title: Some("Paper".to_string()),
+                author: Some("Author".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.sha256_after.len(), 64);
+        assert_eq!(rep.sha256_after, crate::sha256_file_hex(&rep.path).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

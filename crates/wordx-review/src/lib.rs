@@ -4,6 +4,7 @@ pub mod chart;
 pub mod comments;
 pub mod diff;
 pub mod edit;
+pub mod edit_split;
 pub mod figure;
 pub mod footnotes;
 pub mod format;
@@ -17,6 +18,7 @@ pub mod meta;
 pub mod numbering;
 pub mod rich;
 pub mod sanitize;
+pub mod scope;
 pub mod sdt;
 pub mod split;
 pub mod stats;
@@ -59,19 +61,21 @@ pub use edit::{
     EditOptions, EditReport, ParaSelector, edit_delete_paragraph, edit_insert_paragraph,
     edit_replace_text, edit_replace_text_with_opts, resolve_paragraph,
 };
+pub use edit_split::{SplitParaOptions, SplitParaReport, edit_split_paragraph};
 pub use figure::{
     ExtentSpan, FigureAuditEntry, FigureAuditExtendedOptions, FigureAuditIssue, FigureAuditOptions,
-    FigureAuditReport, FigureEntry, FigureHAlign, FigureOverflowFixItem, FigureOverflowFixReport,
-    FigurePropsReport, FigurePropsSpec, FigurePropsUpdate, FigureSelector, FigureSourceStatus,
-    FigureWrapMode, ImageDimensionsMeta, ImageFormat, ImageInfo, PartFigureAuditEntry,
-    PartFigureAuditReport, PartFigureEntry, RenumberChange, RenumberReport, RenumberRule,
-    SourceMediaCandidate, append_image_relationship, audit_figures_in_parts,
-    audit_figures_with_opts, audit_figures_with_sources, build_drawing_xml,
+    FigureAuditReport, FigureCaptionOptions, FigureEntry, FigureHAlign, FigureInsertOptions,
+    FigureOverflowFixItem, FigureOverflowFixReport, FigurePropsReport, FigurePropsSpec,
+    FigurePropsUpdate, FigureSelector, FigureSourceStatus, FigureWrapMode, ImageDimensionsMeta,
+    ImageFormat, ImageInfo, PartFigureAuditEntry, PartFigureAuditReport, PartFigureEntry,
+    RenumberChange, RenumberReport, RenumberRule, SourceMediaCandidate, append_image_relationship,
+    audit_figures_in_parts, audit_figures_with_opts, audit_figures_with_sources, build_drawing_xml,
     build_inline_drawing_xml, build_svg_drawing_xml, build_svg_drawing_xml_with_wrap,
-    compute_target_emu, compute_target_emu_with_max_width, ensure_image_content_type,
-    ensure_svg_content_type, fix_figure_margin_overflows, insert_figure_paragraph,
-    inspect_image_dimensions, list_figures, list_figures_across_parts, list_figures_in_parts,
-    next_doc_pr_id, next_doc_pr_id_across_parts, next_media_paths, parse_image_rels,
+    compute_target_emu, compute_target_emu_with_max_width, deduplicate_drawing_name,
+    ensure_image_content_type, ensure_svg_content_type, fix_figure_margin_overflows,
+    insert_figure_paragraph, insert_figure_paragraph_with_opts, inspect_image_dimensions,
+    list_figures, list_figures_across_parts, list_figures_in_parts, next_doc_pr_id,
+    next_doc_pr_id_across_parts, next_drawing_ids_across_parts, next_media_paths, parse_image_rels,
     patch_drawing_dimensions, patch_figure_properties, patch_figure_props, read_image_info,
     renumber_figures, replace_figure_media_in_drawing, resolve_part_image_rels,
     section_textwidth_emu,
@@ -87,9 +91,10 @@ pub use format::{
     FormatReport, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
     OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ReplaceFontReport,
     TextFormatSpec, audit_font_table, clean_stray_outline_levels, clean_unused_fonts_in_font_table,
-    format_math, format_page, format_para, format_preset, format_text, inspect_formatting,
-    is_safe_standard_font, normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value,
-    replace_font_in_font_table, replace_font_in_xml,
+    format_math, format_math_in_scope, format_page, format_para, format_para_with_clear_tabs,
+    format_preset, format_text, inspect_formatting, is_safe_standard_font, normalize_color,
+    parse_font_size_pt, parse_length_twips, parse_pt_value, replace_font_in_font_table,
+    replace_font_in_xml,
 };
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
@@ -135,7 +140,10 @@ pub use numbering::{
     add_list_items, add_list_items_with_opts, ensure_numbering_in_content_types,
     ensure_numbering_in_rels, list_numbered_paragraphs, restart_list_range,
 };
-pub use rich::{RichMode, compile_inline_xml};
+pub use rich::{
+    MathEditReport, MathEntry, MathSelector, RichMode, compile_inline_xml, delete_math_span,
+    list_math_spans, replace_math_span,
+};
 pub use sanitize::{
     DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,
     SecurityAuditReport, SecurityFinding, SecurityRelStripResult, SecurityThreatKind,
@@ -148,6 +156,7 @@ pub use sanitize::{
     strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
     strip_security_rels_in_xml,
 };
+pub use scope::ScopeQuery;
 pub use sdt::{SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set};
 pub use split::{
     ParaRangeSpec, SplitByKind, SplitOptions, SplitPackageWrite, SplitReport, SplitSliceInfo,

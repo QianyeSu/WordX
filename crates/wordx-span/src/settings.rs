@@ -140,6 +140,386 @@ const POST_UPDATE_FIELDS: &[&str] = &[
     "chartTrackingRefBased",
 ];
 
+const POST_COMPAT: &[&str] = &[
+    "docVars",
+    "rsids",
+    "mathPr",
+    "uiCompat97To2003",
+    "attachedSchema",
+    "themeFontLang",
+    "clrSchemeMapping",
+    "doNotIncludeSubdocsInStats",
+    "doNotAutoCompressPictures",
+    "compatSetting",
+    "decimalSymbol",
+    "listSeparator",
+    "docId",
+    "chartTrackingRefBased",
+];
+
+const WORD_COMPAT_URI: &str = "http://schemas.microsoft.com/office/word";
+
+/// Parses `<w:compatSetting w:name="compatibilityMode" w:val="..."/>` from `word/settings.xml`.
+pub fn parse_compatibility_mode(settings_xml: &str) -> Option<u32> {
+    if !settings_xml.contains("compatSetting") {
+        return None;
+    }
+    let mut reader = Reader::from_str(settings_xml);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth == 0
+                    && e.local_name().as_ref() == "compatSetting"
+                    && let Some(mode) = extract_compat_mode_from_attrs(e)
+                {
+                    return Some(mode);
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth == 0
+                    && e.local_name().as_ref() == "compatSetting"
+                    && let Some(mode) = extract_compat_mode_from_attrs(e)
+                {
+                    return Some(mode);
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth = fallback_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_compat_mode_from_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<u32> {
+    let mut is_compat_mode = false;
+    let mut val_num: Option<u32> = None;
+    for attr in e.attributes().flatten() {
+        let local = attr.key.local_name();
+        match local.as_ref() {
+            "name" if attr.value.trim() == "compatibilityMode" => {
+                is_compat_mode = true;
+            }
+            "val" => {
+                val_num = attr.value.trim().parse::<u32>().ok();
+            }
+            _ => {}
+        }
+    }
+    if is_compat_mode { val_num } else { None }
+}
+
+/// Surgically upgrades (or inserts) `<w:compatSetting w:name="compatibilityMode" ... w:val="{target_mode}"/>`
+/// in `word/settings.xml`, creating a minimal valid `word/settings.xml` when `settings_xml` is `None`.
+///
+/// Returns `(updated_xml, previous_mode, changed)`.
+pub fn upgrade_compatibility_mode_in_settings(
+    settings_xml: Option<&str>,
+    target_mode: u32,
+) -> Result<(String, Option<u32>, bool), SpanError> {
+    let compat_setting_xml = format!(
+        r#"<w:compatSetting w:name="compatibilityMode" w:uri="{WORD_COMPAT_URI}" w:val="{target_mode}"/>"#
+    );
+
+    let Some(xml) = settings_xml else {
+        let created = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat>{compat_setting_xml}</w:compat></w:settings>"#
+        );
+        return Ok((created, None, true));
+    };
+
+    let previous_mode = parse_compatibility_mode(xml);
+    if previous_mode == Some(target_mode) {
+        return Ok((xml.to_string(), previous_mode, false));
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut in_settings = false;
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+
+    let mut compat_setting_span: Option<ByteSpan> = None;
+    let mut compat_empty_span: Option<ByteSpan> = None;
+    let mut compat_close_pos: Option<usize> = None;
+    let mut in_compat = false;
+    let mut compat_depth = 0usize;
+    let mut insert_compat_pos: Option<usize> = None;
+    let mut settings_empty_span: Option<ByteSpan> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    in_settings = true;
+                    depth = 0;
+                } else if in_settings {
+                    if depth == 0 && e.local_name().as_ref() == "compat" {
+                        in_compat = true;
+                        compat_depth = 1;
+                    } else if in_compat {
+                        if e.local_name().as_ref() == "compatSetting"
+                            && is_compat_mode_setting(e)
+                            && compat_setting_span.is_none()
+                        {
+                            compat_setting_span = Some(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                        }
+                        compat_depth += 1;
+                    } else if depth == 0
+                        && insert_compat_pos.is_none()
+                        && POST_COMPAT.contains(&e.local_name().as_ref())
+                    {
+                        insert_compat_pos = Some(ev_start);
+                    }
+                    depth += 1;
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    settings_empty_span = Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                    break;
+                } else if in_settings {
+                    if depth == 0 && e.local_name().as_ref() == "compat" {
+                        compat_empty_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    } else if in_compat
+                        && e.local_name().as_ref() == "compatSetting"
+                        && is_compat_mode_setting(e)
+                        && compat_setting_span.is_none()
+                    {
+                        compat_setting_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    } else if depth == 0
+                        && insert_compat_pos.is_none()
+                        && POST_COMPAT.contains(&e.local_name().as_ref())
+                    {
+                        insert_compat_pos = Some(ev_start);
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 || !in_settings {
+                    continue;
+                }
+                if in_compat {
+                    compat_depth = compat_depth.saturating_sub(1);
+                    if compat_depth == 0 {
+                        in_compat = false;
+                        if compat_close_pos.is_none() {
+                            compat_close_pos = Some(ev_start);
+                        }
+                    }
+                }
+                if depth == 0 && e.local_name().as_ref() == "settings" {
+                    if insert_compat_pos.is_none() {
+                        insert_compat_pos = Some(ev_start);
+                    }
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    if let Some(span) = compat_setting_span {
+        let patched_tag = patch_compat_setting_tag(&xml[span.start..span.end], target_mode);
+        patches.replace(span, patched_tag);
+    } else if let Some(pos) = compat_close_pos {
+        patches.insert_at(pos, compat_setting_xml);
+    } else if let Some(span) = compat_empty_span {
+        let tag = &xml[span.start..span.end];
+        let open_prefix = tag
+            .strip_suffix("/>")
+            .ok_or_else(|| SpanError::XmlParse {
+                offset: span.start,
+                detail: "malformed self-closing <w:compat/> element".to_string(),
+            })?
+            .trim_end();
+        patches.replace(
+            span,
+            format!("{open_prefix}>{compat_setting_xml}</w:compat>"),
+        );
+    } else if let Some(span) = settings_empty_span {
+        let tag = &xml[span.start..span.end];
+        let open_prefix = tag
+            .strip_suffix("/>")
+            .ok_or_else(|| SpanError::XmlParse {
+                offset: span.start,
+                detail: "malformed self-closing <w:settings/> element".to_string(),
+            })?
+            .trim_end();
+        patches.replace(
+            span,
+            format!("{open_prefix}><w:compat>{compat_setting_xml}</w:compat></w:settings>"),
+        );
+    } else if let Some(pos) = insert_compat_pos {
+        patches.insert_at(pos, format!("<w:compat>{compat_setting_xml}</w:compat>"));
+    } else {
+        return Err(SpanError::XmlParse {
+            offset: 0,
+            detail: "missing <w:settings> root element in word/settings.xml".to_string(),
+        });
+    }
+
+    let updated = patches.apply(xml)?;
+    crate::verify_well_formed_xml(&updated)?;
+    Ok((updated, previous_mode, true))
+}
+
+fn is_compat_mode_setting(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    e.attributes().flatten().any(|attr| {
+        attr.key.local_name().as_ref() == "name" && attr.value.trim() == "compatibilityMode"
+    })
+}
+
+fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    if i < len && bytes[i] == b'<' {
+        i += 1;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+
+    let mut val_span: Option<(usize, usize)> = None;
+    let mut has_uri = false;
+    let mut uri_span: Option<(usize, usize, bool)> = None;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < len && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let val_end = i;
+        i += 1;
+        let local = attr_name
+            .rsplit_once(':')
+            .map(|(_, l)| l)
+            .unwrap_or(attr_name);
+        if local == "val" {
+            val_span = Some((val_start, val_end));
+        } else if local == "uri" {
+            has_uri = true;
+            let empty = tag[val_start..val_end].trim().is_empty();
+            uri_span = Some((val_start, val_end, empty));
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    let mode_str = target_mode.to_string();
+    if let Some((vs, ve)) = val_span {
+        patches.replace(ByteSpan { start: vs, end: ve }, mode_str.clone());
+    }
+    if let Some((us, ue, is_empty)) = uri_span
+        && is_empty
+    {
+        patches.replace(ByteSpan { start: us, end: ue }, WORD_COMPAT_URI.to_string());
+    }
+
+    let mut insert_extra = String::new();
+    if !has_uri {
+        insert_extra.push_str(&format!(r#" w:uri="{WORD_COMPAT_URI}""#));
+    }
+    if val_span.is_none() {
+        insert_extra.push_str(&format!(r#" w:val="{mode_str}""#));
+    }
+    if !insert_extra.is_empty() {
+        let close_pos = tag.rfind("/>").or_else(|| tag.rfind('>')).unwrap_or(len);
+        patches.insert_at(close_pos, insert_extra);
+    }
+
+    if patches.is_empty() {
+        tag.to_string()
+    } else {
+        patches.apply(tag).unwrap_or_else(|_| tag.to_string())
+    }
+}
+
 /// Surgically ensures `<w:trackRevisions/>` is present inside `word/settings.xml`
 /// in ECMA-376 `CT_Settings` sequence order.
 /// Returns `Ok(None)` if already enabled, or `Ok(Some(updated_xml))` if inserted.
@@ -316,15 +696,13 @@ pub fn remove_update_fields(settings_xml: &str) -> Result<Option<String>, SpanEr
                 }
                 uf_depth += 1;
             }
-            Event::End(ref e) if e.name().as_ref() == "w:updateFields" => {
-                if uf_depth > 0 {
-                    uf_depth -= 1;
-                    if uf_depth == 0 {
-                        patches.delete(ByteSpan {
-                            start: uf_start,
-                            end: ev_end,
-                        });
-                    }
+            Event::End(ref e) if e.name().as_ref() == "w:updateFields" && uf_depth > 0 => {
+                uf_depth -= 1;
+                if uf_depth == 0 {
+                    patches.delete(ByteSpan {
+                        start: uf_start,
+                        end: ev_end,
+                    });
                 }
             }
             _ => {}
@@ -560,5 +938,85 @@ mod tests {
             )
         );
         assert!(strip_dirty_field_attrs(&stripped).unwrap().is_none());
+    }
+
+    #[test]
+    fn issue_307_parses_and_upgrades_compatibility_mode_in_all_layouts() {
+        let legacy_11 = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="11"/></w:compat></w:settings>"#;
+        assert_eq!(parse_compatibility_mode(legacy_11), Some(11));
+
+        let (up_11, prev_11, ch_11) =
+            upgrade_compatibility_mode_in_settings(Some(legacy_11), 15).unwrap();
+        verify_well_formed_xml(&up_11).unwrap();
+        assert_eq!(prev_11, Some(11));
+        assert!(ch_11);
+        assert_eq!(parse_compatibility_mode(&up_11), Some(15));
+
+        // Idempotent when already 15
+        let (up_idem, prev_idem, ch_idem) =
+            upgrade_compatibility_mode_in_settings(Some(&up_11), 15).unwrap();
+        assert_eq!(prev_idem, Some(15));
+        assert!(!ch_idem);
+        assert_eq!(up_idem, up_11);
+
+        // Missing w:uri on existing compatSetting gets populated while updating val=12 -> 15
+        let no_uri_12 = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:val="12"/></w:compat></w:settings>"#;
+        assert_eq!(parse_compatibility_mode(no_uri_12), Some(12));
+        let (up_12, prev_12, ch_12) =
+            upgrade_compatibility_mode_in_settings(Some(no_uri_12), 15).unwrap();
+        verify_well_formed_xml(&up_12).unwrap();
+        assert_eq!(prev_12, Some(12));
+        assert!(ch_12);
+        assert!(up_12.contains(r#"w:uri="http://schemas.microsoft.com/office/word""#));
+        assert_eq!(parse_compatibility_mode(&up_12), Some(15));
+
+        // Self-closing <w:compat/>
+        let empty_compat = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat/></w:settings>"#;
+        assert_eq!(parse_compatibility_mode(empty_compat), None);
+        let (up_ec, prev_ec, ch_ec) =
+            upgrade_compatibility_mode_in_settings(Some(empty_compat), 15).unwrap();
+        verify_well_formed_xml(&up_ec).unwrap();
+        assert_eq!(prev_ec, None);
+        assert!(ch_ec);
+        assert_eq!(parse_compatibility_mode(&up_ec), Some(15));
+
+        // Existing <w:compat> with legacy flags preserves order
+        let existing_compat = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:useSingleBorderforContiguousCells/></w:compat></w:settings>"#;
+        let (up_c, _, ch_c) =
+            upgrade_compatibility_mode_in_settings(Some(existing_compat), 15).unwrap();
+        verify_well_formed_xml(&up_c).unwrap();
+        assert!(ch_c);
+        assert!(
+            up_c.find("<w:useSingleBorderforContiguousCells/>").unwrap()
+                < up_c.find("<w:compatSetting ").unwrap()
+        );
+
+        // Missing <w:compat> inserted in CT_Settings order (after endnotePr, before rsids/mathPr)
+        let no_compat = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="420"/><w:rsids/><w:mathPr/></w:settings>"#;
+        let (up_nc, _, ch_nc) =
+            upgrade_compatibility_mode_in_settings(Some(no_compat), 15).unwrap();
+        verify_well_formed_xml(&up_nc).unwrap();
+        assert!(ch_nc);
+        let p_tab = up_nc.find("<w:defaultTabStop").unwrap();
+        let p_compat = up_nc.find("<w:compat>").unwrap();
+        let p_rsids = up_nc.find("<w:rsids/>").unwrap();
+        assert!(p_tab < p_compat && p_compat < p_rsids);
+        assert_eq!(parse_compatibility_mode(&up_nc), Some(15));
+
+        // Self-closing <w:settings/>
+        let empty_settings = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let (up_es, _, ch_es) =
+            upgrade_compatibility_mode_in_settings(Some(empty_settings), 15).unwrap();
+        verify_well_formed_xml(&up_es).unwrap();
+        assert!(ch_es);
+        assert_eq!(parse_compatibility_mode(&up_es), Some(15));
+
+        // Missing settings.xml (None) creates minimal valid word/settings.xml
+        let (created, prev_none, ch_none) =
+            upgrade_compatibility_mode_in_settings(None, 15).unwrap();
+        verify_well_formed_xml(&created).unwrap();
+        assert_eq!(prev_none, None);
+        assert!(ch_none);
+        assert_eq!(parse_compatibility_mode(&created), Some(15));
     }
 }

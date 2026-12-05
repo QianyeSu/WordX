@@ -8,17 +8,18 @@ use wordx_review::comments::{
 };
 use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
-    EditOptions, ParaSelector, ParsedFrontmatter, RichMode, append_markdown_to_pkg_ext,
-    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
-    ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
-    table_set_cell, toggle_checkbox,
+    EditOptions, ParaSelector, ParsedFrontmatter, RichMode, ScopeQuery, SplitParaOptions,
+    append_markdown_to_pkg_ext, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, edit_split_paragraph, ensure_comments_in_content_types,
+    ensure_comments_in_rels, parse_comments, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, TableRowSpan, parse_table_structure};
 
 use crate::commands::{
     CommitOptions, PaginatedResult, PkgWriteStore, ReadFormat, ReadView, SearchHitItem,
-    commit_package, resolve_part_path, search_docx_parts_with_section, strip_comments_from_package,
+    commit_package, resolve_part_path, search_docx_parts_with_scope, strip_comments_from_package,
 };
+use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -38,7 +39,7 @@ pub fn cmd_search(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_search_with_section(
     path: &Path,
     pattern: &str,
@@ -51,12 +52,34 @@ pub fn cmd_search_with_section(
     offset: Option<usize>,
     max_chars: Option<usize>,
 ) -> Result<(), String> {
+    let scope = ScopeQuery {
+        section: section.map(str::to_string),
+        ..Default::default()
+    };
+    cmd_search_with_scope(
+        path, pattern, part, &scope, use_regex, view, json_out, limit, offset, max_chars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_search_with_scope(
+    path: &Path,
+    pattern: &str,
+    part: Option<&str>,
+    scope: &ScopeQuery,
+    use_regex: bool,
+    view: ReadView,
+    json_out: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let is_all_parts = part
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("all"));
     let all_hits =
-        search_docx_parts_with_section(&pkg, None, part, section, pattern, use_regex, view)?;
+        search_docx_parts_with_scope(&pkg, None, part, None, scope, pattern, use_regex, view)?;
     let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
 
     if !paginated {
@@ -208,12 +231,10 @@ pub fn cmd_edit_replace(
     }
     pkg.set_part_string(&part_path, &updated);
 
+    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Replaced {} occurrence(s) in p{} (track={}) -> {}",
@@ -272,12 +293,10 @@ pub fn cmd_edit_insert(
         .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
+    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] {} relative to p{} (track={}) -> {}",
@@ -391,16 +410,14 @@ pub fn cmd_edit_append_md(
         dry_run: bool,
         destination: Option<String>,
     }
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out = AppendMdCliOut {
         report: rep.into(),
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out, &hashes)?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let tail = out
@@ -458,12 +475,10 @@ pub fn cmd_edit_delete(
         edit_delete_paragraph(&doc_xml, &idx, &selector, &opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
+    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Deleted p{} (track={}) -> {}",
@@ -475,6 +490,78 @@ pub fn cmd_edit_delete(
         println!(
             "[DRY-RUN] Would delete p{} (track={}).",
             rep.para_idx, rep.track_changes
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_edit_split_para(
+    input: &Path,
+    output: Option<&Path>,
+    part: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    split_anchor: Option<&str>,
+    occurrence: Option<usize>,
+    before: bool,
+    char_offset: Option<usize>,
+    track: bool,
+    author: &str,
+    preserve_heading_props: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
+    let doc_xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+
+    let opts = SplitParaOptions {
+        anchor: split_anchor.map(str::to_string),
+        occurrence,
+        before,
+        char_offset,
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        preserve_heading_props,
+    };
+
+    let (updated, rep) =
+        edit_split_paragraph(&doc_xml, &idx, &selector, &opts).map_err(|e| e.to_string())?;
+    if part_path != "word/document.xml" {
+        let updated_idx = DocumentIndex::parse(&updated).map_err(|e| e.to_string())?;
+        if !updated_idx.ignorable_ok {
+            return Err(format!(
+                "{part_path} failed mc:Ignorable check after edit: {:?}",
+                updated_idx.missing_ignorable_prefixes
+            ));
+        }
+    }
+    pkg.set_part_string(&part_path, &updated);
+
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    if json_out {
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
+    } else if let Some(sr) = save_rep {
+        println!(
+            "[OK] Split p{} -> p{}, p{} (track={}) -> {}",
+            rep.para_idx,
+            rep.para_idx,
+            rep.new_para_idx,
+            rep.track_changes,
+            sr.destination.display()
+        );
+    } else {
+        println!(
+            "[DRY-RUN] Would split p{} -> p{}, p{} (track={}).",
+            rep.para_idx, rep.para_idx, rep.new_para_idx, rep.track_changes
         );
     }
     Ok(())
@@ -793,16 +880,14 @@ pub fn cmd_review_accept_all_with_part(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep =
         crate::review_cmds::apply_review_accept_all_with_part(&mut pkg, strip_comments, part)?;
 
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if save_rep.is_some() {
             "[OK]"
@@ -1035,7 +1120,9 @@ pub fn cmd_comments_add(
         reply_to,
     )?;
 
+    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out_rep = CommentAddCliReport {
         comment_id: res.comment_id,
         para_idx: res.para_idx,
@@ -1048,10 +1135,7 @@ pub fn cmd_comments_add(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out_rep, &hashes)?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1131,7 +1215,9 @@ pub fn cmd_comments_delete(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let res = apply_comments_delete(&mut pkg, comment_id, cascade)?;
+    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let out_rep = CommentDeleteCliReport {
         deleted_ids: res.deleted_ids,
         reparented_ids: res.reparented_ids,
@@ -1143,10 +1229,7 @@ pub fn cmd_comments_delete(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&out_rep, &hashes)?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1639,5 +1722,97 @@ mod tests {
         let new_pre = idx_pre.paragraphs[1].span.slice(&xml_pre);
         assert!(new_pre.contains("keepNext"), "{new_pre}");
         assert!(new_pre.contains("outlineLvl"), "{new_pre}");
+    }
+
+    #[test]
+    fn issue_317_edit_split_para_and_310_scoped_search() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_317_310");
+        let dir = _dir_guard.path();
+        let src = dir.join("split.docx");
+        apply_new(&src, "blank", "a4", Some("Split"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Alpha beta. Gamma delta.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Before </w:t></w:r><w:fldSimple w:instr="REF _Ref1 \h"><w:r><w:t>[1]</w:t></w:r></w:fldSimple><w:r><w:t> after.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src, &src, false, CommitOptions::default()).unwrap();
+
+        // --after split with track changes
+        cmd_edit_split_para(
+            &src,
+            None,
+            None,
+            Some("p1"),
+            None,
+            Some("Alpha beta."),
+            None,
+            false,
+            None,
+            true,
+            "Reviewer",
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_mid = DocxPackage::open(&src).unwrap();
+        let xml_mid = pkg_mid.read_part_string("word/document.xml").unwrap();
+        let idx_mid = DocumentIndex::parse(&xml_mid).unwrap();
+        assert_eq!(idx_mid.paragraphs.len(), 4);
+        assert_eq!(idx_mid.paragraphs[1].final_text, "Alpha beta.");
+        assert_eq!(idx_mid.paragraphs[2].final_text, " Gamma delta.");
+        assert!(
+            idx_mid.paragraphs[1]
+                .span
+                .slice(&xml_mid)
+                .contains("<w:ins ")
+        );
+
+        // Splitting inside protected citation field refuses cleanly
+        let protected_err = cmd_edit_split_para(
+            &src,
+            None,
+            None,
+            Some("p3"),
+            None,
+            Some("[1]"),
+            None,
+            false,
+            None,
+            false,
+            "Reviewer",
+            false,
+            CommitOptions::default(),
+            false,
+        );
+        assert!(protected_err.is_err());
+
+        // Scoped search (#310)
+        let sq = ScopeQuery {
+            section: Some("Results".to_string()),
+            body_only: true,
+            ..Default::default()
+        };
+        let hits = search_docx_parts_with_scope(
+            &pkg_mid,
+            None,
+            None,
+            None,
+            &sq,
+            "Gamma",
+            false,
+            ReadView::Final,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].para_idx, 2);
     }
 }

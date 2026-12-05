@@ -7,26 +7,27 @@ use serde::Serialize;
 use wordx_cite::{
     AuthorCase, BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationAuditOptions,
     CitationInsertMode, CitationItemSpec, CitationKind, CiteAuditReport, CiteImportOptions,
-    CiteMergeOptions, CiteMergeReport, CiteRepairReport, CustomXmlCiteMetadata,
-    DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport,
-    MutateCitationResult, PreviewCiteStyle, RelinkPlainReport, RepairOptions, ResolvedCitationItem,
-    StyleInstallReport, StyleListReport, StyleSearchReport, SyncItemDataOptions,
-    SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport,
-    UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
-    ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
-    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts_with_options,
-    build_zotero_bib_field_xml, collect_cited_keys_and_dois, detect_citations_in_part,
-    discover_zotero_styles_dir, ensure_custom_props_in_content_types,
+    CiteMergeOptions, CiteMergeReport, CiteRemoveOptions, CiteRemoveReport, CiteRepairReport,
+    CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder,
+    ExportedBibReport, MutateCitationResult, PreviewCiteStyle, RelinkPlainReport, RepairOptions,
+    ResolvedCitationItem, StyleInstallReport, StyleListReport, StyleSearchReport,
+    SyncItemDataOptions, SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions,
+    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
+    ZoteroImportReport, ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
+    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
+    audit_citations_in_parts_with_options, build_zotero_bib_field_xml, collect_cited_keys_and_dois,
+    detect_citations_in_part, discover_zotero_styles_dir, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, export_embedded_citations_in_parts,
     format_author_year_items, generate_citation_id, get_csl_style_info,
     import_bib_files_to_zotero_with_opts, inspect_custom_xml_zotero_metadata, install_csl_style,
     list_csl_styles, mark_zotero_has_bibliography, merge_zotero_citation_fields_in_parts,
-    mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
-    redact_home_path, relink_plain_citations_in_parts, repair_citations_in_parts_with_options,
-    resolve_journal_style, resolved_item_to_citation_item, scan_word_sources_in_parts,
-    search_csl_styles, sync_zotero_citation_previews_in_parts_with_options,
-    sync_zotero_itemdata_in_parts, unformat_endnote_citations_in_parts,
-    upgrade_temp_citations_in_parts, validate_citations, write_zotero_prefs,
+    mutate_zotero_citation_items_with_opts, parse_bib_export_format, read_zotero_prefs,
+    redact_home_path, relink_plain_citations_in_parts, remove_zotero_citation_fields,
+    repair_citations_in_parts_with_options, resolve_journal_style, resolved_item_to_citation_item,
+    scan_word_sources_in_parts, search_csl_styles,
+    sync_zotero_citation_previews_in_parts_with_options, sync_zotero_itemdata_in_parts,
+    unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, validate_citations,
+    write_zotero_prefs,
 };
 use wordx_pkg::{DocxPackage, decode_xml_bytes_to_string};
 use wordx_review::{
@@ -41,6 +42,7 @@ use wordx_span::{
 
 use crate::commands::{CommitOptions, commit_package};
 use crate::format_cmds::{FormatBibStyleOptions, apply_format_bib_style};
+use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
 
 pub const ZOTERO_WAL_UNCHECKPOINTED_WARNING: &str = "zotero.sqlite has an uncheckpointed -wal while opened with immutable=1 fallback so recently imported items may not appear yet";
 
@@ -1523,14 +1525,12 @@ pub fn cmd_cite_inject_with_bbt_and_library(
 
     let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     rep.dry_run = dry_run;
     rep.destination = save_rep.map(|r| r.destination.display().to_string());
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1674,14 +1674,12 @@ pub fn cmd_cite_bib_init(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut rep = apply_cite_bib_init(&mut pkg, after, style_id)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     rep.dry_run = dry_run;
     rep.destination = save_rep.map(|r| r.destination.display().to_string());
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1759,6 +1757,45 @@ pub fn apply_cite_edit_with_specs_in_library(
     config_override: Option<&Path>,
     bib_file: Option<&Path>,
     library: Option<&str>,
+) -> Result<MutateCitationResult, String> {
+    apply_cite_edit_with_specs_in_library_with_opts(
+        pkg,
+        field,
+        append_keys,
+        remove_keys,
+        locator,
+        label,
+        prefix,
+        suffix,
+        suppress_author,
+        item_specs_json,
+        update_attrs_json,
+        explicit_db,
+        config_override,
+        bib_file,
+        library,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_edit_with_specs_in_library_with_opts(
+    pkg: &mut DocxPackage,
+    field: &str,
+    append_keys: &[String],
+    remove_keys: &[String],
+    locator: Option<&str>,
+    label: Option<&str>,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    suppress_author: bool,
+    item_specs_json: Option<&str>,
+    update_attrs_json: Option<&str>,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    library: Option<&str>,
+    allow_delete: bool,
 ) -> Result<MutateCitationResult, String> {
     let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
     if clean_library.is_some() && bib_file.is_some() {
@@ -1875,13 +1912,14 @@ pub fn apply_cite_edit_with_specs_in_library(
         .map(|p| extract_para_style_template(p.span.slice(&doc_xml)).run_style)
         .unwrap_or_default();
 
-    let res = mutate_zotero_citation_items_with_specs(
+    let res = mutate_zotero_citation_items_with_opts(
         &doc_xml,
         field,
         &append_items,
         remove_keys,
         &update_specs,
         &run_style,
+        allow_delete,
     )
     .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
@@ -1930,7 +1968,7 @@ pub fn cmd_cite_edit(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_cite_edit_in_library(
     input: &Path,
     output: Option<&Path>,
@@ -1951,10 +1989,55 @@ pub fn cmd_cite_edit_in_library(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_cite_edit_in_library_with_opts(
+        input,
+        output,
+        field,
+        append_keys,
+        remove_keys,
+        locator,
+        label,
+        prefix,
+        suffix,
+        suppress_author,
+        item_specs_json,
+        update_attrs_json,
+        explicit_db,
+        config_override,
+        bib_file,
+        library,
+        false,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_edit_in_library_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    field: &str,
+    append_keys: &[String],
+    remove_keys: &[String],
+    locator: Option<&str>,
+    label: Option<&str>,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    suppress_author: bool,
+    item_specs_json: Option<&str>,
+    update_attrs_json: Option<&str>,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    library: Option<&str>,
+    allow_delete: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let res = apply_cite_edit_with_specs_in_library(
+    let res = apply_cite_edit_with_specs_in_library_with_opts(
         &mut pkg,
         field,
         append_keys,
@@ -1970,8 +2053,10 @@ pub fn cmd_cite_edit_in_library(
         config_override,
         bib_file,
         library,
+        allow_delete,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
 
     let rep = CiteEditReport {
         field_index: res.field_index,
@@ -1983,10 +2068,7 @@ pub fn cmd_cite_edit_in_library(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1999,6 +2081,131 @@ pub fn cmd_cite_edit_in_library(
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
         );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CiteRemoveCliReport {
+    pub report: CiteRemoveReport,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_remove(
+    pkg: &mut DocxPackage,
+    fields: &[String],
+    keys: &[String],
+    track: bool,
+    author: Option<&str>,
+    sync_previews: bool,
+    style_mode: Option<&str>,
+    trim_whitespace: bool,
+) -> Result<CiteRemoveReport, String> {
+    let parsed_style = match style_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_preview_cite_style(raw)?),
+        None => None,
+    };
+    let mut part_pairs = Vec::new();
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+        "word/styles.xml",
+    ] {
+        if pkg.has_part(fixed) {
+            let xml = pkg.read_part_string(fixed).map_err(|e| e.to_string())?;
+            part_pairs.push((fixed.to_string(), xml));
+        }
+    }
+    let parts_ref: Vec<(&str, &str)> = part_pairs
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let opts = CiteRemoveOptions {
+        field_ids: fields.to_vec(),
+        keys: keys.to_vec(),
+        track,
+        author: author.map(str::to_string),
+        sync_previews,
+        style_mode: parsed_style,
+        trim_whitespace,
+    };
+    let (updated_parts, rep) =
+        remove_zotero_citation_fields(&parts_ref, &opts).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in updated_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_remove(
+    input: &Path,
+    output: Option<&Path>,
+    fields: &[String],
+    keys: &[String],
+    track: bool,
+    author: &str,
+    no_sync_previews: bool,
+    no_trim_whitespace: bool,
+    style_mode: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_cite_remove(
+        &mut pkg,
+        fields,
+        keys,
+        track,
+        Some(author),
+        !no_sync_previews,
+        style_mode,
+        !no_trim_whitespace,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
+    let cli_rep = CiteRemoveCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
+    };
+
+    if json_out {
+        emit_write_json_with_hashes(&cli_rep, &hashes)?;
+    } else {
+        let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Removed {} field(s), shrunk {} field(s), previews_updated={}, tracked_deletions={}{}",
+            cli_rep.report.fields_removed,
+            cli_rep.report.fields_shrunk,
+            cli_rep.report.previews_updated,
+            cli_rep.report.tracked_deletions,
+            cli_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+        for f in &cli_rep.report.fields {
+            println!(
+                "  {} field #{} ({}): '{}' -> '{}' (removed={:?})",
+                f.part,
+                f.field_index,
+                f.citation_id.as_deref().unwrap_or("-"),
+                f.display_before,
+                f.display_after,
+                f.removed_keys
+            );
+        }
+        for w in &cli_rep.report.warnings {
+            println!("  [WARNING] {w}");
+        }
     }
     Ok(())
 }
@@ -2112,10 +2319,7 @@ pub fn cmd_cite_sync_preview(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
         let bib_note = if rep.bib_entries_updated > 0 {
@@ -2252,15 +2456,13 @@ pub fn cmd_cite_sync_itemdata(
         None
     };
 
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let cli_rep = CiteSyncItemDataCliReport {
         report: rep,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&cli_rep, &hashes)?;
     } else {
         let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -2432,6 +2634,7 @@ pub fn cmd_cite_prefs_set(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let (prefs, changed, custom_props_created) = apply_cite_prefs_set(&mut pkg, patch)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
 
     let rep = CitePrefsSetReport {
         prefs,
@@ -2442,10 +2645,7 @@ pub fn cmd_cite_prefs_set(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -3067,6 +3267,7 @@ pub fn cmd_cite_repair_with_options(
             None
         };
 
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let cli_rep = CiteRepairCliReport {
         report,
         bib_style,
@@ -3075,10 +3276,7 @@ pub fn cmd_cite_repair_with_options(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&cli_rep, &hashes)?;
     } else {
         let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let r = &cli_rep.report;
@@ -3455,10 +3653,7 @@ pub fn cmd_cite_upgrade_temp_in_library(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -3575,6 +3770,7 @@ pub fn cmd_cite_relink(
         None
     };
 
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let cli_rep = CiteRelinkCliReport {
         report,
         custom_props_updated,
@@ -3583,10 +3779,7 @@ pub fn cmd_cite_relink(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&cli_rep, &hashes)?;
     } else {
         let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let r = &cli_rep.report;
@@ -3652,10 +3845,7 @@ pub fn cmd_cite_unformat_endnote(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -4178,14 +4368,12 @@ pub fn cmd_cite_switch_style(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut rep = apply_cite_switch_style(&mut pkg, opts)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     rep.dry_run = dry_run;
     rep.destination = save_rep.map(|r| redact_home_path(&r.destination.display().to_string()));
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -4284,6 +4472,7 @@ pub fn cmd_cite_merge(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_cite_merge(&mut pkg, fields, adjacent, style_mode)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     let cli_rep = CiteMergeCliReport {
         report: rep,
         dry_run,
@@ -4291,10 +4480,7 @@ pub fn cmd_cite_merge(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&cli_rep, &hashes)?;
     } else {
         let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -5545,5 +5731,136 @@ mod tests {
         assert_eq!(rep2.fields_updated, 0);
         assert_eq!(rep2.uris_detached, 0);
         assert!(pkg_after.modified_part_names().is_empty());
+    }
+
+    #[test]
+    fn issue_317_cite_remove_and_edit_allow_delete() {
+        let dir_guard = crate::config::TempDirGuard::create_unique("wordx_cite_remove_317");
+        let dir = dir_guard.path();
+        let docx_path = dir.join("cites.docx");
+        crate::commands::apply_new(
+            &docx_path,
+            "blank",
+            "a4",
+            Some("Cites"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let bib_path = dir.join("refs.bib");
+        std::fs::write(
+            &bib_path,
+            concat!(
+                "@article{Smith2020,\n  author = {Smith, Alice},\n  title = {Alpha},\n  journal = {J},\n  year = {2020}\n}\n",
+                "@article{Jones2021,\n  author = {Jones, Bob},\n  title = {Beta},\n  journal = {J},\n  year = {2021}\n}\n",
+            ),
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Claim one.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Claim two.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &docx_path,
+            &docx_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        cmd_cite_inject_with_bbt_and_library(
+            &docx_path,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("p0"),
+            None,
+            None,
+            &["Smith2020".to_string(), "Jones2021".to_string()],
+            Some("1,2"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            CitationInsertMode::Live,
+            None,
+            None,
+            Some(&bib_path),
+            false,
+            None,
+            None,
+            None,
+            true,
+            false,
+            "Tester",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        // Remove Jones2021 via cite remove --key Jones2021 (shrinks field to Smith2020)
+        cmd_cite_remove(
+            &docx_path,
+            None,
+            &[],
+            &["Jones2021".to_string()],
+            false,
+            "Tester",
+            false,
+            false,
+            Some("numeric"),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_mid = DocxPackage::open(&docx_path).unwrap();
+        let xml_mid = pkg_mid.read_part_string("word/document.xml").unwrap();
+        assert!(xml_mid.contains("Smith"), "{xml_mid}");
+        assert!(!xml_mid.contains("Jones2021"), "{xml_mid}");
+
+        // Delete remaining single item via cite edit --allow-delete
+        cmd_cite_edit_in_library_with_opts(
+            &docx_path,
+            None,
+            "0",
+            &[],
+            &["Smith2020".to_string()],
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&bib_path),
+            None,
+            true,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_after = DocxPackage::open(&docx_path).unwrap();
+        let xml_after = pkg_after.read_part_string("word/document.xml").unwrap();
+        assert!(!xml_after.contains("ADDIN ZOTERO_ITEM"), "{xml_after}");
     }
 }
