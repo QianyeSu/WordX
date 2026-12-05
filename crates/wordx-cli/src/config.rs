@@ -1,8 +1,17 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use wordx_cite::CitationInsertMode;
+use wordx_cite::{CitationInsertMode, CslSourceOverride};
 use wordx_review::LintProfile;
+
+/// Named remote CSL repository/index endpoints configured under `[csl_sources.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CslSourceConfig {
+    pub repo_url: Option<String>,
+    pub index_url: Option<String>,
+}
 
 /// User configuration loaded optionally from `~/.config/wordx/config.toml`
 /// (or `$APPDATA/wordx/config.toml` on Windows).
@@ -14,6 +23,8 @@ pub struct WordxConfig {
     pub citation_mode: CitationInsertMode,
     pub zotero_db_path: Option<PathBuf>,
     pub session_backup: bool,
+    #[serde(default)]
+    pub csl_sources: BTreeMap<String, CslSourceConfig>,
 }
 
 impl Default for WordxConfig {
@@ -24,11 +35,26 @@ impl Default for WordxConfig {
             citation_mode: CitationInsertMode::Live,
             zotero_db_path: None,
             session_backup: true,
+            csl_sources: BTreeMap::new(),
         }
     }
 }
 
 impl WordxConfig {
+    pub fn to_csl_source_overrides(&self) -> BTreeMap<String, CslSourceOverride> {
+        self.csl_sources
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    CslSourceOverride {
+                        repo_url: v.repo_url.clone(),
+                        index_url: v.index_url.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
     pub fn config_file_path() -> Option<PathBuf> {
         #[cfg(windows)]
         {
@@ -133,5 +159,36 @@ mod tests {
         let cfg_le = WordxConfig::load_from_path(&p_le);
         assert_eq!(cfg_le.author, "Dr. Lin");
         assert!(!cfg_le.session_backup);
+    }
+
+    #[test]
+    fn parses_csl_sources_from_toml() {
+        let _dir_guard = TempDirGuard::create_unique("wordx_cfg_csl_sources");
+        let dir = _dir_guard.path();
+        let cfg_path = dir.join("config.toml");
+        let toml_text = r#"
+[csl_sources.zotero]
+repo_url = "https://mirror.example.org/styles/{slug}.csl"
+index_url = "https://mirror.example.org/styles.json"
+
+[csl_sources.lab]
+repo_url = "https://lab.example.org/csl/{slug}.csl"
+"#;
+        std::fs::write(&cfg_path, toml_text).unwrap();
+        let cfg = WordxConfig::load_from_path(&cfg_path);
+        assert_eq!(cfg.csl_sources.len(), 2);
+        assert_eq!(
+            cfg.csl_sources["zotero"].repo_url.as_deref(),
+            Some("https://mirror.example.org/styles/{slug}.csl")
+        );
+        assert_eq!(
+            cfg.csl_sources["zotero"].index_url.as_deref(),
+            Some("https://mirror.example.org/styles.json")
+        );
+        let overrides = cfg.to_csl_source_overrides();
+        assert_eq!(
+            overrides["lab"].repo_url.as_deref(),
+            Some("https://lab.example.org/csl/{slug}.csl")
+        );
     }
 }

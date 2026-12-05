@@ -20,8 +20,9 @@ use cite_cmds::{
     cmd_cite_db_info_with_opts, cmd_cite_edit_in_library_with_opts, cmd_cite_export_bib,
     cmd_cite_import_with_opts, cmd_cite_inject_with_bbt_and_library, cmd_cite_list_libraries,
     cmd_cite_merge, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_relink, cmd_cite_remove,
-    cmd_cite_repair_with_options, cmd_cite_search_with_bbt_and_library, cmd_cite_styles_info,
-    cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_switch_style,
+    cmd_cite_repair_with_options, cmd_cite_search_with_bbt_and_library, cmd_cite_styles_fetch,
+    cmd_cite_styles_info, cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_remove,
+    cmd_cite_styles_search, cmd_cite_styles_search_remote, cmd_cite_switch_style,
     cmd_cite_sync_itemdata, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
     cmd_cite_upgrade_temp_in_library, parse_citation_mode,
 };
@@ -2081,6 +2082,14 @@ enum CiteCmd {
         init_bib_after: Option<String>,
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        #[arg(long)]
+        auto_fetch: bool,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        repo_url: Option<String>,
+        #[arg(long)]
+        allow_http: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2127,9 +2136,17 @@ enum CiteStylesCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Search installed .csl styles and built-in journal aliases by keyword
+    /// Search installed .csl styles and built-in journal aliases by keyword (or remote index with --remote)
     Search {
         query: String,
+        #[arg(long)]
+        remote: bool,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        index_url: Option<String>,
+        #[arg(long)]
+        allow_http: bool,
         #[arg(long)]
         styles_dir: Option<PathBuf>,
         #[arg(long)]
@@ -2146,6 +2163,32 @@ enum CiteStylesCmd {
     /// Validate a local .csl file header and atomically install it into Zotero styles directory
     Install {
         csl_file: PathBuf,
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a remote .csl style from Zotero Style Repository, csl-cn, custom repo URL, or direct URL
+    Fetch {
+        slug_or_url: String,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        repo_url: Option<String>,
+        #[arg(long)]
+        allow_http: bool,
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely remove an installed .csl style by slug from the local styles directory
+    Remove {
+        slug: String,
         #[arg(long)]
         styles_dir: Option<PathBuf>,
         #[arg(long)]
@@ -5942,9 +5985,30 @@ fn run_main() -> u8 {
                 ),
                 CiteStylesCmd::Search {
                     query,
+                    remote,
+                    source,
+                    index_url,
+                    allow_http,
                     styles_dir,
                     json,
-                } => cmd_cite_styles_search(&query, styles_dir.as_deref(), json),
+                } => {
+                    if remote {
+                        cmd_cite_styles_search_remote(
+                            &query,
+                            styles_dir.as_deref(),
+                            &wordx_cite::CslRemoteSearchOptions {
+                                source,
+                                index_url,
+                                allow_http,
+                                limit: 50,
+                                configured_sources: cfg.to_csl_source_overrides(),
+                            },
+                            json,
+                        )
+                    } else {
+                        cmd_cite_styles_search(&query, styles_dir.as_deref(), json)
+                    }
+                }
                 CiteStylesCmd::Info {
                     style,
                     styles_dir,
@@ -5956,6 +6020,32 @@ fn run_main() -> u8 {
                     dry_run,
                     json,
                 } => cmd_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run, json),
+                CiteStylesCmd::Fetch {
+                    slug_or_url,
+                    source,
+                    repo_url,
+                    allow_http,
+                    styles_dir,
+                    dry_run,
+                    json,
+                } => cmd_cite_styles_fetch(
+                    &slug_or_url,
+                    styles_dir.as_deref(),
+                    &wordx_cite::CslFetchOptions {
+                        source,
+                        repo_url,
+                        allow_http,
+                        dry_run,
+                        configured_sources: cfg.to_csl_source_overrides(),
+                    },
+                    json,
+                ),
+                CiteStylesCmd::Remove {
+                    slug,
+                    styles_dir,
+                    dry_run,
+                    json,
+                } => cmd_cite_styles_remove(&slug, styles_dir.as_deref(), dry_run, json),
             },
             CiteCmd::Import {
                 files,
@@ -5993,6 +6083,10 @@ fn run_main() -> u8 {
                 with_bib,
                 init_bib_after,
                 styles_dir,
+                auto_fetch,
+                source,
+                repo_url,
+                allow_http,
                 output,
                 dry_run,
                 word_sync,
@@ -6008,6 +6102,12 @@ fn run_main() -> u8 {
                     with_bib,
                     init_bib_after,
                     styles_dir,
+                    auto_fetch,
+                    source,
+                    repo_url,
+                    allow_http,
+                    configured_sources: cfg.to_csl_source_overrides(),
+                    dry_run,
                 },
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
