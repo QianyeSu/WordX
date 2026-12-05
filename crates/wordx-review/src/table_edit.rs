@@ -2,9 +2,10 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, RunBuilder, TableCellSpan, TableRowSpan, escape_xml_attr,
-    escape_xml_text, extract_editable_clusters, extract_para_style_template,
-    inject_ppr_revision_marker, parse_table_structure, space_preserve_attr, verify_well_formed_xml,
+    ByteSpan, DocumentIndex, OMML_NS_URI, PatchSet, RunBuilder, TableCellSpan, TableRowSpan,
+    ensure_part_xmlns, escape_xml_attr, escape_xml_text, extract_editable_clusters,
+    extract_para_style_template, inject_ppr_revision_marker, parse_table_structure,
+    space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text, resolve_paragraph};
@@ -353,7 +354,10 @@ pub fn table_set_cell(
     let mut patches = PatchSet::new();
     patch_cell_paragraphs_preserving_nested_tables(&mut patches, doc_xml, cell, 0, rebuilt_paras);
 
-    let updated = patches.apply(doc_xml)?;
+    let mut updated = patches.apply(doc_xml)?;
+    if updated.contains("<m:") {
+        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
+    }
     Ok((
         updated,
         EditReport {
@@ -398,7 +402,10 @@ pub fn table_append_row(
 
     let mut doc_patches = PatchSet::new();
     doc_patches.insert_at(last_row.span.end, row_xml);
-    let updated = doc_patches.apply(doc_xml)?;
+    let mut updated = doc_patches.apply(doc_xml)?;
+    if updated.contains("<m:") {
+        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
+    }
 
     Ok((
         updated,
@@ -463,7 +470,10 @@ pub fn table_insert_row(
 
     let mut patches = PatchSet::new();
     patches.insert_at(insert_offset, row_xml);
-    let updated = patches.apply(doc_xml)?;
+    let mut updated = patches.apply(doc_xml)?;
+    if updated.contains("<m:") {
+        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
+    }
 
     Ok((
         updated,
@@ -5312,5 +5322,54 @@ mod tests {
         .unwrap();
         assert_eq!(rep_idemp_clear.replacements, 0);
         assert_eq!(cleared_again, cleared);
+    }
+
+    #[test]
+    fn table_math_markup_auto_declares_xmlns_m_and_passes_part_validation() {
+        let base = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Tester".into(),
+            date_iso: None,
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        let idx = DocumentIndex::parse(base).unwrap();
+        let (set_out, _) = table_set_cell(base, &idx, 0, 0, 1, "Rate $x^2$", &opts).unwrap();
+        assert!(set_out.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
+        assert!(set_out.contains("<m:oMath>"));
+        wordx_span::verify_well_formed_part_xml(&set_out).unwrap();
+
+        let (append_out, _) = table_append_row(
+            base,
+            &idx,
+            0,
+            &["Slope".to_string(), "$x^2$".to_string()],
+            &opts,
+        )
+        .unwrap();
+        assert!(append_out.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
+        assert!(append_out.contains("<m:oMath>"));
+        wordx_span::verify_well_formed_part_xml(&append_out).unwrap();
+
+        let (insert_out, _) = table_insert_row(
+            base,
+            0,
+            0,
+            &["Prior".to_string(), "$x^2$".to_string()],
+            &opts,
+        )
+        .unwrap();
+        assert!(insert_out.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
+        assert!(insert_out.contains("<m:oMath>"));
+        wordx_span::verify_well_formed_part_xml(&insert_out).unwrap();
     }
 }

@@ -133,6 +133,41 @@ const CJK_COMPOUND_SURNAMES: &[&str] = &[
     "季孫",
 ];
 
+/// Parses Zotero's two-field `firstName` suffix convention (`"Robert B., III"`,
+/// `"John,! Jr."`, `", Jr."`, `"John, Jr., Esq."`) per citeproc-js without any
+/// hardcoded suffix wordlist.
+pub(crate) fn parse_zotero_firstname_suffix(
+    raw_first: &str,
+) -> (Option<String>, Option<String>, bool) {
+    let trimmed = raw_first.trim();
+    if trimmed.is_empty() {
+        return (None, None, false);
+    }
+    if let Some((raw_given, raw_after_comma)) = trimmed.split_once(',') {
+        let given = raw_given.trim();
+        let after = raw_after_comma.trim();
+        let (comma_suffix, suffix_raw) = if let Some(rest) = after.strip_prefix('!') {
+            (true, rest.trim())
+        } else {
+            (false, after)
+        };
+        let given_opt = if given.is_empty() {
+            None
+        } else {
+            Some(given.to_string())
+        };
+        let suffix_opt = if suffix_raw.is_empty() {
+            None
+        } else {
+            Some(suffix_raw.to_string())
+        };
+        let has_comma_suffix = comma_suffix && suffix_opt.is_some();
+        (given_opt, suffix_opt, has_comma_suffix)
+    } else {
+        (Some(trimmed.to_string()), None, false)
+    }
+}
+
 pub(crate) fn is_cjk_han(c: char) -> bool {
     matches!(
         c as u32,
@@ -2118,7 +2153,20 @@ impl ZoteroSqliteBackend {
                         json!({ "literal": trimmed_family })
                     }
                 } else {
-                    json!({ "family": trimmed_family, "given": trimmed_given })
+                    let (given_opt, suffix_opt, comma_suffix) =
+                        parse_zotero_firstname_suffix(trimmed_given);
+                    let mut person = Map::new();
+                    person.insert("family".to_string(), json!(trimmed_family));
+                    if let Some(g) = given_opt {
+                        person.insert("given".to_string(), json!(g));
+                    }
+                    if let Some(s) = suffix_opt {
+                        person.insert("suffix".to_string(), json!(s));
+                    }
+                    if comma_suffix {
+                        person.insert("comma-suffix".to_string(), json!(true));
+                    }
+                    Value::Object(person)
                 };
 
             match ctype.as_str() {
@@ -4055,5 +4103,71 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
 
         drop(backend);
         drop(writer);
+    }
+
+    #[test]
+    fn parses_zotero_two_field_author_suffixes_and_literal_creators() {
+        assert_eq!(
+            parse_zotero_firstname_suffix("Robert B., III"),
+            (
+                Some("Robert B.".to_string()),
+                Some("III".to_string()),
+                false
+            )
+        );
+        assert_eq!(
+            parse_zotero_firstname_suffix("John,! Jr."),
+            (Some("John".to_string()), Some("Jr.".to_string()), true)
+        );
+        assert_eq!(
+            parse_zotero_firstname_suffix(", Jr."),
+            (None, Some("Jr.".to_string()), false)
+        );
+        assert_eq!(
+            parse_zotero_firstname_suffix(",! PhD"),
+            (None, Some("PhD".to_string()), true)
+        );
+        assert_eq!(
+            parse_zotero_firstname_suffix("John, Jr., Esq."),
+            (
+                Some("John".to_string()),
+                Some("Jr., Esq.".to_string()),
+                false
+            )
+        );
+
+        let dir = make_temp_dir("two_field_suffix");
+        let db_file = dir.join("zotero.sqlite");
+        create_sample_zotero_db(&db_file);
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "INSERT INTO items VALUES (30, 1, '2025-03-01', '2026-03-01', 'SFX00001');
+             INSERT INTO itemDataValues VALUES (301, 'Suffix Study'), (302, '2024');
+             INSERT INTO itemData VALUES (30, 1, 301), (30, 2, 302);
+             INSERT INTO creators VALUES
+                 (301, 'Robert B., III', 'Lee', 0),
+                 (302, 'John,! Jr.', 'Doe', 0),
+                 (303, '', 'World Health Organization', 1);
+             INSERT INTO itemCreators VALUES (30, 301, 1, 0), (30, 302, 1, 1), (30, 303, 1, 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "test").unwrap();
+        let entries = backend.get_by_keys(&["SFX00001"]).unwrap();
+        assert_eq!(entries.len(), 1);
+        let authors = entries[0].csl_json["author"].as_array().unwrap();
+        assert_eq!(
+            authors[0],
+            json!({ "family": "Lee", "given": "Robert B.", "suffix": "III" })
+        );
+        assert_eq!(
+            authors[1],
+            json!({ "family": "Doe", "given": "John", "suffix": "Jr.", "comma-suffix": true })
+        );
+        assert_eq!(
+            authors[2],
+            json!({ "literal": "World Health Organization" })
+        );
     }
 }

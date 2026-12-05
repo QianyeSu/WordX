@@ -13,7 +13,10 @@ pub use index::{
     BookmarkSpan, ByteSpan, CommentRef, DocumentIndex, FieldSpan, MathSpan, OrphanFldChar,
     ParagraphSpan, RevisionStats, TableSpan, TextboxParagraphSpan, TextboxSpan,
 };
-pub use patch::{PatchOp, PatchSet, verify_well_formed_xml};
+pub use patch::{
+    OMML_NS_URI, PatchOp, PatchSet, ensure_part_xmlns, verify_well_formed_part_xml,
+    verify_well_formed_xml,
+};
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
 pub use segments::{
     EditableCluster, EditableRun, InsWrapperInfo, extract_editable_clusters,

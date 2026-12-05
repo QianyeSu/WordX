@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, TextboxParagraphSpan, TextboxSpan,
-    extract_editable_clusters_with_opts, extract_para_style_template, inject_ppr_revision_marker,
+    ByteSpan, DocumentIndex, OMML_NS_URI, PatchSet, TextboxParagraphSpan, TextboxSpan,
+    ensure_part_xmlns, extract_editable_clusters_with_opts, extract_para_style_template,
+    inject_ppr_revision_marker,
 };
 
 use crate::edit::{EditOptions, replace_in_para_span};
@@ -246,7 +247,7 @@ pub fn replace_textbox_text(
         None
     };
 
-    let (updated, replacements, choice_updated, fallback_updated) = match old_text {
+    let (mut updated, replacements, choice_updated, fallback_updated) = match old_text {
         Some(old) => {
             if old.is_empty() {
                 return Err(ReviewError::Edit("old_text cannot be empty".to_string()));
@@ -264,6 +265,10 @@ pub fn replace_textbox_text(
         }
         None => replace_textbox_whole(doc_xml, tb, new_text, opts.mode, rev_builder.as_mut())?,
     };
+
+    if updated.contains("<m:") {
+        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
+    }
 
     let updated_idx = DocumentIndex::parse(&updated)?;
     let post_text = updated_idx
@@ -763,5 +768,47 @@ mod tests {
             idx2.textboxes[0].fallback_text.as_deref(),
             Some("Alpha\nBeta")
         );
+    }
+
+    #[test]
+    fn textbox_math_markup_auto_declares_xmlns_m_for_substring_and_whole_replace() {
+        let idx = DocumentIndex::parse(PAIRED_DOC).unwrap();
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Editor".to_string(),
+            date_iso: None,
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        let (sub_out, _) = replace_textbox_text(
+            PAIRED_DOC,
+            &idx,
+            &TextboxSelector::Index(0),
+            Some("v1"),
+            "with $x^2$",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert!(sub_out.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
+        assert!(sub_out.contains("<m:oMath>"));
+        wordx_span::verify_well_formed_part_xml(&sub_out).unwrap();
+
+        let (whole_out, _) = replace_textbox_text(
+            PAIRED_DOC,
+            &idx,
+            &TextboxSelector::Index(0),
+            None,
+            "Formula $x^2$",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert!(whole_out.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
+        assert!(whole_out.contains("<m:oMath>"));
+        wordx_span::verify_well_formed_part_xml(&whole_out).unwrap();
     }
 }

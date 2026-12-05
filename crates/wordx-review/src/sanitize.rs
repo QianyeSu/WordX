@@ -385,9 +385,81 @@ fn clear_xml_elements_by_local_name(
     Ok((updated, cleared))
 }
 
-/// Clears personal/identifying properties in `docProps/core.xml` (`creator`,
+fn remove_xml_elements_by_local_name(
+    xml: &str,
+    target_locals: &[&str],
+) -> Result<(String, Vec<String>), ReviewError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut patches = PatchSet::new();
+    let mut removed = Vec::new();
+    let mut active_target: Option<(String, usize, usize)> = None; // (local_name, depth, elem_start)
+    let mut depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                if active_target.is_none() {
+                    let local_bytes = e.local_name();
+                    if let Some(&matched) =
+                        target_locals.iter().find(|t| **t == local_bytes.as_ref())
+                    {
+                        active_target = Some((matched.to_string(), depth, ev_start));
+                    }
+                }
+            }
+            Event::Empty(ref e) => {
+                if active_target.is_none() {
+                    let local_bytes = e.local_name();
+                    if let Some(&matched) =
+                        target_locals.iter().find(|t| **t == local_bytes.as_ref())
+                    {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        removed.push(matched.to_string());
+                    }
+                }
+            }
+            Event::End(_) => {
+                if let Some((local, target_depth, elem_start)) = active_target.take() {
+                    if depth == target_depth {
+                        patches.delete(ByteSpan {
+                            start: elem_start,
+                            end: ev_end,
+                        });
+                        removed.push(local);
+                    } else {
+                        active_target = Some((local, target_depth, elem_start));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok((xml.to_string(), removed));
+    }
+    let updated = patches.apply(xml)?;
+    Ok((updated, removed))
+}
+
+/// Clears personal/identifying `xsd:string` properties in `docProps/core.xml` (`creator`,
 /// `lastModifiedBy`, `keywords`, `title`, `subject`, `description`, `category`,
-/// `contentStatus`, `lastPrinted`) using surgical byte-span patches.
+/// `contentStatus`) and deletes non-string `xsd:dateTime` elements (`lastPrinted`)
+/// using surgical byte-span patches.
 pub fn sanitize_core_xml(core_xml: &str) -> Result<(String, Vec<String>), ReviewError> {
     const CORE_FIELDS: &[&str] = &[
         "creator",
@@ -398,9 +470,12 @@ pub fn sanitize_core_xml(core_xml: &str) -> Result<(String, Vec<String>), Review
         "keywords",
         "category",
         "contentStatus",
-        "lastPrinted",
     ];
-    clear_xml_elements_by_local_name(core_xml, CORE_FIELDS)
+    const CORE_REMOVED_FIELDS: &[&str] = &["lastPrinted"];
+    let (updated, mut cleared) = clear_xml_elements_by_local_name(core_xml, CORE_FIELDS)?;
+    let (updated, removed) = remove_xml_elements_by_local_name(&updated, CORE_REMOVED_FIELDS)?;
+    cleared.extend(removed);
+    Ok((updated, cleared))
 }
 
 /// Clears identifying application properties in `docProps/app.xml` (`Company`,
@@ -1986,6 +2061,49 @@ mod tests {
 
         let rep2 = inspect_metadata(Some(&clean_core), Some(&clean_app)).unwrap();
         assert!(!rep2.has_identifying_metadata);
+    }
+
+    #[test]
+    fn sanitize_core_xml_deletes_last_printed_elements_completely() {
+        let core_with_non_empty = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            "\n",
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+            "\n  <dc:title>Draft</dc:title>",
+            "\n  <cp:lastPrinted>2026-01-01T00:00:00Z</cp:lastPrinted>",
+            "\n  <cp:revision>3</cp:revision>",
+            "\n</cp:coreProperties>",
+        );
+        let (clean_non_empty, cleared_non_empty) = sanitize_core_xml(core_with_non_empty).unwrap();
+        assert_eq!(
+            cleared_non_empty,
+            vec!["title".to_string(), "lastPrinted".to_string()]
+        );
+        assert!(!clean_non_empty.contains("lastPrinted"));
+        assert!(!clean_non_empty.contains("2026-01-01T00:00:00Z"));
+        assert!(clean_non_empty.contains("<dc:title></dc:title>"));
+        assert!(clean_non_empty.contains("\n  <cp:revision>3</cp:revision>"));
+        wordx_span::verify_well_formed_xml(&clean_non_empty).unwrap();
+
+        let core_with_self_closing = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+            r#"<dc:creator>Alice</dc:creator>"#,
+            r#"<cp:lastPrinted/>"#,
+            r#"<cp:revision>1</cp:revision>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let (clean_self_closing, cleared_self_closing) =
+            sanitize_core_xml(core_with_self_closing).unwrap();
+        assert_eq!(
+            cleared_self_closing,
+            vec!["creator".to_string(), "lastPrinted".to_string()]
+        );
+        assert!(!clean_self_closing.contains("lastPrinted"));
+        assert!(!clean_self_closing.contains("Alice"));
+        assert!(clean_self_closing.contains("<dc:creator></dc:creator>"));
+        assert!(clean_self_closing.contains("<cp:revision>1</cp:revision>"));
+        wordx_span::verify_well_formed_xml(&clean_self_closing).unwrap();
     }
 
     #[test]

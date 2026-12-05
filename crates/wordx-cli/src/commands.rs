@@ -26,7 +26,7 @@ use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, BookmarkIssue,
     BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, FilteredStatsReport, LintIssue,
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
-    MergeReport, NoteKind, ParaSelector, ReviewError, RichMode, SecurityAuditReport,
+    MergeReport, NoteKind, ParaSelector, ReviewError, RichMode, ScopeQuery, SecurityAuditReport,
     StatsFilterOptions, StatsOptions, StatsView, TemplateFillOptions, TemplateFillReport,
     TemplateInspectReport, TemplateValue, TextboxReplaceReport, TextboxSelector,
     append_markdown_to_pkg_ext, audit_media_references, audit_package_security,
@@ -40,7 +40,7 @@ use wordx_review::{
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ParagraphSpan, ensure_track_revisions, index::decode_w_sym_elem,
-    scan_paragraphs_streaming,
+    scan_paragraphs_streaming, verify_well_formed_part_xml,
 };
 
 pub fn resolve_part_path(part: Option<&str>) -> String {
@@ -320,6 +320,11 @@ fn commit_package_with_bridge(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
+    if let Err(e) = check_xml_well_formed(&doc_xml) {
+        return Err(format!(
+            "pre-write gate blocked save: word/document.xml: {e}"
+        ));
+    }
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     if !idx.ignorable_ok {
         return Err(format!(
@@ -389,8 +394,29 @@ fn commit_package_with_bridge(
                             p_idx.missing_ignorable_prefixes
                         ));
                     }
-                } else if let Err(e) = check_root_mc_ignorable(&xml) {
-                    return Err(format!("pre-write gate blocked save: {part}: {e}"));
+                } else {
+                    if let Err(e) = check_root_mc_ignorable(&xml) {
+                        return Err(format!("pre-write gate blocked save: {part}: {e}"));
+                    }
+                    if part == "docProps/core.xml" {
+                        let mut core_errors = Vec::new();
+                        validate_core_properties_xml(&xml, &mut core_errors);
+                        if !core_errors.is_empty() {
+                            return Err(format!(
+                                "pre-write gate blocked save: {}",
+                                core_errors.join("; ")
+                            ));
+                        }
+                    } else if part == "docProps/app.xml" {
+                        let mut app_errors = Vec::new();
+                        validate_app_properties_xml(&xml, &mut app_errors);
+                        if !app_errors.is_empty() {
+                            return Err(format!(
+                                "pre-write gate blocked save: {}",
+                                app_errors.join("; ")
+                            ));
+                        }
+                    }
                 }
             } else {
                 let mut rel_errors = Vec::new();
@@ -440,6 +466,21 @@ fn commit_package_with_bridge(
     }
 
     if opts.dry_run {
+        if let Some(ref expected) = opts.expected_sha256 {
+            let expected_norm = expected.trim().to_ascii_lowercase();
+            let actual = if output.exists() {
+                sha256_file_hex(output).map_err(|e| e.to_string())?
+            } else {
+                "<missing>".to_string()
+            };
+            if actual != expected_norm {
+                return Err(wordx_pkg::PkgError::ConcurrentModification {
+                    expected: expected_norm,
+                    actual,
+                }
+                .to_string());
+            }
+        }
         return Ok(None);
     }
 
@@ -630,10 +671,13 @@ pub fn cmd_undo(
 ) -> Result<(), String> {
     let rep = apply_undo_with_bridge(file, expected_sha256, dry_run, word_sync, None)?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        crate::output::emit_write_json_with_hashes(
+            &rep,
+            &crate::output::WriteHashes {
+                sha256_before: rep.target_sha256_before.clone(),
+                sha256_after: rep.target_sha256_after.clone(),
+            },
+        )?;
     } else if rep.dry_run {
         println!(
             "[DRY-RUN] Would restore {} from {} ({} bytes, sha256={}).",
@@ -1158,6 +1202,7 @@ pub fn search_docx_parts(
 }
 
 /// Searches paragraphs in a single part or `--part all`, optionally scoped to `--section <HEADING>`.
+#[allow(dead_code)]
 pub fn search_docx_parts_with_section(
     pkg: &DocxPackage,
     cached_doc: Option<(&str, &DocumentIndex)>,
@@ -1167,18 +1212,41 @@ pub fn search_docx_parts_with_section(
     use_regex: bool,
     view: ReadView,
 ) -> Result<Vec<SearchHitItem>, String> {
+    let scope = ScopeQuery {
+        section: section
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    };
+    search_docx_parts_with_scope(
+        pkg, cached_doc, part, None, &scope, pattern, use_regex, view,
+    )
+}
+
+/// Searches paragraphs in a single part or `--part all`, optionally scoped by `range` and [`ScopeQuery`].
+#[allow(clippy::too_many_arguments)]
+pub fn search_docx_parts_with_scope(
+    pkg: &DocxPackage,
+    cached_doc: Option<(&str, &DocumentIndex)>,
+    part: Option<&str>,
+    range: Option<&str>,
+    scope: &ScopeQuery,
+    pattern: &str,
+    use_regex: bool,
+    view: ReadView,
+) -> Result<Vec<SearchHitItem>, String> {
     let is_all = part
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("all"));
-    let sec_query = section.map(str::trim).filter(|s| !s.is_empty());
-    if is_all && sec_query.is_some() {
+    if is_all && (!scope.is_empty() || range.is_some()) {
         return Err(
-            "--section cannot be combined with --part all (omit --part or specify a single part)"
+            "--para/--range/--section/--style/--contains/--body-only/--headings-only/--tables-only cannot be combined with --part all (omit --part or specify a single part)"
                 .to_string(),
         );
     }
 
-    if let Some(sec) = sec_query {
+    if !scope.is_empty() || range.is_some() {
         let target = resolve_part_path(part);
         let styles_xml = if pkg.has_part("word/styles.xml") {
             Some(
@@ -1202,35 +1270,37 @@ pub fn search_docx_parts_with_section(
             (owned_xml.as_deref().unwrap(), owned_idx.as_ref().unwrap())
         };
 
-        let (s_start, s_end_inc, _) =
-            resolve_section_para_range(doc_xml, styles_xml.as_deref(), doc_idx, sec)
-                .map_err(|e| e.to_string())?;
+        let mut indices = scope
+            .resolve(doc_xml, styles_xml.as_deref(), doc_idx)
+            .map_err(|e| e.to_string())?;
+        if let Some(r) = range {
+            let (rs, re_excl) = parse_range(Some(r), doc_idx.paragraphs.len())?;
+            indices.retain(|&i| i >= rs && i < re_excl);
+        }
         let re = if use_regex {
             Some(Regex::new(pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?)
         } else {
             None
         };
         let mut hits = Vec::new();
-        if !doc_idx.paragraphs.is_empty() && s_start < doc_idx.paragraphs.len() {
-            let end_clamped = s_end_inc.min(doc_idx.paragraphs.len() - 1);
-            for p in &doc_idx.paragraphs[s_start..=end_clamped] {
-                if let Some(mut hit) = evaluate_search_para(
-                    p.index,
-                    p.in_table,
-                    p.style.as_deref(),
-                    p.span.slice(doc_xml),
-                    &p.final_text,
-                    &p.original_text,
-                    p.has_math,
-                    p.has_citations,
-                    p.has_drawings,
-                    pattern,
-                    re.as_ref(),
-                    view,
-                ) {
-                    hit.part = Some(target.clone());
-                    hits.push(hit);
-                }
+        for p_idx in indices {
+            let p = &doc_idx.paragraphs[p_idx];
+            if let Some(mut hit) = evaluate_search_para(
+                p.index,
+                p.in_table,
+                p.style.as_deref(),
+                p.span.slice(doc_xml),
+                &p.final_text,
+                &p.original_text,
+                p.has_math,
+                p.has_citations,
+                p.has_drawings,
+                pattern,
+                re.as_ref(),
+                view,
+            ) {
+                hit.part = Some(target.clone());
+                hits.push(hit);
             }
         }
         return Ok(hits);
@@ -1523,16 +1593,15 @@ pub fn cmd_stats_with_opts(
     }
     let (stats, filtered_meta) = build_stats_report_with_filter(&pkg, &opts, Some(&eff_filter))?;
 
-    let (dry_run, destination) = if sync_app_xml {
+    let dry_run_flag = commit.dry_run;
+    let dest = output.unwrap_or(input);
+    let (save_rep, dry_run, destination) = if sync_app_xml {
         apply_stats_sync_app_xml(&mut pkg, &stats)?;
-        let dest = output.unwrap_or(input);
-        let sr = commit_package(&mut pkg, input, dest, false, commit.clone())?;
-        (
-            Some(commit.dry_run),
-            sr.map(|r| r.destination.display().to_string()),
-        )
+        let sr = commit_package(&mut pkg, input, dest, false, commit)?;
+        let d = sr.as_ref().map(|r| r.destination.display().to_string());
+        (sr, Some(dry_run_flag), d)
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let (excluded_paragraphs, excluded_words, excluded_sections_matched, active_section) =
@@ -1559,10 +1628,14 @@ pub fn cmd_stats_with_opts(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if sync_app_xml {
+            crate::output::emit_write_json(&rep, dest, dry_run_flag, save_rep.as_ref())?;
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        }
     } else {
         let s = &rep.stats;
         println!(
@@ -1884,6 +1957,128 @@ pub fn build_read_page(
             };
             (paras, sp, ep, false)
         };
+    build_read_page_from_selected(
+        pkg,
+        doc_xml,
+        view,
+        slice_opts,
+        selected_paras,
+        start_p,
+        end_p,
+        is_discrete,
+        limit,
+        offset,
+        max_chars,
+        max_json_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_read_page_with_scope(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    view: ReadView,
+    slice_opts: &ReadSliceOptions<'_>,
+    scope: &ScopeQuery,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    max_json_bytes: Option<usize>,
+) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
+    let mut eff_scope = scope.clone();
+    if let Some(p) = slice_opts.para {
+        eff_scope.paras.push(p.to_string());
+    }
+    if let Some(sec) = slice_opts.section.map(str::trim).filter(|s| !s.is_empty())
+        && eff_scope.section.is_none()
+    {
+        eff_scope.section = Some(sec.to_string());
+    }
+
+    if eff_scope.paras.is_empty()
+        && eff_scope.style.is_none()
+        && eff_scope.contains.is_none()
+        && !eff_scope.body_only
+        && !eff_scope.headings_only
+        && !eff_scope.tables_only
+    {
+        let merged_opts = ReadSliceOptions {
+            para: None,
+            range: slice_opts.range,
+            section: eff_scope.section.as_deref(),
+            inline_tables: slice_opts.inline_tables,
+            include_notes: slice_opts.include_notes,
+            include_comments: slice_opts.include_comments,
+        };
+        return build_read_page(
+            pkg,
+            doc_xml,
+            idx,
+            view,
+            &merged_opts,
+            limit,
+            offset,
+            max_chars,
+            max_json_bytes,
+        );
+    }
+
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let mut selected_indices = eff_scope
+        .resolve(doc_xml, styles_xml.as_deref(), idx)
+        .map_err(|e| e.to_string())?;
+    if let Some(r) = slice_opts.range {
+        let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
+        selected_indices.retain(|&i| i >= rs && i < re_excl);
+    }
+    let sp = selected_indices.first().copied().unwrap_or(0);
+    let ep = selected_indices
+        .last()
+        .map(|last| last.saturating_add(1))
+        .unwrap_or(0);
+    let paras: Vec<&ParagraphSpan> = selected_indices
+        .into_iter()
+        .map(|i| &idx.paragraphs[i])
+        .collect();
+    build_read_page_from_selected(
+        pkg,
+        doc_xml,
+        view,
+        slice_opts,
+        paras,
+        sp,
+        ep,
+        true,
+        limit,
+        offset,
+        max_chars,
+        max_json_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_read_page_from_selected(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    view: ReadView,
+    slice_opts: &ReadSliceOptions<'_>,
+    selected_paras: Vec<&ParagraphSpan>,
+    start_p: usize,
+    end_p: usize,
+    is_discrete: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    max_json_bytes: Option<usize>,
+) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
     let (notes_by_para, comments_by_para) = collect_read_annotations(
         pkg,
         doc_xml,
@@ -2128,10 +2323,35 @@ pub fn build_read_page(
     Ok((page, start_p, end_p))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_read_with_opts(
     path: &Path,
     slice_opts: &ReadSliceOptions<'_>,
+    part: Option<&str>,
+    format: ReadFormat,
+    view: ReadView,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+) -> Result<(), String> {
+    cmd_read_with_scope(
+        path,
+        slice_opts,
+        &ScopeQuery::default(),
+        part,
+        format,
+        view,
+        limit,
+        offset,
+        max_chars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_read_with_scope(
+    path: &Path,
+    slice_opts: &ReadSliceOptions<'_>,
+    scope: &ScopeQuery,
     part: Option<&str>,
     format: ReadFormat,
     view: ReadView,
@@ -2147,9 +2367,10 @@ pub fn cmd_read_with_opts(
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
 
-    let (resp, _, _) = build_read_page(
-        &pkg, &doc_xml, &idx, view, slice_opts, limit, offset, max_chars, None,
+    let (resp, _, _) = build_read_page_with_scope(
+        &pkg, &doc_xml, &idx, view, slice_opts, scope, limit, offset, max_chars, None,
     )?;
+    let has_explicit_para = slice_opts.para.is_some() || !scope.paras.is_empty();
 
     match format {
         ReadFormat::Json => {
@@ -2165,7 +2386,7 @@ pub fn cmd_read_with_opts(
         }
         ReadFormat::Md => {
             for item in &resp.items {
-                if slice_opts.para.is_none()
+                if !has_explicit_para
                     && item.text.trim().is_empty()
                     && item.notes.is_empty()
                     && item.comments.is_empty()
@@ -2703,44 +2924,264 @@ pub struct ValidateOut {
 }
 
 fn check_xml_well_formed(xml: &str) -> Result<(), String> {
+    verify_well_formed_part_xml(xml).map_err(|e| e.to_string())
+}
+
+fn is_valid_iso8601_xsd_datetime(raw: &str) -> bool {
+    fn parse_exact_digits(s: &str, len: usize) -> Option<u32> {
+        if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    }
+
+    let v = raw.trim();
+    let Some((date_part, time_tz)) = v.split_once('T') else {
+        return false;
+    };
+    let mut date_segs = date_part.split('-');
+    let (Some(y_s), Some(m_s), Some(d_s), None) = (
+        date_segs.next(),
+        date_segs.next(),
+        date_segs.next(),
+        date_segs.next(),
+    ) else {
+        return false;
+    };
+    let (Some(year), Some(month), Some(day)) = (
+        parse_exact_digits(y_s, 4),
+        parse_exact_digits(m_s, 2),
+        parse_exact_digits(d_s, 2),
+    ) else {
+        return false;
+    };
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    if !(1..=max_day).contains(&day) {
+        return false;
+    }
+
+    let time_no_tz = if let Some(stripped) = time_tz.strip_suffix('Z') {
+        stripped
+    } else if let Some(idx) = time_tz.find(['+', '-']) {
+        let (t, tz) = time_tz.split_at(idx);
+        let tz_body = &tz[1..];
+        let Some((tz_h, tz_m)) = tz_body.split_once(':') else {
+            return false;
+        };
+        let (Some(th), Some(tm)) = (parse_exact_digits(tz_h, 2), parse_exact_digits(tz_m, 2))
+        else {
+            return false;
+        };
+        if th > 23 || tm > 59 {
+            return false;
+        }
+        t
+    } else {
+        time_tz
+    };
+
+    let hms = if let Some((hms_part, frac)) = time_no_tz.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        hms_part
+    } else {
+        time_no_tz
+    };
+
+    let mut t_segs = hms.split(':');
+    let (Some(h_s), Some(min_s), Some(s_s), None) =
+        (t_segs.next(), t_segs.next(), t_segs.next(), t_segs.next())
+    else {
+        return false;
+    };
+    let (Some(hh), Some(mm), Some(ss)) = (
+        parse_exact_digits(h_s, 2),
+        parse_exact_digits(min_s, 2),
+        parse_exact_digits(s_s, 2),
+    ) else {
+        return false;
+    };
+    hh <= 23 && mm <= 59 && ss <= 60
+}
+
+fn validate_core_properties_xml(xml: &str, part_errors: &mut Vec<String>) {
     let mut reader = Reader::from_str(xml);
-    let mut open_tags: Vec<String> = Vec::new();
-    let mut saw_root = false;
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut capture: Option<(String, String, String)> = None;
     loop {
         match reader.read_event() {
-            Ok(Event::Eof) => {
-                if !saw_root {
-                    return Err("empty XML document".to_string());
-                }
-                if !open_tags.is_empty() {
-                    return Err(format!("unclosed XML tag(s): {}", open_tags.join(", ")));
-                }
-                return Ok(());
-            }
+            Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
-                saw_root = true;
-                open_tags.push(e.name().as_ref().to_string());
+                depth += 1;
+                if depth == 2 {
+                    capture = Some((
+                        e.name().as_ref().to_string(),
+                        e.local_name().as_ref().to_string(),
+                        String::new(),
+                    ));
+                }
             }
-            Ok(Event::Empty(_)) => {
-                saw_root = true;
-            }
-            Ok(Event::End(ref e)) => {
-                let qname = e.name();
-                let got = qname.as_ref();
-                match open_tags.pop() {
-                    Some(ref expected) if expected == got => {}
-                    Some(expected) => {
-                        return Err(format!(
-                            "mismatched closing tag </{got}> (expected </{expected}>)"
+            Ok(Event::Empty(ref e)) => {
+                if depth == 1 {
+                    let qname = e.name().as_ref().to_string();
+                    let local_name = e.local_name();
+                    let local = local_name.as_ref();
+                    if matches!(local, "lastPrinted" | "created" | "modified") {
+                        part_errors.push(format!(
+                            "docProps/core.xml: empty <{qname}/> element (expected non-empty ISO-8601 xsd:dateTime)"
+                        ));
+                    } else if local == "revision" {
+                        part_errors.push(format!(
+                            "docProps/core.xml: empty <{qname}/> element (expected non-empty integer)"
                         ));
                     }
-                    None => {
-                        return Err(format!("unexpected closing tag </{got}>"));
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if let Some((_, _, ref mut buf)) = capture {
+                    buf.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if let Some((_, _, ref mut buf)) = capture
+                    && let Ok(decoded) = wordx_span::decode_general_ref(e)
+                {
+                    buf.push_str(&decoded);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if depth == 2
+                    && let Some((qname, local, val)) = capture.take()
+                {
+                    let trimmed = val.trim();
+                    if matches!(local.as_str(), "lastPrinted" | "created" | "modified") {
+                        if trimmed.is_empty() {
+                            part_errors.push(format!(
+                                "docProps/core.xml: empty <{qname}> element (expected non-empty ISO-8601 xsd:dateTime)"
+                            ));
+                        } else if !is_valid_iso8601_xsd_datetime(trimmed) {
+                            part_errors.push(format!(
+                                "docProps/core.xml: invalid ISO-8601 xsd:dateTime '{trimmed}' in <{qname}>"
+                            ));
+                        }
+                    } else if local == "revision"
+                        && (trimmed.is_empty() || trimmed.parse::<u64>().is_err())
+                    {
+                        part_errors.push(format!(
+                            "docProps/core.xml: invalid integer '{trimmed}' in <{qname}>"
+                        ));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_app_properties_xml(xml: &str, part_errors: &mut Vec<String>) {
+    fn classify_app_prop(local: &str) -> Option<&'static str> {
+        match local {
+            "TotalTime"
+            | "Pages"
+            | "Words"
+            | "Characters"
+            | "CharactersWithSpaces"
+            | "Lines"
+            | "Paragraphs"
+            | "Slides"
+            | "Notes"
+            | "HiddenSlides"
+            | "MMClips" => Some("int"),
+            "ScaleCrop" | "LinksUpToDate" | "SharedDoc" | "HyperlinksChanged" => Some("bool"),
+            _ => None,
+        }
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut capture: Option<(String, String, String)> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                depth += 1;
+                if depth == 2 {
+                    capture = Some((
+                        e.name().as_ref().to_string(),
+                        e.local_name().as_ref().to_string(),
+                        String::new(),
+                    ));
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if depth == 1 {
+                    let qname = e.name().as_ref().to_string();
+                    if let Some(kind) = classify_app_prop(e.local_name().as_ref()) {
+                        let expected = if kind == "int" {
+                            "non-empty integer"
+                        } else {
+                            "non-empty boolean (true/false/1/0)"
+                        };
+                        part_errors.push(format!(
+                            "docProps/app.xml: empty <{qname}/> element (expected {expected})"
+                        ));
                     }
                 }
             }
-            Ok(_) => {}
-            Err(e) => return Err(e.to_string()),
+            Ok(Event::Text(ref e)) => {
+                if let Some((_, _, ref mut buf)) = capture {
+                    buf.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if let Some((_, _, ref mut buf)) = capture
+                    && let Ok(decoded) = wordx_span::decode_general_ref(e)
+                {
+                    buf.push_str(&decoded);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if depth == 2
+                    && let Some((qname, local, val)) = capture.take()
+                    && let Some(kind) = classify_app_prop(local.as_str())
+                {
+                    let trimmed = val.trim();
+                    match kind {
+                        "int" => {
+                            if trimmed.is_empty() || trimmed.parse::<i64>().is_err() {
+                                part_errors.push(format!(
+                                    "docProps/app.xml: invalid integer '{trimmed}' in <{qname}>"
+                                ));
+                            }
+                        }
+                        _ => {
+                            if !matches!(trimmed, "true" | "false" | "1" | "0") {
+                                part_errors.push(format!(
+                                    "docProps/app.xml: invalid boolean '{trimmed}' in <{qname}> (expected true/false/1/0)"
+                                ));
+                            }
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
         }
     }
 }
@@ -3055,6 +3496,8 @@ fn is_core_validate_part(part_name: &str) -> bool {
                 | "word/settings.xml"
                 | "word/styles.xml"
                 | "word/numbering.xml"
+                | "docProps/core.xml"
+                | "docProps/app.xml"
                 | "docProps/custom.xml"
         )
         || ((part_name.starts_with("word/header")
@@ -3226,7 +3669,11 @@ fn build_validate_report_core(
     if !pkg.has_part("[Content_Types].xml") {
         part_errors.push("missing [Content_Types].xml".to_string());
     } else if let Some(ct_xml) = decoded_parts.get("[Content_Types].xml") {
-        validate_content_types(ct_xml, &pkg, &mut part_errors);
+        if let Err(e) = check_xml_well_formed(ct_xml) {
+            part_errors.push(format!("[Content_Types].xml: XML error: {e}"));
+        } else {
+            validate_content_types(ct_xml, &pkg, &mut part_errors);
+        }
     } else if let Some(err) = decode_errors.get("[Content_Types].xml") {
         part_errors.push(format!(
             "[Content_Types].xml: unreadable XML/ZIP part: {err}"
@@ -3254,6 +3701,9 @@ fn build_validate_report_core(
 
     let declared_rels = match doc_rels_xml {
         Some(rels_xml) => {
+            if let Err(e) = check_xml_well_formed(rels_xml) {
+                part_errors.push(format!("word/_rels/document.xml.rels: XML error: {e}"));
+            }
             validate_rels_targets("word/_rels/document.xml.rels", rels_xml, &mut part_errors);
             match parse_declared_rel_ids(rels_xml) {
                 Ok(ids) => Some(ids),
@@ -3266,6 +3716,9 @@ fn build_validate_report_core(
         None => None,
     };
 
+    if let Err(e) = check_xml_well_formed(doc_xml) {
+        part_errors.push(format!("word/document.xml: XML error: {e}"));
+    }
     let empty_rels = std::collections::HashSet::new();
     validate_para_ids_and_doc_invariants(
         "word/document.xml",
@@ -3293,6 +3746,8 @@ fn build_validate_report_core(
             part_name.as_str(),
             "_rels/.rels"
                 | "word/settings.xml"
+                | "docProps/core.xml"
+                | "docProps/app.xml"
                 | "docProps/custom.xml"
                 | "word/commentsExtended.xml"
                 | "word/commentsIds.xml"
@@ -3300,6 +3755,9 @@ fn build_validate_report_core(
         );
         if is_indexable {
             if let Some(xml) = decoded_parts.get(part_name) {
+                if let Err(e) = check_xml_well_formed(xml) {
+                    part_errors.push(format!("{part_name}: XML error: {e}"));
+                }
                 match DocumentIndex::parse(xml) {
                     Ok(p_idx) => {
                         if !p_idx.ignorable_ok {
@@ -3350,6 +3808,7 @@ fn build_validate_report_core(
                                 cite_rep.zotero_items += note_cites.zotero_items;
                                 cite_rep.zotero_bibs += note_cites.zotero_bibs;
                                 cite_rep.endnote_cites += note_cites.endnote_cites;
+                                cite_rep.endnote_bibs += note_cites.endnote_bibs;
                                 cite_rep.mendeley_cites += note_cites.mendeley_cites;
                                 cite_rep.noteexpress_cites += note_cites.noteexpress_cites;
                                 for err in note_cites.errors {
@@ -3375,6 +3834,10 @@ fn build_validate_report_core(
                     part_errors.push(format!("{part_name}: XML error: {e}"));
                 } else if is_extra_rels {
                     validate_rels_targets(part_name, xml, &mut part_errors);
+                } else if part_name == "docProps/core.xml" {
+                    validate_core_properties_xml(xml, &mut part_errors);
+                } else if part_name == "docProps/app.xml" {
+                    validate_app_properties_xml(xml, &mut part_errors);
                 }
             } else if let Some(err) = decode_errors.get(part_name) {
                 part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
@@ -3987,10 +4450,7 @@ pub fn cmd_template_fill(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        crate::output::emit_write_json(&out, dest, out.dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -4009,6 +4469,22 @@ pub fn cmd_template_fill(
     Ok(())
 }
 
+/// Severity breakdown for `wordx lint --json` (`#317`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintSummary {
+    pub error: usize,
+    pub warning: usize,
+    pub total: usize,
+}
+
+/// Unified JSON payload emitted by `wordx lint --json` (`#317`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LintJsonReport {
+    pub profile: LintProfile,
+    pub summary: LintSummary,
+    pub findings: Vec<LintIssue>,
+}
+
 pub fn lint_exceeds_threshold(issues: &[LintIssue], fail_on: FailOn) -> bool {
     match fail_on {
         FailOn::None => false,
@@ -4017,17 +4493,80 @@ pub fn lint_exceeds_threshold(issues: &[LintIssue], fail_on: FailOn) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub fn cmd_lint(
     path: &Path,
     profile: LintProfile,
     fail_on: FailOn,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_lint_with_scope(
+        path,
+        profile,
+        fail_on,
+        None,
+        &ScopeQuery::default(),
+        true,
+        json_out,
+    )
+}
+
+pub fn cmd_lint_with_scope(
+    path: &Path,
+    profile: LintProfile,
+    fail_on: FailOn,
+    range: Option<&str>,
+    scope: &ScopeQuery,
+    include_doc_issues: bool,
+    json_out: bool,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let issues = build_lint_issues(&pkg, profile)?;
+    let mut issues = build_lint_issues(&pkg, profile)?;
+
+    if !scope.is_empty() || range.is_some() {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let styles_xml = if pkg.has_part("word/styles.xml") {
+            Some(
+                pkg.read_part_string("word/styles.xml")
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let mut allowed_vec = scope
+            .resolve(&doc_xml, styles_xml.as_deref(), &idx)
+            .map_err(|e| e.to_string())?;
+        if let Some(r) = range {
+            let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
+            allowed_vec.retain(|&i| i >= rs && i < re_excl);
+        }
+        let allowed: BTreeSet<usize> = allowed_vec.into_iter().collect();
+        issues.retain(|issue| match issue.para_idx {
+            Some(p) => allowed.contains(&p),
+            None => include_doc_issues,
+        });
+    }
+
+    let errs = issues
+        .iter()
+        .filter(|i| i.severity == LintSeverity::Error)
+        .count();
+    let warns = issues.len().saturating_sub(errs);
 
     if json_out {
-        let json = serde_json::to_string_pretty(&issues).map_err(|e| e.to_string())?;
+        let report = LintJsonReport {
+            profile,
+            summary: LintSummary {
+                error: errs,
+                warning: warns,
+                total: issues.len(),
+            },
+            findings: issues.clone(),
+        };
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         if !crate::output::write_stdout_line(&json)
             .map_err(|e| format!("stdout write error: {e}"))?
         {
@@ -4631,13 +5170,12 @@ pub fn cmd_cite_unlink_with_opts(
             bookmarks_unlinked: rep.bookmarks_unlinked,
             prefs_removed: rep.prefs_removed,
             dry_run,
-            destination: save_rep.map(|r| r.destination.display().to_string()),
+            destination: save_rep
+                .as_ref()
+                .map(|r| r.destination.display().to_string()),
             kinds: kinds_raw.trim(),
         };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        crate::output::emit_write_json(&out, output, dry_run, save_rep.as_ref())?;
     } else if zero_touch {
         println!(
             "[OK] No citation fields, Zotero bookmarks, or Zotero preferences to unlink (zero-touch)."
@@ -4662,83 +5200,440 @@ pub fn cmd_cite_unlink_with_opts(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn cmd_math_render(latex: &str, display: bool) -> Result<(), String> {
-    let omml = compile_latex_to_omml(latex, display).map_err(|e| e.to_string())?;
+    cmd_math_render_with_mode(latex, if display { Some(true) } else { None })
+}
+
+pub fn cmd_math_render_with_mode(
+    latex: &str,
+    display_override: Option<bool>,
+) -> Result<(), String> {
+    let (clean_latex, delim_display) =
+        wordx_omml::strip_outer_math_delimiters(latex).map_err(|e| e.to_string())?;
+    let eff_display = display_override.or(delim_display).unwrap_or(false);
+    let omml = compile_latex_to_omml(clean_latex, eff_display).map_err(|e| e.to_string())?;
     let issues = lint_omml(&omml);
-    if !issues.is_empty() {
-        return Err(format!("generated OMML failed lint: {}", issues[0].message));
+    if let Some(fatal) = issues
+        .iter()
+        .find(|i| i.code == "OMML002" || i.code == "OMML003")
+    {
+        return Err(format!("generated OMML failed lint: {}", fatal.message));
     }
     println!("{omml}");
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocateReport {
     pub para_index: Option<usize>,
     pub query: String,
+    pub found: bool,
     pub page: Option<i32>,
     pub line: Option<i32>,
 }
 
+/// Extracts the longest contiguous non-OMML, non-field literal prose span from `<w:p>` XML
+/// for live Word Find (`#308`).
+///
+/// Never emits `$...$` / `$$...$$` OMML representations or `[CITE:...]`/`[fn...]` wrappers.
+pub fn extract_locate_needle(para_xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut ppr_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut drawing_depth = 0usize;
+    let mut fld_simple_depth = 0usize;
+    let mut field_depth = 0usize;
+    let mut in_wt = false;
+
+    let flush_segment = |cur: &mut String, out: &mut Vec<String>| {
+        let collapsed: String = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+        cur.clear();
+        if !collapsed.is_empty() {
+            out.push(collapsed);
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                match qn.as_ref() {
+                    "mc:Fallback" => fallback_depth += 1,
+                    "w:pPr" if fallback_depth == 0 => ppr_depth += 1,
+                    "w:txbxContent" if fallback_depth == 0 => {
+                        flush_segment(&mut current, &mut segments);
+                        txbx_depth += 1;
+                    }
+                    "m:oMath" | "m:oMathPara"
+                        if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 =>
+                    {
+                        flush_segment(&mut current, &mut segments);
+                        math_depth += 1;
+                    }
+                    "w:del" if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 => {
+                        flush_segment(&mut current, &mut segments);
+                        del_depth += 1;
+                    }
+                    "w:drawing" | "w:pict" | "w:object"
+                        if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 =>
+                    {
+                        flush_segment(&mut current, &mut segments);
+                        drawing_depth += 1;
+                    }
+                    "w:fldSimple" if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 => {
+                        flush_segment(&mut current, &mut segments);
+                        fld_simple_depth += 1;
+                    }
+                    "w:fldChar"
+                        if fallback_depth == 0
+                            && ppr_depth == 0
+                            && txbx_depth == 0
+                            && math_depth == 0
+                            && del_depth == 0
+                            && drawing_depth == 0
+                            && fld_simple_depth == 0 =>
+                    {
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == "w:fldCharType" {
+                                match a.value.as_ref() {
+                                    "begin" => {
+                                        flush_segment(&mut current, &mut segments);
+                                        field_depth += 1;
+                                    }
+                                    "end" => {
+                                        field_depth = field_depth.saturating_sub(1);
+                                        flush_segment(&mut current, &mut segments);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    "w:t"
+                        if fallback_depth == 0
+                            && ppr_depth == 0
+                            && txbx_depth == 0
+                            && math_depth == 0
+                            && del_depth == 0
+                            && drawing_depth == 0
+                            && fld_simple_depth == 0
+                            && field_depth == 0 =>
+                    {
+                        in_wt = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let qn = e.name();
+                if fallback_depth > 0
+                    || ppr_depth > 0
+                    || txbx_depth > 0
+                    || math_depth > 0
+                    || del_depth > 0
+                    || drawing_depth > 0
+                    || fld_simple_depth > 0
+                {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:fldChar" => {
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == "w:fldCharType" {
+                                match a.value.as_ref() {
+                                    "begin" => {
+                                        flush_segment(&mut current, &mut segments);
+                                        field_depth += 1;
+                                    }
+                                    "end" => {
+                                        field_depth = field_depth.saturating_sub(1);
+                                        flush_segment(&mut current, &mut segments);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    "w:noBreakHyphen" if field_depth == 0 => {
+                        current.push('\u{2011}');
+                    }
+                    "w:br" | "w:cr" | "w:tab" | "w:sym" | "w:drawing" | "w:pict" | "w:object"
+                    | "m:oMath" | "m:oMathPara" | "w:fldSimple"
+                        if field_depth == 0 =>
+                    {
+                        flush_segment(&mut current, &mut segments);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) if in_wt => {
+                current.push_str(e.xml10_content().as_ref());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_wt => {
+                if let Ok(decoded) = wordx_span::decode_general_ref(e) {
+                    current.push_str(&decoded);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                match qn.as_ref() {
+                    "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                    "w:pPr" if fallback_depth == 0 => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:txbxContent" if fallback_depth == 0 => {
+                        txbx_depth = txbx_depth.saturating_sub(1);
+                    }
+                    "m:oMath" | "m:oMathPara"
+                        if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 =>
+                    {
+                        math_depth = math_depth.saturating_sub(1);
+                    }
+                    "w:del" if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
+                    "w:drawing" | "w:pict" | "w:object"
+                        if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 =>
+                    {
+                        drawing_depth = drawing_depth.saturating_sub(1);
+                    }
+                    "w:fldSimple" if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 => {
+                        fld_simple_depth = fld_simple_depth.saturating_sub(1);
+                    }
+                    "w:t" => in_wt = false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_segment(&mut current, &mut segments);
+
+    let best = segments.into_iter().max_by_key(|s| s.chars().count())?;
+
+    const MAX_NEEDLE_CHARS: usize = 64;
+    if best.chars().count() <= MAX_NEEDLE_CHARS {
+        return Some(best);
+    }
+    let truncated: String = best.chars().take(MAX_NEEDLE_CHARS).collect();
+    if let Some(ws_pos) = truncated.rfind(char::is_whitespace) {
+        let candidate = truncated[..ws_pos].trim_end();
+        if candidate.chars().count() >= 12 {
+            return Some(candidate.to_string());
+        }
+    }
+    Some(truncated.trim_end().to_string())
+}
+
+#[allow(dead_code)]
 pub fn cmd_locate(
     path: &Path,
     query: Option<&str>,
     para: Option<&str>,
     json_out: bool,
 ) -> Result<(), String> {
-    let (para_index, resolved_query) = match (query, para) {
-        (Some(q), p) => {
-            if q.trim().is_empty() {
-                return Err("--query cannot be empty".to_string());
-            }
-            let pidx = p
-                .map(|raw| raw.trim().trim_start_matches('p').parse::<usize>())
-                .transpose()
-                .map_err(|_| "invalid --para index".to_string())?;
-            (pidx, q.to_string())
+    let scope = ScopeQuery {
+        paras: para.map(|p| vec![p.to_string()]).unwrap_or_default(),
+        ..Default::default()
+    };
+    cmd_locate_with_scope_and_bridge(path, query, None, &scope, json_out, None)
+}
+
+pub fn cmd_locate_with_scope_and_bridge(
+    path: &Path,
+    query: Option<&str>,
+    range: Option<&str>,
+    scope: &ScopeQuery,
+    json_out: bool,
+    test_bridge: Option<&dyn WordBridge>,
+) -> Result<(), String> {
+    let owned_bridge = if test_bridge.is_none() {
+        Some(select_bridge(true))
+    } else {
+        None
+    };
+    let bridge: &dyn WordBridge = test_bridge.or(owned_bridge.as_deref()).unwrap();
+
+    if let Some(q) = query {
+        if q.trim().is_empty() {
+            return Err("--query cannot be empty".to_string());
         }
-        (None, Some(p)) => {
-            let pidx = p
-                .trim()
-                .trim_start_matches('p')
-                .parse::<usize>()
-                .map_err(|_| format!("invalid --para '{p}' (expected e.g. p18)"))?;
+        let para_index = if !scope.is_empty() || range.is_some() {
             let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
+            let styles_xml = if pkg.has_part("word/styles.xml") {
+                Some(
+                    pkg.read_part_string("word/styles.xml")
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let para_span = idx
-                .paragraphs
-                .get(pidx)
-                .ok_or_else(|| format!("paragraph p{pidx} out of range"))?;
-            let rendered =
-                render_paragraph_compact(para_span.span.slice(&doc_xml), ReadView::Final);
-            let snippet: String = rendered.trim().chars().take(48).collect();
-            if snippet.is_empty() {
-                return Err(format!("paragraph p{pidx} has no visible text to locate"));
+            let mut resolved = scope
+                .resolve(&doc_xml, styles_xml.as_deref(), &idx)
+                .map_err(|e| e.to_string())?;
+            if let Some(r) = range {
+                let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
+                resolved.retain(|&i| i >= rs && i < re_excl);
             }
-            (Some(pidx), snippet)
-        }
-        (None, None) => {
-            return Err("must specify either --query <text> or --para <pN>".to_string());
-        }
-    };
+            resolved.first().copied()
+        } else {
+            None
+        };
+        let res = bridge.locate_phrase(path, q).map_err(|e| e.to_string())?;
+        let rep = LocateReport {
+            para_index,
+            query: q.to_string(),
+            found: res.is_some(),
+            page: res.map(|r| r.page),
+            line: res.map(|r| r.line),
+        };
+        return emit_single_locate_report(&rep, json_out);
+    }
 
-    let bridge = select_bridge(true);
-    let res = bridge
-        .locate_phrase(path, &resolved_query)
+    if scope.is_empty() && range.is_none() {
+        return Err(
+            "must specify --query <text>, --para <SEL>, --range <pA..pB>, or scope filters"
+                .to_string(),
+        );
+    }
+
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let rep = LocateReport {
-        para_index,
-        query: resolved_query,
-        page: res.map(|r| r.page),
-        line: res.map(|r| r.line),
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
     };
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let mut indices = scope
+        .resolve(&doc_xml, styles_xml.as_deref(), &idx)
+        .map_err(|e| e.to_string())?;
+    if let Some(r) = range {
+        let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
+        indices.retain(|&i| i >= rs && i < re_excl);
+    }
+    if indices.is_empty() {
+        return Err("no paragraphs matched the locate scope".to_string());
+    }
+
+    if indices.len() == 1 {
+        let pidx = indices[0];
+        let needle =
+            extract_locate_needle(idx.paragraphs[pidx].span.slice(&doc_xml)).ok_or_else(|| {
+                format!("paragraph p{pidx} has no visible non-OMML, non-field text to locate")
+            })?;
+        let res = bridge
+            .locate_phrase(path, &needle)
+            .map_err(|e| e.to_string())?;
+        let rep = LocateReport {
+            para_index: Some(pidx),
+            query: needle,
+            found: res.is_some(),
+            page: res.map(|r| r.page),
+            line: res.map(|r| r.line),
+        };
+        return emit_single_locate_report(&rep, json_out);
+    }
+
+    let needles_per_para: Vec<(usize, Option<String>)> = indices
+        .into_iter()
+        .map(|pidx| {
+            let n = extract_locate_needle(idx.paragraphs[pidx].span.slice(&doc_xml));
+            (pidx, n)
+        })
+        .collect();
+    let active_queries: Vec<(usize, String)> = needles_per_para
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, (_, maybe_q))| maybe_q.as_ref().map(|q| (pos, q.clone())))
+        .collect();
+    if active_queries.is_empty() {
+        return Err(
+            "none of the matched paragraphs contain clean non-OMML, non-field text to locate"
+                .to_string(),
+        );
+    }
+    let phrase_refs: Vec<&str> = active_queries.iter().map(|(_, q)| q.as_str()).collect();
+    let located = bridge
+        .locate_phrases(path, &phrase_refs)
+        .map_err(|e| e.to_string())?;
+    if located.len() != active_queries.len() {
+        return Err(format!(
+            "Word locate_phrases returned {} result(s) for {} query(ies)",
+            located.len(),
+            active_queries.len()
+        ));
+    }
+    let mut by_pos: HashMap<usize, Option<wordx_bridge::PageLine>> = HashMap::new();
+    for ((pos, _), hit) in active_queries.iter().zip(located.into_iter()) {
+        by_pos.insert(*pos, hit);
+    }
+
+    let reports: Vec<LocateReport> = needles_per_para
+        .into_iter()
+        .enumerate()
+        .map(|(pos, (pidx, maybe_q))| match maybe_q {
+            Some(q) => {
+                let hit = by_pos.get(&pos).copied().flatten();
+                LocateReport {
+                    para_index: Some(pidx),
+                    query: q,
+                    found: hit.is_some(),
+                    page: hit.map(|r| r.page),
+                    line: hit.map(|r| r.line),
+                }
+            }
+            None => LocateReport {
+                para_index: Some(pidx),
+                query: String::new(),
+                found: false,
+                page: None,
+                line: None,
+            },
+        })
+        .collect();
+
     if json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
+        );
+    } else {
+        for r in &reports {
+            let ptag = r.para_index.map(|i| format!("[p{i}] ")).unwrap_or_default();
+            if let (Some(page), Some(line)) = (r.page, r.line) {
+                println!("{ptag}Page {page}, Line {line} (query: \"{}\")", r.query);
+            } else if r.query.is_empty() {
+                println!("{ptag}Skipped (no non-OMML, non-field literal text)");
+            } else {
+                println!("{ptag}Not found (query: \"{}\")", r.query);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_single_locate_report(rep: &LocateReport, json_out: bool) -> Result<(), String> {
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(rep).map_err(|e| e.to_string())?
         );
     } else if let (Some(page), Some(line)) = (rep.page, rep.line) {
         println!("Page {}, Line {} (query: \"{}\")", page, line, rep.query);
@@ -4757,6 +5652,8 @@ pub struct NewCliReport {
     pub preset: String,
     pub paper: String,
     pub bytes_written: usize,
+    pub sha256_before: Option<String>,
+    pub sha256_after: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<AppendMarkdownExtReport>,
 }
@@ -4769,6 +5666,11 @@ pub fn apply_new(
     author: Option<&str>,
     force: bool,
 ) -> Result<NewCliReport, String> {
+    let sha256_before = if dest.exists() {
+        sha256_file_hex(dest).ok()
+    } else {
+        None
+    };
     let preset = NewDocPreset::parse(preset_raw).map_err(|e| e.to_string())?;
     let paper = PaperPreset::parse(paper_raw).map_err(|e| e.to_string())?;
     let rep = create_new_docx(
@@ -4787,6 +5689,8 @@ pub fn apply_new(
         preset: rep.preset,
         paper: rep.paper,
         bytes_written: rep.bytes_written,
+        sha256_before,
+        sha256_after: rep.sha256_after,
         markdown: None,
     })
 }
@@ -4805,6 +5709,11 @@ pub fn apply_new_from_dotx(
             dest.display()
         ));
     }
+    let sha256_before = if dest.exists() {
+        sha256_file_hex(dest).ok()
+    } else {
+        None
+    };
     let rep = instantiate_from_dotx(
         dotx_path,
         dest,
@@ -4820,6 +5729,8 @@ pub fn apply_new_from_dotx(
         preset: rep.preset,
         paper: rep.paper,
         bytes_written: rep.bytes_written,
+        sha256_before,
+        sha256_after: rep.sha256_after,
         markdown: None,
     })
 }
@@ -4907,6 +5818,8 @@ pub fn apply_new_from_md(
         preset: preset.as_str().to_string(),
         paper: paper.as_str().to_string(),
         bytes_written: save_rep.bytes_written,
+        sha256_before: save_rep.sha256_before,
+        sha256_after: save_rep.sha256_after,
         markdown: Some(md_rep),
     })
 }
@@ -5132,14 +6045,13 @@ pub fn cmd_textbox_replace_text(
         report: rep,
         part: part_path,
         dry_run,
-        destination: save_rep.map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        crate::output::emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -5278,14 +6190,13 @@ pub fn cmd_merge(
     let out = MergeCliReport {
         report: rep,
         dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
+        crate::output::emit_write_json(&out, output, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let tail = out
@@ -8732,6 +9643,526 @@ mod tests {
             None,
             None,
             None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn validate_fails_on_unbound_prefixes_across_document_header_and_docprops() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_312_ns_scope");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("unbound_ns.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Namespace Test"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                &ct.replace(
+                    "</Types>",
+                    r#"<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p w14:paraId="11111111"><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/header1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:p><w:r><w:drawing><wp:docPr id="1" name="Pic"/></w:drawing></w:r></w:p>"#,
+                    r#"</w:hdr>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "docProps/core.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:x=""><dc:title>Test</dc:title></cp:coreProperties>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &doc_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let rep = build_validate_report(&doc_path).unwrap();
+        assert!(!rep.ok);
+        let joined = rep.part_errors.join("\n");
+        assert!(
+            joined.contains("word/document.xml") && joined.contains("unbound namespace prefix"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("word/header1.xml") && joined.contains("unbound namespace prefix 'wp'"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("docProps/core.xml")
+                && joined.contains("illegal empty namespace declaration"),
+            "{joined}"
+        );
+        assert!(cmd_validate(&doc_path, false).is_err());
+
+        // Fixing namespace declarations makes validation pass cleanly.
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
+                    r#"<w:p w14:paraId="11111111"><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/header1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">"#,
+                    r#"<w:p><w:r><w:drawing><wp:docPr id="1" name="Pic"/></w:drawing></w:r></w:p>"#,
+                    r#"</w:hdr>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "docProps/core.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></cp:coreProperties>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &doc_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        cmd_validate(&doc_path, false).unwrap();
+    }
+
+    #[test]
+    fn validate_enforces_typed_docprops_core_and_app_fields() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_306_docprops");
+        let dir = _dir_guard.path();
+        let bad_empty_path = dir.join("bad_empty_props.docx");
+        apply_new(
+            &bad_empty_path,
+            "blank",
+            "a4",
+            Some("Props Test"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&bad_empty_path).unwrap();
+            pkg.set_part_string(
+                "docProps/core.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dc:title>Props Test</dc:title>"#,
+                    r#"<cp:lastPrinted></cp:lastPrinted>"#,
+                    r#"<dcterms:created xsi:type="dcterms:W3CDTF">not-a-date</dcterms:created>"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-02-30T10:00:00Z</dcterms:modified>"#,
+                    r#"</cp:coreProperties>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "docProps/app.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">"#,
+                    r#"<Application>wordx</Application>"#,
+                    r#"<Words>abc</Words>"#,
+                    r#"<Paragraphs/>"#,
+                    r#"<ScaleCrop>maybe</ScaleCrop>"#,
+                    r#"</Properties>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &bad_empty_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let rep = build_validate_report(&bad_empty_path).unwrap();
+        assert!(!rep.ok);
+        let errs = rep.part_errors.join("\n");
+        assert!(errs.contains("empty <cp:lastPrinted>"), "{errs}");
+        assert!(
+            errs.contains("invalid ISO-8601 xsd:dateTime 'not-a-date'"),
+            "{errs}"
+        );
+        assert!(
+            errs.contains("invalid ISO-8601 xsd:dateTime '2026-02-30T10:00:00Z'"),
+            "{errs}"
+        );
+        assert!(errs.contains("invalid integer 'abc' in <Words>"), "{errs}");
+        assert!(errs.contains("empty <Paragraphs/>"), "{errs}");
+        assert!(
+            errs.contains("invalid boolean 'maybe' in <ScaleCrop>"),
+            "{errs}"
+        );
+        assert!(cmd_validate(&bad_empty_path, false).is_err());
+
+        // Self-closing <cp:lastPrinted/> is also rejected; valid ISO-8601 + ints/bools pass.
+        {
+            let mut pkg = DocxPackage::open(&bad_empty_path).unwrap();
+            pkg.set_part_string(
+                "docProps/core.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<cp:lastPrinted/>"#,
+                    r#"</cp:coreProperties>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "docProps/app.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">"#,
+                    r#"<Application>wordx</Application><Words>42</Words><Paragraphs>3</Paragraphs><ScaleCrop>false</ScaleCrop><LinksUpToDate>0</LinksUpToDate>"#,
+                    r#"</Properties>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &bad_empty_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        let self_close_rep = build_validate_report(&bad_empty_path).unwrap();
+        assert!(!self_close_rep.ok);
+        assert!(
+            self_close_rep
+                .part_errors
+                .iter()
+                .any(|e| e.contains("empty <cp:lastPrinted/>"))
+        );
+
+        {
+            let mut pkg = DocxPackage::open(&bad_empty_path).unwrap();
+            pkg.set_part_string(
+                "docProps/core.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+                    r#"<dc:title>Props Test</dc:title>"#,
+                    r#"<cp:lastPrinted>2024-02-29T12:30:00Z</cp:lastPrinted>"#,
+                    r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-01-15T08:05:09.250+08:00</dcterms:created>"#,
+                    r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-01-15T08:05:09Z</dcterms:modified>"#,
+                    r#"<cp:revision>2</cp:revision>"#,
+                    r#"</cp:coreProperties>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &bad_empty_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        cmd_validate(&bad_empty_path, false).unwrap();
+    }
+
+    #[test]
+    fn issue_319_dry_run_validates_if_match_before_skipping_write_and_new_exposes_sha256() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_319_dry_if_match");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("if_match.docx");
+        let new_rep = apply_new(&doc_path, "blank", "a4", Some("Hash Test"), None, false).unwrap();
+        let actual_sha = sha256_file_hex(&doc_path).unwrap();
+        assert_eq!(new_rep.sha256_before, None);
+        assert_eq!(new_rep.sha256_after, actual_sha);
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let stale_err = commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                dry_run: true,
+                expected_sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            stale_err.contains("concurrent modification detected"),
+            "{stale_err}"
+        );
+
+        let ok_res = commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                dry_run: true,
+                expected_sha256: Some(actual_sha.to_ascii_uppercase()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ok_res.is_none());
+    }
+
+    #[test]
+    fn issue_308_extract_locate_needle_skips_omml_and_fields_and_batch_locates_once() {
+        use std::cell::Cell;
+        use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine, WordBridge};
+
+        let p_mixed = concat!(
+            r#"<w:p>"#,
+            r#"<w:r><w:t>Eq. </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> SEQ Equation \* ARABIC </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>1</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<m:oMath><m:r><m:t>Q+X</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:t> represents diabatic heating across the tropical troposphere.</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+        let needle = extract_locate_needle(p_mixed).unwrap();
+        assert!(!needle.contains('$'), "{needle}");
+        assert!(!needle.contains("Q+X"), "{needle}");
+        assert!(
+            needle.starts_with("represents diabatic heating"),
+            "expected longest clean literal prose span, got: {needle}"
+        );
+
+        let p_only_math = r#"<w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p>"#;
+        assert!(extract_locate_needle(p_only_math).is_none());
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_308_locate");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("locate.docx");
+        apply_new(&doc_path, "blank", "a4", Some("Locate Test"), None, false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                    r#"<w:p><w:r><w:t>First literal paragraph</w:t></w:r></w:p>"#,
+                    r#"<w:p><m:oMath><m:r><m:t>y=mx</m:t></m:r></m:oMath><w:r><w:t>Second clean literal suffix</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &doc_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        struct MockLocateBridge {
+            single_calls: Cell<usize>,
+            batch_calls: Cell<usize>,
+        }
+        impl WordBridge for MockLocateBridge {
+            fn is_live(&self) -> bool {
+                true
+            }
+            fn save_and_close(&self, _doc_path: &Path) -> Result<bool, BridgeError> {
+                Ok(false)
+            }
+            fn reopen(&self, _doc_path: &Path) -> Result<(), BridgeError> {
+                Ok(())
+            }
+            fn locate_phrase(
+                &self,
+                _doc_path: &Path,
+                phrase: &str,
+            ) -> Result<Option<PageLine>, BridgeError> {
+                self.single_calls.set(self.single_calls.get() + 1);
+                if phrase.contains("missing") {
+                    Ok(None)
+                } else {
+                    Ok(Some(PageLine { page: 2, line: 7 }))
+                }
+            }
+            fn locate_phrases(
+                &self,
+                _doc_path: &Path,
+                phrases: &[&str],
+            ) -> Result<Vec<Option<PageLine>>, BridgeError> {
+                self.batch_calls.set(self.batch_calls.get() + 1);
+                Ok(phrases
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| {
+                        assert!(!p.contains('$'), "needle must not use OMML $: {p}");
+                        Some(PageLine {
+                            page: (idx as i32) + 1,
+                            line: 10 + idx as i32,
+                        })
+                    })
+                    .collect())
+            }
+            fn export_pdf(&self, _doc_path: &Path, _out_pdf: &Path) -> Result<(), BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+            fn sync_fields(&self, _doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+        }
+
+        let mock = MockLocateBridge {
+            single_calls: Cell::new(0),
+            batch_calls: Cell::new(0),
+        };
+        cmd_locate_with_scope_and_bridge(
+            &doc_path,
+            Some("missing needle"),
+            None,
+            &ScopeQuery::default(),
+            true,
+            Some(&mock),
+        )
+        .unwrap();
+        assert_eq!(mock.single_calls.get(), 1);
+
+        let multi_scope = ScopeQuery {
+            paras: vec!["p0,p1".to_string()],
+            ..Default::default()
+        };
+        cmd_locate_with_scope_and_bridge(&doc_path, None, None, &multi_scope, true, Some(&mock))
+            .unwrap();
+        assert_eq!(mock.batch_calls.get(), 1);
+    }
+
+    #[test]
+    fn issue_310_315_317_scope_read_search_lint_and_math_render_strip_delimiters() {
+        // #315 outer $ / $$ stripping
+        cmd_math_render_with_mode("$E = mc^2$", None).unwrap();
+        cmd_math_render_with_mode("$$W/m^2$$", None).unwrap();
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_310_scope");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("scoped.docx");
+        apply_new(&doc_path, "blank", "a4", Some("Scoped"), None, false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Methods</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Body signal alpha.</w:t></w:r></w:p>"#,
+                    r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Table signal beta.</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &doc_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        let pkg = DocxPackage::open(&doc_path).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let body_scope = ScopeQuery {
+            section: Some("methods".into()),
+            body_only: true,
+            ..Default::default()
+        };
+        let (page, _, _) = build_read_page_with_scope(
+            &pkg,
+            &doc_xml,
+            &idx,
+            ReadView::Final,
+            &ReadSliceOptions::default(),
+            &body_scope,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].index, 1);
+
+        let hits = search_docx_parts_with_scope(
+            &pkg,
+            Some((&doc_xml, &idx)),
+            None,
+            None,
+            &ScopeQuery {
+                tables_only: true,
+                ..Default::default()
+            },
+            "signal",
+            false,
+            ReadView::Final,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].para_idx, 2);
+
+        cmd_lint_with_scope(
+            &doc_path,
+            LintProfile::Academic,
+            FailOn::None,
+            None,
+            &body_scope,
+            false,
+            true,
         )
         .unwrap();
     }

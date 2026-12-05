@@ -84,11 +84,13 @@ pub use bib_file::{
     unescape_latex,
 };
 pub use bib_sync::{
-    AuthorCase, CiteMergeOptions, CiteMergeReport, CiteMergedGroup, MutateCitationResult,
-    PreviewCiteStyle, SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport,
-    ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, format_author_year_items,
+    AuthorCase, CiteMergeOptions, CiteMergeReport, CiteMergedGroup, CiteRemoveOptions,
+    CiteRemoveReport, CiteRemovedField, MutateCitationResult, PreviewCiteStyle, SyncPreviewItem,
+    SyncPreviewOptions, SyncPreviewReport, ZoteroTrackChangeHazard, csl_html_to_ooxml_runs,
+    csl_html_to_rtf, detect_zotero_track_changes_hazards, format_author_year_items,
     merge_zotero_citation_fields, merge_zotero_citation_fields_in_parts,
-    mutate_zotero_citation_items, mutate_zotero_citation_items_with_specs,
+    mutate_zotero_citation_items, mutate_zotero_citation_items_with_opts,
+    mutate_zotero_citation_items_with_specs, remove_zotero_citation_fields, strip_csl_inline_html,
     sync_zotero_citation_previews, sync_zotero_citation_previews_in_parts,
     sync_zotero_citation_previews_in_parts_with_options,
     sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_options,

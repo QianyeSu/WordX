@@ -154,9 +154,10 @@ fn extract_item_key_from_uri(uri: &str) -> Option<&str> {
 }
 
 fn normalize_title_for_match(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let stripped = crate::bib_sync::strip_csl_inline_html(raw);
+    let mut out = String::with_capacity(stripped.len());
     let mut prev_space = true;
-    for ch in raw.chars() {
+    for ch in stripped.chars() {
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 out.push(lc);
@@ -1413,5 +1414,9 @@ mod tests {
         assert!(again_parts.is_empty());
         assert_eq!(rep2.fields_updated, 0);
         assert_eq!(rep2.uris_detached, 0);
+        assert_eq!(
+            normalize_title_for_match("Rising CO<sub>2</sub> &amp; CH<sub>4</sub> (p &lt; 0.01)"),
+            "rising co2 ch4 p 0 01"
+        );
     }
 }

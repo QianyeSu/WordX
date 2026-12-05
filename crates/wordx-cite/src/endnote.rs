@@ -109,7 +109,7 @@ impl EndNoteCiteEntry {
                     self.record
                         .as_ref()
                         .and_then(|r| r.authors.first())
-                        .map(|raw| split_person_name_for_csl(raw).0)
+                        .map(|raw| split_endnote_author_for_csl(raw).family)
                         .filter(|s| !s.is_empty())
                 })
         };
@@ -192,9 +192,10 @@ impl EndNoteCiteEntry {
         }
         let title = rec
             .and_then(|r| r.title.as_deref())
-            .map(str::trim)
+            .map(crate::bib_sync::strip_csl_inline_html)
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or("");
+            .unwrap_or_default();
         if rec.is_none() && raw_authors.is_empty() && title.is_empty() {
             return None;
         }
@@ -214,12 +215,14 @@ impl EndNoteCiteEntry {
             let container = r
                 .secondary_title
                 .as_deref()
-                .map(str::trim)
+                .map(crate::bib_sync::strip_csl_inline_html)
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
                     r.full_title
                         .as_deref()
-                        .map(str::trim)
+                        .map(crate::bib_sync::strip_csl_inline_html)
+                        .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                 });
             if let Some(c) = container {
@@ -228,7 +231,8 @@ impl EndNoteCiteEntry {
             if let Some(st) = r
                 .short_title
                 .as_deref()
-                .map(str::trim)
+                .map(crate::bib_sync::strip_csl_inline_html)
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
             {
                 csl.insert("title-short".to_string(), json!(st));
@@ -261,16 +265,29 @@ impl EndNoteCiteEntry {
         if !raw_authors.is_empty() {
             let csl_authors: Vec<Value> = raw_authors
                 .iter()
-                .map(|raw| {
-                    let (fam, giv) = split_person_name_for_csl(raw);
-                    if giv.is_empty() {
-                        json!({ "literal": fam })
+                .filter_map(|raw| {
+                    let parsed = split_endnote_author_for_csl(raw);
+                    if parsed.family.is_empty() && parsed.given.is_empty() {
+                        return None;
+                    }
+                    if parsed.is_literal || (parsed.given.is_empty() && parsed.suffix.is_none()) {
+                        Some(json!({ "literal": parsed.family }))
                     } else {
-                        json!({ "family": fam, "given": giv })
+                        let mut obj = Map::new();
+                        obj.insert("family".to_string(), json!(parsed.family));
+                        if !parsed.given.is_empty() {
+                            obj.insert("given".to_string(), json!(parsed.given));
+                        }
+                        if let Some(sfx) = parsed.suffix {
+                            obj.insert("suffix".to_string(), json!(sfx));
+                        }
+                        Some(Value::Object(obj))
                     }
                 })
                 .collect();
-            csl.insert("author".to_string(), Value::Array(csl_authors));
+            if !csl_authors.is_empty() {
+                csl.insert("author".to_string(), Value::Array(csl_authors));
+            }
         }
 
         let year_str = rec
@@ -448,10 +465,20 @@ pub(crate) fn resolve_endnote_xml_source(
     fld_data: Option<&str>,
 ) -> Result<Option<String>, CiteError> {
     let trimmed = instr_text.trim();
-    let after_prefix = trimmed
-        .strip_prefix("ADDIN EN.CITE")
-        .map(str::trim)
-        .unwrap_or(trimmed);
+    let after_prefix = if let Some(rest) = trimmed.strip_prefix("ADDIN EN.CITE.DATA") {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            rest.trim()
+        } else {
+            trimmed
+                .strip_prefix("ADDIN EN.CITE")
+                .map(str::trim)
+                .unwrap_or(trimmed)
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("ADDIN EN.CITE") {
+        rest.trim()
+    } else {
+        trimmed
+    };
     if !after_prefix.is_empty() {
         let body = if !after_prefix.contains('<') && after_prefix.contains("&lt;") {
             decode_basic_xml_entities(after_prefix)
@@ -467,6 +494,146 @@ pub(crate) fn resolve_endnote_xml_source(
         }
     }
     Ok(None)
+}
+
+pub(crate) fn validate_endnote_xml_body(xml_part: &str) -> Result<(), String> {
+    if !xml_part.trim_start().starts_with('<') {
+        return Err(
+            "corrupted EndNote EN.CITE payload (expected XML starting with '<')".to_string(),
+        );
+    }
+    let mut reader = Reader::from_str(xml_part);
+    let mut open_depth = 0usize;
+    let mut elem_count = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(_)) => {
+                open_depth += 1;
+                elem_count += 1;
+            }
+            Ok(Event::Empty(_)) => {
+                elem_count += 1;
+            }
+            Ok(Event::End(_)) => {
+                if open_depth == 0 {
+                    return Err("corrupted EndNote EN.CITE XML: unexpected closing tag".to_string());
+                }
+                open_depth -= 1;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(format!("corrupted EndNote EN.CITE XML: {err}"));
+            }
+        }
+    }
+    if open_depth != 0 {
+        return Err(format!(
+            "corrupted EndNote EN.CITE XML: {open_depth} unclosed element(s) at EOF"
+        ));
+    }
+    if elem_count == 0 {
+        return Err("corrupted EndNote EN.CITE payload contains no XML elements".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_endnote_xml_payload(
+    instr_text: &str,
+    fld_data: Option<&str>,
+) -> Result<(), String> {
+    let xml_part = match resolve_endnote_xml_source(instr_text, fld_data) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err(
+                "missing EndNote EN.CITE XML payload (empty instrText and no <w:fldData>)"
+                    .to_string(),
+            );
+        }
+        Err(err) => {
+            return Err(format!("corrupted EndNote EN.CITE XML: {err}"));
+        }
+    };
+    validate_endnote_xml_body(&xml_part)
+}
+
+pub(crate) fn synthesize_endnote_display_text(parsed: &EndNoteFieldData) -> Option<String> {
+    if parsed.cites.is_empty() {
+        return None;
+    }
+    if parsed.cites.len() == 1 {
+        if let Some(dt) = parsed.cites[0]
+            .display_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(dt.to_string());
+        }
+    } else if let Some(dt0) = parsed.cites[0]
+        .display_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with('(') && s.ends_with(')'))
+    {
+        return Some(dt0.to_string());
+    }
+
+    let mut segs = Vec::new();
+    for cite in &parsed.cites {
+        if let Some(dt) = cite
+            .display_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let inner = dt
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(dt)
+                .trim();
+            if !inner.is_empty() {
+                segs.push(inner.to_string());
+                continue;
+            }
+        }
+        let author = cite
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                cite.record
+                    .as_ref()
+                    .and_then(|r| r.authors.first())
+                    .map(|a| split_endnote_author_for_csl(a).family)
+                    .filter(|s| !s.is_empty())
+            });
+        let year = cite
+            .year
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cite.record
+                    .as_ref()
+                    .and_then(|r| r.year.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        match (author.as_deref(), year) {
+            (Some(a), Some(y)) => segs.push(format!("{a}, {y}")),
+            (Some(a), None) => segs.push(a.to_string()),
+            (None, Some(y)) => segs.push(y.to_string()),
+            (None, None) => {}
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(format!("({})", segs.join("; ")))
+    }
 }
 
 /// Parses an EndNote `ADDIN EN.CITE <EndNote>...</EndNote>` field instruction string.
@@ -555,17 +722,20 @@ pub fn parse_endnote_en_cite_field(
             } else if stack.iter().any(|s| s == "url") {
                 cite.url.push_str(txt);
             }
-        } else {
-            match stack.last().map(String::as_str) {
-                Some("Author") => cite.cite_author.push_str(txt),
-                Some("Year") => cite.cite_year.push_str(txt),
-                Some("RecNum") => cite.cite_recnum.push_str(txt),
-                Some("Prefix") => cite.cite_prefix.push_str(txt),
-                Some("Suffix") => cite.cite_suffix.push_str(txt),
-                Some("Pages") => cite.cite_pages.push_str(txt),
-                Some("DisplayText") => cite.cite_display.push_str(txt),
-                _ => {}
-            }
+        } else if stack.iter().any(|s| s == "Author") {
+            cite.cite_author.push_str(txt);
+        } else if stack.iter().any(|s| s == "Year") {
+            cite.cite_year.push_str(txt);
+        } else if stack.iter().any(|s| s == "RecNum") {
+            cite.cite_recnum.push_str(txt);
+        } else if stack.iter().any(|s| s == "Prefix") {
+            cite.cite_prefix.push_str(txt);
+        } else if stack.iter().any(|s| s == "Suffix") {
+            cite.cite_suffix.push_str(txt);
+        } else if stack.iter().any(|s| s == "Pages") {
+            cite.cite_pages.push_str(txt);
+        } else if stack.iter().any(|s| s == "DisplayText") {
+            cite.cite_display.push_str(txt);
         }
     };
 
@@ -676,11 +846,7 @@ pub fn parse_endnote_en_cite_field(
             }
             Ok(Event::CData(ref e)) if in_cite => {
                 let txt = e.as_ref();
-                if stack.iter().any(|s| s == "author") && stack.iter().any(|s| s == "authors") {
-                    cite.cur_author.push_str(txt);
-                } else if stack.iter().any(|s| s == "title") {
-                    cite.title.push_str(txt);
-                }
+                push_cite_text(&mut cite, &stack, txt);
             }
             Err(err) => {
                 return Err(CiteError::BibParse(format!(
@@ -863,18 +1029,137 @@ pub(crate) fn endnote_ref_type_to_csl(code: &str, name: &str) -> &'static str {
     }
 }
 
-pub(crate) fn split_person_name_for_csl(name: &str) -> (String, String) {
-    if let Some((fam, giv)) = name.split_once(',') {
-        (fam.trim().to_string(), giv.trim().to_string())
-    } else {
-        let tokens: Vec<&str> = name.split_whitespace().collect();
-        if tokens.len() >= 2 {
-            let fam = tokens.last().unwrap().to_string();
-            let giv = tokens[..tokens.len() - 1].join(" ");
-            (fam, giv)
-        } else {
-            (name.trim().to_string(), String::new())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EndNoteAuthorParts {
+    pub family: String,
+    pub given: String,
+    pub suffix: Option<String>,
+    pub is_literal: bool,
+}
+
+/// Parses an EndNote `<author>` string into structured CSL parts without hardcoded
+/// suffix or organization wordlists.
+pub(crate) fn split_endnote_author_for_csl(name: &str) -> EndNoteAuthorParts {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return EndNoteAuthorParts {
+            family: String::new(),
+            given: String::new(),
+            suffix: None,
+            is_literal: true,
+        };
+    }
+
+    // EndNote corporate escape convention: double-comma `,,` inside org names (e.g., "Org,, Dept").
+    if trimmed.contains(",,") {
+        let mut cleaned = trimmed.replace(",,", ",");
+        while cleaned.ends_with(',') {
+            cleaned.pop();
         }
+        return EndNoteAuthorParts {
+            family: cleaned.trim().to_string(),
+            given: String::new(),
+            suffix: None,
+            is_literal: true,
+        };
+    }
+
+    if trimmed.contains(',') {
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        // EndNote trailing-comma corporate convention: "World Health Organization,"
+        if parts.len() == 2 && parts[1].is_empty() {
+            return EndNoteAuthorParts {
+                family: parts[0].to_string(),
+                given: String::new(),
+                suffix: None,
+                is_literal: true,
+            };
+        }
+        let fam = parts[0];
+        if fam.is_empty() {
+            return EndNoteAuthorParts {
+                family: trimmed.trim_matches(',').trim().to_string(),
+                given: String::new(),
+                suffix: None,
+                is_literal: true,
+            };
+        }
+        if parts.len() >= 3 {
+            let giv = parts[1];
+            let sfx_joined = parts[2..].join(", ");
+            let sfx_trimmed = sfx_joined.trim_matches(|c: char| c == ',' || c.is_whitespace());
+            let suffix = (!sfx_trimmed.is_empty()).then(|| sfx_trimmed.to_string());
+            return EndNoteAuthorParts {
+                family: fam.to_string(),
+                given: giv.to_string(),
+                suffix,
+                is_literal: false,
+            };
+        }
+        return EndNoteAuthorParts {
+            family: fam.to_string(),
+            given: parts.get(1).copied().unwrap_or("").to_string(),
+            suffix: None,
+            is_literal: false,
+        };
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() <= 1 {
+        return EndNoteAuthorParts {
+            family: trimmed.to_string(),
+            given: String::new(),
+            suffix: None,
+            is_literal: true,
+        };
+    }
+
+    if trimmed.chars().any(crate::zotero_db::is_cjk_han) {
+        if tokens.len() == 2
+            && tokens[0].chars().any(crate::zotero_db::is_cjk_han)
+            && tokens[1].chars().any(crate::zotero_db::is_cjk_han)
+        {
+            return EndNoteAuthorParts {
+                family: tokens[0].to_string(),
+                given: tokens[1].to_string(),
+                suffix: None,
+                is_literal: false,
+            };
+        }
+        return EndNoteAuthorParts {
+            family: trimmed.to_string(),
+            given: String::new(),
+            suffix: None,
+            is_literal: true,
+        };
+    }
+
+    if tokens.len() == 2 {
+        return EndNoteAuthorParts {
+            family: tokens[1].to_string(),
+            given: tokens[0].to_string(),
+            suffix: None,
+            is_literal: false,
+        };
+    }
+
+    if tokens.len() == 3 {
+        let mid = tokens[1].trim_end_matches('.');
+        if mid.chars().count() == 1 && mid.chars().all(|c| c.is_alphabetic()) {
+            return EndNoteAuthorParts {
+                family: tokens[2].to_string(),
+                given: format!("{} {}", tokens[0], tokens[1]),
+                suffix: None,
+                is_literal: false,
+            };
+        }
+    }
+
+    EndNoteAuthorParts {
+        family: trimmed.to_string(),
+        given: String::new(),
+        suffix: None,
+        is_literal: true,
     }
 }
 
@@ -1050,5 +1335,100 @@ mod tests {
         assert_eq!(extract_4digit_year("1000").as_deref(), Some("1000"));
         assert_eq!(extract_4digit_year("0999"), None);
         assert_eq!(extract_4digit_year("2101"), None);
+    }
+
+    #[test]
+    fn issue_322_parses_style_wrapped_cite_metadata_cdata_and_en_cite_data() {
+        let utf8_b64 = "PEVuZE5vdGU+PENpdGUgRXhjbHVkZUF1dGg9IjEiPjxBdXRob3I+PHN0eWxlIGZhY2U9Im5vcm1hbCI+U21pdGg8L3N0eWxlPjwvQXV0aG9yPjxZZWFyPjxzdHlsZSBmYWNlPSJub3JtYWwiPjIwMjA8L3N0eWxlPjwvWWVhcj48UmVjTnVtPjxzdHlsZSBmYWNlPSJub3JtYWwiPjEwPC9zdHlsZT48L1JlY051bT48UHJlZml4PjxzdHlsZSBmYWNlPSJpdGFsaWMiPnNlZSA8L3N0eWxlPjwvUHJlZml4PjxTdWZmaXg+PHN0eWxlIGZhY2U9Im5vcm1hbCI+LCBwLiA1PC9zdHlsZT48L1N1ZmZpeD48UGFnZXM+PHN0eWxlIGZhY2U9Im5vcm1hbCI+MTItMTU8L3N0eWxlPjwvUGFnZXM+PERpc3BsYXlUZXh0PjxzdHlsZSBmYWNlPSJzdXBlcnNjcmlwdCI+MTwvc3R5bGU+PC9EaXNwbGF5VGV4dD48cmVjb3JkPjxyZWMtbnVtYmVyPjEwPC9yZWMtbnVtYmVyPjx0aXRsZXM+PHRpdGxlPjwhW0NEQVRBW1N0dWR5IG9mIE1ldGhhbmVdXT48L3RpdGxlPjxzZWNvbmRhcnktdGl0bGU+PCFbQ0RBVEFbSm91cm5hbCBvZiBDbGltYXRlICYgV2VhdGhlcl1dPjwvc2Vjb25kYXJ5LXRpdGxlPjwvdGl0bGVzPjxlbGVjdHJvbmljLXJlc291cmNlLW51bT48IVtDREFUQVsxMC4xMDM4L3Rlc3QxXV0+PC9lbGVjdHJvbmljLXJlc291cmNlLW51bT48cHVibGlzaGVyPjwhW0NEQVRBW05hdHVyZSBQb3J0Zm9saW9dXT48L3B1Ymxpc2hlcj48L3JlY29yZD48L0NpdGU+PC9FbmROb3RlPg==";
+
+        // 1. ADDIN EN.CITE.DATA falls back cleanly to <w:fldData> Base64 decoding.
+        let parsed = parse_endnote_en_cite_field(" ADDIN EN.CITE.DATA ", Some(utf8_b64)).unwrap();
+        assert_eq!(parsed.cites.len(), 1);
+        let c = &parsed.cites[0];
+        assert_eq!(c.author.as_deref(), Some("Smith"));
+        assert_eq!(c.year.as_deref(), Some("2020"));
+        assert_eq!(c.rec_num.as_deref(), Some("10"));
+        assert_eq!(c.prefix.as_deref(), Some("see"));
+        assert_eq!(c.suffix.as_deref(), Some(", p. 5"));
+        assert_eq!(c.pages.as_deref(), Some("12-15"));
+        assert_eq!(c.display_text.as_deref(), Some("1"));
+        assert!(c.exclude_author);
+
+        let rec = c.record.as_ref().unwrap();
+        assert_eq!(rec.title.as_deref(), Some("Study of Methane"));
+        assert_eq!(
+            rec.secondary_title.as_deref(),
+            Some("Journal of Climate & Weather")
+        );
+        assert_eq!(rec.doi.as_deref(), Some("10.1038/test1"));
+        assert_eq!(rec.publisher.as_deref(), Some("Nature Portfolio"));
+
+        // 2. CDATA inside <DisplayText>, <Prefix>, <Suffix> outside <record> also preserves text.
+        let cdata_inline = concat!(
+            " ADDIN EN.CITE <EndNote><Cite>",
+            "<Author><![CDATA[Lee]]></Author><Year>2024</Year><RecNum>99</RecNum>",
+            "<Prefix><![CDATA[cf. ]]></Prefix><Suffix><![CDATA[, eq. 3]]></Suffix>",
+            "<DisplayText><![CDATA[(cf. Lee, 2024, eq. 3)]]></DisplayText>",
+            "</Cite></EndNote>"
+        );
+        let parsed2 = parse_endnote_en_cite_field(cdata_inline, None).unwrap();
+        assert_eq!(parsed2.cites[0].author.as_deref(), Some("Lee"));
+        assert_eq!(parsed2.cites[0].prefix.as_deref(), Some("cf."));
+        assert_eq!(parsed2.cites[0].suffix.as_deref(), Some(", eq. 3"));
+        assert_eq!(
+            parsed2.cites[0].display_text.as_deref(),
+            Some("(cf. Lee, 2024, eq. 3)")
+        );
+
+        // 3. Non-XML inline payload stays flagged for validate rather than returning None.
+        assert_eq!(
+            resolve_endnote_xml_source("ADDIN EN.CITE CORRUPT_NON_XML", None)
+                .unwrap()
+                .as_deref(),
+            Some("CORRUPT_NON_XML")
+        );
+    }
+
+    #[test]
+    fn issue_324_parses_suffixes_corporate_cjk_names_and_strips_inline_html_titles() {
+        let cite = EndNoteCiteEntry {
+            rec_num: Some("55".to_string()),
+            record: Some(EndNoteRecord {
+                rec_number: Some("55".to_string()),
+                ref_type_code: Some("17".to_string()),
+                authors: vec![
+                    "Doe, Robert B., III".to_string(),
+                    "Doe, Robert B.,".to_string(),
+                    "World Health Organization,".to_string(),
+                    "Org,, Dept".to_string(),
+                    "World Health Organization".to_string(),
+                    "John A. Smith".to_string(),
+                    "李 四".to_string(),
+                    "张三".to_string(),
+                ],
+                title: Some("CH<sub>4</sub> and <i>in vivo</i> warming (p < 0.01)".to_string()),
+                secondary_title: Some("<b>Nature</b> Climate Change".to_string()),
+                year: Some("2025".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let (csl, _) = cite.to_csl_map().unwrap();
+        assert_eq!(csl["title"], json!("CH4 and in vivo warming (p < 0.01)"));
+        assert_eq!(csl["container-title"], json!("Nature Climate Change"));
+
+        let authors = csl["author"].as_array().unwrap();
+        assert_eq!(
+            authors[0],
+            json!({"family": "Doe", "given": "Robert B.", "suffix": "III"})
+        );
+        assert_eq!(authors[1], json!({"family": "Doe", "given": "Robert B."}));
+        assert_eq!(authors[2], json!({"literal": "World Health Organization"}));
+        assert_eq!(authors[3], json!({"literal": "Org, Dept"}));
+        assert_eq!(authors[4], json!({"literal": "World Health Organization"}));
+        assert_eq!(authors[5], json!({"family": "Smith", "given": "John A."}));
+        assert_eq!(authors[6], json!({"family": "李", "given": "四"}));
+        assert_eq!(authors[7], json!({"literal": "张三"}));
     }
 }

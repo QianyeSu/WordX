@@ -12,15 +12,18 @@ use crate::CiteError;
 use crate::audit::detect_zotero_modified_lock;
 use crate::backend::generate_citation_id;
 use crate::bib_sync::{
-    build_field_xml_from_payload, contains_revision_tag, extract_field_run_style,
-    format_author_year_items, update_payload_properties,
+    build_field_xml_from_payload, contains_revision_tag, csl_html_to_ooxml_runs,
+    extract_field_run_style, format_author_year_items, strip_csl_inline_html,
+    update_payload_properties,
 };
 use crate::custom_props::{
     chunk_zotero_pref, ensure_zotero_prefs, mark_zotero_has_bibliography, parse_zotero_pref_xml,
     render_property_elements,
 };
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
-use crate::endnote::{EndNoteFieldData, parse_endnote_en_cite_field};
+use crate::endnote::{
+    parse_endnote_en_cite_field, synthesize_endnote_display_text, validate_endnote_xml_payload,
+};
 
 /// Record of corrupted RTF JSON escape sequences sanitized in a Zotero citation field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,9 +453,7 @@ pub fn repair_citations_in_parts_with_options(
                     } else {
                         run_style.clone()
                     };
-                    let disp_run = RunBuilder::from_style(target_disp, &disp_style)
-                        .superscript(superscript)
-                        .build_xml();
+                    let disp_run = csl_html_to_ooxml_runs(target_disp, &disp_style, superscript);
                     part_patches[pf.part_idx].replace(disp_span, disp_run);
                     patched_this_field = true;
                 }
@@ -489,7 +490,7 @@ pub fn repair_citations_in_parts_with_options(
                 para_idx: pf.para_idx,
                 citation_id: effective_cid,
                 before: pf.display_text,
-                after: target_disp,
+                after: strip_csl_inline_html(&target_disp),
                 source: display_source,
             });
         }
@@ -1169,84 +1170,6 @@ fn is_simple_field(field_slice: &str, begin: ByteSpan, sep: Option<ByteSpan>) ->
     field_slice.trim_start().starts_with("<w:fldSimple") || sep.is_some_and(|s| begin.end > s.start)
 }
 
-fn synthesize_endnote_display_text(parsed: &EndNoteFieldData) -> Option<String> {
-    if parsed.cites.is_empty() {
-        return None;
-    }
-    if parsed.cites.len() == 1 {
-        if let Some(dt) = parsed.cites[0]
-            .display_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(dt.to_string());
-        }
-    } else if let Some(dt0) = parsed.cites[0]
-        .display_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| s.starts_with('(') && s.ends_with(')'))
-    {
-        return Some(dt0.to_string());
-    }
-
-    let mut segs = Vec::new();
-    for cite in &parsed.cites {
-        if let Some(dt) = cite
-            .display_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let inner = dt
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or(dt)
-                .trim();
-            if !inner.is_empty() {
-                segs.push(inner.to_string());
-                continue;
-            }
-        }
-        let author = cite
-            .author
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                cite.record
-                    .as_ref()
-                    .and_then(|r| r.authors.first())
-                    .map(|a| a.split(',').next().unwrap_or(a).trim())
-                    .filter(|s| !s.is_empty())
-            });
-        let year = cite
-            .year
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                cite.record
-                    .as_ref()
-                    .and_then(|r| r.year.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        match (author, year) {
-            (Some(a), Some(y)) => segs.push(format!("{a}, {y}")),
-            (Some(a), None) => segs.push(a.to_string()),
-            (None, Some(y)) => segs.push(y.to_string()),
-            (None, None) => {}
-        }
-    }
-    if segs.is_empty() {
-        None
-    } else {
-        Some(format!("({})", segs.join("; ")))
-    }
-}
-
 fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) -> usize {
     let slice = &xml[from..para_end.min(xml.len())];
     let mut reader = Reader::from_str(slice);
@@ -1517,7 +1440,11 @@ fn spans_overlap(a: ByteSpan, b: ByteSpan) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn zotero_field_payload_info(kind: CitationKind, instr: &str) -> (bool, Option<String>) {
+fn zotero_field_payload_info(
+    kind: CitationKind,
+    instr: &str,
+    fld_data: Option<&str>,
+) -> (bool, Option<String>) {
     match kind {
         CitationKind::ZoteroItem => {
             let Some(raw_json) = extract_zotero_json_slice(instr) else {
@@ -1554,6 +1481,8 @@ fn zotero_field_payload_info(kind: CitationKind, instr: &str) -> (bool, Option<S
             }
             (true, None)
         }
+        CitationKind::EndNoteCite => (validate_endnote_xml_payload(instr, fld_data).is_ok(), None),
+        CitationKind::EndNoteReflist => (true, None),
         _ => (false, None),
     }
 }
@@ -1568,7 +1497,13 @@ fn unwrap_zotero_track_hazards_in_part(
     let mut hazard_fields = Vec::new();
     for field in &index.fields {
         let kind = classify_instr(&field.instr_text);
-        if !matches!(kind, CitationKind::ZoteroItem | CitationKind::ZoteroBibl) {
+        if !matches!(
+            kind,
+            CitationKind::ZoteroItem
+                | CitationKind::ZoteroBibl
+                | CitationKind::EndNoteCite
+                | CitationKind::EndNoteReflist
+        ) {
             continue;
         }
         let touches_internal = contains_revision_tag(field.full_span.slice(xml));
@@ -1590,7 +1525,8 @@ fn unwrap_zotero_track_hazards_in_part(
 
     for (field, kind) in hazard_fields {
         let snippet: String = field.display_text.chars().take(80).collect();
-        let (payload_ok, citation_id) = zotero_field_payload_info(kind, &field.instr_text);
+        let (payload_ok, citation_id) =
+            zotero_field_payload_info(kind, &field.instr_text, field.fld_data.as_deref());
 
         if !field.balanced {
             let reason =
@@ -1640,9 +1576,10 @@ fn unwrap_zotero_track_hazards_in_part(
         }
 
         if !payload_ok {
-            let reason =
-                "Zotero field JSON payload is corrupted/unparseable; skipped Track Changes unwrap"
-                    .to_string();
+            let reason = format!(
+                "{} field payload is corrupted/unparseable; skipped Track Changes unwrap",
+                kind.manager_name()
+            );
             report.warnings.push(format!(
                 "{part_name}: {} field {} {reason}",
                 kind.manager_name(),
@@ -2239,5 +2176,59 @@ mod tests {
         assert_eq!(idx_after.fields[0].display_text, "(Smith, 2020)");
         assert_eq!(idx_after.fields[1].display_text, "(Taylor, 2023)");
         assert!(validate_citations(repaired_doc, &idx_after).is_ok());
+    }
+
+    #[test]
+    fn issue_325_unwraps_endnote_track_changes_hazards_and_guards_del_or_corrupt() {
+        let en_valid = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Lee&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>(Lee, 2023)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
+        let en_bib = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.REFLIST </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Lee (2023)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
+        let en_corrupt = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.CITE CORRUPT_NON_XML </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>(Bad)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
+
+        let doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:ins w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">{en_valid}</w:ins></w:p>"#,
+                r#"<w:p><w:del w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z">{en_valid}</w:del></w:p>"#,
+                r#"<w:p><w:ins w:id="3" w:author="Ed" w:date="2026-01-01T00:00:00Z">{en_corrupt}</w:ins></w:p>"#,
+                r#"<w:p><w:ins w:id="4" w:author="Ed" w:date="2026-01-01T00:00:00Z">{en_bib}</w:ins></w:p>"#,
+            ),
+            en_valid = en_valid,
+            en_corrupt = en_corrupt,
+            en_bib = en_bib,
+        ));
+
+        let res = unwrap_zotero_track_hazards(&doc).unwrap();
+        assert!(res.report.modified);
+        assert_eq!(res.report.unwrapped.len(), 2);
+        assert_eq!(res.report.unwrapped[0].kind, CitationKind::EndNoteCite);
+        assert_eq!(res.report.unwrapped[1].kind, CitationKind::EndNoteReflist);
+        assert_eq!(res.report.unrecoverable.len(), 2);
+
+        let audit_after = audit_citations_in_parts(
+            &[("word/document.xml", &res.updated_doc_xml)],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Only the <w:del> and corrupt fields retain track hazards.
+        assert_eq!(audit_after.track_changes_hazards.len(), 2);
     }
 }

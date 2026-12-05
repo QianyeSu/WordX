@@ -1039,6 +1039,9 @@ pub fn lint_document_with_settings(
         }
     }
 
+    // #307: Degraded QUOTE equationxml field fallbacks and legacy compatibilityMode <= 12.
+    check_compat_and_degraded_quote(xml, settings_xml, index, &mut issues);
+
     if matches!(
         profile,
         LintProfile::Academic | LintProfile::Nature | LintProfile::Submission
@@ -1328,6 +1331,58 @@ pub fn lint_document_with_settings(
     }
 
     issues
+}
+
+fn is_degraded_quote_equation_field(f: &wordx_span::FieldSpan, xml: &str) -> bool {
+    let instr_lower = f.instr_text.to_ascii_lowercase();
+    let has_quote_kw = instr_lower.split_whitespace().any(|tok| tok == "quote");
+    if !has_quote_kw {
+        return false;
+    }
+    if instr_lower.contains("equationxml") {
+        return true;
+    }
+    f.full_span
+        .slice(xml)
+        .to_ascii_lowercase()
+        .contains("equationxml")
+}
+
+fn check_compat_and_degraded_quote(
+    xml: &str,
+    settings_xml: Option<&str>,
+    index: &DocumentIndex,
+    issues: &mut Vec<LintIssue>,
+) {
+    let mut has_degraded_quote = false;
+    for f in &index.fields {
+        if is_degraded_quote_equation_field(f, xml) {
+            has_degraded_quote = true;
+            issues.push(LintIssue {
+                code: "OMML_DEGRADED_QUOTE".to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: f.para_idx,
+                message: "field contains degraded Word equation fallback (QUOTE + equationxml); upgrade compatibilityMode to 15 via `wordx format compat <file> --mode 15` and re-save/re-render equations as native OMML".to_string(),
+                snippet: f.instr_text.trim().chars().take(120).collect(),
+            });
+        }
+    }
+
+    if let Some(sxml) = settings_xml
+        && let Some(mode) = wordx_span::settings::parse_compatibility_mode(sxml)
+        && mode <= 12
+        && (!index.math_spans.is_empty() || has_degraded_quote)
+    {
+        issues.push(LintIssue {
+            code: "COMPAT_LEGACY_MODE".to_string(),
+            severity: LintSeverity::Warning,
+            para_idx: None,
+            message: format!(
+                "word/settings.xml sets legacy compatibilityMode={mode} (<= 12) while document contains equations; Word may degrade OMML to QUOTE/VML fallbacks — upgrade to compatibilityMode=15 via `wordx format compat <file> --mode 15`"
+            ),
+            snippet: format!("compatibilityMode={mode}"),
+        });
+    }
 }
 
 fn find_nested_sdts_in_xml(xml: &str) -> Vec<(Option<usize>, String)> {
@@ -3105,7 +3160,7 @@ fn explicit_heading_prefix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^(?:\d+(?:\.\d+)+\.?\s+\S|\d+\.\s+[\p{Lu}\u{4E00}-\u{9FFF}]|(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)\.\s+[\p{Lu}\u{4E00}-\u{9FFF}]|第[一二三四五六七八九十百千\d]+[章节部分篇](?:\s*\S|\s+\S)|(?i:chapter|section|appendix)\s+(?:\d+(?:\.\d+)*|[A-Z])(?:\s*[:：\-–—]\s*|\s+)\S)",
+            r"^(?:\d+(?:[.．]\d+)+\.?\s+\S|\d+(?:[.．]\d+)*[.．、]\s*[\p{Lu}\u{4E00}-\u{9FFF}]|(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)\.\s+[\p{Lu}\u{4E00}-\u{9FFF}]|第[一二三四五六七八九十百千\d]+[章节部分篇](?:\s*\S|\s+\S)|[一二三四五六七八九十百千]+、\s*\S|[（(][一二三四五六七八九十百千]+[）)]\s*\S|(?i:chapter|section|appendix)\s+(?:\d+(?:\.\d+)*|[A-Z])(?:\s*[:：\-–—]\s*|\s+)\S)",
         )
         .unwrap()
     })
@@ -6933,6 +6988,39 @@ mod tests {
     }
 
     #[test]
+    fn issue_295_fmt_stray_outline_lvl_exempts_cjk_numbered_headings() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0..p6: CJK Chinese numeral & fullwidth-dot / ideographic-comma headings -> exempt
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>一、研究背景与意义</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>（一）区域气候特征</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>(二) 试验设计与方法</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>1．引言</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>1.1． 数据来源与预处理</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>1．2 模型对比分析</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>1、主要结论</w:t></w:r></w:p>"#,
+            // p7..p9: sentence ending in 。, Arabic list item, and table caption -> still flagged
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>一、上述方法在多个模式中均适用。</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>(1) 列表子项说明</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>表1 试验参数设置</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::Academic);
+        let stray: Vec<_> = issues
+            .iter()
+            .filter(|i| i.code == "FMT_STRAY_OUTLINE_LVL")
+            .map(|i| i.para_idx)
+            .collect();
+        assert_eq!(stray, vec![Some(7), Some(8), Some(9)], "{issues:?}");
+    }
+
+    #[test]
     fn issue_296_acr001_exempts_keywords_paragraphs() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -6958,5 +7046,85 @@ mod tests {
         assert!(is_keywords_para("關鍵字: 氣候變化"));
         assert!(is_keywords_para("Index Terms: Climate diagnostics"));
         assert!(!is_keywords_para("Index Terms are listed below."));
+    }
+
+    #[test]
+    fn issue_307_flags_legacy_compatibility_mode_and_degraded_quote_fields() {
+        let doc_with_omml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>Eq:</w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_omml = DocumentIndex::parse(doc_with_omml).unwrap();
+
+        let settings_11 = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="11"/></w:compat></w:settings>"#;
+        let settings_12 = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="12"/></w:compat></w:settings>"#;
+        let settings_15 = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#;
+
+        let i11 = lint_document_with_settings(
+            doc_with_omml,
+            None,
+            None,
+            Some(settings_11),
+            &idx_omml,
+            LintProfile::General,
+        );
+        assert!(i11.iter().any(|i| i.code == "COMPAT_LEGACY_MODE"));
+
+        let i12 = lint_document_with_settings(
+            doc_with_omml,
+            None,
+            None,
+            Some(settings_12),
+            &idx_omml,
+            LintProfile::Academic,
+        );
+        assert!(i12.iter().any(|i| i.code == "COMPAT_LEGACY_MODE"));
+
+        let i15 = lint_document_with_settings(
+            doc_with_omml,
+            None,
+            None,
+            Some(settings_15),
+            &idx_omml,
+            LintProfile::Academic,
+        );
+        assert!(!i15.iter().any(|i| i.code == "COMPAT_LEGACY_MODE"));
+
+        // Legacy mode without equations should NOT emit COMPAT_LEGACY_MODE
+        let doc_no_eq = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Plain prose.</w:t></w:r></w:p></w:body></w:document>"#;
+        let idx_no_eq = DocumentIndex::parse(doc_no_eq).unwrap();
+        let i_plain = lint_document_with_settings(
+            doc_no_eq,
+            None,
+            None,
+            Some(settings_11),
+            &idx_no_eq,
+            LintProfile::Academic,
+        );
+        assert!(!i_plain.iter().any(|i| i.code == "COMPAT_LEGACY_MODE"));
+
+        // Degraded QUOTE equationxml field (complex field + fldSimple)
+        let doc_quote = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> QUOTE "equationxml" \* MERGEFORMAT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[eq]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:fldSimple w:instr=" QUOTE &quot;hello&quot; "><w:r><w:t>hello</w:t></w:r></w:fldSimple></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_quote = DocumentIndex::parse(doc_quote).unwrap();
+        let iq = lint_document_with_settings(
+            doc_quote,
+            None,
+            None,
+            Some(settings_15),
+            &idx_quote,
+            LintProfile::General,
+        );
+        let degraded: Vec<_> = iq
+            .iter()
+            .filter(|i| i.code == "OMML_DEGRADED_QUOTE")
+            .collect();
+        assert_eq!(degraded.len(), 1, "{iq:?}");
+        assert_eq!(degraded[0].para_idx, Some(0));
     }
 }

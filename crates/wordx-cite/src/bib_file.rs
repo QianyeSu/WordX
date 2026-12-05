@@ -178,7 +178,14 @@ fn entry_matches_single_token(entry: &BibEntry, tok_lower: &str) -> bool {
     for role in ["author", "editor", "translator"] {
         if let Some(people) = entry.csl_json.get(role).and_then(|v| v.as_array()) {
             for p in people {
-                for field in ["family", "given", "literal"] {
+                for field in [
+                    "family",
+                    "given",
+                    "non-dropping-particle",
+                    "dropping-particle",
+                    "suffix",
+                    "literal",
+                ] {
                     if let Some(s) = p.get(field).and_then(|x| x.as_str()) {
                         if contains_ci(s, tok_lower) {
                             return true;
@@ -625,18 +632,177 @@ fn parse_bibtex_authors(raw: &str) -> (Vec<Value>, String) {
         if trimmed.is_empty() {
             continue;
         }
-        let (family, given) = split_person_name(&trimmed);
+        let parsed = split_bibtex_person_name(&trimmed);
         if first_family.is_empty() {
-            first_family = family.clone();
+            first_family = match parsed.non_dropping_particle {
+                Some(ref ndp) => format!("{ndp} {}", parsed.family),
+                None => parsed.family.clone(),
+            };
         }
-        if given.is_empty() {
-            authors.push(json!({ "literal": family }));
+        if parsed.given.is_empty()
+            && parsed.suffix.is_none()
+            && parsed.non_dropping_particle.is_none()
+        {
+            authors.push(json!({ "literal": parsed.family }));
         } else {
-            authors.push(json!({ "family": family, "given": given }));
+            authors.push(parsed.into_csl_json());
         }
     }
 
     (authors, first_family)
+}
+
+struct ParsedBibPerson {
+    family: String,
+    given: String,
+    suffix: Option<String>,
+    non_dropping_particle: Option<String>,
+}
+
+impl ParsedBibPerson {
+    fn into_csl_json(self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("family".to_string(), json!(self.family));
+        if !self.given.is_empty() {
+            obj.insert("given".to_string(), json!(self.given));
+        }
+        if let Some(ndp) = self.non_dropping_particle {
+            obj.insert("non-dropping-particle".to_string(), json!(ndp));
+        }
+        if let Some(sfx) = self.suffix {
+            obj.insert("suffix".to_string(), json!(sfx));
+        }
+        Value::Object(obj)
+    }
+}
+
+fn split_von_particle(raw_family: &str) -> (Option<String>, String) {
+    let words: Vec<&str> = raw_family.split_whitespace().collect();
+    if words.len() < 2 {
+        return (None, raw_family.trim().to_string());
+    }
+    let mut von_count = 0usize;
+    for w in &words[..words.len() - 1] {
+        let starts_lower = w
+            .chars()
+            .find(|c| c.is_alphabetic())
+            .is_some_and(|c| c.is_lowercase());
+        if starts_lower {
+            von_count += 1;
+        } else {
+            break;
+        }
+    }
+    if von_count > 0 {
+        (
+            Some(words[..von_count].join(" ")),
+            words[von_count..].join(" "),
+        )
+    } else {
+        (None, raw_family.trim().to_string())
+    }
+}
+
+/// Parses BibTeX author syntax:
+/// - 3+ comma parts: `von Last, Jr., First` -> `family`, `non-dropping-particle`, `suffix`, `given`
+/// - 2 comma parts: `von Last, First` -> `family`, `non-dropping-particle`, `given`
+/// - 1 part: `First [von] Last` or single literal token.
+fn split_bibtex_person_name(name: &str) -> ParsedBibPerson {
+    if name.contains(',') {
+        let parts: Vec<&str> = name.split(',').map(str::trim).collect();
+        let (ndp, fam) = split_von_particle(parts[0]);
+        if parts.len() >= 3 {
+            let suffix = if parts[1].is_empty() {
+                None
+            } else {
+                Some(parts[1].to_string())
+            };
+            let given = parts[2..].join(", ").trim().to_string();
+            return ParsedBibPerson {
+                family: fam,
+                given,
+                suffix,
+                non_dropping_particle: ndp,
+            };
+        }
+        return ParsedBibPerson {
+            family: fam,
+            given: parts.get(1).copied().unwrap_or("").to_string(),
+            suffix: None,
+            non_dropping_particle: ndp,
+        };
+    }
+
+    let tokens: Vec<&str> = name.split_whitespace().collect();
+    if tokens.len() >= 2 {
+        let mut von_start = None;
+        for (idx, tok) in tokens.iter().enumerate().take(tokens.len() - 1) {
+            let starts_lower = tok
+                .chars()
+                .find(|c| c.is_alphabetic())
+                .is_some_and(|c| c.is_lowercase());
+            if starts_lower && idx > 0 {
+                von_start = Some(idx);
+                break;
+            }
+        }
+        if let Some(vs) = von_start {
+            let giv = tokens[..vs].join(" ");
+            let (ndp, fam) = split_von_particle(&tokens[vs..].join(" "));
+            return ParsedBibPerson {
+                family: fam,
+                given: giv,
+                suffix: None,
+                non_dropping_particle: ndp,
+            };
+        }
+        let fam = tokens.last().unwrap().to_string();
+        let giv = tokens[..tokens.len() - 1].join(" ");
+        ParsedBibPerson {
+            family: fam,
+            given: giv,
+            suffix: None,
+            non_dropping_particle: None,
+        }
+    } else {
+        ParsedBibPerson {
+            family: name.trim().to_string(),
+            given: String::new(),
+            suffix: None,
+            non_dropping_particle: None,
+        }
+    }
+}
+
+/// Parses RIS `AU  -` author syntax (`Last, First, Jr.`, `Last, First`, or `First Last`).
+fn split_ris_person_name(name: &str) -> ParsedBibPerson {
+    if name.contains(',') {
+        let parts: Vec<&str> = name.split(',').map(str::trim).collect();
+        let (ndp, fam) = split_von_particle(parts[0]);
+        if parts.len() >= 3 {
+            let given = parts[1].to_string();
+            let sfx_joined = parts[2..].join(", ");
+            let sfx_trim = sfx_joined.trim();
+            let suffix = if sfx_trim.is_empty() {
+                None
+            } else {
+                Some(sfx_trim.to_string())
+            };
+            return ParsedBibPerson {
+                family: fam,
+                given,
+                suffix,
+                non_dropping_particle: ndp,
+            };
+        }
+        return ParsedBibPerson {
+            family: fam,
+            given: parts.get(1).copied().unwrap_or("").to_string(),
+            suffix: None,
+            non_dropping_particle: ndp,
+        };
+    }
+    split_bibtex_person_name(name)
 }
 
 fn is_bib_author_ws(b: u8) -> bool {
@@ -686,21 +852,6 @@ fn split_authors_and(raw: &str) -> Vec<&str> {
     parts
 }
 
-fn split_person_name(name: &str) -> (String, String) {
-    if let Some((fam, giv)) = name.split_once(',') {
-        (fam.trim().to_string(), giv.trim().to_string())
-    } else {
-        let tokens: Vec<&str> = name.split_whitespace().collect();
-        if tokens.len() >= 2 {
-            let fam = tokens.last().unwrap().to_string();
-            let giv = tokens[..tokens.len() - 1].join(" ");
-            (fam, giv)
-        } else {
-            (name.trim().to_string(), String::new())
-        }
-    }
-}
-
 /// Parses an RIS `.ris` bibliography export (EndNote, NoteExpress, Mendeley, Zotero, CNKI).
 pub fn parse_ris(input: &str) -> Result<Vec<BibEntry>, CiteError> {
     let text = input.trim_start_matches('\u{FEFF}');
@@ -743,14 +894,20 @@ pub fn parse_ris(input: &str) -> Result<Vec<BibEntry>, CiteError> {
         let mut csl_authors = Vec::new();
         let mut first_author = String::new();
         for a in rec.authors.drain(..) {
-            let (fam, giv) = split_person_name(&a);
+            let parsed = split_ris_person_name(&a);
             if first_author.is_empty() {
-                first_author = fam.clone();
+                first_author = match parsed.non_dropping_particle {
+                    Some(ref ndp) => format!("{ndp} {}", parsed.family),
+                    None => parsed.family.clone(),
+                };
             }
-            if giv.is_empty() {
-                csl_authors.push(json!({ "literal": fam }));
+            if parsed.given.is_empty()
+                && parsed.suffix.is_none()
+                && parsed.non_dropping_particle.is_none()
+            {
+                csl_authors.push(json!({ "literal": parsed.family }));
             } else {
-                csl_authors.push(json!({ "family": fam, "given": giv }));
+                csl_authors.push(parsed.into_csl_json());
             }
         }
         if first_author.is_empty() {
@@ -1615,12 +1772,40 @@ fn format_csl_people_bibtex(csl: &Map<String, Value>, field: &str) -> Option<Str
     let list: Vec<String> = arr
         .iter()
         .filter_map(|p| {
-            let fam = p.get("family").and_then(|v| v.as_str()).map(str::trim);
-            let giv = p.get("given").and_then(|v| v.as_str()).map(str::trim);
-            match (fam, giv) {
-                (Some(f), Some(g)) if !f.is_empty() && !g.is_empty() => Some(format!("{f}, {g}")),
-                (Some(f), _) if !f.is_empty() => Some(f.to_string()),
-                _ => p
+            let fam = p
+                .get("family")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ndp = p
+                .get("non-dropping-particle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let giv = p
+                .get("given")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sfx = p
+                .get("suffix")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match fam {
+                Some(f) => {
+                    let full_fam = match ndp {
+                        Some(p_str) => format!("{p_str} {f}"),
+                        None => f.to_string(),
+                    };
+                    match (sfx, giv) {
+                        (Some(s), Some(g)) => Some(format!("{full_fam}, {s}, {g}")),
+                        (Some(s), None) => Some(format!("{full_fam}, {s},")),
+                        (None, Some(g)) => Some(format!("{full_fam}, {g}")),
+                        (None, None) => Some(full_fam),
+                    }
+                }
+                None => p
                     .get("literal")
                     .or_else(|| p.get("name"))
                     .and_then(|v| v.as_str())
@@ -2631,5 +2816,39 @@ ER  -
             json!([{ "literal": "Food and Agriculture Organization" }])
         );
         assert_eq!(entries[2].first_author, "Food and Agriculture Organization");
+    }
+
+    #[test]
+    fn round_trips_three_part_bibtex_and_ris_author_suffixes_and_particles() {
+        let bib = r#"
+@article{Lee2024,
+  author = {Lee, III, Robert B. and van Beethoven, Jr., Ludwig},
+  title = {Suffixes and Particles},
+  year = {2024}
+}
+"#;
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].csl_json["author"],
+            json!([
+                { "family": "Lee", "given": "Robert B.", "suffix": "III" },
+                { "family": "Beethoven", "given": "Ludwig", "non-dropping-particle": "van", "suffix": "Jr." }
+            ])
+        );
+        let exported = entry_to_bibtex(&entries[0]);
+        assert!(exported.contains("Lee, III, Robert B. and van Beethoven, Jr., Ludwig"));
+        let reparsed = parse_bibtex(&exported).unwrap();
+        assert_eq!(
+            reparsed[0].csl_json["author"],
+            entries[0].csl_json["author"]
+        );
+
+        let ris = "TY  - JOUR\nAU  - Lee, Robert B., III\nTI  - RIS Suffix\nPY  - 2024\nER  - \n";
+        let ris_entries = parse_ris(ris).unwrap();
+        assert_eq!(
+            ris_entries[0].csl_json["author"],
+            json!([{ "family": "Lee", "given": "Robert B.", "suffix": "III" }])
+        );
     }
 }

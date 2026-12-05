@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_omml::{MathFormatOptions, MathFormatReport, normalize_omml_xml};
+use wordx_omml::{MathFormatOptions, MathFormatReport, normalize_omml_xml_in_spans};
 use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr};
 
 use crate::ReviewError;
@@ -66,49 +66,44 @@ pub fn pt_to_half_pt(pt: f32) -> u16 {
     (pt * 2.0).round().max(1.0) as u16
 }
 
-/// Parses a length (`0.6in`, `2.54cm`, `25.4mm`, `12pt`, `864twips`, `0`) into twips (1/20 pt).
+/// Parses a length (`0.6in`, `2.54cm`, `25.4mm`, `12pt`, `864twips`, `560tw`, `0`) into twips (1/20 pt).
 pub fn parse_length_twips(raw: &str) -> Result<u32, ReviewError> {
     let s = raw.trim().to_ascii_lowercase();
     if s == "0" {
         return Ok(0);
     }
-    if let Some(v) = s.strip_suffix("twips") {
-        return v
+    let parse_non_neg = |v: &str, label: &str| -> Result<f32, ReviewError> {
+        let n = v
             .trim()
             .parse::<f32>()
-            .map(|n| n.round().max(0.0) as u32)
-            .map_err(|_| ReviewError::Edit(format!("invalid twips length '{raw}'")));
+            .map_err(|_| ReviewError::Edit(format!("invalid {label} length '{raw}'")))?;
+        if !n.is_finite() || n < 0.0 {
+            return Err(ReviewError::Edit(format!(
+                "{label} length '{raw}' must be a finite non-negative number"
+            )));
+        }
+        Ok(n)
+    };
+    if let Some(v) = s.strip_suffix("twips") {
+        return Ok(parse_non_neg(v, "twips")?.round() as u32);
+    }
+    if let Some(v) = s.strip_suffix("tw") {
+        return Ok(parse_non_neg(v, "tw")?.round() as u32);
     }
     if let Some(v) = s.strip_suffix("in") {
-        return v
-            .trim()
-            .parse::<f32>()
-            .map(|n| (n * 1440.0).round().max(0.0) as u32)
-            .map_err(|_| ReviewError::Edit(format!("invalid inch length '{raw}'")));
+        return Ok((parse_non_neg(v, "inch")? * 1440.0).round() as u32);
     }
     if let Some(v) = s.strip_suffix("cm") {
-        return v
-            .trim()
-            .parse::<f32>()
-            .map(|n| (n * 566.9291).round().max(0.0) as u32)
-            .map_err(|_| ReviewError::Edit(format!("invalid cm length '{raw}'")));
+        return Ok((parse_non_neg(v, "cm")? * 566.9291).round() as u32);
     }
     if let Some(v) = s.strip_suffix("mm") {
-        return v
-            .trim()
-            .parse::<f32>()
-            .map(|n| (n * 56.6929).round().max(0.0) as u32)
-            .map_err(|_| ReviewError::Edit(format!("invalid mm length '{raw}'")));
+        return Ok((parse_non_neg(v, "mm")? * 56.6929).round() as u32);
     }
     if let Some(v) = s.strip_suffix("pt") {
-        return v
-            .trim()
-            .parse::<f32>()
-            .map(|n| (n * 20.0).round().max(0.0) as u32)
-            .map_err(|_| ReviewError::Edit(format!("invalid pt length '{raw}'")));
+        return Ok((parse_non_neg(v, "pt")? * 20.0).round() as u32);
     }
     Err(ReviewError::Edit(format!(
-        "invalid length '{raw}': expected suffix in, cm, mm, pt, or twips"
+        "invalid length '{raw}': expected suffix in, cm, mm, pt, tw, or twips"
     )))
 }
 
@@ -149,24 +144,50 @@ pub enum LineSpacingSpec {
 impl LineSpacingSpec {
     pub fn parse(raw: &str) -> Result<Self, ReviewError> {
         let s = raw.trim().to_ascii_lowercase();
-        if let Some(v) = s.strip_prefix(">=") {
+        if let Some(v) = s
+            .strip_prefix("atleast:")
+            .or_else(|| s.strip_prefix("at-least:"))
+            .or_else(|| s.strip_prefix(">="))
+        {
             let pt_str = v.trim().strip_suffix("pt").unwrap_or(v.trim()).trim();
             let pt = pt_str
                 .parse::<f32>()
                 .map_err(|_| ReviewError::Edit(format!("invalid at-least line spacing '{raw}'")))?;
+            if !pt.is_finite() || pt <= 0.0 {
+                return Err(ReviewError::Edit(format!(
+                    "at-least line spacing '{raw}' must be positive"
+                )));
+            }
             return Ok(Self::AtLeastPt(pt));
+        }
+        if let Some(v) = s.strip_prefix("exact:") {
+            let pt_str = v.trim().strip_suffix("pt").unwrap_or(v.trim()).trim();
+            let pt = pt_str
+                .parse::<f32>()
+                .map_err(|_| ReviewError::Edit(format!("invalid exact line spacing '{raw}'")))?;
+            if !pt.is_finite() || pt <= 0.0 {
+                return Err(ReviewError::Edit(format!(
+                    "exact line spacing '{raw}' must be positive"
+                )));
+            }
+            return Ok(Self::ExactPt(pt));
         }
         if let Some(v) = s.strip_suffix("pt") {
             let pt = v
                 .trim()
                 .parse::<f32>()
                 .map_err(|_| ReviewError::Edit(format!("invalid exact line spacing '{raw}'")))?;
+            if !pt.is_finite() || pt <= 0.0 {
+                return Err(ReviewError::Edit(format!(
+                    "exact line spacing '{raw}' must be positive"
+                )));
+            }
             return Ok(Self::ExactPt(pt));
         }
         let mult = s
             .parse::<f32>()
             .map_err(|_| ReviewError::Edit(format!("invalid line spacing '{raw}'")))?;
-        if mult <= 0.0 {
+        if !mult.is_finite() || mult <= 0.0 {
             return Err(ReviewError::Edit(format!(
                 "line spacing multiplier '{raw}' must be positive"
             )));
@@ -1548,6 +1569,17 @@ pub fn format_para(
     scope: &ParaScope,
     spec: &ParaFormatSpec,
 ) -> Result<(String, FormatReport), ReviewError> {
+    format_para_with_clear_tabs(doc_xml, index, scope, spec, false)
+}
+
+/// Applies paragraph formatting with optional `<w:tabs>` removal (`clear_tabs = true`).
+pub fn format_para_with_clear_tabs(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+) -> Result<(String, FormatReport), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
@@ -1579,7 +1611,7 @@ pub fn format_para(
             (None, "<w:pPr/>".to_string())
         };
 
-        let new_ppr = patch_ppr_xml(&existing_ppr, spec)?;
+        let new_ppr = patch_ppr_xml_with_opts(&existing_ppr, spec, clear_tabs)?;
         if ppr_span.is_none() && new_ppr == "<w:pPr></w:pPr>" {
             // Clearing absent paragraph properties should not insert empty <w:pPr>.
         } else if new_ppr != existing_ppr || ppr_span.is_none() {
@@ -1609,13 +1641,21 @@ pub fn format_para(
     ))
 }
 
-fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, ReviewError> {
+fn patch_ppr_xml_with_opts(
+    existing_ppr: &str,
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+) -> Result<String, ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
         ));
     }
     let mut children = parse_direct_children(existing_ppr, "w:pPr")?;
+
+    if clear_tabs {
+        children.retain(|c| c.name != "w:tabs");
+    }
 
     if let Some(ref st) = spec.set_style {
         upsert_ppr_child(
@@ -2423,12 +2463,41 @@ pub fn format_preset(
 }
 
 /// Normalizes OMML math runs and `<m:ctrlPr>` fonts (default `"Cambria Math"`),
-/// `<m:sty>`, and optional ASCII `-` -> Unicode `−` (U+2212) via `PatchSet`.
+/// `<m:sty>`, and optional ASCII `-` -> Unicode `−` (U+2212) via `PatchSet` across
+/// the whole document, populating `patched_paras`.
 pub fn format_math(
     doc_xml: &str,
     opts: &MathFormatOptions,
 ) -> Result<(String, MathFormatReport), ReviewError> {
-    Ok(normalize_omml_xml(doc_xml, opts)?)
+    format_math_in_scope(doc_xml, None, None, opts)
+}
+
+/// Normalizes OMML math runs and `<m:ctrlPr>` within `scope` (or all indexed paragraphs,
+/// including table cells and textboxes, when `scope` is `None`), always populating
+/// `MathFormatReport::patched_paras`.
+pub fn format_math_in_scope(
+    xml: &str,
+    styles_xml: Option<&str>,
+    scope: Option<&ParaScope>,
+    opts: &MathFormatOptions,
+) -> Result<(String, MathFormatReport), ReviewError> {
+    let index = DocumentIndex::parse(xml)?;
+    let target_indices: Vec<usize> = match scope {
+        None => index.paragraphs.iter().map(|p| p.index).collect(),
+        Some(ParaScope::Style(st)) => {
+            let resolved_st = styles_xml
+                .and_then(|sx| crate::styles::resolve_style_id(sx, st))
+                .unwrap_or_else(|| st.clone());
+            resolve_scope(&index, &ParaScope::Style(resolved_st))?
+        }
+        Some(s) => resolve_scope(&index, s)?,
+    };
+    let target_spans: Vec<(usize, ByteSpan)> = target_indices
+        .into_iter()
+        .filter_map(|p_idx| index.paragraphs.get(p_idx).map(|p| (p.index, p.span)))
+        .collect();
+    normalize_omml_xml_in_spans(xml, opts, Some(&target_spans))
+        .map_err(|e| ReviewError::Xml(e.to_string()))
 }
 
 /// Relationship entry for an embedded font slot (`embedRegular`, `embedBold`, `embedItalic`, `embedBoldItalic`)
@@ -4261,5 +4330,114 @@ mod tests {
         assert!(rep2.removed_fonts.is_empty());
         assert_eq!(rep2.kept_fonts, 3);
         assert_eq!(rep2.removed_rels, 0);
+    }
+
+    #[test]
+    fn issue_316_line_spacing_twips_and_clear_tabs() {
+        assert_eq!(
+            LineSpacingSpec::parse("atleast:20pt").unwrap(),
+            LineSpacingSpec::AtLeastPt(20.0)
+        );
+        assert_eq!(
+            LineSpacingSpec::parse("at-least:18pt").unwrap(),
+            LineSpacingSpec::AtLeastPt(18.0)
+        );
+        assert_eq!(
+            LineSpacingSpec::parse(">=16pt").unwrap(),
+            LineSpacingSpec::AtLeastPt(16.0)
+        );
+        assert_eq!(
+            LineSpacingSpec::parse("exact:14pt").unwrap(),
+            LineSpacingSpec::ExactPt(14.0)
+        );
+        assert_eq!(
+            LineSpacingSpec::parse("14pt").unwrap(),
+            LineSpacingSpec::ExactPt(14.0)
+        );
+        assert_eq!(
+            LineSpacingSpec::parse("1.5").unwrap(),
+            LineSpacingSpec::Multiple(1.5)
+        );
+
+        for bad in [
+            "0",
+            "-1.5",
+            "NaN",
+            "inf",
+            "0pt",
+            "-5pt",
+            "NaNpt",
+            "exact:0pt",
+            "exact:-2pt",
+            "exact:infpt",
+            "atleast:0pt",
+            "at-least:-3pt",
+            ">=NaNpt",
+        ] {
+            assert!(LineSpacingSpec::parse(bad).is_err(), "should fail: {bad}");
+        }
+
+        assert_eq!(parse_length_twips("560tw").unwrap(), 560);
+        assert_eq!(parse_length_twips("560twips").unwrap(), 560);
+        assert_eq!(parse_length_twips("0").unwrap(), 0);
+        assert!(parse_length_twips("-10tw").is_err());
+        assert!(parse_length_twips("NaNtw").is_err());
+        let err_msg = parse_length_twips("10px").unwrap_err().to_string();
+        assert!(err_msg.contains("tw"), "got: {err_msg}");
+
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="8000"/></w:tabs><w:jc w:val="left"/></w:pPr><w:r><w:t>Tab para</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="4000"/></w:tabs></w:pPr><w:r><w:t>Only tabs</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>No pPr</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (cleared, rep) = format_para_with_clear_tabs(
+            doc,
+            &idx,
+            &ParaScope::All {
+                include_tables: true,
+            },
+            &ParaFormatSpec::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 2);
+        assert!(!cleared.contains("<w:tabs"));
+        assert!(cleared.contains(r#"<w:jc w:val="left"/>"#));
+        // Third paragraph without <w:pPr> must not get an empty <w:pPr></w:pPr>.
+        assert!(cleared.contains("<w:p><w:r><w:t>No pPr</w:t></w:r></w:p>"));
+    }
+
+    #[test]
+    fn issue_320_format_math_in_scope_limits_patches_and_populates_patched_paras() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><m:t>-x</m:t></m:r></m:oMath></w:p>"#,
+            r#"<w:p><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><m:t>-y</m:t></m:r></m:oMath></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><m:t>-z</m:t></m:r></m:oMath></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+        };
+
+        // Scoped to p1 + table cell p2 (Range(1, 3)): p0 must remain untouched.
+        let (scoped, srep) =
+            format_math_in_scope(doc, None, Some(&ParaScope::Range(1, 3)), &opts).unwrap();
+        assert_eq!(srep.patched_paras, vec![1, 2]);
+        assert!(scoped.contains(r#"w:ascii="Arial""#));
+        assert!(scoped.contains("<m:t>-x</m:t>"));
+        assert!(scoped.contains("<m:t>−y</m:t>"));
+        assert!(scoped.contains("<m:t>−z</m:t>"));
+
+        // Whole-doc via format_math populates patched_paras for all 3 paragraphs.
+        let (full, frep) = format_math(doc, &opts).unwrap();
+        assert_eq!(frep.patched_paras, vec![0, 1, 2]);
+        assert!(!full.contains(r#"w:ascii="Arial""#));
+        assert!(full.contains("<m:t>−x</m:t>"));
     }
 }

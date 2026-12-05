@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -9,15 +10,16 @@ use wordx_review::accept::{
 use wordx_review::{
     AcceptReport, CommentExportFormat, CommentExportOptions, CommentExportReport, DiffReport,
     ExportCleanOptions, ExportCleanReport, MergeFeedbackOptions, MergeFeedbackReport, RejectReport,
-    RevisionEntry, RevisionFilter, RevisionSummaryReport, accept_all_revisions, diff_documents,
-    export_comments_threads, format_revision_summary_markdown, merge_coauthor_feedback,
-    parse_comment_export_format, resolve_comment, scan_and_clean_review_colors,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_hidden_text_in_xml,
+    RevisionEntry, RevisionFilter, RevisionSummaryReport, ScopeQuery, accept_all_revisions,
+    diff_documents, export_comments_threads, format_revision_summary_markdown,
+    merge_coauthor_feedback, parse_comment_export_format, resolve_comment,
+    scan_and_clean_review_colors, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_hidden_text_in_xml,
 };
 use wordx_span::DocumentIndex;
 
 use crate::commands::{CommitOptions, PkgReadStore, PkgWriteStore, commit_package};
+use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
 
 fn normalize_review_part_arg(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('/');
@@ -107,25 +109,74 @@ pub fn apply_review_list_with_part(
     pkg: &DocxPackage,
     part: Option<&str>,
 ) -> Result<Vec<RevisionEntry>, String> {
+    apply_review_list_with_scope(pkg, part, &ScopeQuery::default())
+}
+
+pub fn apply_review_list_with_scope(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+    scope: &ScopeQuery,
+) -> Result<Vec<RevisionEntry>, String> {
     let owned = read_review_parts_owned(pkg, part)?;
     let refs: Vec<(&str, &str)> = owned
         .iter()
         .map(|(n, x)| (n.as_str(), x.as_str()))
         .collect();
-    list_revisions_in_parts(&refs).map_err(|e| e.to_string())
+    let mut items = list_revisions_in_parts(&refs).map_err(|e| e.to_string())?;
+    if !scope.is_empty() {
+        let single_part = owned.len() == 1;
+        let (target_part, target_xml): (&str, &str) = if single_part {
+            (owned[0].0.as_str(), owned[0].1.as_str())
+        } else if let Some((_, doc_xml)) = owned.iter().find(|(n, _)| n == "word/document.xml") {
+            ("word/document.xml", doc_xml.as_str())
+        } else {
+            return Err("missing required OOXML part: word/document.xml".to_string());
+        };
+        let styles_xml = if pkg.has_part("word/styles.xml") {
+            pkg.read_part_string("word/styles.xml").ok()
+        } else {
+            None
+        };
+        let idx = DocumentIndex::parse(target_xml).map_err(|e| e.to_string())?;
+        let allowed: BTreeSet<usize> = scope
+            .resolve(target_xml, styles_xml.as_deref(), &idx)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        items.retain(|item| {
+            let part_matches = if single_part {
+                true
+            } else {
+                item.part.as_deref().is_none_or(|p| p == target_part)
+            };
+            part_matches && item.para_idx.is_some_and(|p| allowed.contains(&p))
+        });
+    }
+    Ok(items)
 }
 
+#[allow(dead_code)]
 pub fn cmd_review_list(path: &Path, json_out: bool) -> Result<(), String> {
     cmd_review_list_with_part(path, None, json_out)
 }
 
+#[allow(dead_code)]
 pub fn cmd_review_list_with_part(
     path: &Path,
     part: Option<&str>,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_review_list_with_scope(path, part, &ScopeQuery::default(), json_out)
+}
+
+pub fn cmd_review_list_with_scope(
+    path: &Path,
+    part: Option<&str>,
+    scope: &ScopeQuery,
+    json_out: bool,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let items = apply_review_list_with_part(&pkg, part)?;
+    let items = apply_review_list_with_scope(&pkg, part, scope)?;
 
     if json_out {
         println!(
@@ -215,15 +266,13 @@ pub fn cmd_review_accept_with_part(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_review_accept_with_part(&mut pkg, ids, author, part)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if save_rep.is_some() {
             "[OK]"
@@ -326,15 +375,13 @@ pub fn cmd_review_reject_with_part(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_review_reject_with_part(&mut pkg, ids, author, reject_all, part)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if save_rep.is_some() {
             "[OK]"
@@ -468,16 +515,14 @@ pub fn cmd_diff(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(old_path).map_err(|e| e.to_string())?;
     let rep = apply_diff(&mut pkg, new_path, author, None)?;
     let has_changes = rep.insertions > 0 || rep.deletions > 0;
     let save_rep = commit_package(&mut pkg, old_path, output, has_changes, commit)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&rep, output, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Diffed {} -> {} (unchanged={}, modified={}, inserted={}, deleted={}, +{} <w:ins>, -{} <w:del>) -> {}",
@@ -548,6 +593,7 @@ pub fn cmd_comments_resolve(
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let done = !reopen;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let changed = apply_comments_resolve(&mut pkg, comment_id, done)?;
@@ -563,10 +609,7 @@ pub fn cmd_comments_resolve(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let state = if done { "resolved" } else { "reopened" };
@@ -737,6 +780,19 @@ pub fn apply_review_merge_feedback(
     comments_only: bool,
     commit: CommitOptions,
 ) -> Result<MergeFeedbackCliReport, String> {
+    apply_review_merge_feedback_with_hashes(base, into, from, output, comments_only, commit)
+        .map(|(rep, _)| rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_review_merge_feedback_with_hashes(
+    base: &Path,
+    into: &Path,
+    from: &Path,
+    output: &Path,
+    comments_only: bool,
+    commit: CommitOptions,
+) -> Result<(MergeFeedbackCliReport, WriteHashes), String> {
     let mut commit_for_save = commit.clone();
     if let Some(ref expected) = commit.expected_sha256 {
         let expected_norm = expected.trim().to_ascii_lowercase();
@@ -780,11 +836,15 @@ pub fn apply_review_merge_feedback(
     };
 
     let save_rep = commit_package(&mut into_pkg, into, output, false, commit_for_save)?;
-    Ok(MergeFeedbackCliReport {
-        report: rep,
-        dry_run,
-        destination: save_rep.map(|r| r.destination.display().to_string()),
-    })
+    let hashes = WriteHashes::from_commit(output, dry_run, save_rep.as_ref());
+    Ok((
+        MergeFeedbackCliReport {
+            report: rep,
+            dry_run,
+            destination: save_rep.map(|r| r.destination.display().to_string()),
+        },
+        hashes,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -797,12 +857,10 @@ pub fn cmd_review_merge_feedback(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let cli_rep = apply_review_merge_feedback(base, into, from, output, comments_only, commit)?;
+    let (cli_rep, hashes) =
+        apply_review_merge_feedback_with_hashes(base, into, from, output, comments_only, commit)?;
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&cli_rep, &hashes)?;
     } else {
         let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let dest = cli_rep
@@ -887,6 +945,14 @@ pub fn apply_review_export_clean(
     out_path: &Path,
     opts: &ExportCleanOptions,
 ) -> Result<ExportCleanReport, String> {
+    apply_review_export_clean_with_hashes(src_path, out_path, opts).map(|(rep, _)| rep)
+}
+
+fn apply_review_export_clean_with_hashes(
+    src_path: &Path,
+    out_path: &Path,
+    opts: &ExportCleanOptions,
+) -> Result<(ExportCleanReport, WriteHashes), String> {
     let canon_src = normalize_canonical_path(
         std::fs::canonicalize(src_path)
             .map_err(|e| format!("cannot access '{}': {e}", src_path.display()))?,
@@ -1040,11 +1106,12 @@ pub fn apply_review_export_clean(
             diff: false,
         },
     )?;
+    let hashes = WriteHashes::from_commit(out_path, opts.dry_run, save_rep.as_ref());
     if let Some(sr) = save_rep {
         report.output = sr.destination.display().to_string();
     }
 
-    Ok(report)
+    Ok((report, hashes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1064,13 +1131,10 @@ pub fn cmd_review_export_clean(
         dry_run: commit.dry_run,
         expected_sha256: commit.expected_sha256,
     };
-    let rep = apply_review_export_clean(src_path, out_path, &opts)?;
+    let (rep, hashes) = apply_review_export_clean_with_hashes(src_path, out_path, &opts)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        emit_write_json_with_hashes(&rep, &hashes)?;
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1342,6 +1406,18 @@ mod tests {
 
         let all_listed = apply_review_list_with_part(&pkg, None).unwrap();
         assert_eq!(all_listed.len(), 5);
+        let scoped_doc = apply_review_list_with_scope(
+            &pkg,
+            None,
+            &ScopeQuery {
+                paras: vec!["p0".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scoped_doc.len(), 1);
+        assert_eq!(scoped_doc[0].para_idx, Some(0));
+        assert_eq!(scoped_doc[0].part.as_deref(), Some("word/document.xml"));
         let fn_only = apply_review_list_with_part(&pkg, Some("footnotes.xml")).unwrap();
         assert_eq!(fn_only.len(), 1);
         assert_eq!(fn_only[0].part.as_deref(), Some("word/footnotes.xml"));

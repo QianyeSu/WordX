@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -896,10 +896,199 @@ pub fn strip_comments_in_parts(
     Ok((updated_parts, total_stripped))
 }
 
+struct MergeGroup {
+    first_start: usize,
+    last_end: usize,
+    merged_starts: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AppliedOp {
+    span: ByteSpan,
+    repl_len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct WorkingPara {
+    orig_indices: Vec<usize>,
+    span: ByteSpan,
+    modified: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PostParaOrigin {
+    orig_indices: Vec<usize>,
+    modified: bool,
+}
+
+fn map_offset(off: usize, ops: &[AppliedOp], prefix_deltas: &[isize]) -> usize {
+    let count = ops.partition_point(|op| op.span.end <= off);
+    (off as isize + prefix_deltas[count]) as usize
+}
+
+fn build_working_paras(
+    orig_idx: &DocumentIndex,
+    merge_groups: &[MergeGroup],
+    merge_ops: &[AppliedOp],
+) -> Vec<WorkingPara> {
+    if merge_ops.is_empty() || merge_groups.is_empty() {
+        return orig_idx
+            .paragraphs
+            .iter()
+            .map(|p| WorkingPara {
+                orig_indices: vec![p.index],
+                span: p.span,
+                modified: false,
+            })
+            .collect();
+    }
+
+    let mut merged_into: HashMap<usize, usize> = HashMap::new();
+    let mut group_end: HashMap<usize, usize> = HashMap::new();
+    for g in merge_groups {
+        group_end.insert(g.first_start, g.last_end);
+        for &ms in &g.merged_starts {
+            merged_into.insert(ms, g.first_start);
+        }
+    }
+
+    let mut prefix_deltas = Vec::with_capacity(merge_ops.len() + 1);
+    prefix_deltas.push(0isize);
+    for op in merge_ops {
+        let prev = *prefix_deltas.last().unwrap();
+        let delta = op.repl_len as isize - op.span.len() as isize;
+        prefix_deltas.push(prev + delta);
+    }
+
+    let mut working_paras: Vec<WorkingPara> = Vec::with_capacity(orig_idx.paragraphs.len());
+    let mut first_start_to_wp: HashMap<usize, usize> = HashMap::new();
+    for p in &orig_idx.paragraphs {
+        if merged_into.contains_key(&p.span.start) {
+            continue;
+        }
+        let orig_end = group_end.get(&p.span.start).copied().unwrap_or(p.span.end);
+        let is_merged_head = group_end.contains_key(&p.span.start);
+        let wp_idx = working_paras.len();
+        if is_merged_head {
+            first_start_to_wp.insert(p.span.start, wp_idx);
+        }
+        working_paras.push(WorkingPara {
+            orig_indices: vec![p.index],
+            span: ByteSpan {
+                start: map_offset(p.span.start, merge_ops, &prefix_deltas),
+                end: map_offset(orig_end, merge_ops, &prefix_deltas),
+            },
+            modified: is_merged_head,
+        });
+    }
+
+    for p in &orig_idx.paragraphs {
+        if let Some(&first_start) = merged_into.get(&p.span.start)
+            && let Some(&wp_idx) = first_start_to_wp.get(&first_start)
+        {
+            working_paras[wp_idx].orig_indices.push(p.index);
+        }
+    }
+
+    working_paras
+}
+
+fn finalize_post_para_origins(
+    working_paras: Vec<WorkingPara>,
+    ops: &[AppliedOp],
+) -> HashMap<usize, PostParaOrigin> {
+    if ops.is_empty() {
+        return working_paras
+            .into_iter()
+            .map(|wp| {
+                (
+                    wp.span.start,
+                    PostParaOrigin {
+                        orig_indices: wp.orig_indices,
+                        modified: wp.modified,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    let mut surviving: Vec<WorkingPara> = Vec::with_capacity(working_paras.len());
+    for wp in working_paras {
+        let idx = ops.partition_point(|op| op.span.start <= wp.span.start);
+        let deleted = idx > 0 && ops[idx - 1].repl_len == 0 && ops[idx - 1].span.end >= wp.span.end;
+        if !deleted {
+            surviving.push(wp);
+        }
+    }
+
+    let mut active: Vec<usize> = Vec::new();
+    let mut next_wp = 0usize;
+    for op in ops {
+        while next_wp < surviving.len() && surviving[next_wp].span.start <= op.span.start {
+            let wp_start = surviving[next_wp].span.start;
+            while let Some(&top) = active.last() {
+                if surviving[top].span.end <= wp_start {
+                    active.pop();
+                } else {
+                    break;
+                }
+            }
+            active.push(next_wp);
+            next_wp += 1;
+        }
+        while let Some(&top) = active.last() {
+            if surviving[top].span.end <= op.span.start {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(&inner_idx) = active
+            .iter()
+            .rev()
+            .find(|&&i| op.span.end <= surviving[i].span.end)
+        {
+            surviving[inner_idx].modified = true;
+        }
+    }
+
+    let mut prefix_deltas = Vec::with_capacity(ops.len() + 1);
+    prefix_deltas.push(0isize);
+    for op in ops {
+        let prev = *prefix_deltas.last().unwrap();
+        let delta = op.repl_len as isize - op.span.len() as isize;
+        prefix_deltas.push(prev + delta);
+    }
+
+    let mut result = HashMap::with_capacity(surviving.len());
+    for wp in surviving {
+        let post_start = map_offset(wp.span.start, ops, &prefix_deltas);
+        result.insert(
+            post_start,
+            PostParaOrigin {
+                orig_indices: wp.orig_indices,
+                modified: wp.modified,
+            },
+        );
+    }
+    result
+}
+
+fn count_double_spaces(text: &str) -> usize {
+    text.as_bytes().windows(2).filter(|w| *w == b"  ").count()
+}
+
+fn count_space_before_punct(text: &str) -> usize {
+    text.as_bytes()
+        .windows(2)
+        .filter(|w| matches!(*w, b" ." | b" ," | b" ;"))
+        .count()
+}
+
 fn merge_deleted_para_breaks_for_accept(
     xml: &str,
     filter: Option<&RevisionFilter>,
-) -> Result<(String, usize), ReviewError> {
+) -> Result<(String, usize, Vec<MergeGroup>, Vec<AppliedOp>), ReviewError> {
     #[derive(Clone)]
     struct ParaInfo {
         span: ByteSpan,
@@ -1261,6 +1450,8 @@ fn merge_deleted_para_breaks_for_accept(
     }
 
     let mut patches = PatchSet::new();
+    let mut ops: Vec<AppliedOp> = Vec::new();
+    let mut merge_groups: Vec<MergeGroup> = Vec::new();
     let mut merged_count = 0usize;
 
     for items in completed_containers {
@@ -1321,17 +1512,42 @@ fn merge_deleted_para_breaks_for_accept(
 
             if tail_ppr_extra.is_empty() {
                 patches.delete(del_span);
+                ops.push(AppliedOp {
+                    span: del_span,
+                    repl_len: 0,
+                });
             } else if let Some(ppr_close) = first.ppr_close_start {
                 if del_span.end == ppr_close {
+                    ops.push(AppliedOp {
+                        span: del_span,
+                        repl_len: tail_ppr_extra.len(),
+                    });
                     patches.replace(del_span, tail_ppr_extra);
                 } else {
                     patches.delete(del_span);
+                    ops.push(AppliedOp {
+                        span: del_span,
+                        repl_len: 0,
+                    });
+                    ops.push(AppliedOp {
+                        span: ByteSpan {
+                            start: ppr_close,
+                            end: ppr_close,
+                        },
+                        repl_len: tail_ppr_extra.len(),
+                    });
                     patches.insert_at(ppr_close, tail_ppr_extra);
                 }
             } else {
                 patches.delete(del_span);
+                ops.push(AppliedOp {
+                    span: del_span,
+                    repl_len: 0,
+                });
             }
 
+            let mut merged_starts = Vec::with_capacity(end_idx - idx);
+            let mut last_end = first.span.end;
             for k in idx + 1..=end_idx {
                 let ContainerItem::Para(prev) = &items[k - 1] else {
                     unreachable!();
@@ -1339,40 +1555,61 @@ fn merge_deleted_para_breaks_for_accept(
                 let ContainerItem::Para(curr) = &items[k] else {
                     unreachable!();
                 };
+                merged_starts.push(curr.span.start);
+                last_end = curr.span.end;
                 if curr.is_empty {
                     if k == end_idx {
-                        patches.replace(
-                            ByteSpan {
-                                start: prev.close_start,
-                                end: curr.span.end,
-                            },
-                            "</w:p>".to_string(),
-                        );
-                    } else {
-                        patches.delete(ByteSpan {
+                        let sp = ByteSpan {
                             start: prev.close_start,
                             end: curr.span.end,
+                        };
+                        let repl = "</w:p>".to_string();
+                        ops.push(AppliedOp {
+                            span: sp,
+                            repl_len: repl.len(),
+                        });
+                        patches.replace(sp, repl);
+                    } else {
+                        let sp = ByteSpan {
+                            start: prev.close_start,
+                            end: curr.span.end,
+                        };
+                        patches.delete(sp);
+                        ops.push(AppliedOp {
+                            span: sp,
+                            repl_len: 0,
                         });
                     }
                 } else {
                     let curr_content_start = curr.ppr_span.map_or(curr.open_end, |sp| sp.end);
-                    patches.delete(ByteSpan {
+                    let sp = ByteSpan {
                         start: prev.close_start,
                         end: curr_content_start,
+                    };
+                    patches.delete(sp);
+                    ops.push(AppliedOp {
+                        span: sp,
+                        repl_len: 0,
                     });
                 }
                 merged_count += 1;
             }
+            merge_groups.push(MergeGroup {
+                first_start: first.span.start,
+                last_end,
+                merged_starts,
+            });
 
             idx = end_idx + 1;
         }
     }
 
     if patches.is_empty() {
-        return Ok((xml.to_string(), 0));
+        return Ok((xml.to_string(), 0, Vec::new(), Vec::new()));
     }
     let updated = patches.apply(xml)?;
-    Ok((updated, merged_count))
+    ops.sort_by_key(|op| (op.span.start, op.span.end));
+    Ok((updated, merged_count, merge_groups, ops))
 }
 
 /// Accepts all Track Changes (`<w:ins>`, `<w:del>`, property change tags) in
@@ -1431,7 +1668,7 @@ fn accept_revisions_impl(
     index: &DocumentIndex,
     filter: Option<&RevisionFilter>,
 ) -> Result<(String, AcceptReport), ReviewError> {
-    let (merged_doc_cow, para_breaks_merged) =
+    let (merged_doc_cow, para_breaks_merged, merge_groups, merge_ops) =
         merge_deleted_para_breaks_for_accept(doc_xml, filter)?;
     let working_xml = merged_doc_cow.as_str();
 
@@ -1815,8 +2052,13 @@ fn accept_revisions_impl(
 
     let outer_trs = outermost_spans(deleted_tr_spans);
     let mut patches = PatchSet::new();
+    let mut applied_ops: Vec<AppliedOp> = Vec::new();
     for sp in &outer_trs {
         patches.delete(*sp);
+        applied_ops.push(AppliedOp {
+            span: *sp,
+            repl_len: 0,
+        });
     }
     for sp in pending_deletes {
         if outer_trs
@@ -1826,11 +2068,23 @@ fn accept_revisions_impl(
             continue;
         }
         patches.delete(sp);
+        applied_ops.push(AppliedOp {
+            span: sp,
+            repl_len: 0,
+        });
     }
 
     let had_mutations = !patches.is_empty() || para_breaks_merged > 0;
     let updated = patches.apply(working_xml)?;
-    let hazards = audit_post_revision_hazards(index, &updated, had_mutations, false)?;
+    let post_para_origins = if had_mutations {
+        applied_ops.sort_by_key(|op| (op.span.start, op.span.end));
+        let working_paras = build_working_paras(index, &merge_groups, &merge_ops);
+        finalize_post_para_origins(working_paras, &applied_ops)
+    } else {
+        HashMap::new()
+    };
+    let hazards =
+        audit_post_revision_hazards(index, &updated, had_mutations, false, &post_para_origins)?;
 
     Ok((
         updated,
@@ -2439,8 +2693,13 @@ pub fn reject_revisions(
 
     let outer_trs = outermost_spans(deleted_tr_spans);
     let mut patches = PatchSet::new();
+    let mut applied_ops: Vec<AppliedOp> = Vec::new();
     for sp in &outer_trs {
         patches.delete(*sp);
+        applied_ops.push(AppliedOp {
+            span: *sp,
+            repl_len: 0,
+        });
     }
     for (sp, repl) in &kept_prs {
         if outer_trs
@@ -2449,6 +2708,10 @@ pub fn reject_revisions(
         {
             continue;
         }
+        applied_ops.push(AppliedOp {
+            span: *sp,
+            repl_len: repl.len(),
+        });
         patches.replace(*sp, repl.clone());
     }
     for (sp, repl) in pending_ops {
@@ -2461,12 +2724,24 @@ pub fn reject_revisions(
         {
             continue;
         }
+        applied_ops.push(AppliedOp {
+            span: sp,
+            repl_len: repl.len(),
+        });
         patches.replace(sp, repl);
     }
 
     let had_mutations = !patches.is_empty();
     let updated = patches.apply(doc_xml)?;
-    let hazards = audit_post_revision_hazards(index, &updated, had_mutations, true)?;
+    let post_para_origins = if had_mutations {
+        applied_ops.sort_by_key(|op| (op.span.start, op.span.end));
+        let working_paras = build_working_paras(index, &[], &[]);
+        finalize_post_para_origins(working_paras, &applied_ops)
+    } else {
+        HashMap::new()
+    };
+    let hazards =
+        audit_post_revision_hazards(index, &updated, had_mutations, true, &post_para_origins)?;
 
     Ok((
         updated,
@@ -2702,6 +2977,7 @@ fn audit_post_revision_hazards(
     updated: &str,
     had_mutations: bool,
     is_reject: bool,
+    post_para_origins: &HashMap<usize, PostParaOrigin>,
 ) -> Result<Vec<AcceptHazard>, ReviewError> {
     let mut hazards = Vec::new();
     let parsed_post;
@@ -2713,43 +2989,74 @@ fn audit_post_revision_hazards(
     };
     let verb = if is_reject { "rejecting" } else { "accepting" };
 
-    for p in &post_idx.paragraphs {
-        let clean = p.final_text.trim();
-        if p.has_math && !clean.chars().any(|c| c.is_alphanumeric()) {
-            let had_orig_text = orig_idx.paragraphs.get(p.index).is_some_and(|op| {
-                op.has_revisions
-                    && if is_reject {
-                        !op.final_text.trim().is_empty()
+    if had_mutations {
+        for p in &post_idx.paragraphs {
+            let Some(origin) = post_para_origins.get(&p.span.start) else {
+                continue;
+            };
+            if !origin.modified {
+                continue;
+            }
+            let clean = p.final_text.trim();
+            if p.has_math && !clean.chars().any(|c| c.is_alphanumeric()) {
+                let had_orig_text = origin.orig_indices.iter().any(|&oi| {
+                    orig_idx.paragraphs.get(oi).is_some_and(|op| {
+                        op.has_revisions
+                            && if is_reject {
+                                !op.final_text.trim().is_empty()
+                            } else {
+                                !op.original_text.trim().is_empty()
+                            }
+                    })
+                });
+                if had_orig_text {
+                    hazards.push(AcceptHazard {
+                        code: "H001".to_string(),
+                        para_idx: Some(p.index),
+                        message: format!(
+                            "possible orphan <m:oMath> remaining after {verb} revisions"
+                        ),
+                        snippet: p.span.slice(updated).chars().take(120).collect(),
+                    });
+                }
+            }
+
+            let (pre_h002, pre_h003) = origin
+                .orig_indices
+                .iter()
+                .filter_map(|&oi| orig_idx.paragraphs.get(oi))
+                .fold((0usize, 0usize), |(h2, h3), op| {
+                    let base_text = if is_reject {
+                        op.final_text.trim()
                     } else {
-                        !op.original_text.trim().is_empty()
-                    }
-            });
-            if had_orig_text {
+                        op.original_text.trim()
+                    };
+                    (
+                        h2 + count_double_spaces(base_text),
+                        h3 + count_space_before_punct(base_text),
+                    )
+                });
+            let post_h002 = count_double_spaces(clean);
+            let post_h003 = count_space_before_punct(clean);
+
+            if post_h002 > pre_h002 {
                 hazards.push(AcceptHazard {
-                    code: "H001".to_string(),
+                    code: "H002".to_string(),
                     para_idx: Some(p.index),
-                    message: format!("possible orphan <m:oMath> remaining after {verb} revisions"),
-                    snippet: p.span.slice(updated).chars().take(120).collect(),
+                    message: format!("double space '  ' detected after {verb} revisions"),
+                    snippet: clean.chars().take(100).collect(),
                 });
             }
-        }
-        if clean.contains("  ") {
-            hazards.push(AcceptHazard {
-                code: "H002".to_string(),
-                para_idx: Some(p.index),
-                message: format!("double space '  ' detected after {verb} revisions"),
-                snippet: clean.chars().take(100).collect(),
-            });
-        }
-        if clean.contains(" .") || clean.contains(" ,") || clean.contains(" ;") {
-            hazards.push(AcceptHazard {
-                code: "H003".to_string(),
-                para_idx: Some(p.index),
-                message: format!(
-                    "stray space before punctuation (' .', ' ,', or ' ;') after {verb} revisions"
-                ),
-                snippet: clean.chars().take(100).collect(),
-            });
+            if post_h003 > pre_h003 {
+                hazards.push(AcceptHazard {
+                    code: "H003".to_string(),
+                    para_idx: Some(p.index),
+                    message: format!(
+                        "stray space before punctuation (' .', ' ,', or ' ;') after {verb} revisions"
+                    ),
+                    snippet: clean.chars().take(100).collect(),
+                });
+            }
         }
     }
 
@@ -3417,8 +3724,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(acc_out, doc);
-        assert!(acc_rep.hazards.iter().any(|h| h.code == "H002"));
-        assert!(acc_rep.hazards.iter().any(|h| h.code == "H003"));
+        assert!(acc_rep.hazards.is_empty());
 
         let (rej_out, rej_rep) = reject_revisions(
             doc,
@@ -3431,8 +3737,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rej_out, doc);
-        assert!(rej_rep.hazards.iter().any(|h| h.code == "H002"));
-        assert!(rej_rep.hazards.iter().any(|h| h.code == "H003"));
+        assert!(rej_rep.hazards.is_empty());
+
+        // Structural checks H004/H005 still run on orig_idx even when !had_mutations,
+        // while H001-H003 stay suppressed.
+        let doc_struct = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>Double  space .</w:t></w:r></w:p>"#,
+            r#"<w:p><w:ins w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins><w:del w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>b</w:delText></w:r></w:del><w:moveFromRangeEnd w:id="77"/></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx_s = DocumentIndex::parse(doc_struct).unwrap();
+        let (acc_s, acc_s_rep) = accept_revisions(
+            doc_struct,
+            &idx_s,
+            &RevisionFilter {
+                ids: vec!["999".to_string()],
+                author: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(acc_s, doc_struct);
+        let acc_codes: Vec<&str> = acc_s_rep.hazards.iter().map(|h| h.code.as_str()).collect();
+        assert_eq!(acc_codes, vec!["H004", "H005"]);
+
+        let (rej_s, rej_s_rep) = reject_revisions(
+            doc_struct,
+            &idx_s,
+            &RevisionFilter {
+                ids: vec!["999".to_string()],
+                author: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(rej_s, doc_struct);
+        let rej_codes: Vec<&str> = rej_s_rep.hazards.iter().map(|h| h.code.as_str()).collect();
+        assert_eq!(rej_codes, vec!["H004", "H005"]);
     }
 
     #[test]
@@ -3919,5 +4260,190 @@ mod tests {
         assert!(!rej_row1.contains("<w:del"));
         assert!(!rej_row1.contains("<w:trPrChange"));
         assert!(rej_row1.contains("<w:tblHeader/>"));
+    }
+
+    #[test]
+    fn untouched_template_spacing_never_triggers_false_h002_h003() {
+        let doc_clean = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>姓  名</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve"> .</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Template . , ;</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">姓  名 </w:t></w:r><w:ins w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t>ok</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p><w:ins w:id="4" w:author="Carol" w:date="2026-01-01T00:00:00Z"><w:r><w:t>clean</w:t></w:r></w:ins></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx_clean = DocumentIndex::parse(doc_clean).unwrap();
+
+        let (_, rep_acc_all) = accept_all_revisions(doc_clean, &idx_clean).unwrap();
+        assert!(rep_acc_all.hazards.is_empty());
+
+        let (_, rep_rej_all) = reject_all_revisions(doc_clean, &idx_clean).unwrap();
+        assert!(rep_rej_all.hazards.is_empty());
+
+        let (_, rep_rej_id) = reject_revisions(
+            doc_clean,
+            &idx_clean,
+            &RevisionFilter {
+                ids: vec!["1".to_string()],
+                author: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(rep_rej_id.hazards.is_empty());
+
+        // Scoped accept/reject must also skip untouched paragraphs that have revisions by other authors.
+        let doc_unmatched = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>姓  名</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Template .</w:t></w:r></w:p>"#,
+            r#"<w:p><w:ins w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t>ok</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">a </w:t></w:r><w:del w:id="2" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>word</w:delText></w:r></w:del><w:r><w:t xml:space="preserve"> b</w:t></w:r></w:p>"#,
+            r#"<w:p><w:del w:id="3" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx_unmatched = DocumentIndex::parse(doc_unmatched).unwrap();
+        let (_, rep_acc_alice) = accept_revisions(
+            doc_unmatched,
+            &idx_unmatched,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Alice".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(rep_acc_alice.hazards.is_empty());
+
+        let (_, rep_rej_id1) = reject_revisions(
+            doc_unmatched,
+            &idx_unmatched,
+            &RevisionFilter {
+                ids: vec!["1".to_string()],
+                author: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(rep_rej_id1.hazards.is_empty());
+    }
+
+    #[test]
+    fn real_h002_and_h003_still_fire_on_accept_del_and_reject_ins() {
+        let doc_accept = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">a </w:t></w:r><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>word</w:delText></w:r></w:del><w:r><w:t xml:space="preserve"> b</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">word </w:t></w:r><w:del w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">foo  bar </w:t></w:r><w:del w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del><w:r><w:t xml:space="preserve"> baz</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx_a = DocumentIndex::parse(doc_accept).unwrap();
+        let (_, rep_a) = accept_all_revisions(doc_accept, &idx_a).unwrap();
+        let codes_a: Vec<(String, Option<usize>)> = rep_a
+            .hazards
+            .iter()
+            .map(|h| (h.code.clone(), h.para_idx))
+            .collect();
+        assert_eq!(
+            codes_a,
+            vec![
+                ("H002".to_string(), Some(0)),
+                ("H003".to_string(), Some(1)),
+                ("H002".to_string(), Some(2)),
+            ]
+        );
+
+        let doc_reject = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">a </w:t></w:r><w:ins w:id="4" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>word</w:t></w:r></w:ins><w:r><w:t xml:space="preserve"> b</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">word </w:t></w:r><w:ins w:id="5" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>added</w:t></w:r></w:ins><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">foo , bar </w:t></w:r><w:ins w:id="6" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>added</w:t></w:r></w:ins><w:r><w:t>;</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx_r = DocumentIndex::parse(doc_reject).unwrap();
+        let (_, rep_r) = reject_all_revisions(doc_reject, &idx_r).unwrap();
+        let codes_r: Vec<(String, Option<usize>)> = rep_r
+            .hazards
+            .iter()
+            .map(|h| (h.code.clone(), h.para_idx))
+            .collect();
+        assert_eq!(
+            codes_r,
+            vec![
+                ("H002".to_string(), Some(0)),
+                ("H003".to_string(), Some(1)),
+                ("H003".to_string(), Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_para_breaks_and_deleted_rows_preserve_hazard_index_alignment() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">First </w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve"> second</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:trPr><w:del w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:trPr><w:tc><w:p><w:r><w:t>Deleted row</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t>姓  名</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Template .</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">x </w:t></w:r><w:del w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>y</w:delText></w:r></w:del><w:r><w:t xml:space="preserve"> z</w:t></w:r></w:p>"#,
+            r#"<w:p><w:del w:id="4" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 7);
+        let (out, rep) = accept_all_revisions(doc, &idx).unwrap();
+        verify_well_formed_xml(&out).unwrap();
+        assert_eq!(rep.para_breaks_merged, 1);
+        let post_idx = DocumentIndex::parse(&out).unwrap();
+        assert_eq!(post_idx.paragraphs.len(), 5);
+        assert_eq!(post_idx.paragraphs[0].final_text, "First  second");
+
+        // p0 (merged "First  second") -> H002 at 0; post p1 ("姓  名") & p2 ("Template .") -> 0 hazards;
+        // post p3 ("x  z") -> H002 at 3; post p4 (orphan math) -> H001 at 4.
+        let codes: Vec<(String, Option<usize>)> = rep
+            .hazards
+            .iter()
+            .map(|h| (h.code.clone(), h.para_idx))
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("H002".to_string(), Some(0)),
+                ("H002".to_string(), Some(3)),
+                ("H001".to_string(), Some(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_textbox_edit_does_not_falsely_flag_host_paragraph() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+            r#"<w:body><w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">a </w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>old</w:delText></w:r></w:del>"#,
+            r#"<w:r><w:t xml:space="preserve"> b</w:t></w:r>"#,
+            r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p><w:ins w:id="2" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t>box text</w:t></w:r></w:ins></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (out, rep) = accept_revisions(
+            doc,
+            &idx,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Alice".to_string()),
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&out).unwrap();
+        assert_eq!(rep.ins_unwrapped, 1);
+        assert!(rep.hazards.is_empty());
     }
 }

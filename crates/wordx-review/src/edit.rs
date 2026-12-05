@@ -235,12 +235,566 @@ fn find_rpr_at_cluster_offset<'a>(
     None
 }
 
-fn rpr_at_cluster_offset<'a>(
-    cluster: &'a EditableCluster,
-    run_offsets: &[(usize, usize)],
-    abs_offset: usize,
-) -> Option<&'a str> {
-    find_rpr_at_cluster_offset(cluster, run_offsets, abs_offset).flatten()
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RprStyleFlags {
+    bold: bool,
+    italic: bool,
+    sup: bool,
+    sub: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RprLocalProps {
+    bold: bool,
+    bold_cs: bool,
+    italic: bool,
+    italic_cs: bool,
+    underline: Option<String>,
+    strike: bool,
+    dstrike: bool,
+    vert_align: Option<String>,
+}
+
+impl RprLocalProps {
+    fn style_flags(&self) -> RprStyleFlags {
+        RprStyleFlags {
+            bold: self.bold,
+            italic: self.italic,
+            sup: self.vert_align.as_deref() == Some("superscript"),
+            sub: self.vert_align.as_deref() == Some("subscript"),
+        }
+    }
+
+    fn has_any_local_formatting(&self) -> bool {
+        self.bold
+            || self.bold_cs
+            || self.italic
+            || self.italic_cs
+            || self.underline.is_some()
+            || self.strike
+            || self.dstrike
+            || self.vert_align.is_some()
+    }
+}
+
+fn is_rpr_local_toggle_or_vert_align(name: &str) -> bool {
+    matches!(
+        name,
+        "w:vertAlign" | "w:b" | "w:bCs" | "w:i" | "w:iCs" | "w:u" | "w:strike" | "w:dstrike"
+    )
+}
+
+fn parse_w_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == "w:val" {
+            return !crate::is_bytes_disabled_on_off(a.value.as_ref().as_bytes());
+        }
+    }
+    true
+}
+
+fn parse_rpr_local_props(rpr_xml: Option<&str>) -> RprLocalProps {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut props = RprLocalProps::default();
+    let Some(xml) = rpr_xml else {
+        return props;
+    };
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth: usize = 0;
+    let mut saw_root_rpr = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                if depth == 0 {
+                    if e.name().as_ref() == "w:rPr" {
+                        saw_root_rpr = true;
+                    }
+                    depth = 1;
+                    continue;
+                }
+                if saw_root_rpr && depth == 1 {
+                    apply_rpr_element_to_props(e, &mut props);
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(ref e)) => {
+                if depth == 0 {
+                    break;
+                }
+                if saw_root_rpr && depth == 1 {
+                    apply_rpr_element_to_props(e, &mut props);
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+            }
+            Ok(_) => {}
+        }
+    }
+    props
+}
+
+fn apply_rpr_element_to_props(e: &quick_xml::events::BytesStart<'_>, props: &mut RprLocalProps) {
+    match e.name().as_ref() {
+        "w:b" => props.bold = parse_w_on_off(e),
+        "w:bCs" => props.bold_cs = parse_w_on_off(e),
+        "w:i" => props.italic = parse_w_on_off(e),
+        "w:iCs" => props.italic_cs = parse_w_on_off(e),
+        "w:strike" => props.strike = parse_w_on_off(e),
+        "w:dstrike" => props.dstrike = parse_w_on_off(e),
+        "w:u" => {
+            let mut val: Option<String> = Some(String::new());
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val" {
+                    let v = wordx_span::decode_attr_value(&a)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| a.value.to_string());
+                    if v.eq_ignore_ascii_case("none") || v.is_empty() {
+                        val = None;
+                    } else {
+                        val = Some(v);
+                    }
+                }
+            }
+            props.underline = val;
+        }
+        "w:vertAlign" => {
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val" {
+                    let v = wordx_span::decode_attr_value(&a)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| a.value.to_string());
+                    if v.eq_ignore_ascii_case("superscript") {
+                        props.vert_align = Some("superscript".to_string());
+                    } else if v.eq_ignore_ascii_case("subscript") {
+                        props.vert_align = Some("subscript".to_string());
+                    } else {
+                        props.vert_align = None;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rpr_contains_any_local_tag(rpr_xml: Option<&str>) -> bool {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let Some(xml) = rpr_xml else {
+        return false;
+    };
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth: usize = 0;
+    let mut saw_root_rpr = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Start(ref e)) => {
+                if depth == 0 {
+                    if e.name().as_ref() == "w:rPr" {
+                        saw_root_rpr = true;
+                    }
+                    depth = 1;
+                    continue;
+                }
+                if saw_root_rpr
+                    && depth == 1
+                    && is_rpr_local_toggle_or_vert_align(e.name().as_ref())
+                {
+                    return true;
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(ref e)) => {
+                if depth == 0 {
+                    return false;
+                }
+                if saw_root_rpr
+                    && depth == 1
+                    && is_rpr_local_toggle_or_vert_align(e.name().as_ref())
+                {
+                    return true;
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+fn strip_local_formatting_from_rpr(rpr_xml: &str) -> Option<String> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    if rpr_xml.trim().is_empty() {
+        return None;
+    }
+    let mut reader = Reader::from_str(rpr_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut elem_depth: usize = 0;
+    let mut strip_depth: usize = 0;
+    let mut strip_start: usize = 0;
+    let mut has_remaining_child = false;
+    let mut saw_root_rpr = false;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Err(_) => return Some(rpr_xml.to_string()),
+            Ok(ev) => ev,
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Start(ref e) => {
+                let name = e.name();
+                if elem_depth == 0 {
+                    if name.as_ref() == "w:rPr" {
+                        saw_root_rpr = true;
+                    }
+                    elem_depth = 1;
+                    continue;
+                }
+                if strip_depth > 0 {
+                    strip_depth += 1;
+                } else if saw_root_rpr
+                    && elem_depth == 1
+                    && is_rpr_local_toggle_or_vert_align(name.as_ref())
+                {
+                    strip_start = ev_start;
+                    strip_depth = 1;
+                } else if elem_depth == 1 {
+                    has_remaining_child = true;
+                }
+                elem_depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let name = e.name();
+                if elem_depth == 0 {
+                    if name.as_ref() == "w:rPr" {
+                        return None;
+                    }
+                    return Some(rpr_xml.to_string());
+                }
+                if strip_depth > 0 {
+                    continue;
+                }
+                if saw_root_rpr
+                    && elem_depth == 1
+                    && is_rpr_local_toggle_or_vert_align(name.as_ref())
+                {
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                } else if elem_depth == 1 {
+                    has_remaining_child = true;
+                }
+            }
+            Event::End(_) => {
+                if elem_depth == 0 {
+                    continue;
+                }
+                elem_depth -= 1;
+                if strip_depth > 0 {
+                    strip_depth -= 1;
+                    if strip_depth == 0 {
+                        patches.delete(ByteSpan {
+                            start: strip_start,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            Event::Text(ref t) => {
+                if elem_depth == 1
+                    && strip_depth == 0
+                    && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
+                {
+                    has_remaining_child = true;
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
+                has_remaining_child |= elem_depth == 1 && strip_depth == 0;
+            }
+            _ => {}
+        }
+    }
+
+    if saw_root_rpr && !has_remaining_child {
+        return None;
+    }
+    if patches.is_empty() {
+        return Some(rpr_xml.to_string());
+    }
+    patches.apply(rpr_xml).ok()
+}
+
+fn apply_local_props_to_baseline(
+    baseline_rpr: Option<&str>,
+    props: &RprLocalProps,
+) -> Option<String> {
+    if !props.has_any_local_formatting() {
+        return baseline_rpr.map(str::to_string);
+    }
+    let mut extra = String::new();
+    if props.bold {
+        extra.push_str("<w:b/>");
+    }
+    if props.bold_cs {
+        extra.push_str("<w:bCs/>");
+    }
+    if props.italic {
+        extra.push_str("<w:i/>");
+    }
+    if props.italic_cs {
+        extra.push_str("<w:iCs/>");
+    }
+    if let Some(u) = &props.underline {
+        if u.is_empty() {
+            extra.push_str("<w:u/>");
+        } else {
+            extra.push_str(&format!(
+                r#"<w:u w:val="{}"/>"#,
+                wordx_span::escape_xml_attr(u)
+            ));
+        }
+    }
+    if props.strike {
+        extra.push_str("<w:strike/>");
+    }
+    if props.dstrike {
+        extra.push_str("<w:dstrike/>");
+    }
+    if let Some(va) = &props.vert_align {
+        extra.push_str(&format!(
+            r#"<w:vertAlign w:val="{}"/>"#,
+            wordx_span::escape_xml_attr(va)
+        ));
+    }
+    match baseline_rpr {
+        Some(base) if base.ends_with("</w:rPr>") => {
+            let prefix = &base[..base.len() - "</w:rPr>".len()];
+            Some(format!("{prefix}{extra}</w:rPr>"))
+        }
+        Some("<w:rPr/>") => Some(format!("<w:rPr>{extra}</w:rPr>")),
+        Some(base) => Some(base.to_string()),
+        None => Some(format!("<w:rPr>{extra}</w:rPr>")),
+    }
+}
+
+fn pick_majority_rpr<'a>(weighted: &[(Option<&'a str>, usize)]) -> Option<Option<&'a str>> {
+    let mut counts: Vec<(Option<&'a str>, usize)> = Vec::new();
+    for &(rpr, weight) in weighted {
+        if let Some(entry) = counts.iter_mut().find(|(k, _)| *k == rpr) {
+            entry.1 += weight;
+        } else {
+            counts.push((rpr, weight));
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(_, w)| w)
+        .map(|(rpr, _)| rpr)
+}
+
+fn compute_baseline_rpr<'a, I>(runs: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a EditableRun>,
+{
+    let mut clean_non_toggle: Vec<(Option<&'a str>, usize)> = Vec::new();
+    let mut non_vert_align: Vec<(Option<&'a str>, usize)> = Vec::new();
+    let mut all_runs: Vec<(Option<&'a str>, usize)> = Vec::new();
+
+    for r in runs {
+        let weight = r.text.len().max(1);
+        let rpr = r.rpr_xml.as_deref();
+        all_runs.push((rpr, weight));
+        let props = parse_rpr_local_props(rpr);
+        if props.vert_align.is_none() {
+            non_vert_align.push((rpr, weight));
+            if !rpr_contains_any_local_tag(rpr) {
+                clean_non_toggle.push((rpr, weight));
+            }
+        }
+    }
+
+    if let Some(winner) = pick_majority_rpr(&clean_non_toggle) {
+        return winner.map(str::to_string);
+    }
+    if let Some(winner) = pick_majority_rpr(&non_vert_align) {
+        return winner.and_then(strip_local_formatting_from_rpr);
+    }
+    pick_majority_rpr(&all_runs).and_then(|r| r.and_then(strip_local_formatting_from_rpr))
+}
+
+fn uniform_rpr_in_slice<'a, I>(runs: I, m_start: usize, m_end: usize) -> Option<Option<&'a str>>
+where
+    I: IntoIterator<Item = (&'a EditableRun, usize, usize)>,
+{
+    let mut seen: Option<Option<&'a str>> = None;
+    for (r, rs, re) in runs {
+        if re <= m_start || rs >= m_end {
+            continue;
+        }
+        let rpr = r.rpr_xml.as_deref();
+        match seen {
+            None => seen = Some(rpr),
+            Some(prev) if prev == rpr => {}
+            Some(_) => return None,
+        }
+    }
+    seen
+}
+
+fn resolve_match_base_rpr<'a, I>(
+    runs: I,
+    m_start: usize,
+    m_end: usize,
+    baseline_rpr: Option<&str>,
+) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a EditableRun, usize, usize)>,
+{
+    let mut overlapping: Vec<Option<&'a str>> = Vec::new();
+    for (r, rs, re) in runs {
+        if re <= m_start || rs >= m_end {
+            continue;
+        }
+        overlapping.push(r.rpr_xml.as_deref());
+    }
+    let Some(&first) = overlapping.first() else {
+        return baseline_rpr.map(str::to_string);
+    };
+    if overlapping.iter().all(|&rpr| rpr == first) {
+        return first.map(str::to_string);
+    }
+    let mut shared = parse_rpr_local_props(first);
+    for &rpr in &overlapping[1..] {
+        let p = parse_rpr_local_props(rpr);
+        shared.bold &= p.bold;
+        shared.bold_cs &= p.bold_cs;
+        shared.italic &= p.italic;
+        shared.italic_cs &= p.italic_cs;
+        if shared.underline != p.underline {
+            shared.underline = None;
+        }
+        shared.strike &= p.strike;
+        shared.dstrike &= p.dstrike;
+        if shared.vert_align != p.vert_align {
+            shared.vert_align = None;
+        }
+    }
+    apply_local_props_to_baseline(baseline_rpr, &shared)
+}
+
+fn resolve_insert_plain_rpr(
+    left_rpr: Option<&str>,
+    right_rpr: Option<&str>,
+    uniform_match_rpr: Option<Option<&str>>,
+    baseline_rpr: Option<&str>,
+) -> Option<String> {
+    if let Some(uniform) = uniform_match_rpr {
+        return uniform.map(str::to_string);
+    }
+    let shared = if left_rpr.is_some() && right_rpr.is_some() {
+        let l_props = parse_rpr_local_props(left_rpr);
+        let r_props = parse_rpr_local_props(right_rpr);
+        RprLocalProps {
+            bold: l_props.bold && r_props.bold,
+            bold_cs: l_props.bold_cs && r_props.bold_cs,
+            italic: l_props.italic && r_props.italic,
+            italic_cs: l_props.italic_cs && r_props.italic_cs,
+            underline: if l_props.underline.is_some() && l_props.underline == r_props.underline {
+                l_props.underline
+            } else {
+                None
+            },
+            strike: l_props.strike && r_props.strike,
+            dstrike: l_props.dstrike && r_props.dstrike,
+            vert_align: if l_props.vert_align.is_some() && l_props.vert_align == r_props.vert_align
+            {
+                l_props.vert_align
+            } else {
+                None
+            },
+        }
+    } else {
+        RprLocalProps::default()
+    };
+    apply_local_props_to_baseline(baseline_rpr, &shared)
+}
+
+fn resolve_post_math_plain_rpr(
+    right_rpr: Option<&str>,
+    uniform_match_rpr: Option<Option<&str>>,
+    baseline_rpr: Option<&str>,
+) -> Option<String> {
+    match right_rpr {
+        Some(rr) => {
+            if let Some(Some(uniform)) = uniform_match_rpr
+                && uniform == rr
+                && parse_rpr_local_props(Some(rr)).vert_align.is_none()
+            {
+                return Some(rr.to_string());
+            }
+            let rp = parse_rpr_local_props(Some(rr));
+            if rp.has_any_local_formatting() {
+                strip_local_formatting_from_rpr(rr).or_else(|| baseline_rpr.map(str::to_string))
+            } else {
+                Some(rr.to_string())
+            }
+        }
+        None => baseline_rpr.map(str::to_string),
+    }
+}
+
+fn flush_plain_buf(pbuf: &mut String, rbuf: &mut String, plain_rpr: Option<&str>) {
+    if !pbuf.is_empty() {
+        rbuf.push_str(&build_run_with_rpr(plain_rpr, pbuf, false));
+        pbuf.clear();
+    }
+}
+
+fn flush_styled_buf(
+    sbuf: &mut Option<(String, bool, bool, bool, bool)>,
+    rbuf: &mut String,
+    styled_base: &RunStyle,
+) {
+    if let Some((text, bold, italic, sup, sub)) = sbuf.take()
+        && !text.is_empty()
+    {
+        let rb = RunBuilder::from_style(text, styled_base)
+            .bold(bold)
+            .italic(italic)
+            .superscript(sup)
+            .subscript(sub);
+        rbuf.push_str(&rb.build_xml());
+    }
+}
+
+fn flush_ins_runs(
+    rbuf: &mut String,
+    dst: &mut String,
+    builder: &mut TrackChangeBuilder,
+) -> Result<(), ReviewError> {
+    if !rbuf.is_empty() {
+        dst.push_str(&builder.wrap_insertion(rbuf)?);
+        rbuf.clear();
+    }
+    Ok(())
 }
 
 /// Overlays font, size, and color attributes from a verbatim `<w:rPr>` onto `default_style`
@@ -409,6 +963,13 @@ fn compile_inline_with_rpr(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OldDiffTok<'a> {
+    text: &'a str,
+    flags: RprStyleFlags,
+    mixed: bool,
+}
+
 #[derive(Debug, Clone)]
 enum RichDiffTok {
     Plain(String),
@@ -452,9 +1013,9 @@ fn build_rich_diff_tokens(new_text: &str, mode: RichMode) -> Result<Vec<RichDiff
                 sup,
                 sub,
             } => {
-                if !text.is_empty() {
+                for tok in tokenize_for_diff(&text) {
                     out.push(RichDiffTok::Styled {
-                        text,
+                        text: tok.to_string(),
                         bold,
                         italic,
                         sup,
@@ -475,7 +1036,10 @@ fn emit_word_diff_tracked_rich<'a, F, G>(
     new_text: &str,
     mode: RichMode,
     default_style: &RunStyle,
-    default_rpr_fallback: Option<&'a str>,
+    baseline_rpr: Option<&str>,
+    uniform_match_rpr: Option<Option<&'a str>>,
+    left_outer_rpr: Option<&'a str>,
+    right_outer_rpr: Option<&'a str>,
     emit_old_range: F,
     rpr_at_old_offset: G,
     tb: &mut TrackChangeBuilder,
@@ -484,22 +1048,91 @@ where
     F: Fn(usize, usize, bool) -> String,
     G: Fn(usize) -> Option<Option<&'a str>>,
 {
-    let old_toks = tokenize_for_diff(old_slice);
-    let old_offs = token_offsets(old_slice, &old_toks);
+    let raw_old_toks = tokenize_for_diff(old_slice);
+    let old_offs = token_offsets(old_slice, &raw_old_toks);
+    let old_toks: Vec<OldDiffTok<'_>> = raw_old_toks
+        .iter()
+        .zip(old_offs.iter())
+        .map(|(&tok, &(ts, _te))| {
+            let first_rpr = rpr_at_old_offset(ts).flatten();
+            let first_flags = parse_rpr_local_props(first_rpr).style_flags();
+            let mut mixed = false;
+            let mut pos = ts;
+            for ch in tok.chars() {
+                if pos > ts {
+                    let rpr = rpr_at_old_offset(pos).flatten();
+                    if parse_rpr_local_props(rpr).style_flags() != first_flags {
+                        mixed = true;
+                        break;
+                    }
+                }
+                pos += ch.len_utf8();
+            }
+            OldDiffTok {
+                text: tok,
+                flags: first_flags,
+                mixed,
+            }
+        })
+        .collect();
     let new_toks = build_rich_diff_tokens(new_text, mode)?;
+    let is_uniform_match = uniform_match_rpr.is_some();
 
     let spans = diff_token_slices(
         &old_toks,
         &new_toks,
-        |old_s, new_tok| matches!(new_tok, RichDiffTok::Plain(ns) if ns == old_s),
-        |slice| slice.iter().all(|t| t.chars().all(char::is_whitespace)),
+        |old_tok, new_tok| {
+            if old_tok.mixed {
+                return false;
+            }
+            match new_tok {
+                RichDiffTok::Plain(ns) => {
+                    if old_tok.text != ns {
+                        return false;
+                    }
+                    match mode {
+                        RichMode::Markup => {
+                            !old_tok.flags.bold
+                                && !old_tok.flags.italic
+                                && !old_tok.flags.sup
+                                && !old_tok.flags.sub
+                        }
+                        RichMode::Plain => {
+                            is_uniform_match || (!old_tok.flags.sup && !old_tok.flags.sub)
+                        }
+                    }
+                }
+                RichDiffTok::Styled {
+                    text,
+                    bold,
+                    italic,
+                    sup,
+                    sub,
+                } => {
+                    old_tok.text == text
+                        && old_tok.flags
+                            == RprStyleFlags {
+                                bold: *bold,
+                                italic: *italic,
+                                sup: *sup,
+                                sub: *sub,
+                            }
+                }
+                RichDiffTok::Math(_) | RichDiffTok::DisplayMath(_) => false,
+            }
+        },
+        |slice| {
+            slice
+                .iter()
+                .all(|t| t.text.chars().all(char::is_whitespace))
+        },
     );
 
     let mut out = String::new();
     let mut last_old_pos = 0usize;
 
-    for span in spans {
-        match span {
+    for (span_idx, span) in spans.iter().enumerate() {
+        match *span {
             DiffSpan::Equal {
                 old_start, old_end, ..
             } => {
@@ -518,32 +1151,40 @@ where
                 last_old_pos = be;
             }
             DiffSpan::Insert { new_start, new_end } => {
-                let probe = last_old_pos.saturating_sub(1);
-                let plain_rpr = rpr_at_old_offset(probe).unwrap_or(default_rpr_fallback);
-                let styled_base = overlay_run_style(default_style, plain_rpr);
+                let left_rpr = if last_old_pos > 0 {
+                    rpr_at_old_offset(last_old_pos - 1).flatten()
+                } else {
+                    left_outer_rpr
+                };
+                let next_old_pos = spans[span_idx + 1..].iter().find_map(|s| match *s {
+                    DiffSpan::Equal { old_start, .. } | DiffSpan::Delete { old_start, .. } => {
+                        Some(old_offs[old_start].0)
+                    }
+                    DiffSpan::Insert { .. } => None,
+                });
+                let right_rpr = match next_old_pos {
+                    Some(pos) => rpr_at_old_offset(pos).flatten(),
+                    None => right_outer_rpr,
+                };
+
+                let mut active_plain_rpr =
+                    resolve_insert_plain_rpr(left_rpr, right_rpr, uniform_match_rpr, baseline_rpr);
+                let mut active_styled_base =
+                    overlay_run_style(default_style, active_plain_rpr.as_deref());
                 let mut buffered_runs = String::new();
                 let mut plain_buf = String::new();
-
-                let flush_plain = |pbuf: &mut String, rbuf: &mut String| {
-                    if !pbuf.is_empty() {
-                        rbuf.push_str(&build_run_with_rpr(plain_rpr, pbuf, false));
-                        pbuf.clear();
-                    }
-                };
-                let flush_ins = |rbuf: &mut String,
-                                 dst: &mut String,
-                                 builder: &mut TrackChangeBuilder|
-                 -> Result<(), ReviewError> {
-                    if !rbuf.is_empty() {
-                        dst.push_str(&builder.wrap_insertion(rbuf)?);
-                        rbuf.clear();
-                    }
-                    Ok(())
-                };
+                let mut styled_buf: Option<(String, bool, bool, bool, bool)> = None;
 
                 for tok in &new_toks[new_start..new_end] {
                     match tok {
-                        RichDiffTok::Plain(s) => plain_buf.push_str(s),
+                        RichDiffTok::Plain(s) => {
+                            flush_styled_buf(
+                                &mut styled_buf,
+                                &mut buffered_runs,
+                                &active_styled_base,
+                            );
+                            plain_buf.push_str(s);
+                        }
                         RichDiffTok::Styled {
                             text,
                             bold,
@@ -551,28 +1192,81 @@ where
                             sup,
                             sub,
                         } => {
-                            flush_plain(&mut plain_buf, &mut buffered_runs);
-                            let rb = RunBuilder::from_style(text, &styled_base)
-                                .bold(*bold)
-                                .italic(*italic)
-                                .superscript(*sup)
-                                .subscript(*sub);
-                            buffered_runs.push_str(&rb.build_xml());
+                            flush_plain_buf(
+                                &mut plain_buf,
+                                &mut buffered_runs,
+                                active_plain_rpr.as_deref(),
+                            );
+                            match &mut styled_buf {
+                                Some((buf, b, i, sp, sb))
+                                    if *b == *bold
+                                        && *i == *italic
+                                        && *sp == *sup
+                                        && *sb == *sub =>
+                                {
+                                    buf.push_str(text);
+                                }
+                                _ => {
+                                    flush_styled_buf(
+                                        &mut styled_buf,
+                                        &mut buffered_runs,
+                                        &active_styled_base,
+                                    );
+                                    styled_buf = Some((text.clone(), *bold, *italic, *sup, *sub));
+                                }
+                            }
                         }
                         RichDiffTok::Math(latex) => {
-                            flush_plain(&mut plain_buf, &mut buffered_runs);
-                            flush_ins(&mut buffered_runs, &mut out, tb)?;
+                            flush_plain_buf(
+                                &mut plain_buf,
+                                &mut buffered_runs,
+                                active_plain_rpr.as_deref(),
+                            );
+                            flush_styled_buf(
+                                &mut styled_buf,
+                                &mut buffered_runs,
+                                &active_styled_base,
+                            );
+                            flush_ins_runs(&mut buffered_runs, &mut out, tb)?;
                             out.push_str(&compile_omml_piece(latex, false)?);
+                            active_plain_rpr = resolve_post_math_plain_rpr(
+                                right_rpr,
+                                uniform_match_rpr,
+                                baseline_rpr,
+                            );
+                            active_styled_base =
+                                overlay_run_style(default_style, active_plain_rpr.as_deref());
                         }
                         RichDiffTok::DisplayMath(latex) => {
-                            flush_plain(&mut plain_buf, &mut buffered_runs);
-                            flush_ins(&mut buffered_runs, &mut out, tb)?;
+                            flush_plain_buf(
+                                &mut plain_buf,
+                                &mut buffered_runs,
+                                active_plain_rpr.as_deref(),
+                            );
+                            flush_styled_buf(
+                                &mut styled_buf,
+                                &mut buffered_runs,
+                                &active_styled_base,
+                            );
+                            flush_ins_runs(&mut buffered_runs, &mut out, tb)?;
                             out.push_str(&compile_omml_piece(latex, true)?);
+                            active_plain_rpr = resolve_post_math_plain_rpr(
+                                right_rpr,
+                                uniform_match_rpr,
+                                baseline_rpr,
+                            );
+                            active_styled_base =
+                                overlay_run_style(default_style, active_plain_rpr.as_deref());
                         }
                     }
                 }
-                flush_plain(&mut plain_buf, &mut buffered_runs);
-                flush_ins(&mut buffered_runs, &mut out, tb)?;
+                flush_plain_buf(
+                    &mut plain_buf,
+                    &mut buffered_runs,
+                    active_plain_rpr.as_deref(),
+                );
+                flush_styled_buf(&mut styled_buf, &mut buffered_runs, &active_styled_base);
+                flush_ins_runs(&mut buffered_runs, &mut out, tb)?;
             }
         }
     }
@@ -718,6 +1412,12 @@ pub fn edit_replace_text_with_opts(
     }
 
     let updated = patches.apply(doc_xml)?;
+    let updated = if replacement_contains_math(new_text, opts.mode)? {
+        wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+    } else {
+        updated
+    };
     Ok((
         updated,
         EditReport {
@@ -775,6 +1475,7 @@ pub(crate) fn replace_in_para_span(
             run_offsets.push((acc, next));
             acc = next;
         }
+        let cluster_baseline_rpr = compute_baseline_rpr(cluster.runs.iter());
 
         // Group matches by run span; if two matches touch the same boundary run,
         // rebuild the whole cluster cleanly via a single PatchOp on the cluster span.
@@ -783,6 +1484,7 @@ pub(crate) fn replace_in_para_span(
             let (span, replacement) = build_single_cluster_replacement(
                 cluster,
                 &run_offsets,
+                cluster_baseline_rpr.as_deref(),
                 m_start,
                 m_end,
                 new_text,
@@ -835,14 +1537,23 @@ pub(crate) fn replace_in_para_span(
                             rebuilt.push_str("</w:ins>");
                             ins_open = false;
                         }
-                        let match_rpr = rpr_at_cluster_offset(cluster, &run_offsets, *m_start);
+                        let match_rpr = resolve_match_base_rpr(
+                            cluster
+                                .runs
+                                .iter()
+                                .zip(run_offsets.iter())
+                                .map(|(r, &(rs, re))| (r, rs, re)),
+                            *m_start,
+                            *m_end,
+                            cluster_baseline_rpr.as_deref(),
+                        );
                         if let Some(tb_ref) = tb.as_deref_mut() {
                             let del_inner =
                                 emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                             rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                             rebuilt.push_str(&compile_inline_with_rpr(
                                 new_text,
-                                match_rpr,
+                                match_rpr.as_deref(),
                                 &tpl.run_style,
                                 mode,
                                 Some(tb_ref),
@@ -850,7 +1561,7 @@ pub(crate) fn replace_in_para_span(
                         } else {
                             rebuilt.push_str(&compile_inline_with_rpr(
                                 new_text,
-                                match_rpr,
+                                match_rpr.as_deref(),
                                 &tpl.run_style,
                                 mode,
                                 None,
@@ -888,7 +1599,35 @@ pub(crate) fn replace_in_para_span(
                 if !seg_before.is_empty() {
                     rebuilt.push_str(&seg_before);
                 }
-                let match_rpr = rpr_at_cluster_offset(cluster, &run_offsets, *m_start);
+                let uniform_match_rpr = uniform_rpr_in_slice(
+                    cluster
+                        .runs
+                        .iter()
+                        .zip(run_offsets.iter())
+                        .map(|(r, &(rs, re))| (r, rs, re)),
+                    *m_start,
+                    *m_end,
+                );
+                let match_rpr = resolve_match_base_rpr(
+                    cluster
+                        .runs
+                        .iter()
+                        .zip(run_offsets.iter())
+                        .map(|(r, &(rs, re))| (r, rs, re)),
+                    *m_start,
+                    *m_end,
+                    cluster_baseline_rpr.as_deref(),
+                );
+                let left_outer_rpr = if *m_start > 0 {
+                    find_rpr_at_cluster_offset(cluster, &run_offsets, *m_start - 1).flatten()
+                } else {
+                    None
+                };
+                let right_outer_rpr = if *m_end < hay.len() {
+                    find_rpr_at_cluster_offset(cluster, &run_offsets, *m_end).flatten()
+                } else {
+                    None
+                };
                 if let Some(tb_ref) = tb.as_deref_mut() {
                     if word_diff {
                         let old_slice = &hay[*m_start..*m_end];
@@ -897,7 +1636,10 @@ pub(crate) fn replace_in_para_span(
                             new_text,
                             mode,
                             &tpl.run_style,
-                            match_rpr,
+                            cluster_baseline_rpr.as_deref(),
+                            uniform_match_rpr,
+                            left_outer_rpr,
+                            right_outer_rpr,
                             |os, oe, is_del| {
                                 emit_cluster_slice(
                                     cluster,
@@ -923,7 +1665,7 @@ pub(crate) fn replace_in_para_span(
                         rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                         rebuilt.push_str(&compile_inline_with_rpr(
                             new_text,
-                            match_rpr,
+                            match_rpr.as_deref(),
                             &tpl.run_style,
                             mode,
                             Some(tb_ref),
@@ -932,7 +1674,7 @@ pub(crate) fn replace_in_para_span(
                 } else {
                     rebuilt.push_str(&compile_inline_with_rpr(
                         new_text,
-                        match_rpr,
+                        match_rpr.as_deref(),
                         &tpl.run_style,
                         mode,
                         None,
@@ -983,6 +1725,7 @@ pub(crate) fn replace_in_para_span(
 fn build_single_cluster_replacement(
     cluster: &EditableCluster,
     run_offsets: &[(usize, usize)],
+    cluster_baseline_rpr: Option<&str>,
     m_start: usize,
     m_end: usize,
     new_text: &str,
@@ -1016,15 +1759,48 @@ fn build_single_cluster_replacement(
         build_run_with_rpr(last_run.rpr_xml.as_deref(), suffix, false)
     };
 
+    let uniform_match_rpr = uniform_rpr_in_slice(
+        cluster
+            .runs
+            .iter()
+            .zip(run_offsets.iter())
+            .map(|(r, &(rs, re))| (r, rs, re)),
+        m_start,
+        m_end,
+    );
+    let match_base_rpr = resolve_match_base_rpr(
+        cluster
+            .runs
+            .iter()
+            .zip(run_offsets.iter())
+            .map(|(r, &(rs, re))| (r, rs, re)),
+        m_start,
+        m_end,
+        cluster_baseline_rpr,
+    );
+
     if let Some(tb) = track.as_deref_mut() {
         if cluster.ins_wrapper.is_none() && word_diff {
             let old_slice = &cluster.combined_text[m_start..m_end];
+            let left_outer_rpr = if m_start > 0 {
+                find_rpr_at_cluster_offset(cluster, run_offsets, m_start - 1).flatten()
+            } else {
+                None
+            };
+            let right_outer_rpr = if m_end < cluster.combined_text.len() {
+                find_rpr_at_cluster_offset(cluster, run_offsets, m_end).flatten()
+            } else {
+                None
+            };
             let mid = emit_word_diff_tracked_rich(
                 old_slice,
                 new_text,
                 mode,
                 default_style,
-                first_run.rpr_xml.as_deref(),
+                cluster_baseline_rpr,
+                uniform_match_rpr,
+                left_outer_rpr,
+                right_outer_rpr,
                 |os, oe, is_del| {
                     emit_cluster_slice(cluster, run_offsets, m_start + os, m_start + oe, is_del)
                 },
@@ -1058,7 +1834,7 @@ fn build_single_cluster_replacement(
         let del_xml = tb.wrap_deletion(&del_runs)?;
         let ins_xml = compile_inline_with_rpr(
             new_text,
-            first_run.rpr_xml.as_deref(),
+            match_base_rpr.as_deref(),
             default_style,
             mode,
             Some(tb),
@@ -1119,45 +1895,45 @@ fn build_single_cluster_replacement(
     // if <m:oMath> is emitted inside <w:ins>, split <w:ins> cleanly!).
     let mid_xml = compile_inline_with_rpr(
         new_text,
-        first_run.rpr_xml.as_deref(),
+        match_base_rpr.as_deref(),
         default_style,
         mode,
         None,
     )?;
-    if let Some(ins) = &cluster.ins_wrapper {
-        if mid_xml.contains("<m:oMath") {
-            let at_ins_start = prefix.is_empty()
-                && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-            let at_ins_end =
-                suffix.is_empty() && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-            let patch_start = if at_ins_start {
-                ins.ins_span.start
-            } else {
-                first_run.run_span.start
-            };
-            let patch_end = if at_ins_end {
-                ins.ins_span.end
-            } else {
-                last_run.run_span.end
-            };
-            let mut out = String::new();
-            if !at_ins_start {
-                out.push_str(&prefix_xml);
-                out.push_str("</w:ins>");
-            }
-            out.push_str(&mid_xml);
-            if !at_ins_end {
-                out.push_str(&ins.open_tag);
-                out.push_str(&suffix_xml);
-            }
-            return Ok((
-                ByteSpan {
-                    start: patch_start,
-                    end: patch_end,
-                },
-                out,
-            ));
+    if let Some(ins) = &cluster.ins_wrapper
+        && mid_xml.contains("<m:oMath")
+    {
+        let at_ins_start = prefix.is_empty()
+            && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
+        let at_ins_end =
+            suffix.is_empty() && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+        let patch_start = if at_ins_start {
+            ins.ins_span.start
+        } else {
+            first_run.run_span.start
+        };
+        let patch_end = if at_ins_end {
+            ins.ins_span.end
+        } else {
+            last_run.run_span.end
+        };
+        let mut out = String::new();
+        if !at_ins_start {
+            out.push_str(&prefix_xml);
+            out.push_str("</w:ins>");
         }
+        out.push_str(&mid_xml);
+        if !at_ins_end {
+            out.push_str(&ins.open_tag);
+            out.push_str(&suffix_xml);
+        }
+        return Ok((
+            ByteSpan {
+                start: patch_start,
+                end: patch_end,
+            },
+            out,
+        ));
     }
 
     Ok((
@@ -1288,6 +2064,7 @@ fn apply_cross_cluster_replace(
             } else {
                 first_ins
             };
+        let group_baseline_rpr = compute_baseline_rpr(flat_runs.iter().map(|&(r, _, _, _)| r));
 
         for (ms, me) in &match_ranges {
             emit_flat_slice(
@@ -1302,10 +2079,33 @@ fn apply_cross_cluster_replace(
                 open_ins = None;
             }
             let slice_runs = &flat_runs[first_idx..=last_idx];
-            let match_rpr = slice_runs
-                .iter()
-                .find(|(_, _, rs, re)| *ms >= *rs && *ms < *re)
-                .and_then(|(r, _, _, _)| r.rpr_xml.as_deref());
+            let uniform_match_rpr = uniform_rpr_in_slice(
+                slice_runs.iter().map(|&(r, _, rs, re)| (r, rs, re)),
+                *ms,
+                *me,
+            );
+            let match_rpr = resolve_match_base_rpr(
+                slice_runs.iter().map(|&(r, _, rs, re)| (r, rs, re)),
+                *ms,
+                *me,
+                group_baseline_rpr.as_deref(),
+            );
+            let left_outer_rpr = if *ms > 0 {
+                flat_runs
+                    .iter()
+                    .find(|(_, _, rs, re)| (*ms - 1) >= *rs && (*ms - 1) < *re)
+                    .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
+            } else {
+                None
+            };
+            let right_outer_rpr = if *me < combined.len() {
+                flat_runs
+                    .iter()
+                    .find(|(_, _, rs, re)| *me >= *rs && *me < *re)
+                    .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
+            } else {
+                None
+            };
             if let Some(tb_ref) = track.as_deref_mut() {
                 let can_word_diff = word_diff
                     && slice_runs
@@ -1319,7 +2119,10 @@ fn apply_cross_cluster_replace(
                         new_text,
                         mode,
                         default_style,
-                        match_rpr,
+                        group_baseline_rpr.as_deref(),
+                        uniform_match_rpr,
+                        left_outer_rpr,
+                        right_outer_rpr,
                         |os, oe, is_del| {
                             let s = *ms + os;
                             let e = *ms + oe;
@@ -1369,7 +2172,7 @@ fn apply_cross_cluster_replace(
                     out.push_str(&tb_ref.wrap_deletion(&del_runs)?);
                     out.push_str(&compile_inline_with_rpr(
                         new_text,
-                        match_rpr,
+                        match_rpr.as_deref(),
                         default_style,
                         mode,
                         Some(tb_ref),
@@ -1378,7 +2181,7 @@ fn apply_cross_cluster_replace(
             } else {
                 out.push_str(&compile_inline_with_rpr(
                     new_text,
-                    match_rpr,
+                    match_rpr.as_deref(),
                     default_style,
                     mode,
                     None,
@@ -1394,12 +2197,12 @@ fn apply_cross_cluster_replace(
             l_e,
         );
 
+        // Re-open last_ins if the original </w:ins> remains after patch_end.
         if patch_end == last_run.run_span.end {
-            // Re-open last_ins if the original </w:ins> remains after patch_end.
-            if let Some(ins) = last_ins {
-                if open_ins.is_none() {
-                    out.push_str(&ins.open_tag);
-                }
+            if let Some(ins) = last_ins
+                && open_ins.is_none()
+            {
+                out.push_str(&ins.open_tag);
             }
         } else if open_ins.is_some() {
             out.push_str("</w:ins>");
@@ -1581,9 +2384,7 @@ fn strip_heading_layout_props(ppr_xml: &str) -> String {
                 }
             }
             Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
-                if elem_depth == 1 && strip_depth == 0 {
-                    has_remaining_child = true;
-                }
+                has_remaining_child |= elem_depth == 1 && strip_depth == 0;
             }
             _ => {}
         }
@@ -1637,6 +2438,7 @@ pub fn edit_insert_paragraph(
 
     let body_xml = compile_inline_xml(text, &tpl.run_style, opts.mode, tb.as_mut())?;
     let new_para_xml = format!("<w:p>{ppr_xml}{body_xml}</w:p>");
+    let needs_omml_ns = new_para_xml.contains("<m:");
 
     let offset = if before {
         para.span.start
@@ -1646,6 +2448,12 @@ pub fn edit_insert_paragraph(
     let mut patches = PatchSet::new();
     patches.insert_at(offset, new_para_xml);
     let updated = patches.apply(doc_xml)?;
+    let updated = if needs_omml_ns {
+        wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+    } else {
+        updated
+    };
 
     Ok((
         updated,
@@ -3055,5 +3863,224 @@ mod tests {
                 "expected preserve_heading_props=true after {style_id} to keep heading_level"
             );
         }
+    }
+
+    #[test]
+    fn issue_311_prevents_rpr_bleed_and_matches_style_tagged_word_diff() {
+        let base_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>"#;
+        let sup_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:vertAlign w:val="superscript"/></w:rPr>"#;
+        let bold_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:b/><w:bCs/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>"#;
+
+        let opts_markup_tracked = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-05T00:00:00Z".to_string()),
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        // 1. Superscript ^2^ and bold **Key** must not bleed onto adjacent inserted plain runs,
+        //    and post-math Plain runs must re-resolve against right-boundary/baseline.
+        let doc_sup = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p>"#,
+                r#"<w:r>{base_rpr}<w:t xml:space="preserve">Threshold </w:t></w:r>"#,
+                r#"<w:r>{sup_rpr}<w:t>2</w:t></w:r>"#,
+                r#"<w:r>{base_rpr}<w:t>. applies here</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            base_rpr = base_rpr,
+            sup_rpr = sup_rpr,
+        );
+        let idx_sup = DocumentIndex::parse(&doc_sup).unwrap();
+        let (u_sup, _) = edit_replace_text(
+            &doc_sup,
+            &idx_sup,
+            &ParaSelector::Index(0),
+            "Threshold 2. applies here",
+            "Threshold ^2^now $x$ post. applies here",
+            false,
+            &opts_markup_tracked,
+        )
+        .unwrap();
+        assert!(!u_sup.contains("<w:delText>2</w:delText>"));
+        assert!(u_sup.contains(&format!(
+            r#"<w:r>{base_rpr}<w:t xml:space="preserve">now </w:t></w:r></w:ins>"#
+        )));
+        assert!(u_sup.contains(&format!(
+            r#"<w:r>{base_rpr}<w:t xml:space="preserve"> post</w:t></w:r></w:ins>"#
+        )));
+        assert!(u_sup.contains("<m:oMath>"));
+        assert!(!u_sup.contains("superscript\"/></w:rPr><w:t xml:space=\"preserve\">now"));
+        assert!(!u_sup.contains("superscript\"/></w:rPr><w:t xml:space=\"preserve\"> post"));
+        let idx_u_sup = DocumentIndex::parse(&u_sup).unwrap();
+        assert_eq!(
+            idx_u_sup.paragraphs[0].final_text,
+            "Threshold 2now  post. applies here"
+        );
+
+        let doc_bold = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{bold_rpr}<w:t>Key</w:t></w:r>"#,
+                r#"<w:r>{base_rpr}<w:t>: old</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            base_rpr = base_rpr,
+            bold_rpr = bold_rpr,
+        );
+        let idx_bold = DocumentIndex::parse(&doc_bold).unwrap();
+        let (u_bold, _) = edit_replace_text(
+            &doc_bold,
+            &idx_bold,
+            &ParaSelector::Index(0),
+            "Key: old",
+            "**Key**: updated",
+            false,
+            &opts_markup_tracked,
+        )
+        .unwrap();
+        assert!(!u_bold.contains("<w:delText>Key</w:delText>"));
+        assert!(u_bold.contains(&format!("<w:r>{base_rpr}<w:t>updated</w:t></w:r></w:ins>")));
+        assert!(!u_bold.contains(&format!("<w:r>{bold_rpr}<w:t>updated</w:t></w:r>")));
+
+        // 2. Mixed-run whole replacement (word_diff = false & untracked) starting on superscript
+        //    uses clean baseline rather than bleeding superscript across the whole replacement.
+        let doc_mixed_sup = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{sup_rpr}<w:t>2</w:t></w:r>"#,
+                r#"<w:r>{base_rpr}<w:t xml:space="preserve"> tail text</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            base_rpr = base_rpr,
+            sup_rpr = sup_rpr,
+        );
+        let idx_ms = DocumentIndex::parse(&doc_mixed_sup).unwrap();
+        let (u_ms, _) = edit_replace_text(
+            &doc_mixed_sup,
+            &idx_ms,
+            &ParaSelector::Index(0),
+            "2 tail",
+            "plain head",
+            false,
+            &EditOptions {
+                word_diff: false,
+                ..opts_markup_tracked.clone()
+            },
+        )
+        .unwrap();
+        assert!(u_ms.contains(&format!(
+            "<w:r>{base_rpr}<w:t>plain head</w:t></w:r></w:ins>"
+        )));
+        assert!(!u_ms.contains(&format!("<w:r>{sup_rpr}<w:t>plain head</w:t></w:r>")));
+
+        // 3. Style-tagged word diff: unchanged ^−2^ produces zero <w:del>/<w:ins>,
+        //    and plain "2" never matches superscript "2".
+        let doc_scale = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{base_rpr}<w:t xml:space="preserve">Scale </w:t></w:r>"#,
+                r#"<w:r>{sup_rpr}<w:t>−2</w:t></w:r>"#,
+                r#"<w:r>{base_rpr}<w:t xml:space="preserve"> with 2.5 units</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            base_rpr = base_rpr,
+            sup_rpr = sup_rpr,
+        );
+        let idx_sc = DocumentIndex::parse(&doc_scale).unwrap();
+        let (u_sc, _) = edit_replace_text(
+            &doc_scale,
+            &idx_sc,
+            &ParaSelector::Index(0),
+            "Scale −2 with 2.5 units",
+            "Scale ^−2^ with 2.6 units",
+            false,
+            &opts_markup_tracked,
+        )
+        .unwrap();
+        assert!(!u_sc.contains("<w:delText>−"));
+        assert!(!u_sc.contains("<w:delText>2"));
+        assert!(u_sc.contains(&format!(
+            "<w:r>{base_rpr}<w:delText>5</w:delText></w:r></w:del>"
+        )));
+        assert!(u_sc.contains(&format!("<w:r>{base_rpr}<w:t>6</w:t></w:r></w:ins>")));
+
+        // Replacing superscript "2" with plain "2" in Markup mode emits <w:del> + <w:ins>.
+        let doc_plain_vs_sup = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{base_rpr}<w:t xml:space="preserve">Value </w:t></w:r>"#,
+                r#"<w:r>{sup_rpr}<w:t>2</w:t></w:r>"#,
+                r#"<w:r>{base_rpr}<w:t xml:space="preserve"> end</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            base_rpr = base_rpr,
+            sup_rpr = sup_rpr,
+        );
+        let idx_pvs = DocumentIndex::parse(&doc_plain_vs_sup).unwrap();
+        let (u_pvs, _) = edit_replace_text(
+            &doc_plain_vs_sup,
+            &idx_pvs,
+            &ParaSelector::Index(0),
+            "Value 2 end",
+            "Value 2 end",
+            false,
+            &opts_markup_tracked,
+        )
+        .unwrap();
+        assert!(u_pvs.contains(&format!(
+            "<w:r>{sup_rpr}<w:delText>2</w:delText></w:r></w:del>"
+        )));
+        assert!(u_pvs.contains(&format!("<w:r>{base_rpr}<w:t>2</w:t></w:r></w:ins>")));
+    }
+
+    #[test]
+    fn issue_312_replace_text_and_insert_paragraph_inject_xmlns_m_when_omml_emitted() {
+        let scaffold = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Alpha formula here.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(scaffold).unwrap();
+        let opts_markup = EditOptions {
+            mode: RichMode::Markup,
+            ..EditOptions::default()
+        };
+
+        let (u_rep, _) = edit_replace_text(
+            scaffold,
+            &idx,
+            &ParaSelector::Index(0),
+            "formula",
+            "$x^2$",
+            false,
+            &opts_markup,
+        )
+        .unwrap();
+        assert!(u_rep.contains(&format!(r#"xmlns:m="{}""#, wordx_span::OMML_NS_URI)));
+        wordx_span::verify_well_formed_xml(&u_rep).unwrap();
+        assert_eq!(DocumentIndex::parse(&u_rep).unwrap().math_spans.len(), 1);
+
+        let (u_ins, _) = edit_insert_paragraph(
+            scaffold,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Eq: $$a + b$$",
+            &opts_markup,
+        )
+        .unwrap();
+        assert!(u_ins.contains(&format!(r#"xmlns:m="{}""#, wordx_span::OMML_NS_URI)));
+        wordx_span::verify_well_formed_xml(&u_ins).unwrap();
+        assert_eq!(DocumentIndex::parse(&u_ins).unwrap().math_spans.len(), 1);
     }
 }

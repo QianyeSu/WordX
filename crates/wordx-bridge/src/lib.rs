@@ -59,6 +59,17 @@ pub trait WordBridge {
     fn reopen(&self, doc_path: &Path) -> Result<(), BridgeError>;
     fn locate_phrase(&self, doc_path: &Path, phrase: &str)
     -> Result<Option<PageLine>, BridgeError>;
+    fn locate_phrases(
+        &self,
+        doc_path: &Path,
+        phrases: &[&str],
+    ) -> Result<Vec<Option<PageLine>>, BridgeError> {
+        let mut results = Vec::with_capacity(phrases.len());
+        for phrase in phrases {
+            results.push(self.locate_phrase(doc_path, phrase)?);
+        }
+        Ok(results)
+    }
     fn export_pdf(&self, doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError>;
     fn sync_fields(&self, doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError>;
 }
@@ -431,10 +442,10 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
     if !doc_path.exists() {
         return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
     }
-    if let Some(parent) = out_pdf.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = out_pdf.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
     let clean_doc = normalize_external_tool_path(doc_path);
@@ -569,6 +580,71 @@ fn clear_page_pngs(out_dir: &Path) {
             let _ = fs::remove_file(p);
         }
     }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) const WORD_FIND_MAX_CHARS: usize = 255;
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) const WORD_FIND_TRUNCATE_CHARS: usize = 200;
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn truncate_at_word_or_char_boundary(s: &str, max_units: usize) -> String {
+    let mut utf16_count = 0usize;
+    let mut cut_byte = 0usize;
+    for (char_count, (idx, ch)) in s.char_indices().enumerate() {
+        let next_utf16 = ch.len_utf16();
+        if char_count >= max_units || utf16_count + next_utf16 > max_units {
+            break;
+        }
+        utf16_count += next_utf16;
+        cut_byte = idx + ch.len_utf8();
+    }
+    let prefix = &s[..cut_byte];
+    if let Some(ws_idx) = prefix.rfind(|c: char| c.is_whitespace())
+        && ws_idx >= cut_byte / 2
+    {
+        let candidate = prefix[..ws_idx].trim_end();
+        if !candidate.is_empty() {
+            return candidate.to_string();
+        }
+    }
+    prefix.trim_end().to_string()
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn sanitize_locate_query(phrase: &str) -> String {
+    let mut normalized = String::with_capacity(phrase.len());
+    for ch in phrase.chars() {
+        match ch {
+            '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' => {
+                if !normalized.ends_with(' ') {
+                    normalized.push(' ');
+                }
+            }
+            c if c.is_control() => {}
+            c => normalized.push(c),
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() <= WORD_FIND_MAX_CHARS
+        && trimmed.encode_utf16().count() <= WORD_FIND_MAX_CHARS
+    {
+        return trimmed.to_string();
+    }
+    truncate_at_word_or_char_boundary(trimmed, WORD_FIND_TRUNCATE_CHARS)
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -911,10 +987,46 @@ mod tests {
             bridge.locate_phrase(sample, "test"),
             Err(BridgeError::UnsupportedPlatform)
         ));
+        assert!(bridge.locate_phrases(sample, &[]).unwrap().is_empty());
+        assert!(matches!(
+            bridge.locate_phrases(sample, &["test", "other"]),
+            Err(BridgeError::UnsupportedPlatform)
+        ));
         assert!(matches!(
             bridge.sync_fields(sample),
             Err(BridgeError::NotAvailable(_))
         ));
+    }
+
+    #[test]
+    fn sanitize_locate_query_normalizes_whitespace_and_enforces_word_find_limit() {
+        assert_eq!(
+            sanitize_locate_query("  alpha\r\nbeta\tgamma\n\rdelta  "),
+            "alpha beta gamma delta"
+        );
+        assert_eq!(sanitize_locate_query(" \r\n\t "), "");
+
+        // Queries <= 255 chars remain intact.
+        let exact_255 = "a".repeat(255);
+        assert_eq!(sanitize_locate_query(&exact_255), exact_255);
+
+        // ASCII prose > 255 chars snaps cleanly to a word boundary <= 200 chars.
+        let ascii_long = "word ".repeat(60); // 300 chars
+        let ascii_sanitized = sanitize_locate_query(&ascii_long);
+        assert!(ascii_sanitized.chars().count() <= WORD_FIND_TRUNCATE_CHARS);
+        assert!(!ascii_sanitized.ends_with("wor"));
+        assert!(ascii_sanitized.ends_with("word"));
+
+        // CJK text > 255 chars truncates cleanly <= 200 chars without splitting UTF-8.
+        let cjk_long = "气候变化影响".repeat(50); // 300 CJK chars (900 UTF-8 bytes)
+        let cjk_sanitized = sanitize_locate_query(&cjk_long);
+        assert_eq!(cjk_sanitized.chars().count(), WORD_FIND_TRUNCATE_CHARS);
+        assert!(cjk_sanitized.is_char_boundary(cjk_sanitized.len()));
+
+        // Astral UTF-16 surrogate pairs are bounded by UTF-16 code units as well.
+        let emoji_long = "🌊".repeat(140); // 140 chars, 280 UTF-16 code units > 255
+        let emoji_sanitized = sanitize_locate_query(&emoji_long);
+        assert!(emoji_sanitized.encode_utf16().count() <= WORD_FIND_TRUNCATE_CHARS);
     }
 
     fn spawn_mock_zotero_once(response: Option<&'static [u8]>) -> (u16, thread::JoinHandle<()>) {

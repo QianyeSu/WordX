@@ -1337,45 +1337,7 @@ pub(crate) fn ensure_part_xmlns(
     attr_name: &str,
     uri: &str,
 ) -> Result<String, ReviewError> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut root_span: Option<(usize, usize)> = None;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-        match ev {
-            Event::Eof => break,
-            Event::Start(_) | Event::Empty(_) => {
-                root_span = Some((ev_start, ev_end));
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    let Some((b_start, b_end)) = root_span else {
-        return Ok(xml.to_string());
-    };
-    let tag = &xml[b_start..b_end];
-    if tag.contains(&format!("{attr_name}=")) {
-        return Ok(xml.to_string());
-    }
-    let insert_at = if tag.ends_with("/>") {
-        b_end - 2
-    } else {
-        b_end - 1
-    };
-    let ins = format!(r#" {attr_name}="{uri}""#);
-    let mut out = String::with_capacity(xml.len() + ins.len());
-    out.push_str(&xml[..insert_at]);
-    out.push_str(&ins);
-    out.push_str(&xml[insert_at..]);
-    verify_well_formed_xml(&out)?;
-    Ok(out)
+    wordx_span::ensure_part_xmlns(xml, attr_name, uri).map_err(|e| ReviewError::Xml(e.to_string()))
 }
 
 enum ArrayRowMatch {
@@ -1647,11 +1609,7 @@ fn fill_single_part(
     }
     let mut updated = patches.apply(xml)?;
     if updated.contains("<m:") {
-        updated = ensure_part_xmlns(
-            &updated,
-            "xmlns:m",
-            "http://schemas.openxmlformats.org/officeDocument/2006/math",
-        )?;
+        updated = ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)?;
     }
     verify_well_formed_xml(&updated)?;
     Ok(Some(updated))

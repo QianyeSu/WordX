@@ -166,6 +166,8 @@ fn is_nary_stop_command(s: &str) -> bool {
 /// Maximum recursion / nesting depth enforced across LaTeX math compilation and OMML extraction.
 pub const MAX_OMML_DEPTH: usize = 128;
 
+type LimitsAndScripts = (Option<bool>, Option<Expr>, Option<Expr>);
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
@@ -322,11 +324,7 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    Some('\\') => {
-                        if r.starts_with(r"\\") || is_nary_stop_command(r) {
-                            break;
-                        }
-                    }
+                    Some('\\') if r.starts_with(r"\\") || is_nary_stop_command(r) => break,
                     _ => {}
                 }
             }
@@ -1105,9 +1103,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_optional_limits_and_sub_sup(
-        &mut self,
-    ) -> Result<(Option<bool>, Option<Expr>, Option<Expr>), OmmlError> {
+    fn parse_optional_limits_and_sub_sup(&mut self) -> Result<LimitsAndScripts, OmmlError> {
         let mut limits_override: Option<bool> = None;
         let mut sub: Option<Expr> = None;
         let mut sup: Option<Expr> = None;
@@ -1842,19 +1838,78 @@ fn emit_run_styled_with_aln(text: &str, style: MathRunStyle, aln: bool) -> Strin
 /// Splits a trailing Nature-style equation number suffix like `#(1)` if present.
 fn split_equation_number(input: &str) -> (&str, Option<&str>) {
     let trimmed = input.trim();
-    if let Some(hash_idx) = trimmed.rfind("#(") {
-        if trimmed.ends_with(')') {
-            let eq_body = trimmed[..hash_idx].trim();
-            let num = &trimmed[hash_idx + 2..trimmed.len() - 1];
-            if !eq_body.is_empty()
-                && !num.is_empty()
-                && num.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
-            {
-                return (eq_body, Some(num));
-            }
+    if let Some(hash_idx) = trimmed.rfind("#(")
+        && trimmed.ends_with(')')
+    {
+        let eq_body = trimmed[..hash_idx].trim();
+        let num = &trimmed[hash_idx + 2..trimmed.len() - 1];
+        if !eq_body.is_empty()
+            && !num.is_empty()
+            && num.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        {
+            return (eq_body, Some(num));
         }
     }
     (trimmed, None)
+}
+
+/// Strips balanced outer math delimiters (`$$...$$` -> `Some(true)` display,
+/// `$...$` -> `Some(false)` inline), leaving raw LaTeX (`None`) and `\$`
+/// untouched, and returning [`OmmlError::UnclosedDelimiter`] on unmatched `$` / `$$`.
+pub fn strip_outer_math_delimiters(input: &str) -> Result<(&str, Option<bool>), OmmlError> {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("$$") {
+        let mut iter = rest.char_indices();
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '\\' {
+                if iter.next().is_none() {
+                    return Err(OmmlError::UnclosedDelimiter);
+                }
+                continue;
+            }
+            if ch == '$' {
+                if rest[idx..].starts_with("$$") {
+                    if idx + 2 == rest.len() {
+                        return Ok((rest[..idx].trim(), Some(true)));
+                    }
+                    return Err(OmmlError::UnclosedDelimiter);
+                }
+                return Err(OmmlError::UnclosedDelimiter);
+            }
+        }
+        return Err(OmmlError::UnclosedDelimiter);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('$') {
+        let mut iter = rest.char_indices();
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '\\' {
+                if iter.next().is_none() {
+                    return Err(OmmlError::UnclosedDelimiter);
+                }
+                continue;
+            }
+            if ch == '$' {
+                if idx + 1 == rest.len() {
+                    return Ok((rest[..idx].trim(), Some(false)));
+                }
+                return Err(OmmlError::UnclosedDelimiter);
+            }
+        }
+        return Err(OmmlError::UnclosedDelimiter);
+    }
+
+    let mut iter = trimmed.char_indices();
+    while let Some((_, ch)) = iter.next() {
+        if ch == '\\' {
+            let _ = iter.next();
+            continue;
+        }
+        if ch == '$' {
+            return Err(OmmlError::UnclosedDelimiter);
+        }
+    }
+    Ok((trimmed, None))
 }
 
 /// Compiles a LaTeX math subset string into Word-native `<m:oMath>` (or
@@ -2319,5 +2374,67 @@ mod tests {
                 .unwrap();
         assert_eq!(numbered_split.matches("<m:eqArr>").count(), 1);
         assert!(lint_omml(&numbered_split).is_empty());
+    }
+
+    #[test]
+    fn strip_outer_math_delimiters_handles_inline_display_escapes_and_errors() {
+        assert_eq!(strip_outer_math_delimiters(r"x^2").unwrap(), ("x^2", None));
+        assert_eq!(
+            strip_outer_math_delimiters(r"  \$5 + x  ").unwrap(),
+            (r"\$5 + x", None)
+        );
+        assert_eq!(
+            strip_outer_math_delimiters(r"$ x^2 + y $").unwrap(),
+            ("x^2 + y", Some(false))
+        );
+        assert_eq!(
+            strip_outer_math_delimiters(r"$$ \frac{a}{b} #(1) $$").unwrap(),
+            (r"\frac{a}{b} #(1)", Some(true))
+        );
+        assert_eq!(
+            strip_outer_math_delimiters(r"$a + \$5$").unwrap(),
+            (r"a + \$5", Some(false))
+        );
+        assert_eq!(
+            strip_outer_math_delimiters(r"$$a + \$5$$").unwrap(),
+            (r"a + \$5", Some(true))
+        );
+        assert_eq!(
+            strip_outer_math_delimiters(r"$x\\$").unwrap(),
+            (r"x\\", Some(false))
+        );
+        assert_eq!(
+            strip_outer_math_delimiters(r"$$x\\$$").unwrap(),
+            (r"x\\", Some(true))
+        );
+
+        for bad in [
+            "$",
+            "$$",
+            "$x^2",
+            "$$x^2",
+            "$$x^2$",
+            "$x^2$$",
+            "x^2$",
+            "$a$ + $b$",
+            "$$a$$ + $$b$$",
+            "$$a$ + $b$$",
+            r"$a\$",
+            r"$$a\$$",
+        ] {
+            assert!(
+                matches!(
+                    strip_outer_math_delimiters(bad),
+                    Err(OmmlError::UnclosedDelimiter)
+                ),
+                "expected UnclosedDelimiter for {bad:?}"
+            );
+        }
+
+        // Literal `\$` still compiles cleanly after delimiter stripping.
+        let (stripped, disp) = strip_outer_math_delimiters(r"\$5").unwrap();
+        assert_eq!(disp, None);
+        let xml = compile_latex_to_omml(stripped, false).unwrap();
+        assert!(xml.contains("<m:t>$5</m:t>"));
     }
 }

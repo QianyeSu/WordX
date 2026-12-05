@@ -12,83 +12,94 @@ use wordx_cite::{
     CitationAuditOptions, SyncItemDataOptions, ZoteroPrefsPatch, ZoteroSearchFilter,
     ZoteroSqliteBackend,
 };
-use wordx_omml::{compile_latex_to_omml, lint_omml};
-use wordx_pkg::{DocxPackage, sha256_hex};
+use wordx_omml::{compile_latex_to_omml, lint_omml, strip_outer_math_delimiters};
+use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
+use wordx_review::rich::{delete_math_span, replace_math_span};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
     CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions,
-    FigureAuditExtendedOptions, FigurePropsUpdate, FigureScope, FigureSelector, FormatPreset,
-    HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
-    LintProfile, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
-    ParaSelector, RichMode, SdtSelector, StatsFilterOptions, TableScope, TemplateFillOptions,
-    TemplateValue, TextFormatSpec, TextboxSelector, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, format_para, format_preset, format_revision_summary_markdown,
-    format_text, inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
+    FigureAuditExtendedOptions, FigureCaptionOptions, FigureHAlign, FigureInsertOptions,
+    FigurePropsUpdate, FigureScope, FigureSelector, FigureWrapMode, FormatPreset, HeaderFooterSlot,
+    ImageFormat, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, LintProfile,
+    LintSeverity, MathFormatOptions, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec,
+    PaperKind, ParaFormatSpec, ParaScope, ParaSelector, RichMode, ScopeQuery, SdtSelector,
+    SplitParaOptions, StatsFilterOptions, TableScope, TemplateFillOptions, TemplateValue,
+    TextFormatSpec, TextboxSelector, append_image_relationship, build_drawing_xml,
+    build_svg_drawing_xml_with_wrap, clear_direct_formatting, compute_target_emu_with_max_width,
+    deduplicate_drawing_name, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, edit_split_paragraph, ensure_image_content_type,
+    ensure_svg_content_type, format_math_in_scope, format_para_with_clear_tabs, format_preset,
+    format_revision_summary_markdown, format_text, insert_figure_paragraph_with_opts,
+    inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_sections, list_styles, list_textboxes, list_xrefs,
-    normalize_color, parse_comment_export_format, parse_comments_full, parse_csv_f64_values,
-    parse_csv_strings, parse_font_size_pt, parse_length_twips, parse_pt_value, read_textbox,
-    sdt_get, sdt_list, table_append_row, table_export, table_set_cell, toggle_checkbox,
+    next_drawing_ids_across_parts, next_media_paths, normalize_color, parse_comment_export_format,
+    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
+    parse_length_twips, parse_pt_value, read_image_info, read_textbox, resolve_paragraph, sdt_get,
+    sdt_list, section_textwidth_emu, table_append_row, table_export, table_set_cell,
+    toggle_checkbox,
 };
+use wordx_span::settings::{parse_compatibility_mode, upgrade_compatibility_mode_in_settings};
 use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     CiteSwitchStyleOptions, ZOTERO_WAL_UNCHECKPOINTED_WARNING,
     apply_cite_audit_in_library_with_wal_and_options, apply_cite_bib_init,
-    apply_cite_edit_with_specs_in_library, apply_cite_export_bib, apply_cite_import_with_opts,
-    apply_cite_inject_with_bbt_and_library, apply_cite_merge, apply_cite_prefs_get,
-    apply_cite_prefs_set, apply_cite_relink, apply_cite_repair_with_options,
-    apply_cite_styles_info, apply_cite_styles_install, apply_cite_styles_list,
-    apply_cite_styles_search, apply_cite_switch_style, apply_cite_sync_itemdata,
-    apply_cite_sync_preview_with_options, apply_cite_unformat_endnote,
+    apply_cite_edit_with_specs_in_library_with_opts, apply_cite_export_bib,
+    apply_cite_import_with_opts, apply_cite_inject_with_bbt_and_library, apply_cite_merge,
+    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_relink, apply_cite_remove,
+    apply_cite_repair_with_options, apply_cite_styles_info, apply_cite_styles_install,
+    apply_cite_styles_list, apply_cite_styles_search, apply_cite_switch_style,
+    apply_cite_sync_itemdata, apply_cite_sync_preview_with_options, apply_cite_unformat_endnote,
     apply_cite_upgrade_temp_in_library, build_inject_item_specs, list_zotero_libraries,
     parse_author_case, parse_citation_mode, parse_csl_json_items_str, parse_preview_cite_style,
     read_csl_json_items_file, resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_with_bbt_and_library, search_citations_data_with_bbt_library_and_wal,
 };
 use crate::commands::{
-    CommitOptions, ReadSliceOptions, ReadView, StatsCliReport, apply_cite_unlink, apply_merge,
-    apply_new, apply_new_from_dotx, apply_new_from_md, apply_stats_sync_app_xml,
+    CommitOptions, LintSummary, ReadSliceOptions, ReadView, StatsCliReport, apply_cite_unlink,
+    apply_merge, apply_new, apply_new_from_dotx, apply_new_from_md, apply_stats_sync_app_xml,
     apply_template_fill, apply_template_inspect, apply_textbox_replace, build_inspect_report_fast,
-    build_inspect_report_from_cached, build_lint_issues, build_outline_report, build_read_page,
-    build_stats_report_with_filter, build_validate_report_from_cached, commit_package,
-    detect_package_citations, open_docx_counted, paginate_items, parse_doc_index_counted,
-    parse_range, parse_unlink_scope, rels_part_for_source, resolve_part_path,
-    search_docx_parts_with_section,
+    build_inspect_report_from_cached, build_lint_issues, build_outline_report,
+    build_read_page_with_scope, build_stats_report_with_filter, build_validate_report_from_cached,
+    commit_package, detect_package_citations, open_docx_counted, paginate_items,
+    parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
+    resolve_part_path, search_docx_parts_with_scope,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
-    SanitizeSecurityOptions, SyncFieldsOptions, apply_bookmark_add, apply_bookmark_delete,
-    apply_chart_inspect, apply_chart_list, apply_chart_update, apply_export_md_with_opts,
-    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_convert,
-    apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add, apply_link_update,
-    apply_list_add_with_opts, apply_list_restart, apply_math_insert_numbered, apply_meta_get,
-    apply_meta_set_pkg, apply_sanitize_with_security, apply_sdt_set, apply_split_and_write,
-    apply_style_import_pkg, apply_sync_fields_full, apply_sync_frontmatter,
-    build_link_check_report_for_part, inspect_package_security_and_metadata,
-    parse_custom_json_value, parse_list_items_input,
+    SanitizeOptions, SanitizeSecurityOptions, SyncFieldsOptions, apply_bookmark_add,
+    apply_bookmark_delete, apply_chart_inspect, apply_chart_list, apply_chart_update,
+    apply_export_md_with_opts, apply_export_pages, apply_export_pdf, apply_footnote_add,
+    apply_footnote_convert, apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add,
+    apply_link_update, apply_list_add_with_opts, apply_list_restart, apply_math_insert_numbered,
+    apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_options, apply_sdt_set,
+    apply_split_and_write, apply_style_import_pkg, apply_sync_fields_full, apply_sync_frontmatter,
+    build_link_check_report_for_part, ensure_settings_part_registered,
+    inspect_package_security_and_metadata, list_math_entries_with_scope, parse_custom_json_value,
+    parse_list_items_input, parse_math_selector,
 };
 use crate::edit_cmds::{
     AppendMdReportJson, apply_comments_add_with_range, apply_comments_delete,
     apply_edit_append_md_ext,
 };
 use crate::figure_cmds::{
-    FigurePropsCliReport, apply_cross_docs_renumber, apply_figure_audit_with_opts,
-    apply_figure_fix_overflow, apply_figure_insert_with_opts, apply_figure_link,
-    apply_figure_props, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
-    apply_figure_sync, apply_xref_sync_with_opts, build_xref_opts, parse_renumber_rule,
-    rule_to_old_new_pairs,
+    FigureActionReport, FigurePropsCliReport, apply_cross_docs_renumber,
+    apply_figure_audit_with_opts, apply_figure_fix_overflow, apply_figure_link, apply_figure_props,
+    apply_figure_renumber, apply_figure_reorder, apply_figure_replace, apply_figure_sync,
+    apply_xref_sync_with_opts, build_xref_opts, parse_renumber_rule, rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
     apply_format_bib_style_full, apply_format_break, apply_format_clean_outline,
-    apply_format_clear, apply_format_fonts, apply_format_landscape, apply_format_math,
-    apply_format_page_border, apply_format_page_break, apply_format_page_num,
-    apply_format_page_pkg, apply_format_style_set_with_opts, apply_format_toc_styles,
-    apply_format_toc_with_opts, apply_format_watermark, apply_header_footer_list,
-    apply_header_footer_set, apply_header_footer_unlink, apply_replace_font, build_para_scope,
-    parse_outline_level_opt, parse_replace_font_spec, parse_tri_bool, parse_twips_or_length,
+    apply_format_fonts, apply_format_landscape, apply_format_page_border, apply_format_page_break,
+    apply_format_page_num, apply_format_page_pkg, apply_format_style_set_with_opts,
+    apply_format_toc_styles, apply_format_toc_with_opts, apply_format_watermark,
+    apply_header_footer_list, apply_header_footer_set, apply_header_footer_unlink,
+    apply_replace_font, parse_outline_level_opt, parse_replace_font_spec, parse_tri_bool,
+    parse_twips_or_length,
 };
+use crate::output::WriteHashes;
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
     apply_review_accept_with_part, apply_review_export_clean, apply_review_list_with_part,
@@ -1226,7 +1237,13 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         | "wordx_figure_list"
         | "wordx_format_inspect"
         | "wordx_review_list" => false,
-        "wordx_math_render" => opt_str(args, "file").is_some(),
+        "wordx_math_render" => match opt_str(args, "action") {
+            Some("list") => false,
+            Some("replace" | "delete" | "insert_numbered") => true,
+            Some("render") => opt_str(args, "file").is_some(),
+            Some(_) => true,
+            None => opt_str(args, "file").is_some(),
+        },
         "wordx_cite_list" => opt_str(args, "output").is_some(),
         "wordx_stats" => opt_bool(args, "sync_app_xml", false),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
@@ -1251,9 +1268,21 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         }
         "wordx_format_apply" => {
             let fmt_target = opt_str(args, "target").or_else(|| opt_str(args, "action"));
+            if fmt_target == Some("compat")
+                && args.get("upgrade").is_none_or(Value::is_null)
+                && args.get("mode").is_none_or(Value::is_null)
+            {
+                return false;
+            }
             let supports_dry_run_ro = matches!(
                 fmt_target,
-                Some("harden_bib_style" | "bib_style" | "clean_unused_fonts" | "replace_font")
+                Some(
+                    "harden_bib_style"
+                        | "bib_style"
+                        | "clean_unused_fonts"
+                        | "replace_font"
+                        | "compat"
+                )
             ) || (fmt_target == Some("text")
                 && opt_str(args, "replace_font").is_some());
             !(supports_dry_run_ro && opt_bool(args, "dry_run", false))
@@ -1755,8 +1784,46 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                 } else if let Err(msg) = check_output_overwrite_policy(name, &args, sandbox, opts) {
                     Err(msg)
                 } else {
-                    let out = dispatch_tool(name, &args, sandbox, cfg, &mut doc_cache);
+                    let mut recorded_hashes: Option<WriteHashes> = None;
+                    let mut out = dispatch_tool_with_hashes(
+                        name,
+                        &args,
+                        sandbox,
+                        cfg,
+                        &mut doc_cache,
+                        &mut recorded_hashes,
+                    );
                     invalidate_cache_after_tool(&mut doc_cache, name, &args);
+                    if let Ok(Value::Object(ref mut map)) = out
+                        && (recorded_hashes.is_some()
+                            || tool_is_mutating(name, &args)
+                            || name == "wordx_new")
+                        && (!map.contains_key("sha256_before") || !map.contains_key("sha256_after"))
+                    {
+                        let dry_run = opt_bool(&args, "dry_run", false);
+                        let hashes = recorded_hashes.unwrap_or_else(|| {
+                            opt_str(&args, "output")
+                                .or_else(|| opt_str(&args, "file"))
+                                .map(Path::new)
+                                .map(|p| WriteHashes::from_commit(p, dry_run, None))
+                                .unwrap_or(WriteHashes {
+                                    sha256_before: None,
+                                    sha256_after: None,
+                                })
+                        });
+                        if !map.contains_key("sha256_before") {
+                            map.insert(
+                                "sha256_before".to_string(),
+                                serde_json::to_value(&hashes.sha256_before).unwrap_or(Value::Null),
+                            );
+                        }
+                        if !map.contains_key("sha256_after") {
+                            map.insert(
+                                "sha256_after".to_string(),
+                                serde_json::to_value(&hashes.sha256_after).unwrap_or(Value::Null),
+                            );
+                        }
+                    }
                     out
                 };
 
@@ -2025,12 +2092,356 @@ fn read_text_bom_aware(path: &Path, label: &str) -> Result<String, String> {
         .map_err(|e| format!("failed to decode {label} '{}': {e}", path.display()))
 }
 
+fn mcp_commit_package(
+    pkg: &mut DocxPackage,
+    input: &Path,
+    dest: &Path,
+    has_track_changes: bool,
+    opts: CommitOptions,
+    write_hashes: &mut Option<WriteHashes>,
+) -> Result<Option<wordx_pkg::SaveReport>, String> {
+    let dry_run = opts.dry_run;
+    let sr = commit_package(pkg, input, dest, has_track_changes, opts)?;
+    *write_hashes = Some(WriteHashes::from_commit(dest, dry_run, sr.as_ref()));
+    Ok(sr)
+}
+
+fn opt_nonneg_usize_strict(
+    args: &Value,
+    field: &str,
+    target: &str,
+) -> Result<Option<usize>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                format!("invalid '{field}' for target '{target}' (expected non-negative integer)")
+            }),
+        Some(_) => Err(format!(
+            "invalid '{field}' for target '{target}' (expected non-negative integer)"
+        )),
+    }
+}
+
+fn parse_mcp_scope_query(args: &Value) -> Result<ScopeQuery, String> {
+    let paras = match args.get("para") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    "invalid 'para' array entry (expected string selector)".to_string()
+                })?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err("invalid 'para' (expected string or array of strings)".to_string());
+        }
+    };
+    let section = match args.get("section") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err("invalid 'section' (expected heading substring string)".to_string());
+        }
+    };
+    let style = match args.get("style") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("invalid 'style' (expected string)".to_string()),
+    };
+    let contains = match args.get("contains") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("invalid 'contains' (expected string)".to_string()),
+    };
+    Ok(ScopeQuery {
+        paras,
+        section,
+        style,
+        contains,
+        body_only: opt_bool(args, "body_only", false),
+        headings_only: opt_bool(args, "headings_only", false),
+        tables_only: opt_bool(args, "tables_only", false),
+    })
+}
+
+fn mcp_resolve_format_scope(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    idx: &DocumentIndex,
+    args: &Value,
+    scope_query: &ScopeQuery,
+) -> Result<ParaScope, String> {
+    let all = opt_bool(args, "all", false);
+    let include_tables = opt_bool(args, "include_tables", false);
+    let range = opt_str(args, "range");
+    let anchor = opt_str(args, "anchor");
+    let has_scope_query = !scope_query.is_empty();
+    let flags = [all, range.is_some(), anchor.is_some(), has_scope_query]
+        .into_iter()
+        .filter(|b| *b)
+        .count();
+    if flags == 0 {
+        return Err(
+            "must specify one scope: all, range, para, anchor, section, style, contains, body_only, headings_only, or tables_only".to_string(),
+        );
+    }
+    if flags > 1 {
+        return Err(
+            "specify only one scope among all, range, anchor, and scope filters (para/section/style/contains/body_only/headings_only/tables_only)".to_string(),
+        );
+    }
+    if all {
+        Ok(ParaScope::All { include_tables })
+    } else if let Some(r) = range {
+        let (s, e) = parse_range(Some(r), idx.paragraphs.len())?;
+        Ok(ParaScope::Range(s, e))
+    } else if let Some(a) = anchor {
+        let sel = ParaSelector::from_args(None, Some(a)).map_err(|e| e.to_string())?;
+        Ok(ParaScope::Single(sel))
+    } else {
+        scope_query
+            .to_para_scope(doc_xml, styles_xml, idx)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "empty scope filter".to_string())
+    }
+}
+
+fn mcp_apply_figure_insert(
+    pkg: &mut DocxPackage,
+    image_path: &Path,
+    args: &Value,
+) -> Result<FigureActionReport, String> {
+    let para = opt_str(args, "para");
+    let anchor = opt_str(args, "anchor");
+    let width_cm = args.get("width_cm").and_then(|v| v.as_f64());
+    let height_cm = args.get("height_cm").and_then(|v| v.as_f64());
+    let caption = opt_str(args, "caption");
+    let descr = opt_str(args, "descr");
+    let wrap = opt_str(args, "wrap")
+        .map(FigureWrapMode::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let h_align = opt_str(args, "align")
+        .or_else(|| opt_str(args, "h_align"))
+        .map(FigureHAlign::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let keep_with_caption = if opt_bool(args, "no_keep_with_caption", false) {
+        false
+    } else {
+        opt_bool(args, "keep_with_caption", true)
+    };
+    let caption_align = opt_str(args, "caption_align")
+        .map(AlignKind::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(AlignKind::Left);
+    let caption_size_half_pt = match args.get("caption_size") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let pt = parse_font_size_pt(s).map_err(|e| e.to_string())?;
+            Some((pt * 2.0).round() as u16)
+        }
+        Some(Value::Number(n)) => {
+            let pt = parse_font_size_pt(&n.to_string()).map_err(|e| e.to_string())?;
+            Some((pt * 2.0).round() as u16)
+        }
+        Some(_) => {
+            return Err(
+                "invalid 'caption_size' (expected font size string like '10.5pt'/'五号' or number)"
+                    .to_string(),
+            );
+        }
+    };
+    let caption_bold = args.get("caption_bold").and_then(|v| v.as_bool());
+    let caption_italic = args.get("caption_italic").and_then(|v| v.as_bool());
+
+    let image_bytes = fs::read(image_path)
+        .map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
+    let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
+
+    let names = pkg.part_names();
+    let mut batch_targets: Vec<&str> = vec![
+        "word/document.xml",
+        "word/_rels/document.xml.rels",
+        "[Content_Types].xml",
+    ];
+    for part_name in &names {
+        if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
+            && part_name.ends_with(".xml")
+        {
+            batch_targets.push(part_name.as_str());
+        }
+    }
+    let mut batch = pkg
+        .read_parts_batch_strings(&batch_targets)
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch
+        .remove("word/_rels/document.xml.rels")
+        .ok_or_else(|| "missing required OOXML part: word/_rels/document.xml.rels".to_string())?;
+    let ct_xml = batch
+        .remove("[Content_Types].xml")
+        .ok_or_else(|| "missing required OOXML part: [Content_Types].xml".to_string())?;
+    let styles_xml = pkg.read_part_string("word/styles.xml").ok();
+
+    let after_para_idx = if para.is_some() || anchor.is_some() {
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let sel = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+        let target = resolve_paragraph(&idx, &sel).map_err(|e| e.to_string())?;
+        Some(target.index)
+    } else {
+        None
+    };
+
+    let max_width_emu = section_textwidth_emu(&doc_xml, after_para_idx);
+    let (cx_emu, cy_emu) =
+        compute_target_emu_with_max_width(&info, width_cm, height_cm, max_width_emu);
+
+    let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
+        ensure_svg_content_type(&ct_xml).map_err(|e| e.to_string())?
+    } else {
+        ensure_image_content_type(&ct_xml, info.format.ext(), info.format.content_type())
+            .map_err(|e| e.to_string())?
+    };
+    if ct_changed {
+        pkg.set_part_string("[Content_Types].xml", &ct2);
+    }
+
+    let (media_path, rel_target) = next_media_paths(&names, info.format.ext());
+    pkg.set_part_bytes(&media_path, image_bytes);
+
+    let (rels2, rid) =
+        append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+
+    let extra_parts: Vec<String> = batch
+        .into_iter()
+        .filter(|(k, _)| {
+            (k.starts_with("word/header") || k.starts_with("word/footer")) && k.ends_with(".xml")
+        })
+        .map(|(_, v)| v)
+        .collect();
+    let mut part_refs = Vec::with_capacity(1 + extra_parts.len());
+    part_refs.push(doc_xml.as_str());
+    for s in &extra_parts {
+        part_refs.push(s.as_str());
+    }
+    let (doc_id_u32, _pic_id_u32) = next_drawing_ids_across_parts(&part_refs);
+    let doc_pr_id = u64::from(doc_id_u32);
+    let requested_name = opt_str(args, "name")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| image_path.file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("Figure");
+    let fig_name = deduplicate_drawing_name(&part_refs, requested_name);
+
+    let drawing_xml = if info.format == ImageFormat::Svg {
+        build_svg_drawing_xml_with_wrap(
+            None, &rid, cx_emu, cy_emu, doc_pr_id, &fig_name, descr, wrap, h_align,
+        )
+    } else {
+        build_drawing_xml(
+            &rid, cx_emu, cy_emu, doc_pr_id, &fig_name, descr, wrap, h_align,
+        )
+    };
+    let insert_opts = FigureInsertOptions {
+        wrap,
+        h_align,
+        keep_with_caption,
+        caption: FigureCaptionOptions {
+            align: caption_align,
+            style_id: opt_str(args, "caption_style").map(str::to_string),
+            font: opt_str(args, "caption_font").map(str::to_string),
+            east_asia: opt_str(args, "caption_font_ea")
+                .or_else(|| opt_str(args, "caption_east_asia"))
+                .map(str::to_string),
+            size_half_pt: caption_size_half_pt,
+        },
+    };
+    let (mut final_doc, inserted_para_idx) = insert_figure_paragraph_with_opts(
+        &doc_xml,
+        &drawing_xml,
+        caption,
+        after_para_idx,
+        styles_xml.as_deref(),
+        &insert_opts,
+    )
+    .map_err(|e| e.to_string())?;
+    if caption.is_some_and(|c| !c.trim().is_empty())
+        && (caption_bold.is_some() || caption_italic.is_some())
+    {
+        let idx_cap = DocumentIndex::parse(&final_doc).map_err(|e| e.to_string())?;
+        let spec = TextFormatSpec {
+            bold: caption_bold,
+            italic: caption_italic,
+            ..Default::default()
+        };
+        let (formatted, _) = format_text(
+            &final_doc,
+            &idx_cap,
+            &ParaScope::Single(ParaSelector::Index(inserted_para_idx + 1)),
+            &spec,
+        )
+        .map_err(|e| e.to_string())?;
+        final_doc = formatted;
+    }
+    pkg.set_part_string("word/document.xml", &final_doc);
+
+    let figs_now = list_figures(&final_doc, Some(&rels2)).map_err(|e| e.to_string())?;
+    let new_fig_idx = figs_now
+        .iter()
+        .position(|f| f.para_index == inserted_para_idx)
+        .unwrap_or_else(|| figs_now.len().saturating_sub(1));
+    let is_floating = wrap != FigureWrapMode::Inline;
+
+    Ok(FigureActionReport {
+        action: "insert".to_string(),
+        figure_index: new_fig_idx,
+        para_index: inserted_para_idx,
+        media_path,
+        rid,
+        cx_emu,
+        cy_emu,
+        is_floating,
+        wrap_mode: wrap.as_str().to_string(),
+        h_align: Some(h_align.as_wp_align().to_string()),
+        dry_run: false,
+        destination: None,
+    })
+}
+
+#[cfg(test)]
 fn dispatch_tool(
     name: &str,
     args: &Value,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
     doc_cache: &mut McpDocCache,
+) -> Result<Value, String> {
+    let mut ignored = None;
+    dispatch_tool_with_hashes(name, args, sandbox, cfg, doc_cache, &mut ignored)
+}
+
+fn dispatch_tool_with_hashes(
+    name: &str,
+    args: &Value,
+    sandbox: &McpSandbox,
+    cfg: &WordxConfig,
+    doc_cache: &mut McpDocCache,
+    write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
     match name {
         "wordx_new" => {
@@ -2143,12 +2554,13 @@ fn dispatch_tool(
                 let dest = sandbox.check_write_path(&dest_raw)?;
                 let dry_run = opt_bool(args, "dry_run", false);
                 apply_stats_sync_app_xml(&mut pkg, &stats)?;
-                let sr = commit_package(
+                let sr = mcp_commit_package(
                     &mut pkg,
                     &input,
                     &dest,
                     false,
                     mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
                 )?;
                 (
                     stats,
@@ -2256,6 +2668,7 @@ fn dispatch_tool(
                 let detail = read_textbox(idx, &selector).map_err(|e| e.to_string())?;
                 return serde_json::to_value(detail).map_err(|e| e.to_string());
             }
+            let scope = parse_mcp_scope_query(args)?;
             let slice_opts = ReadSliceOptions {
                 para: opt_str(args, "para"),
                 range: opt_str(args, "range"),
@@ -2264,12 +2677,13 @@ fn dispatch_tool(
                 include_notes: opt_bool(args, "include_notes", false),
                 include_comments: opt_bool(args, "include_comments", false),
             };
-            let (out, _, _) = build_read_page(
+            let (out, _, _) = build_read_page_with_scope(
                 &cached.pkg,
                 doc_xml,
                 idx,
                 view,
                 &slice_opts,
+                &scope,
                 Some(limit),
                 Some(offset),
                 None,
@@ -2283,28 +2697,24 @@ fn dispatch_tool(
             let use_regex = opt_bool(args, "regex", false);
             let view = parse_view(opt_str(args, "view"))?;
             let part_arg = opt_str(args, "part");
-            let section_arg = opt_str(args, "section");
+            let range_arg = opt_str(args, "range");
+            let scope = parse_mcp_scope_query(args)?;
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let hits = if let Some(cached) = doc_cache.get_if_fresh(&file) {
-                search_docx_parts_with_section(
+                search_docx_parts_with_scope(
                     &cached.pkg,
                     Some((&cached.doc_xml, &cached.doc_index)),
                     part_arg,
-                    section_arg,
+                    range_arg,
+                    &scope,
                     pattern,
                     use_regex,
                     view,
                 )?
             } else {
                 let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-                search_docx_parts_with_section(
-                    &pkg,
-                    None,
-                    part_arg,
-                    section_arg,
-                    pattern,
-                    use_regex,
-                    view,
+                search_docx_parts_with_scope(
+                    &pkg, None, part_arg, range_arg, &scope, pattern, use_regex, view,
                 )?
             };
             let paged = paginate_items(hits, offset, limit, max_bytes);
@@ -2352,11 +2762,59 @@ fn dispatch_tool(
                 Some(other) => return Err(format!("unknown lint profile '{other}'")),
                 None => cfg.default_profile,
             };
+            let scope = parse_mcp_scope_query(args)?;
+            let range = opt_str(args, "range");
+            let include_doc_issues = opt_bool(args, "include_doc_issues", false);
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let cached = doc_cache.get_or_load(&file)?;
-            let issues = build_lint_issues(&cached.pkg, profile)?;
+            let mut issues = build_lint_issues(&cached.pkg, profile)?;
+            if !scope.is_empty() || range.is_some() {
+                let styles_xml = if cached.pkg.has_part("word/styles.xml") {
+                    Some(
+                        cached
+                            .pkg
+                            .read_part_string("word/styles.xml")
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let mut allowed_vec = scope
+                    .resolve(&cached.doc_xml, styles_xml.as_deref(), &cached.doc_index)
+                    .map_err(|e| e.to_string())?;
+                if let Some(r) = range {
+                    let (rs, re_excl) = parse_range(Some(r), cached.doc_index.paragraphs.len())?;
+                    allowed_vec.retain(|&i| i >= rs && i < re_excl);
+                }
+                let allowed: BTreeSet<usize> = allowed_vec.into_iter().collect();
+                issues.retain(|issue| match issue.para_idx {
+                    Some(p) => allowed.contains(&p),
+                    None => include_doc_issues,
+                });
+            }
+            let errs = issues
+                .iter()
+                .filter(|i| i.severity == LintSeverity::Error)
+                .count();
+            let warns = issues.len().saturating_sub(errs);
+            let summary = LintSummary {
+                error: errs,
+                warning: warns,
+                total: issues.len(),
+            };
             let paged = paginate_items(issues, offset, limit, max_bytes);
-            serde_json::to_value(paged).map_err(|e| e.to_string())
+            let mut val = serde_json::to_value(paged).map_err(|e| e.to_string())?;
+            if let Value::Object(ref mut map) = val {
+                map.insert(
+                    "profile".to_string(),
+                    serde_json::to_value(profile).map_err(|e| e.to_string())?,
+                );
+                map.insert(
+                    "summary".to_string(),
+                    serde_json::to_value(summary).map_err(|e| e.to_string())?,
+                );
+            }
+            Ok(val)
         }
         "wordx_comments_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -2507,10 +2965,19 @@ fn dispatch_tool(
                                 p.display()
                             ));
                         }
+                        let sha_before = if p.exists() {
+                            sha256_file_hex(p).ok()
+                        } else {
+                            None
+                        };
                         if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                         }
                         fs::write(p, rep.content.as_bytes()).map_err(|e| e.to_string())?;
+                        *write_hashes = Some(WriteHashes {
+                            sha256_before: sha_before,
+                            sha256_after: Some(sha256_hex(rep.content.as_bytes())),
+                        });
                     }
                     let mut v = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
                     if let (Some(p), Value::Object(obj)) = (out_path, &mut v) {
@@ -2700,12 +3167,34 @@ fn dispatch_tool(
             let action = opt_str(args, "action").unwrap_or("inspect");
             match action {
                 "inspect" => {
-                    let range_tuple = match opt_str(args, "range") {
+                    let scope = parse_mcp_scope_query(args)?;
+                    let range = opt_str(args, "range");
+                    if range.is_some() && !scope.is_empty() {
+                        return Err(
+                            "specify either range or scope filters (para/section/style/contains/body_only/headings_only/tables_only), not both"
+                                .to_string(),
+                        );
+                    }
+                    let range_tuple = match range {
                         Some(r) => Some(parse_range(Some(r), cached.doc_index.paragraphs.len())?),
                         None => None,
                     };
-                    let rep = inspect_formatting(&cached.doc_xml, &cached.doc_index, range_tuple)
-                        .map_err(|e| e.to_string())?;
+                    let mut rep =
+                        inspect_formatting(&cached.doc_xml, &cached.doc_index, range_tuple)
+                            .map_err(|e| e.to_string())?;
+                    if !scope.is_empty() {
+                        let styles_xml = if cached.pkg.has_part("word/styles.xml") {
+                            cached.pkg.read_part_string("word/styles.xml").ok()
+                        } else {
+                            None
+                        };
+                        let target_set: BTreeSet<usize> = scope
+                            .resolve(&cached.doc_xml, styles_xml.as_deref(), &cached.doc_index)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .collect();
+                        rep.paragraphs.retain(|p| target_set.contains(&p.index));
+                    }
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "sections" => {
@@ -2733,24 +3222,153 @@ fn dispatch_tool(
                 )),
             }
         }
-        "wordx_math_render" => {
-            if args.get("file").is_some() {
-                return mcp_math_insert_numbered(args, sandbox, cfg);
+        "wordx_math_render" => match opt_str(args, "action") {
+            Some("list") => {
+                let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+                let part = opt_str(args, "part");
+                let scope = parse_mcp_scope_query(args)?;
+                let cached = doc_cache.get_or_load(&file)?;
+                let entries = list_math_entries_with_scope(&cached.pkg, part, &scope)?;
+                serde_json::to_value(entries).map_err(|e| e.to_string())
             }
-            let latex = req_str(args, "latex")?;
-            if opt_bool(args, "numbered", false) {
-                return Err(
-                    "missing required string argument 'file' when numbered=true".to_string()
-                );
+            Some("replace") => {
+                let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+                let dest_raw = opt_str(args, "output")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| input.clone());
+                let dest = sandbox.check_write_path(&dest_raw)?;
+                let dry_run = opt_bool(args, "dry_run", false);
+                let part_path = resolve_part_path(opt_str(args, "part"));
+                let new_latex = opt_str(args, "new_latex")
+                    .or_else(|| opt_str(args, "latex"))
+                    .ok_or_else(|| {
+                        "missing required string argument 'latex' (or 'new_latex')".to_string()
+                    })?;
+                let display_override = match (
+                    args.get("display").and_then(Value::as_bool),
+                    opt_bool(args, "inline", false),
+                ) {
+                    (Some(true), true) => {
+                        return Err(
+                            "specify either display=true or inline=true, not both".to_string()
+                        );
+                    }
+                    (Some(b), false) => Some(b),
+                    (None | Some(false), true) => Some(false),
+                    (None, false) => None,
+                };
+                let track = opt_bool(args, "track", false);
+                let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let xml = pkg
+                    .read_part_string(&part_path)
+                    .map_err(|e| e.to_string())?;
+                let selector = parse_math_selector(
+                    opt_usize(args, "index"),
+                    opt_str(args, "para"),
+                    opt_usize(args, "nth"),
+                    opt_str(args, "find"),
+                    &xml,
+                )?;
+                let (updated, rep) =
+                    replace_math_span(&xml, &selector, new_latex, display_override, track, author)
+                        .map_err(|e| e.to_string())?;
+                pkg.set_part_string(&part_path, &updated);
+                let sr = mcp_commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    track,
+                    mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
+                )?;
+                Ok(json!({
+                    "action": "replace",
+                    "part": part_path,
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| r.destination.display().to_string())
+                }))
             }
-            let display = opt_bool(args, "display", false);
-            let omml = compile_latex_to_omml(latex, display).map_err(|e| e.to_string())?;
-            let issues = lint_omml(&omml);
-            if !issues.is_empty() {
-                return Err(format!("generated OMML failed lint: {}", issues[0].message));
+            Some("delete") => {
+                let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+                let dest_raw = opt_str(args, "output")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| input.clone());
+                let dest = sandbox.check_write_path(&dest_raw)?;
+                let dry_run = opt_bool(args, "dry_run", false);
+                let part_path = resolve_part_path(opt_str(args, "part"));
+                let track = opt_bool(args, "track", false);
+                let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let xml = pkg
+                    .read_part_string(&part_path)
+                    .map_err(|e| e.to_string())?;
+                let selector = parse_math_selector(
+                    opt_usize(args, "index"),
+                    opt_str(args, "para"),
+                    opt_usize(args, "nth"),
+                    opt_str(args, "find"),
+                    &xml,
+                )?;
+                let (updated, rep) =
+                    delete_math_span(&xml, &selector, track, author).map_err(|e| e.to_string())?;
+                pkg.set_part_string(&part_path, &updated);
+                let sr = mcp_commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    track,
+                    mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
+                )?;
+                Ok(json!({
+                    "action": "delete",
+                    "part": part_path,
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| r.destination.display().to_string())
+                }))
             }
-            Ok(json!({ "omml": omml, "display": display }))
-        }
+            Some("insert_numbered") => mcp_math_insert_numbered(args, sandbox, cfg, write_hashes),
+            None | Some("render") => {
+                if args.get("file").is_some() {
+                    return mcp_math_insert_numbered(args, sandbox, cfg, write_hashes);
+                }
+                let latex = req_str(args, "latex")?;
+                if opt_bool(args, "numbered", false) {
+                    return Err(
+                        "missing required string argument 'file' when numbered=true".to_string()
+                    );
+                }
+                let (clean_latex, delim_display) =
+                    strip_outer_math_delimiters(latex).map_err(|e| e.to_string())?;
+                let display = match (args.get("display"), opt_bool(args, "inline", false)) {
+                    (Some(Value::Bool(true)), true) => {
+                        return Err("cannot set both 'display=true' and 'inline=true'".to_string());
+                    }
+                    (Some(Value::Bool(b)), false) => *b,
+                    (None | Some(Value::Null), true) | (Some(Value::Bool(false)), true) => false,
+                    (None | Some(Value::Null), false) => delim_display.unwrap_or(false),
+                    _ => {
+                        return Err("invalid 'display' (expected boolean)".to_string());
+                    }
+                };
+                let omml =
+                    compile_latex_to_omml(clean_latex, display).map_err(|e| e.to_string())?;
+                let issues = lint_omml(&omml);
+                if let Some(fatal) = issues
+                    .iter()
+                    .find(|i| matches!(i.code.as_str(), "OMML002" | "OMML003"))
+                {
+                    return Err(format!("generated OMML failed lint: {}", fatal.message));
+                }
+                Ok(json!({ "omml": omml, "display": display }))
+            }
+            Some(other) => Err(format!(
+                "unknown wordx_math_render action '{other}' (expected render|insert_numbered|list|replace|delete)"
+            )),
+        },
         "wordx_edit_replace_text" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             if let Some(tpl_action) = opt_str(args, "template_action") {
@@ -2806,12 +3424,13 @@ fn dispatch_tool(
                     include_sdt: opt_bool(args, "include_sdt", false),
                 };
                 let rep = apply_template_fill(&mut pkg, &data, &tpl_opts)?;
-                let save_rep = commit_package(
+                let save_rep = mcp_commit_package(
                     &mut pkg,
                     &input,
                     &dest,
                     track,
                     mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
                 )?;
                 return Ok(json!({
                     "report": rep,
@@ -2869,12 +3488,13 @@ fn dispatch_tool(
                     opt_bool(args, "all", false),
                     &opts,
                 )?;
-                let save_rep = commit_package(
+                let save_rep = mcp_commit_package(
                     &mut pkg,
                     &input,
                     &dest,
                     track,
                     mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
                 )?;
                 return Ok(json!({
                     "report": rep,
@@ -2912,12 +3532,13 @@ fn dispatch_tool(
                 }
             }
             pkg.set_part_string(&part_path, &updated);
-            let save_rep = commit_package(
+            let save_rep = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 track,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -2936,6 +3557,76 @@ fn dispatch_tool(
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            if let Some(action) = opt_str(args, "action") {
+                match action {
+                    "insert" => {}
+                    "split_para" => {
+                        let part_path = resolve_part_path(opt_str(args, "part"));
+                        let selector =
+                            ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
+                                .map_err(|e| e.to_string())?;
+                        let after_str = opt_str(args, "after");
+                        let before_str = opt_str(args, "before");
+                        if after_str.is_some() && before_str.is_some() {
+                            return Err("specify either 'after' or 'before', not both".to_string());
+                        }
+                        let (split_anchor, before) = if let Some(b) = before_str {
+                            (Some(b.to_string()), true)
+                        } else if let Some(a) = after_str {
+                            (Some(a.to_string()), false)
+                        } else {
+                            (None, opt_bool(args, "before", false))
+                        };
+                        let split_opts = SplitParaOptions {
+                            anchor: split_anchor,
+                            occurrence: opt_usize(args, "occurrence"),
+                            before,
+                            char_offset: opt_usize(args, "at_char"),
+                            track_changes: track,
+                            author: author.to_string(),
+                            date_iso: None,
+                            preserve_heading_props: opt_bool(args, "preserve_heading_props", false),
+                        };
+                        let doc_xml = pkg
+                            .read_part_string(&part_path)
+                            .map_err(|e| e.to_string())?;
+                        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+                        let (updated, rep) =
+                            edit_split_paragraph(&doc_xml, &idx, &selector, &split_opts)
+                                .map_err(|e| e.to_string())?;
+                        if part_path != "word/document.xml" {
+                            let updated_idx =
+                                DocumentIndex::parse(&updated).map_err(|e| e.to_string())?;
+                            if !updated_idx.ignorable_ok {
+                                return Err(format!(
+                                    "{part_path} failed mc:Ignorable check after edit: {:?}",
+                                    updated_idx.missing_ignorable_prefixes
+                                ));
+                            }
+                        }
+                        pkg.set_part_string(&part_path, &updated);
+                        let save_rep = mcp_commit_package(
+                            &mut pkg,
+                            &input,
+                            &dest,
+                            track,
+                            mcp_commit_opts(args, cfg, dry_run),
+                            write_hashes,
+                        )?;
+                        return Ok(json!({
+                            "action": "split_para",
+                            "report": rep,
+                            "dry_run": dry_run,
+                            "destination": save_rep.map(|r| r.destination.display().to_string())
+                        }));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown wordx_edit_insert_paragraph action '{other}' (expected insert|split_para)"
+                        ));
+                    }
+                }
+            }
             if opt_str(args, "md").is_some() || opt_str(args, "md_file").is_some() {
                 let md_file = match opt_str(args, "md_file") {
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
@@ -2952,12 +3643,13 @@ fn dispatch_tool(
                     track,
                     author,
                 )?;
-                let save_rep = commit_package(
+                let save_rep = mcp_commit_package(
                     &mut pkg,
                     &input,
                     &dest,
                     track,
                     mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
                 )?;
                 return Ok(json!({
                     "report": AppendMdReportJson::from(rep),
@@ -3004,12 +3696,13 @@ fn dispatch_tool(
             )
             .map_err(|e| e.to_string())?;
             pkg.set_part_string("word/document.xml", &updated);
-            let save_rep = commit_package(
+            let save_rep = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 track,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -3046,12 +3739,13 @@ fn dispatch_tool(
             let (updated, rep) = edit_delete_paragraph(&doc_xml, &idx, &selector, &opts)
                 .map_err(|e| e.to_string())?;
             pkg.set_part_string("word/document.xml", &updated);
-            let save_rep = commit_package(
+            let save_rep = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 track,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -3134,7 +3828,14 @@ fn dispatch_tool(
                             _ => unreachable!(),
                         };
                     pkg.set_part_string("word/document.xml", &updated);
-                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3163,7 +3864,14 @@ fn dispatch_tool(
                         track,
                         author,
                     )?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3183,7 +3891,14 @@ fn dispatch_tool(
                         track,
                         author,
                     )?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3193,7 +3908,14 @@ fn dispatch_tool(
                 "convert_to_text" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
                     let rep = apply_table_convert_to_text(&mut pkg, table)?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3212,7 +3934,14 @@ fn dispatch_tool(
                         repeat_header,
                         cant_split,
                     )?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3234,8 +3963,14 @@ fn dispatch_tool(
                         track,
                         author,
                     )?;
-                    let save_rep =
-                        commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts.clone(),
+                        write_hashes,
+                    )?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -3285,8 +4020,14 @@ fn dispatch_tool(
                         track,
                         author,
                     )?;
-                    let save_rep =
-                        commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts.clone(),
+                        write_hashes,
+                    )?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -3328,7 +4069,14 @@ fn dispatch_tool(
                         opt_str(args, "numbering"),
                         opt_str(args, "custom_label"),
                     )?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3346,7 +4094,14 @@ fn dispatch_tool(
                     let c2 = opt_usize(args, "c2")
                         .ok_or_else(|| "missing 'c2' for merge".to_string())?;
                     let rep = apply_table_merge(&mut pkg, table, r1, c1, r2, c2)?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3360,7 +4115,14 @@ fn dispatch_tool(
                     let col = opt_usize(args, "col")
                         .ok_or_else(|| "missing 'col' for split".to_string())?;
                     let rep = apply_table_split(&mut pkg, table, row, col)?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3393,7 +4155,14 @@ fn dispatch_tool(
                         return Err("missing 'widths' (array of positive integers or comma-separated string)".to_string());
                     };
                     let rep = apply_table_widths(&mut pkg, table, &widths, percent)?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3452,7 +4221,14 @@ fn dispatch_tool(
                         args.get("fit_text").and_then(|v| v.as_bool()),
                     )?;
                     let rep = apply_table_props(&mut pkg, table, &spec)?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3467,7 +4243,14 @@ fn dispatch_tool(
                         .ok_or_else(|| "missing 'col' for set_formula".to_string())?;
                     let expr = req_str(args, "expr")?;
                     let rep = apply_table_set_formula(&mut pkg, table, row, col, expr)?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3501,7 +4284,14 @@ fn dispatch_tool(
                         opt_bool(args, "has_header", false),
                         delimiter,
                     )?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let save_rep = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -3594,12 +4384,13 @@ fn dispatch_tool(
                 track,
                 author,
             )?;
-            let save_rep = commit_package(
+            let save_rep = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 track,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             rep.dry_run = dry_run;
             rep.destination = save_rep.map(|r| r.destination.display().to_string());
@@ -3618,14 +4409,16 @@ fn dispatch_tool(
             let total_changed =
                 rep.fields_unlinked + rep.sdt_unlinked + rep.bookmarks_unlinked + rep.prefs_removed;
             let save_rep = if total_changed > 0 || dest != input || has_if_match {
-                commit_package(
+                mcp_commit_package(
                     &mut pkg,
                     &input,
                     &dest,
                     false,
                     mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
                 )?
             } else {
+                *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                 None
             };
             Ok(json!({
@@ -3658,12 +4451,13 @@ fn dispatch_tool(
                     let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
                     let mut rep =
                         apply_figure_replace(&mut pkg, fig_idx, &img, width_cm, height_cm)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     rep.dry_run = dry_run;
                     rep.destination = sr.map(|r| r.destination.display().to_string());
@@ -3671,34 +4465,14 @@ fn dispatch_tool(
                 }
                 "insert" => {
                     let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
-                    let wrap = opt_str(args, "wrap")
-                        .map(wordx_review::FigureWrapMode::parse)
-                        .transpose()
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or_default();
-                    let h_align = opt_str(args, "h_align")
-                        .map(wordx_review::FigureHAlign::parse)
-                        .transpose()
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or_default();
-                    let mut rep = apply_figure_insert_with_opts(
-                        &mut pkg,
-                        &img,
-                        opt_str(args, "para"),
-                        opt_str(args, "anchor"),
-                        width_cm,
-                        height_cm,
-                        opt_str(args, "caption"),
-                        opt_str(args, "descr"),
-                        wrap,
-                        h_align,
-                    )?;
-                    let sr = commit_package(
+                    let mut rep = mcp_apply_figure_insert(&mut pkg, &img, args)?;
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     rep.dry_run = dry_run;
                     rep.destination = sr.map(|r| r.destination.display().to_string());
@@ -3727,7 +4501,14 @@ fn dispatch_tool(
                     };
                     let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts.clone(),
+                        write_hashes,
+                    )?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -3773,7 +4554,14 @@ fn dispatch_tool(
                         author,
                     )?;
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts.clone(),
+                        write_hashes,
+                    )?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -3827,7 +4615,14 @@ fn dispatch_tool(
                         author,
                     )?;
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts.clone(),
+                        write_hashes,
+                    )?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -3871,12 +4666,13 @@ fn dispatch_tool(
                         opt_str(args, "numbering"),
                         custom_label,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -3915,14 +4711,16 @@ fn dispatch_tool(
                     let rep = apply_figure_props(&mut pkg, &selector, &spec)?;
                     let has_if_match = opt_str(args, "if_match").is_some();
                     let sr = if rep.modified || dest != input || has_if_match {
-                        commit_package(
+                        mcp_commit_package(
                             &mut pkg,
                             &input,
                             &dest,
                             false,
                             mcp_commit_opts(args, cfg, dry_run),
+                            write_hashes,
                         )?
                     } else {
+                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                         None
                     };
                     let out = FigurePropsCliReport {
@@ -3936,14 +4734,16 @@ fn dispatch_tool(
                     let rep = apply_figure_fix_overflow(&mut pkg)?;
                     let has_if_match = opt_str(args, "if_match").is_some();
                     let sr = if rep.modified || dest != input || has_if_match {
-                        commit_package(
+                        mcp_commit_package(
                             &mut pkg,
                             &input,
                             &dest,
                             false,
                             mcp_commit_opts(args, cfg, dry_run),
+                            write_hashes,
                         )?
                     } else {
+                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                         None
                     };
                     Ok(json!({
@@ -3966,11 +4766,36 @@ fn dispatch_tool(
                 .ok_or_else(|| "missing required string argument 'target'".to_string())?;
             let is_replace_font = target == "replace_font"
                 || (target == "text" && opt_str(args, "replace_font").is_some());
-            let dest = if dry_run
-                && (matches!(
-                    target,
-                    "harden_bib_style" | "bib_style" | "clean_unused_fonts"
-                ) || is_replace_font)
+            let compat_upgrade_mode = if target == "compat" {
+                match args.get("upgrade").or_else(|| args.get("mode")) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(n)) => {
+                        let m = n
+                            .as_u64()
+                            .and_then(|u| u32::try_from(u).ok())
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| {
+                                "invalid 'upgrade'/'mode' for target='compat' (expected positive integer)"
+                                    .to_string()
+                            })?;
+                        Some(m)
+                    }
+                    Some(_) => {
+                        return Err(
+                            "invalid 'upgrade'/'mode' for target='compat' (expected positive integer)"
+                                .to_string(),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let dest = if (target == "compat" && compat_upgrade_mode.is_none())
+                || (dry_run
+                    && (matches!(
+                        target,
+                        "harden_bib_style" | "bib_style" | "clean_unused_fonts" | "compat"
+                    ) || is_replace_font))
             {
                 dest_raw
             } else {
@@ -3978,6 +4803,55 @@ fn dispatch_tool(
             };
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            if target == "compat" {
+                let settings_existed = pkg.has_part("word/settings.xml");
+                let settings_xml = if settings_existed {
+                    Some(
+                        pkg.read_part_string("word/settings.xml")
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let Some(target_mode) = compat_upgrade_mode else {
+                    let mode_before = settings_xml.as_deref().and_then(parse_compatibility_mode);
+                    return Ok(json!({
+                        "action": "compat",
+                        "mode_before": mode_before,
+                        "mode_after": mode_before,
+                        "changed": false,
+                        "dry_run": false,
+                        "destination": Value::Null
+                    }));
+                };
+                let (updated_settings, mode_before, changed) =
+                    upgrade_compatibility_mode_in_settings(settings_xml.as_deref(), target_mode)
+                        .map_err(|e| e.to_string())?;
+                if !dry_run && changed {
+                    pkg.set_part_string("word/settings.xml", &updated_settings);
+                    if !settings_existed {
+                        ensure_settings_part_registered(&mut pkg)?;
+                    }
+                }
+                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                let has_if_match = commit_opts.expected_sha256.is_some();
+                let sr = if (!dry_run && (changed || opt_str(args, "output").is_some()))
+                    || (has_if_match && (dry_run || changed || opt_str(args, "output").is_some()))
+                {
+                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
+                } else {
+                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
+                    None
+                };
+                return Ok(json!({
+                    "action": "compat",
+                    "mode_before": mode_before,
+                    "mode_after": target_mode,
+                    "changed": changed,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| r.destination.display().to_string())
+                }));
+            }
             if is_replace_font {
                 let (from, to) = if let Some(spec) = opt_str(args, "replace_font") {
                     parse_replace_font_spec(spec)?
@@ -3997,8 +4871,9 @@ fn dispatch_tool(
                     || (has_if_match
                         && (dry_run || rep.parts_updated > 0 || opt_str(args, "output").is_some()))
                 {
-                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
+                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                     None
                 };
                 rep.destination = sr.map(|r| r.destination.display().to_string());
@@ -4017,8 +4892,9 @@ fn dispatch_tool(
                 let sr = if (!dry_run && (changed || opt_str(args, "output").is_some()))
                     || (has_if_match && (dry_run || changed || opt_str(args, "output").is_some()))
                 {
-                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
+                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                     None
                 };
                 return Ok(json!({
@@ -4091,8 +4967,9 @@ fn dispatch_tool(
                     || (has_if_match
                         && (dry_run || total_changed > 0 || opt_str(args, "output").is_some()))
                 {
-                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
+                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                     None
                 };
                 let mut obj = json!({
@@ -4114,18 +4991,18 @@ fn dispatch_tool(
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
+            let styles_xml = pkg.read_part_string("word/styles.xml").ok();
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
             let (updated, rep) = match target {
                 "text" => {
-                    let scope = build_para_scope(
-                        idx.paragraphs.len(),
-                        opt_bool(args, "all", false),
-                        opt_bool(args, "include_tables", false),
-                        opt_str(args, "range"),
-                        opt_str(args, "para"),
-                        opt_str(args, "anchor"),
-                        opt_str(args, "style"),
+                    let scope_query = parse_mcp_scope_query(args)?;
+                    let scope = mcp_resolve_format_scope(
+                        &doc_xml,
+                        styles_xml.as_deref(),
+                        &idx,
+                        args,
+                        &scope_query,
                     )?;
                     let caps = match args.get("caps") {
                         None | Some(Value::Null) => None,
@@ -4189,14 +5066,6 @@ fn dispatch_tool(
                         let numbering_xml = pkg
                             .read_part_string("word/numbering.xml")
                             .map_err(|e| e.to_string())?;
-                        let styles_xml = if pkg.has_part("word/styles.xml") {
-                            Some(
-                                pkg.read_part_string("word/styles.xml")
-                                    .map_err(|e| e.to_string())?,
-                            )
-                        } else {
-                            None
-                        };
                         let target_paras = wordx_review::format::resolve_scope(&idx, &scope)
                             .map_err(|e| e.to_string())?;
                         let (updated_nxml, sync_rep) =
@@ -4216,15 +5085,15 @@ fn dispatch_tool(
                     (updated, rep)
                 }
                 "para" => {
-                    let scope = build_para_scope(
-                        idx.paragraphs.len(),
-                        opt_bool(args, "all", false),
-                        opt_bool(args, "include_tables", false),
-                        opt_str(args, "range"),
-                        opt_str(args, "para"),
-                        opt_str(args, "anchor"),
-                        opt_str(args, "style"),
+                    let scope_query = parse_mcp_scope_query(args)?;
+                    let scope = mcp_resolve_format_scope(
+                        &doc_xml,
+                        styles_xml.as_deref(),
+                        &idx,
+                        args,
+                        &scope_query,
                     )?;
+                    let clear_tabs = opt_bool(args, "clear_tabs", false);
                     let outline_lvl = match args
                         .get("outline_lvl")
                         .or_else(|| args.get("outline_level"))
@@ -4303,7 +5172,8 @@ fn dispatch_tool(
                             .and_then(|v| v.as_bool()),
                         outline_lvl,
                     };
-                    format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?
+                    format_para_with_clear_tabs(&doc_xml, &idx, &scope, &spec, clear_tabs)
+                        .map_err(|e| e.to_string())?
                 }
                 "page" => {
                     let m = opt_str(args, "margin")
@@ -4409,17 +5279,15 @@ fn dispatch_tool(
                         },
                         col_sep: args.get("col_sep").and_then(|v| v.as_bool()),
                     };
-                    let section = args
-                        .get("section")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as usize);
+                    let section = opt_nonneg_usize_strict(args, "section", "page")?;
                     let rep = apply_format_page_pkg(&mut pkg, section, &spec)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "report": rep,
@@ -4435,12 +5303,13 @@ fn dispatch_tool(
                 "page_break" => {
                     let after = req_str(args, "after")?;
                     apply_format_page_break(&mut pkg, after)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "page_break",
@@ -4453,12 +5322,13 @@ fn dispatch_tool(
                     let after = req_str(args, "after")?;
                     let kind = req_str(args, "kind")?;
                     apply_format_break(&mut pkg, after, kind)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "break",
@@ -4471,12 +5341,13 @@ fn dispatch_tool(
                 "landscape" => {
                     let range = req_str(args, "range")?;
                     let (start, end) = apply_format_landscape(&mut pkg, range)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "landscape",
@@ -4486,7 +5357,8 @@ fn dispatch_tool(
                     }));
                 }
                 "page_num" => {
-                    let section = opt_usize(args, "section").unwrap_or(0);
+                    let section =
+                        opt_nonneg_usize_strict(args, "section", "page_num")?.unwrap_or(0);
                     let fmt = opt_str(args, "format");
                     let restart = args
                         .get("restart")
@@ -4495,12 +5367,13 @@ fn dispatch_tool(
                         .transpose()?;
                     let title_pg = args.get("title_pg").and_then(|v| v.as_bool());
                     apply_format_page_num(&mut pkg, section, fmt, restart, title_pg)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "page_num",
@@ -4537,12 +5410,13 @@ fn dispatch_tool(
                         opt_str(args, "align"),
                         opt_bool(args, "sync_numbering", false),
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "report": rep,
@@ -4551,14 +5425,39 @@ fn dispatch_tool(
                     }));
                 }
                 "clear" => {
-                    let range = req_str(args, "range")?;
-                    let cleared = apply_format_clear(&mut pkg, range)?;
-                    let sr = commit_package(
+                    let scope_query = parse_mcp_scope_query(args)?;
+                    let scope = mcp_resolve_format_scope(
+                        &doc_xml,
+                        styles_xml.as_deref(),
+                        &idx,
+                        args,
+                        &scope_query,
+                    )?;
+                    let indices = wordx_review::format::resolve_scope(&idx, &scope)
+                        .map_err(|e| e.to_string())?;
+                    let mut updated_doc = doc_xml.clone();
+                    let mut cleared = 0usize;
+                    let mut run_idx = 0usize;
+                    while run_idx < indices.len() {
+                        let start = indices[run_idx];
+                        let mut end = start + 1;
+                        while run_idx + 1 < indices.len() && indices[run_idx + 1] == end {
+                            run_idx += 1;
+                            end += 1;
+                        }
+                        updated_doc = clear_direct_formatting(&updated_doc, start, end)
+                            .map_err(|e| e.to_string())?;
+                        cleared += end - start;
+                        run_idx += 1;
+                    }
+                    pkg.set_part_string("word/document.xml", &updated_doc);
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "clear",
@@ -4584,12 +5483,13 @@ fn dispatch_tool(
                         opt_str(args, "title"),
                         &toc_opts,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "toc",
@@ -4606,12 +5506,13 @@ fn dispatch_tool(
                     let rep =
                         apply_format_toc_styles(&mut pkg, latin_font, cjk_font, levels, dry_run)?;
                     let styles_updated = rep.updated_styles.len() + rep.created_styles.len();
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "toc_styles",
@@ -4623,12 +5524,13 @@ fn dispatch_tool(
                 }
                 "clean_outline" => {
                     let rep = apply_format_clean_outline(&mut pkg, dry_run)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "clean_outline",
@@ -4644,16 +5546,46 @@ fn dispatch_tool(
                         .unwrap_or("Cambria Math");
                     let fix_minus = opt_bool(args, "fix_minus", false);
                     let normalize_sty = opt_bool(args, "normalize_sty", true);
-                    let rep = apply_format_math(&mut pkg, font, fix_minus, normalize_sty)?;
-                    let sr = commit_package(
+                    let scope_query = parse_mcp_scope_query(args)?;
+                    let scope = if !opt_bool(args, "all", false)
+                        && opt_str(args, "range").is_none()
+                        && opt_str(args, "anchor").is_none()
+                        && scope_query.is_empty()
+                    {
+                        None
+                    } else {
+                        Some(mcp_resolve_format_scope(
+                            &doc_xml,
+                            styles_xml.as_deref(),
+                            &idx,
+                            args,
+                            &scope_query,
+                        )?)
+                    };
+                    let opts = MathFormatOptions {
+                        font: font.to_string(),
+                        fix_minus,
+                        normalize_sty,
+                    };
+                    let (updated_math, rep) = format_math_in_scope(
+                        &doc_xml,
+                        styles_xml.as_deref(),
+                        scope.as_ref(),
+                        &opts,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    pkg.set_part_string("word/document.xml", &updated_math);
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "math",
+                        "patched_paras": rep.patched_paras,
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
@@ -4677,16 +5609,17 @@ fn dispatch_tool(
                         })
                         .unwrap_or(0);
                     let clear = opt_bool(args, "clear", false);
-                    let section = opt_usize(args, "section");
+                    let section = opt_nonneg_usize_strict(args, "section", "watermark")?;
                     let rep = apply_format_watermark(
                         &mut pkg, text, color, angle, font, size_pt, clear, section,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "watermark",
@@ -4710,7 +5643,7 @@ fn dispatch_tool(
                         .unwrap_or(24);
                     let offset_from = opt_str(args, "offset_from");
                     let clear = opt_bool(args, "clear", false);
-                    let section = opt_usize(args, "section");
+                    let section = opt_nonneg_usize_strict(args, "section", "page_border")?;
                     let rep = apply_format_page_border(
                         &mut pkg,
                         style,
@@ -4721,12 +5654,13 @@ fn dispatch_tool(
                         clear,
                         section,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     return Ok(json!({
                         "action": "page_border",
@@ -4739,12 +5673,13 @@ fn dispatch_tool(
             };
 
             pkg.set_part_string("word/document.xml", &updated);
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -4767,12 +5702,13 @@ fn dispatch_tool(
             match action {
                 "accept" => {
                     let rep = apply_review_accept_all_with_part(&mut pkg, strip_comments, part)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "action": "accept",
@@ -4784,12 +5720,13 @@ fn dispatch_tool(
                 "reject" => {
                     let rep =
                         apply_review_reject_with_part(&mut pkg, Vec::new(), None, true, part)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "action": "reject",
@@ -4824,12 +5761,13 @@ fn dispatch_tool(
                 opt_str(args, "initials"),
                 opt_str(args, "reply_to"),
             )?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "comment_id": res.comment_id,
@@ -4863,12 +5801,13 @@ fn dispatch_tool(
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let (rep, toc_rep) =
                         apply_xref_sync_with_opts(&mut pkg, update_fields_on_open)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -4979,6 +5918,17 @@ fn dispatch_tool(
                     check_only,
                     commit_opts,
                 )?;
+                if rep.targets.len() == 1 {
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: rep.targets[0].sha256_before.clone(),
+                        sha256_after: rep.targets[0].sha256_after.clone(),
+                    });
+                } else {
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: None,
+                        sha256_after: None,
+                    });
+                }
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
 
@@ -4994,7 +5944,14 @@ fn dispatch_tool(
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
                     let rep = apply_eq_sync(&mut pkg, opt_str(args, "numbering"), track, author)?;
-                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -5004,14 +5961,21 @@ fn dispatch_tool(
                 "link" => {
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_eq_link(&mut pkg, opt_str(args, "numbering"))?;
-                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
-                "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg),
+                "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg, write_hashes),
                 "sync_fields" => {
                     let port = match args.get("zotero_port").and_then(Value::as_u64) {
                         Some(n) => {
@@ -5031,7 +5995,23 @@ fn dispatch_tool(
                         zotero_port: port,
                         update_fields_on_open: opt_bool(args, "update_fields_on_open", false),
                     };
+                    let pre_sha = if dest.exists() {
+                        sha256_file_hex(&dest).ok()
+                    } else {
+                        None
+                    };
                     let rep = apply_sync_fields_full(&input, &dest, &sync_opts, commit_opts)?;
+                    let post_sha = if dry_run {
+                        None
+                    } else if dest.exists() {
+                        sha256_file_hex(&dest).ok()
+                    } else {
+                        pre_sha.clone()
+                    };
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: pre_sha,
+                        sha256_after: post_sha,
+                    });
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
@@ -5069,10 +6049,36 @@ fn dispatch_tool(
                 }
                 Ok(val)
             } else {
+                let scope = parse_mcp_scope_query(args)?;
+                let range = opt_str(args, "range");
                 let (offset, limit, max_bytes) = parse_pagination_args(args);
                 let mut items = apply_review_list_with_part(&pkg, part)?;
                 if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
                     items.retain(|i| i.author.trim().eq_ignore_ascii_case(a));
+                }
+                if !scope.is_empty() || range.is_some() {
+                    let target_part = resolve_part_path(part);
+                    let part_xml = pkg
+                        .read_part_string(&target_part)
+                        .map_err(|e| e.to_string())?;
+                    let styles_xml = if pkg.has_part("word/styles.xml") {
+                        pkg.read_part_string("word/styles.xml").ok()
+                    } else {
+                        None
+                    };
+                    let idx = DocumentIndex::parse(&part_xml).map_err(|e| e.to_string())?;
+                    let mut allowed_vec = scope
+                        .resolve(&part_xml, styles_xml.as_deref(), &idx)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(r) = range {
+                        let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
+                        allowed_vec.retain(|&i| i >= rs && i < re_excl);
+                    }
+                    let allowed: BTreeSet<usize> = allowed_vec.into_iter().collect();
+                    items.retain(|i| {
+                        i.part.as_deref().unwrap_or("word/document.xml") == target_part
+                            && i.para_idx.is_some_and(|p| allowed.contains(&p))
+                    });
                 }
                 let paged = paginate_items(items, offset, limit, max_bytes);
                 serde_json::to_value(paged).map_err(|e| e.to_string())
@@ -5101,12 +6107,13 @@ fn dispatch_tool(
                     let author = opt_str(args, "author").map(str::to_string);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_review_accept_with_part(&mut pkg, ids, author, part)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -5126,7 +6133,23 @@ fn dispatch_tool(
                         dry_run,
                         expected_sha256: opt_str(args, "if_match").map(str::to_string),
                     };
+                    let pre_sha = if dest.exists() {
+                        sha256_file_hex(&dest).ok()
+                    } else {
+                        None
+                    };
                     let rep = apply_review_export_clean(&input, &dest, &opts)?;
+                    let post_sha = if dry_run {
+                        None
+                    } else if dest.exists() {
+                        sha256_file_hex(&dest).ok()
+                    } else {
+                        pre_sha.clone()
+                    };
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: pre_sha,
+                        sha256_after: post_sha,
+                    });
                     let destination = (!dry_run).then(|| rep.output.clone());
                     Ok(json!({
                         "action": "export_clean",
@@ -5161,12 +6184,13 @@ fn dispatch_tool(
             let part = opt_str(args, "part");
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let rep = apply_review_reject_with_part(&mut pkg, ids, author, all, part)?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -5187,12 +6211,13 @@ fn dispatch_tool(
             let mut pkg = DocxPackage::open(&old_file).map_err(|e| e.to_string())?;
             let rep = apply_diff(&mut pkg, &new_file, author, None)?;
             let has_changes = rep.insertions > 0 || rep.deletions > 0;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &old_file,
                 &dest,
                 has_changes,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -5211,6 +6236,11 @@ fn dispatch_tool(
                 let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
                 let comments_only = opt_bool(args, "comments_only", false);
                 let dry_run = opt_bool(args, "dry_run", false);
+                let pre_sha = if dest.exists() {
+                    sha256_file_hex(&dest).ok()
+                } else {
+                    None
+                };
                 let rep = apply_review_merge_feedback(
                     &base,
                     &into,
@@ -5219,6 +6249,17 @@ fn dispatch_tool(
                     comments_only,
                     mcp_commit_opts(args, cfg, dry_run),
                 )?;
+                let post_sha = if dry_run {
+                    None
+                } else if dest.exists() {
+                    sha256_file_hex(&dest).ok()
+                } else {
+                    pre_sha.clone()
+                };
+                *write_hashes = Some(WriteHashes {
+                    sha256_before: pre_sha,
+                    sha256_after: post_sha,
+                });
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
 
@@ -5241,10 +6282,15 @@ fn dispatch_tool(
                 let force = opt_bool(args, "force", false);
                 let dry_run = opt_bool(args, "dry_run", false);
                 let if_match = opt_str(args, "if_match");
+                let pre_sha = sha256_file_hex(&input).ok();
                 let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                 let rep = apply_split_and_write(
                     &input, &pkg, &out_dir, split_by, ranges, prefix, force, dry_run, if_match,
                 )?;
+                *write_hashes = Some(WriteHashes {
+                    sha256_before: pre_sha.clone(),
+                    sha256_after: if dry_run { None } else { pre_sha },
+                });
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
 
@@ -5280,12 +6326,13 @@ fn dispatch_tool(
 
             let mut base_pkg = DocxPackage::open(&base).map_err(|e| e.to_string())?;
             let rep = apply_merge(&mut base_pkg, &checked_parts, break_raw, preserve_styles)?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut base_pkg,
                 &base,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -5331,12 +6378,13 @@ fn dispatch_tool(
                         req_str(args, "text")?,
                         endnote,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "id": res.id,
@@ -5359,12 +6407,13 @@ fn dispatch_tool(
                     let allow_citation_delete = opt_bool(args, "allow_citation_delete", false);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "id": id,
@@ -5384,12 +6433,13 @@ fn dispatch_tool(
                     let to = req_str(args, "to")?;
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let res = apply_footnote_convert(&mut pkg, id, all, to)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "from_kind": res.from_kind,
@@ -5421,12 +6471,13 @@ fn dispatch_tool(
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let res =
                         apply_footnote_props(&mut pkg, kind, section, restart, num_fmt, num_start)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "kind": res.kind,
@@ -5455,12 +6506,13 @@ fn dispatch_tool(
             let reopen = opt_bool(args, "reopen", false);
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let changed = apply_comments_resolve(&mut pkg, comment_id, !reopen)?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "comment_id": comment_id,
@@ -5481,12 +6533,13 @@ fn dispatch_tool(
             let cascade = opt_bool(args, "cascade", false);
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let res = apply_comments_delete(&mut pkg, comment_id, cascade)?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "deleted_ids": res.deleted_ids,
@@ -5509,27 +6562,38 @@ fn dispatch_tool(
                 .unwrap_or_else(|| input.clone());
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
+            let strip_metadata = match args.get("strip_metadata") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err("invalid 'strip_metadata' (expected boolean)".to_string());
+                }
+            };
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_sanitize_with_security(
+            let rep = apply_sanitize_with_options(
                 &mut pkg,
-                opt_str(args, "anonymize_authors"),
-                opt_bool(args, "strip_rsids", false),
-                opt_bool(args, "prune_unused_media", false),
-                opt_bool(args, "fix_docpr_ids", false),
-                SanitizeSecurityOptions {
-                    strip_macros: opt_bool(args, "strip_macros", false),
-                    strip_external_templates: opt_bool(args, "strip_external_templates", false),
-                    strip_tracking_links: opt_bool(args, "strip_tracking_links", false),
-                    strip_hidden_text: opt_bool(args, "strip_hidden_text", false),
-                    clear_update_fields: opt_bool(args, "clear_update_fields", false),
+                SanitizeOptions {
+                    anonymize_authors: opt_str(args, "anonymize_authors"),
+                    strip_rsids: opt_bool(args, "strip_rsids", false),
+                    prune_unused_media: opt_bool(args, "prune_unused_media", false),
+                    fix_docpr_ids: opt_bool(args, "fix_docpr_ids", false),
+                    security: SanitizeSecurityOptions {
+                        strip_macros: opt_bool(args, "strip_macros", false),
+                        strip_external_templates: opt_bool(args, "strip_external_templates", false),
+                        strip_tracking_links: opt_bool(args, "strip_tracking_links", false),
+                        strip_hidden_text: opt_bool(args, "strip_hidden_text", false),
+                        clear_update_fields: opt_bool(args, "clear_update_fields", false),
+                    },
+                    strip_metadata,
                 },
             )?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -5584,12 +6648,13 @@ fn dispatch_tool(
                         req_str(args, "target_text")?,
                         req_str(args, "url")?,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "r_id": res.r_id,
@@ -5616,12 +6681,13 @@ fn dispatch_tool(
                         opt_str(args, "new_text"),
                         opt_str(args, "part"),
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "part": applied.part,
@@ -5647,13 +6713,31 @@ fn dispatch_tool(
             match action {
                 "pdf" => {
                     let out_pdf = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
+                    let pre_sha = if out_pdf.exists() {
+                        sha256_file_hex(&out_pdf).ok()
+                    } else {
+                        None
+                    };
                     let rep = apply_export_pdf(&input, &out_pdf)?;
+                    let post_sha = if out_pdf.exists() {
+                        sha256_file_hex(&out_pdf).ok()
+                    } else {
+                        pre_sha.clone()
+                    };
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: pre_sha,
+                        sha256_after: post_sha,
+                    });
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "pages" => {
                     let out_dir = sandbox.check_write_path(Path::new(req_str(args, "out_dir")?))?;
                     let dpi = opt_usize(args, "dpi").unwrap_or(150) as u32;
                     let rep = apply_export_pages(&input, &out_dir, dpi)?;
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: None,
+                        sha256_after: None,
+                    });
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "md" => {
@@ -5669,6 +6753,10 @@ fn dispatch_tool(
                     let frontmatter = opt_bool(args, "frontmatter", false);
                     let include_comments = opt_bool(args, "include_comments", false);
                     let section = opt_str(args, "section");
+                    let pre_sha = out_md
+                        .as_deref()
+                        .filter(|p| p.exists())
+                        .and_then(|p| sha256_file_hex(p).ok());
                     let (rep, _) = apply_export_md_with_opts(
                         &input,
                         out_md.as_deref(),
@@ -5678,6 +6766,16 @@ fn dispatch_tool(
                         include_comments,
                         section,
                     )?;
+                    if out_md.is_some() || extract_dir.is_some() {
+                        let post_sha = out_md
+                            .as_deref()
+                            .filter(|p| p.exists())
+                            .and_then(|p| sha256_file_hex(p).ok());
+                        *write_hashes = Some(WriteHashes {
+                            sha256_before: pre_sha,
+                            sha256_after: post_sha,
+                        });
+                    }
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
@@ -5695,12 +6793,13 @@ fn dispatch_tool(
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let rep =
                 apply_cite_bib_init(&mut pkg, opt_str(args, "after"), opt_str(args, "style"))?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -5751,8 +6850,9 @@ fn dispatch_tool(
                             || rep.markers_relinked > 0
                             || opt_str(args, "output").is_some()))
                 {
-                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
+                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                     None
                 };
                 return Ok(json!({
@@ -5796,8 +6896,9 @@ fn dispatch_tool(
                     || opt_str(args, "output").is_some()
                     || has_if_match
                 {
-                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
+                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                     None
                 };
                 return Ok(json!({
@@ -5806,6 +6907,77 @@ fn dispatch_tool(
                     "bib_style": bib_style,
                     "dry_run": dry_run,
                     "destination": sr.map(|r| r.destination.display().to_string())
+                }));
+            }
+
+            if action == Some("remove") {
+                let fields = match args
+                    .get("fields")
+                    .or_else(|| args.get("field_ids"))
+                    .or_else(|| args.get("field"))
+                {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::String(s)) => s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    Some(Value::Number(n)) => vec![n.to_string()],
+                    Some(Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                if !s.trim().is_empty() {
+                                    out.push(s.trim().to_string());
+                                }
+                            } else if let Some(n) = item.as_u64() {
+                                out.push(n.to_string());
+                            } else {
+                                return Err(
+                                    "invalid 'fields' array entry (expected string or integer)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        out
+                    }
+                    Some(_) => {
+                        return Err(
+                            "invalid 'fields' (expected string, integer, or array)".to_string()
+                        );
+                    }
+                };
+                let keys = parse_str_list_arg(args, "keys");
+                let track = opt_bool(args, "track", false);
+                let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                let sync_previews = opt_bool(args, "sync_previews", true);
+                let style_mode = opt_str(args, "style_mode");
+                let trim_whitespace = opt_bool(args, "trim_whitespace", true);
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let rep = apply_cite_remove(
+                    &mut pkg,
+                    &fields,
+                    &keys,
+                    track,
+                    Some(author),
+                    sync_previews,
+                    style_mode,
+                    trim_whitespace,
+                )?;
+                let sr = mcp_commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    track,
+                    mcp_commit_opts(args, cfg, dry_run),
+                    write_hashes,
+                )?;
+                return Ok(json!({
+                    "action": "remove",
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()))
                 }));
             }
 
@@ -5825,7 +6997,8 @@ fn dispatch_tool(
                 let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                 let rep = apply_cite_merge(&mut pkg, &merge_fields, merge_adjacent, style_mode)?;
                 let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                let sr =
+                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?;
                 return Ok(json!({
                     "report": rep,
                     "dry_run": dry_run,
@@ -5835,7 +7008,7 @@ fn dispatch_tool(
 
             if let Some(other) = action.filter(|a| *a != "edit") {
                 return Err(format!(
-                    "unknown wordx_cite_edit action '{other}' (expected edit|merge|repair|relink)"
+                    "unknown wordx_cite_edit action '{other}' (expected edit|remove|merge|repair|relink)"
                 ));
             }
 
@@ -5877,8 +7050,9 @@ fn dispatch_tool(
                 Value::Null => None,
                 other => serde_json::to_string(other).ok(),
             });
+            let allow_delete = opt_bool(args, "allow_delete", false);
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_cite_edit_with_specs_in_library(
+            let rep = apply_cite_edit_with_specs_in_library_with_opts(
                 &mut pkg,
                 field,
                 &append_keys,
@@ -5895,13 +7069,15 @@ fn dispatch_tool(
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
                 library,
+                allow_delete,
             )?;
-            let sr = commit_package(
+            let sr = mcp_commit_package(
                 &mut pkg,
                 &input,
                 &dest,
                 false,
                 mcp_commit_opts(args, cfg, dry_run),
+                write_hashes,
             )?;
             Ok(json!({
                 "report": rep,
@@ -5959,6 +7135,10 @@ fn dispatch_tool(
                     };
                     let dry_run = opt_bool(args, "dry_run", false);
                     let rep = apply_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run)?;
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: None,
+                        sha256_after: None,
+                    });
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
                 "import" => {
@@ -6031,6 +7211,10 @@ fn dispatch_tool(
                             dry_run,
                         },
                     )?;
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: None,
+                        sha256_after: None,
+                    });
                     return serde_json::to_value(report).map_err(|e| e.to_string());
                 }
                 _ => {}
@@ -6066,12 +7250,13 @@ fn dispatch_tool(
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let (prefs, changed, custom_props_created) =
                         apply_cite_prefs_set(&mut pkg, &patch)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "prefs": prefs,
@@ -6103,12 +7288,13 @@ fn dispatch_tool(
                             author_case,
                         },
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -6216,8 +7402,16 @@ fn dispatch_tool(
                         || (has_if_match
                             && (dry_run || changed || opt_str(args, "output").is_some()))
                     {
-                        commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                        mcp_commit_package(
+                            &mut pkg,
+                            &input,
+                            &dest,
+                            false,
+                            commit_opts,
+                            write_hashes,
+                        )?
                     } else {
+                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                         None
                     };
                     Ok(json!({
@@ -6268,8 +7462,16 @@ fn dispatch_tool(
                         || opt_str(args, "output").is_some()
                         || has_if_match
                     {
-                        commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                        mcp_commit_package(
+                            &mut pkg,
+                            &input,
+                            &dest,
+                            false,
+                            commit_opts,
+                            write_hashes,
+                        )?
                     } else {
+                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                         None
                     };
                     let mut obj = json!({
@@ -6311,7 +7513,14 @@ fn dispatch_tool(
                         library,
                         superscript,
                     )?;
-                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -6357,8 +7566,16 @@ fn dispatch_tool(
                                 || rep.markers_relinked > 0
                                 || opt_str(args, "output").is_some()))
                     {
-                        commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                        mcp_commit_package(
+                            &mut pkg,
+                            &input,
+                            &dest,
+                            false,
+                            commit_opts,
+                            write_hashes,
+                        )?
                     } else {
+                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
                         None
                     };
                     Ok(json!({
@@ -6377,7 +7594,14 @@ fn dispatch_tool(
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_cite_unformat_endnote(&mut pkg)?;
-                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -6407,7 +7631,14 @@ fn dispatch_tool(
                     };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let mut rep = apply_cite_switch_style(&mut pkg, &switch_opts)?;
-                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    let sr = mcp_commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        commit_opts,
+                        write_hashes,
+                    )?;
                     rep.dry_run = dry_run;
                     rep.destination = sr.map(|r| {
                         wordx_cite::redact_home_path(&r.destination.display().to_string())
@@ -6461,12 +7692,13 @@ fn dispatch_tool(
                         &parsed,
                         &list_opts,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -6485,12 +7717,13 @@ fn dispatch_tool(
                     let start = opt_usize(args, "start").map(|n| n as u64).unwrap_or(1);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let res = apply_list_restart(&mut pkg, range, start)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "new_num_id": res.new_num_id,
@@ -6539,12 +7772,13 @@ fn dispatch_tool(
                         opt_str(args, "style_ref"),
                         args.get("title_pg").and_then(|v| v.as_bool()),
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "section_idx": res.section_idx,
@@ -6567,12 +7801,13 @@ fn dispatch_tool(
                     let dry_run = opt_bool(args, "dry_run", false);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let res = apply_header_footer_unlink(&mut pkg, section_idx, slot, kind_raw)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "section_idx": res.section_idx,
@@ -6630,12 +7865,13 @@ fn dispatch_tool(
                         text,
                         force,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -6674,12 +7910,13 @@ fn dispatch_tool(
                         name,
                         opt_str(args, "text"),
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "id": res.id,
@@ -6701,12 +7938,13 @@ fn dispatch_tool(
                         opt_str(args, "name"),
                         opt_str(args, "id"),
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "removed_starts": res.removed_starts,
@@ -6758,12 +7996,13 @@ fn dispatch_tool(
 
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let res = apply_meta_set_pkg(&mut pkg, &spec)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "core_fields_set": res.core_fields_set,
@@ -6807,12 +8046,13 @@ fn dispatch_tool(
                         include_theme,
                         overwrite,
                     )?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -6928,12 +8168,13 @@ fn dispatch_tool(
                     };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let report = apply_chart_update(&mut pkg, &index_str, &spec)?;
-                    let sr = commit_package(
+                    let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
                         &dest,
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
+                        write_hashes,
                     )?;
                     Ok(json!({
                         "report": report,
@@ -6954,6 +8195,7 @@ fn mcp_math_insert_numbered(
     args: &Value,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
+    write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
     let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
     let dest_raw = opt_str(args, "output")
@@ -6970,12 +8212,13 @@ fn mcp_math_insert_numbered(
 
     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
     let rep = apply_math_insert_numbered(&mut pkg, after, before, latex, label, layout, seq)?;
-    let sr = commit_package(
+    let sr = mcp_commit_package(
         &mut pkg,
         &input,
         &dest,
         false,
         mcp_commit_opts(args, cfg, dry_run),
+        write_hashes,
     )?;
     Ok(json!({
         "report": rep,
@@ -7062,12 +8305,17 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_read",
-            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, para, range, section, inline_tables, include_notes, include_comments, and cursor/byte-budget pagination.",
+            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, para (string or array of selectors), range, section, style, contains, body_only, headings_only, tables_only, inline_tables, include_notes, include_comments, and cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
-                "para": { "type": "string", "description": "Optional paragraph selector (p10, p10,p14, p20-p22, p20..p22, id:<paraId>, bm:<name>); mutually exclusive with range/section" },
+                "para": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional paragraph selector or array of selectors (p10, p10,p14, p20-p22, p20..p22, id:<paraId>, bm:<name>)" },
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
                 "section": { "type": "string", "description": "Optional heading query to scope read output to a specific section" },
+                "style": { "type": "string", "description": "Optional paragraph style filter (case-insensitive substring)" },
+                "contains": { "type": "string", "description": "Optional paragraph text filter (case-insensitive substring)" },
+                "body_only": { "type": "boolean" },
+                "headings_only": { "type": "boolean" },
+                "tables_only": { "type": "boolean" },
                 "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
                 "inline_tables": { "type": "boolean", "description": "Collapse table rows into compact pipe-delimited single items" },
@@ -7089,12 +8337,19 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_search",
-            "Search paragraphs in a .docx part (optionally scoped by section) by literal substring or regex with cursor/byte-budget pagination.",
+            "Search paragraphs in a .docx part (optionally scoped by para/range/section/style/contains/body_only/headings_only/tables_only) by literal substring or regex with cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "pattern": { "type": "string" },
                 "part": { "type": "string", "description": "Optional part: body|all|header1|footer1|footnotes|endnotes|comments|word/..." },
+                "para": { "type": ["string", "array"], "items": { "type": "string" } },
+                "range": { "type": "string" },
                 "section": { "type": "string", "description": "Optional heading query to scope search to a single section" },
+                "style": { "type": "string" },
+                "contains": { "type": "string" },
+                "body_only": { "type": "boolean" },
+                "headings_only": { "type": "boolean" },
+                "tables_only": { "type": "boolean" },
                 "regex": { "type": "boolean" },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
                 "limit": { "type": "integer", "minimum": 1 },
@@ -7115,10 +8370,19 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_lint",
-            "Run general, academic, or nature-style manuscript linter with cursor/byte-budget pagination.",
+            "Run general, academic, nature, or submission manuscript linter (optionally scoped by para/range/section/style/contains) with top-level profile, summary, and cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "profile": { "type": "string", "enum": ["general", "academic", "nature", "submission"] },
+                "para": { "type": ["string", "array"], "items": { "type": "string" } },
+                "range": { "type": "string" },
+                "section": { "type": "string" },
+                "style": { "type": "string" },
+                "contains": { "type": "string" },
+                "body_only": { "type": "boolean" },
+                "headings_only": { "type": "boolean" },
+                "tables_only": { "type": "boolean" },
+                "include_doc_issues": { "type": "boolean" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -7233,33 +8497,57 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_inspect",
-            "Inspect page layout, fonts, sizes, colors, alignment, section breaks, style definitions, or word/fontTable.xml embedded fonts (action='fonts').",
+            "Inspect page layout, fonts, sizes, colors, alignment (optionally scoped by para/range/section/style/contains), section breaks, style definitions, or word/fontTable.xml embedded fonts (action='fonts').",
             json!({
                 "file": { "type": "string" },
                 "action": { "type": "string", "enum": ["inspect", "sections", "styles", "fonts"] },
-                "range": { "type": "string" }
+                "para": { "type": ["string", "array"], "items": { "type": "string" } },
+                "range": { "type": "string" },
+                "section": { "type": "string" },
+                "style": { "type": "string" },
+                "contains": { "type": "string" },
+                "body_only": { "type": "boolean" },
+                "headings_only": { "type": "boolean" },
+                "tables_only": { "type": "boolean" }
             }),
             &["file"],
         ),
         tool_def(
             "wordx_math_render",
-            "Compile LaTeX-subset expression into native Word OMML (<m:oMath> / <m:oMathPara>), or insert a section-aware numbered display equation when 'file' is provided.",
+            "Compile LaTeX-subset expression into native Word OMML (<m:oMath> / <m:oMathPara>), insert a section-aware numbered display equation when 'file' is provided, or list/replace/delete OMML equations via action=list|replace|delete.",
             json!({
+                "action": { "type": "string", "enum": ["render", "insert_numbered", "list", "replace", "delete"] },
                 "latex": { "type": "string" },
+                "new_latex": { "type": "string" },
                 "display": { "type": "boolean" },
+                "inline": { "type": "boolean" },
                 "numbered": { "type": "boolean" },
                 "file": { "type": "string" },
                 "output": { "type": "string" },
+                "part": { "type": "string" },
+                "index": { "type": "integer", "minimum": 0 },
+                "para": { "type": ["string", "array"], "items": { "type": "string" } },
+                "range": { "type": "string" },
+                "section": { "type": "string" },
+                "style": { "type": "string" },
+                "contains": { "type": "string" },
+                "body_only": { "type": "boolean" },
+                "headings_only": { "type": "boolean" },
+                "tables_only": { "type": "boolean" },
+                "nth": { "type": "integer", "minimum": 1 },
+                "find": { "type": "string" },
                 "after": { "type": "string" },
                 "before": { "type": "string" },
                 "label": { "type": "string" },
                 "layout": { "type": "string", "enum": ["tabs", "table"] },
                 "seq": { "type": "boolean" },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["latex"],
+            &[],
         ),
         tool_def(
             "wordx_edit_replace_text",
@@ -7295,13 +8583,18 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_edit_insert_paragraph",
-            "Insert a new style-matched paragraph before/after an anchor, or parse and append Markdown (md/md_file) blocks via PatchSet.",
+            "Insert a new style-matched paragraph before/after an anchor (default action=insert), parse and append Markdown (md/md_file) blocks via PatchSet, or split an existing paragraph into two (action=split_para).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["insert", "split_para"] },
+                "part": { "type": "string" },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
                 "after": { "type": "string" },
+                "before": { "type": "string" },
+                "at_char": { "type": "integer", "minimum": 0 },
+                "occurrence": { "type": "integer", "minimum": 1 },
                 "text": { "type": "string" },
                 "md": { "type": "string" },
                 "md_file": { "type": "string" },
@@ -7458,44 +8751,65 @@ fn build_tool_definitions() -> Vec<Value> {
         tool_def(
             "wordx_figure_edit",
             "Replace figure media, insert DrawingML figure, edit properties (alt-text, title, resize/scale, wrap, align), fix margin overflows, renumber, sync auto, physically reorder/delete, or link native SEQ/REF xrefs.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["replace", "insert", "renumber", "sync", "reorder", "link", "props", "fix_overflow"] },
-                "figure": { "type": "integer" },
-                "index": { "type": "integer", "minimum": 0 },
-                "rid": { "type": "string" },
-                "image": { "type": "string" },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "width_cm": { "type": "number" },
-                "width_pt": { "type": "number" },
-                "width_in": { "type": "number" },
-                "height_cm": { "type": "number" },
-                "scale": { "type": "number" },
-                "allow_overflow": { "type": "boolean" },
-                "caption": { "type": "string" },
-                "descr": { "type": "string" },
-                "title": { "type": "string" },
-                "wrap": { "type": "string", "enum": ["inline", "top-bottom", "square", "tight", "through", "behind", "in-front"] },
-                "align": { "type": "string", "enum": ["left", "center", "right"] },
-                "h_align": { "type": "string", "enum": ["left", "center", "right"] },
-                "from": { "type": "integer" },
-                "delta": { "type": "integer" },
-                "map": { "type": "string" },
-                "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
-                "order": { "type": "string" },
-                "delete": { "type": "string" },
-                "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
-                "chapter": { "type": "string" },
-                "label": { "type": "string" },
-                "cross_docs": { "type": "array", "items": { "type": "string" } },
-                "track": { "type": "boolean" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
+            {
+                let mut m = match json!({
+                    "file": { "type": "string" },
+                    "output": { "type": "string" },
+                    "action": { "type": "string", "enum": ["replace", "insert", "renumber", "sync", "reorder", "link", "props", "fix_overflow"] },
+                    "figure": { "type": "integer" },
+                    "index": { "type": "integer", "minimum": 0 },
+                    "rid": { "type": "string" },
+                    "image": { "type": "string" },
+                    "para": { "type": "string" },
+                    "anchor": { "type": "string" },
+                    "width_cm": { "type": "number" },
+                    "width_pt": { "type": "number" },
+                    "width_in": { "type": "number" },
+                    "height_cm": { "type": "number" },
+                    "scale": { "type": "number" },
+                    "allow_overflow": { "type": "boolean" },
+                    "caption": { "type": "string" },
+                    "name": { "type": "string", "description": "Optional DrawingML wp:docPr/@name (automatically deduplicated if already present)" },
+                    "caption_style": { "type": "string" },
+                    "caption_font": { "type": "string" },
+                    "caption_font_ea": { "type": "string" },
+                    "caption_east_asia": { "type": "string" },
+                    "caption_size": { "type": ["number", "string"] },
+                    "caption_bold": { "type": "boolean" },
+                    "caption_italic": { "type": "boolean" },
+                    "caption_align": { "type": "string", "enum": ["left", "center", "right"] }
+                }) {
+                    Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                if let Value::Object(extra) = json!({
+                    "keep_with_caption": { "type": "boolean" },
+                    "no_keep_with_caption": { "type": "boolean" },
+                    "descr": { "type": "string" },
+                    "title": { "type": "string" },
+                    "wrap": { "type": "string", "enum": ["inline", "top-bottom", "square", "tight", "through", "behind", "in-front"] },
+                    "align": { "type": "string", "enum": ["left", "center", "right"] },
+                    "h_align": { "type": "string", "enum": ["left", "center", "right"] },
+                    "from": { "type": "integer" },
+                    "delta": { "type": "integer" },
+                    "map": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
+                    "order": { "type": "string" },
+                    "delete": { "type": "string" },
+                    "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
+                    "chapter": { "type": "string" },
+                    "label": { "type": "string" },
+                    "cross_docs": { "type": "array", "items": { "type": "string" } },
+                    "track": { "type": "boolean" },
+                    "author": { "type": "string" },
+                    "word_sync": { "type": "boolean" },
+                    "if_match": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }) {
+                    m.extend(extra);
+                }
+                Value::Object(m)
+            },
             &["file", "action"],
         ),
         tool_def(
@@ -7534,16 +8848,24 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_apply",
-            "Apply text/para/page/math formatting, package-wide font rename (replace_font), unused fontTable cleanup (clean_unused_fonts), presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style & paragraph hardening, or stray outline-level cleanup.",
+            "Apply text/para/page/math formatting, inspect or upgrade w:compat mode (target=compat), package-wide font rename (replace_font), unused fontTable cleanup (clean_unused_fonts), presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style & paragraph hardening, or stray outline-level cleanup.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "bib_style", "harden_bib_style", "clean_outline", "clean_unused_fonts", "replace_font", "math", "watermark", "page_border"] },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "compat", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "bib_style", "harden_bib_style", "clean_outline", "clean_unused_fonts", "replace_font", "math", "watermark", "page_border"] },
                     "all": { "type": "boolean" },
                     "include_tables": { "type": "boolean" },
                     "range": { "type": "string" },
-                    "para": { "type": "string" },
+                    "para": { "type": ["string", "array"], "items": { "type": "string" } },
+                    "style": { "type": "string" },
+                    "contains": { "type": "string" },
+                    "body_only": { "type": "boolean" },
+                    "headings_only": { "type": "boolean" },
+                    "tables_only": { "type": "boolean" },
+                    "clear_tabs": { "type": "boolean" },
+                    "upgrade": { "type": "integer", "minimum": 11 },
+                    "mode": { "type": "integer", "minimum": 11 },
                     "anchor": { "type": "string" },
                     "after": { "type": "string" },
                     "style": { "type": "string" },
@@ -7606,7 +8928,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "col_space": { "type": ["integer", "string"] },
                     "col_sep": { "type": "boolean" },
                     "preset": { "type": "string" },
-                    "section": { "type": "integer", "minimum": 0 },
+                    "section": { "type": ["string", "integer"], "description": "0-based section index for page-layout targets, or heading substring filter for text/para/math/clear" },
                     "format": { "type": "string" },
                     "restart": { "type": "integer", "minimum": 1 },
                     "title_pg": { "type": "boolean" },
@@ -7715,13 +9037,22 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_list",
-            "List Track Changes revisions across reviewable parts with pagination, or aggregate per-author word deltas and paragraph hotspots (summary=true, format=md|json).",
+            "List Track Changes revisions across reviewable parts (optionally scoped by para/range/section/style/contains) with pagination, or aggregate per-author word deltas and paragraph hotspots (summary=true, format=md|json).",
             json!({
                 "file": { "type": "string" },
                 "summary": { "type": "boolean" },
                 "format": { "type": "string", "enum": ["md", "json"] },
                 "author": { "type": "string" },
                 "part": { "type": "string" },
+                "para": { "type": ["string", "array"], "items": { "type": "string" } },
+                "range": { "type": "string" },
+                "section": { "type": "string" },
+                "style": { "type": "string" },
+                "contains": { "type": "string" },
+                "body_only": { "type": "boolean" },
+                "headings_only": { "type": "boolean" },
+                "tables_only": { "type": "boolean" },
+                "include_doc_issues": { "type": "boolean" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -7874,6 +9205,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "strip_tracking_links": { "type": "boolean" },
                 "strip_hidden_text": { "type": "boolean" },
                 "clear_update_fields": { "type": "boolean" },
+                "strip_metadata": { "type": "boolean", "description": "Explicitly strip (true) or preserve (false) core.xml/app.xml metadata; defaults to preserving metadata when maintenance-only flags are set" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
@@ -7938,34 +9270,52 @@ fn build_tool_definitions() -> Vec<Value> {
         tool_def(
             "wordx_cite_edit",
             "Append, remove, or update per-item CSL attributes (locator/label/prefix/suffix/suppress_author/update_attrs) inside an existing Zotero CSL citation field, merge multiple/adjacent Zotero fields via merge_fields/merge_adjacent, repair fields/Track Changes hazards (action=repair), or conservatively relink plain-text citations to live Zotero fields (action=relink).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["edit", "merge", "repair", "relink"] },
-                "field": { "type": "string" },
-                "merge_fields": { "type": "array", "items": { "type": "string" } },
-                "merge_adjacent": { "type": "boolean" },
-                "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
-                "append_keys": { "type": "array", "items": { "type": "string" } },
-                "remove_keys": { "type": "array", "items": { "type": "string" } },
-                "locator": { "type": "string" },
-                "label": { "type": "string" },
-                "prefix": { "type": "string" },
-                "suffix": { "type": "string" },
-                "suppress_author": { "type": "boolean" },
-                "item_specs": { "type": "array", "items": { "type": "object" } },
-                "update_attrs": { "type": "array", "items": { "type": "object" } },
-                "db": { "type": "string" },
-                "bib": { "type": "string" },
-                "library": { "type": "string" },
-                "group": { "type": "string" },
-                "style": { "type": "string" },
-                "unwrap_track_hazards": { "type": "boolean" },
-                "harden_bib_style": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
+            {
+                let mut m = match json!({
+                    "file": { "type": "string" },
+                    "output": { "type": "string" },
+                    "action": { "type": "string", "enum": ["edit", "remove", "merge", "repair", "relink"] },
+                    "field": { "type": "string" },
+                    "fields": { "type": "array", "items": { "type": "string" } },
+                    "field_ids": { "type": "array", "items": { "type": "string" } },
+                    "keys": { "type": "array", "items": { "type": "string" } },
+                    "merge_fields": { "type": "array", "items": { "type": "string" } },
+                    "merge_adjacent": { "type": "boolean" },
+                    "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
+                    "append_keys": { "type": "array", "items": { "type": "string" } },
+                    "remove_keys": { "type": "array", "items": { "type": "string" } },
+                    "allow_delete": { "type": "boolean", "description": "For action=edit with remove_keys, delete the entire citation field when removing all items" },
+                    "track": { "type": "boolean" },
+                    "author": { "type": "string" },
+                    "sync_previews": { "type": "boolean" },
+                    "trim_whitespace": { "type": "boolean" }
+                }) {
+                    Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                if let Value::Object(extra) = json!({
+                    "locator": { "type": "string" },
+                    "label": { "type": "string" },
+                    "prefix": { "type": "string" },
+                    "suffix": { "type": "string" },
+                    "suppress_author": { "type": "boolean" },
+                    "item_specs": { "type": "array", "items": { "type": "object" } },
+                    "update_attrs": { "type": "array", "items": { "type": "object" } },
+                    "db": { "type": "string" },
+                    "bib": { "type": "string" },
+                    "library": { "type": "string" },
+                    "group": { "type": "string" },
+                    "style": { "type": "string" },
+                    "unwrap_track_hazards": { "type": "boolean" },
+                    "harden_bib_style": { "type": "boolean" },
+                    "word_sync": { "type": "boolean" },
+                    "if_match": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }) {
+                    m.extend(extra);
+                }
+                Value::Object(m)
+            },
             &["file"],
         ),
         tool_def(
@@ -18711,7 +20061,7 @@ mod tests {
             )
             .unwrap();
             let mut mpkg = DocxPackage::open(&media_doc).unwrap();
-            apply_figure_insert_with_opts(
+            crate::figure_cmds::apply_figure_insert_with_opts(
                 &mut mpkg,
                 &img_src,
                 None,
@@ -19063,5 +20413,449 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v017_mcp_tool_count_and_schemas() {
+        let defs = build_tool_definitions();
+        assert_eq!(defs.len(), 50, "MCP tool ceiling must stay exactly 50");
+
+        let find_tool = |name: &str| -> &Value {
+            defs.iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+
+        let fmt_apply = find_tool("wordx_format_apply");
+        let fmt_props = &fmt_apply["inputSchema"]["properties"];
+        let targets = fmt_props["target"]["enum"].as_array().unwrap();
+        assert!(targets.iter().any(|v| v == "compat"));
+        assert!(targets.iter().any(|v| v == "math"));
+        assert_eq!(fmt_props["section"]["type"], json!(["string", "integer"]));
+        assert!(fmt_props.get("clear_tabs").is_some());
+        assert!(fmt_props.get("upgrade").is_some());
+        assert!(fmt_props.get("para").is_some());
+        assert!(fmt_props.get("contains").is_some());
+
+        let sanitize = find_tool("wordx_sanitize");
+        assert!(
+            sanitize["inputSchema"]["properties"]
+                .get("strip_metadata")
+                .is_some()
+        );
+
+        let math = find_tool("wordx_math_render");
+        assert_eq!(math["inputSchema"]["required"], json!([]));
+        let math_actions = math["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        for a in ["list", "replace", "delete"] {
+            assert!(
+                math_actions.iter().any(|v| v == a),
+                "missing math action {a}"
+            );
+        }
+
+        let cite_edit = find_tool("wordx_cite_edit");
+        assert!(
+            cite_edit["inputSchema"]["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "remove")
+        );
+        assert!(
+            cite_edit["inputSchema"]["properties"]
+                .get("allow_delete")
+                .is_some()
+        );
+
+        let split = find_tool("wordx_edit_insert_paragraph");
+        assert!(
+            split["inputSchema"]["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "split_para")
+        );
+
+        let fig = find_tool("wordx_figure_edit");
+        for prop in [
+            "name",
+            "caption_style",
+            "caption_font",
+            "caption_font_ea",
+            "caption_size",
+            "caption_bold",
+            "caption_italic",
+            "caption_align",
+        ] {
+            assert!(
+                fig["inputSchema"]["properties"].get(prop).is_some(),
+                "missing figure prop {prop}"
+            );
+        }
+
+        for scoped_tool in [
+            "wordx_read",
+            "wordx_search",
+            "wordx_lint",
+            "wordx_review_list",
+            "wordx_format_inspect",
+            "wordx_format_apply",
+        ] {
+            let props = &find_tool(scoped_tool)["inputSchema"]["properties"];
+            for key in [
+                "para",
+                "section",
+                "style",
+                "contains",
+                "body_only",
+                "headings_only",
+                "tables_only",
+            ] {
+                assert!(
+                    props.get(key).is_some(),
+                    "{scoped_tool} missing scope property {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v017_mcp_hashes_compat_sanitize_lint_and_scopes() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_v017_mcp_ops");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("doc.docx");
+        let doc_s = doc_path.display().to_string();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/styles.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#,
+        );
+        pkg.set_part_string(
+            "word/settings.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word/2013/wordml" w:val="12"/></w:compat></w:settings>"#,
+        );
+        pkg.set_part_string(
+            "docProps/core.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Author Alpha</dc:creator></cp:coreProperties>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p w:rsidR="00112233"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Methods</w:t></w:r></w:p><w:p w:rsidR="00112233"><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Tabbed text.</w:t></w:r><m:oMath><m:r><m:rPr><m:sty m:val="i"/></m:rPr><m:t>x-1</m:t></m:r></m:oMath></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p><w:p><w:r><w:t>Other section ok.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let created_path = dir.join("created.docx");
+        let created_s = created_path.display().to_string();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let cfg = WordxConfig::default();
+
+        // Read-only server must allow target=compat inspect without upgrade
+        let ro_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &doc_s, "target": "compat" } }
+            })
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(ro_req.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let ro_resp: Value = serde_json::from_slice(&ro_out).unwrap();
+        assert_eq!(ro_resp["result"]["isError"], false, "{ro_resp}");
+        let ro_payload: Value =
+            serde_json::from_str(ro_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ro_payload["mode_before"], 12);
+        assert_eq!(ro_payload["mode_after"], 12);
+
+        let initial_sha = sha256_file_hex(&doc_path).unwrap();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            // 1. wordx_new emits sha256_before=null + sha256_after
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_new", "arguments": { "file": &created_s, "preset": "blank" } }
+            }),
+            // 2. compat upgrade 15 mutates + emits sha256_before/after
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &doc_s, "target": "compat", "upgrade": 15 } }
+            }),
+            // 3. sanitize strip_rsids with strip_metadata=false preserves core.xml (and maintenance-only fix_docpr_ids also preserves metadata by default)
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_sanitize", "arguments": { "file": &doc_s, "strip_rsids": true, "fix_docpr_ids": true, "strip_metadata": false } }
+            }),
+            // 4. format para clear_tabs with section="Methods" string
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &doc_s, "target": "para", "section": "Methods", "clear_tabs": true } }
+            }),
+            // 5. format math scoped to para=["p1"] with fix_minus=true
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &doc_s, "target": "math", "para": ["p1"], "fix_minus": true } }
+            }),
+            // 6. wordx_lint scoped by section returns items + profile + summary
+            json!({
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &doc_s, "profile": "academic", "section": "Methods" } }
+            }),
+            // 7. format page with string section must error cleanly
+            json!({
+                "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &doc_s, "target": "page", "section": "Methods", "paper": "a4" } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 7);
+
+        let parse_payload = |idx: usize| -> Value {
+            assert_eq!(
+                resps[idx]["result"]["isError"], false,
+                "resp[{idx}]: {}",
+                resps[idx]
+            );
+            serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let p0 = parse_payload(0);
+        assert!(p0["sha256_before"].is_null());
+        assert_eq!(
+            p0["sha256_after"].as_str().unwrap(),
+            sha256_file_hex(&created_path).unwrap()
+        );
+
+        let p1 = parse_payload(1);
+        assert_eq!(p1["mode_after"], 15);
+        assert_eq!(p1["sha256_before"], initial_sha);
+        assert!(p1["sha256_after"].as_str().is_some());
+
+        let p2 = parse_payload(2);
+        assert!(p2["report"]["rsids_removed"].as_u64().unwrap() > 0);
+        assert_eq!(
+            p2["report"]["core_fields_cleared"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(p2["sha256_before"].as_str().is_some());
+        assert!(p2["sha256_after"].as_str().is_some());
+
+        let p3 = parse_payload(3);
+        assert!(p3["report"]["items_updated"].as_u64().unwrap() >= 1);
+        assert!(p3["sha256_after"].as_str().is_some());
+
+        let p4 = parse_payload(4);
+        assert_eq!(p4["patched_paras"], json!([1]));
+        assert!(p4["sha256_after"].as_str().is_some());
+
+        let p5 = parse_payload(5);
+        assert!(p5["items"].is_array());
+        assert_eq!(p5["profile"], "academic");
+        assert!(p5["summary"]["total"].is_u64());
+
+        assert_eq!(resps[6]["result"]["isError"], true, "{}", resps[6]);
+
+        let final_pkg = DocxPackage::open(&doc_path).unwrap();
+        let core_xml = final_pkg.read_part_string("docProps/core.xml").unwrap();
+        assert!(core_xml.contains("Author Alpha"));
+        let doc_xml = final_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(!doc_xml.contains("<w:tabs>"));
+        assert!(doc_xml.contains("x\u{2212}1"));
+    }
+
+    #[test]
+    fn v017_mcp_math_split_cite_remove_and_figure_insert() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_v017_mcp_edit");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("work.docx");
+        let img_path = dir.join("tiny.png");
+        let doc_s = doc_path.display().to_string();
+        let img_s = img_path.display().to_string();
+
+        fs::write(
+            &img_path,
+            [
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+                0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+                0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+                0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+                0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+            ],
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/styles.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="Caption"/></w:style></w:styles>"#,
+        );
+        let cite_json = r#"ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"cid001","citationItems":[{"id":1,"uris":["http://zotero.org/users/1/items/KEYA1111"],"itemData":{"id":1,"type":"article-journal","title":"Paper A","author":[{"family":"Smith"}],"issued":{"date-parts":[[2024]]}}}],"schema":"https://github.com/citation-style-language/schema/raw/master/csl-citation.json"}"#;
+        let doc_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>First sentence. Second sentence.</w:t></w:r></w:p><w:p><w:r><w:t>Claim text </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> {cite_json} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>.</w:t></w:r></w:p><w:p><w:r><w:t>Eq line: </w:t></w:r><m:oMath><m:r><m:t>a+b</m:t></m:r></m:oMath></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        pkg.set_part_string("word/document.xml", &doc_xml);
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            // 1. #315 render $$a/b$$ -> auto display, strips $$, linear / warning doesn't block
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_math_render", "arguments": { "latex": "$$a/b$$" } }
+            }),
+            // 2. #317 split_para after "First sentence."
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &doc_s, "action": "split_para", "para": "p0", "after": "First sentence." } }
+            }),
+            // 3. #317 math list
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_math_render", "arguments": { "file": &doc_s, "action": "list" } }
+            }),
+            // 4. #317 math replace at index 0
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_math_render", "arguments": { "file": &doc_s, "action": "replace", "index": 0, "new_latex": "$c+d$" } }
+            }),
+            // 5. #317 math delete at index 0
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_math_render", "arguments": { "file": &doc_s, "action": "delete", "index": 0 } }
+            }),
+            // 6. #317 cite remove field 0
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_cite_edit", "arguments": { "file": &doc_s, "action": "remove", "fields": ["0"] } }
+            }),
+            // 7. #318 figure insert with caption styling & name "PlotAlpha"
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "insert", "image": &img_s, "para": "p0", "caption": "Figure 1: Alpha.", "caption_style": "Caption", "caption_font": "Arial", "caption_size": "10pt", "caption_bold": true, "caption_align": "left", "align": "center", "name": "PlotAlpha" } }
+            }),
+            // 8. #318 second insert with same name -> deduplicated to PlotAlpha_2
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "insert", "image": &img_s, "para": "p0", "name": "PlotAlpha" } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 8);
+        for (idx, r) in resps.iter().enumerate() {
+            assert_eq!(r["result"]["isError"], false, "resp[{idx}]: {r}");
+        }
+
+        let math_omml = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(math_omml.contains("<m:oMathPara>"));
+        assert!(!math_omml.contains('$'));
+
+        let parse_json = |idx: usize| -> Value {
+            serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        let split_rep = parse_json(1);
+        assert!(split_rep["sha256_after"].as_str().is_some());
+
+        let list_rep = parse_json(2);
+        assert_eq!(list_rep.as_array().unwrap().len(), 1);
+
+        let rep_rep = parse_json(3);
+        assert!(rep_rep["sha256_after"].as_str().is_some());
+
+        let del_rep = parse_json(4);
+        assert!(del_rep["sha256_after"].as_str().is_some());
+
+        let cite_rep = parse_json(5);
+        assert!(cite_rep["sha256_after"].as_str().is_some());
+
+        let fig1_rep = parse_json(6);
+        assert!(fig1_rep["sha256_after"].as_str().is_some());
+        let fig2_rep = parse_json(7);
+        assert!(fig2_rep["sha256_after"].as_str().is_some());
+
+        let final_pkg = DocxPackage::open(&doc_path).unwrap();
+        let final_xml = final_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(!final_xml.contains("ZOTERO_ITEM"));
+        assert!(!final_xml.contains("<m:oMath"));
+        assert!(final_xml.contains("PlotAlpha"));
+        assert!(final_xml.contains("PlotAlpha_2"));
+        assert!(final_xml.contains("Arial"));
     }
 }

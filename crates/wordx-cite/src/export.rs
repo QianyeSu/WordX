@@ -591,7 +591,7 @@ fn str_or_num(v: Option<&Value>) -> Option<String> {
     }
 }
 
-fn format_csl_authors_list(csl: &Map<String, Value>) -> Vec<String> {
+fn format_csl_authors_list_impl(csl: &Map<String, Value>, bibtex_order: bool) -> Vec<String> {
     let Some(arr) = csl
         .get("author")
         .or_else(|| csl.get("editor"))
@@ -606,15 +606,44 @@ fn format_csl_authors_list(csl: &Map<String, Value>) -> Vec<String> {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let ndp = a
+                .get("non-dropping-particle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let giv = a
                 .get("given")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            match (fam, giv) {
-                (Some(f), Some(g)) => Some(format!("{f}, {g}")),
-                (Some(f), None) => Some(f.to_string()),
-                (None, _) => a
+            let sfx = a
+                .get("suffix")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match fam {
+                Some(f) => {
+                    let full_fam = match ndp {
+                        Some(p) => format!("{p} {f}"),
+                        None => f.to_string(),
+                    };
+                    if bibtex_order {
+                        match (sfx, giv) {
+                            (Some(s), Some(g)) => Some(format!("{full_fam}, {s}, {g}")),
+                            (Some(s), None) => Some(format!("{full_fam}, {s},")),
+                            (None, Some(g)) => Some(format!("{full_fam}, {g}")),
+                            (None, None) => Some(full_fam),
+                        }
+                    } else {
+                        match (giv, sfx) {
+                            (Some(g), Some(s)) => Some(format!("{full_fam}, {g}, {s}")),
+                            (Some(g), None) => Some(format!("{full_fam}, {g}")),
+                            (None, Some(s)) => Some(format!("{full_fam}, , {s}")),
+                            (None, None) => Some(full_fam),
+                        }
+                    }
+                }
+                None => a
                     .get("literal")
                     .or_else(|| a.get("name"))
                     .and_then(|v| v.as_str())
@@ -623,6 +652,14 @@ fn format_csl_authors_list(csl: &Map<String, Value>) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn format_csl_authors_bibtex(csl: &Map<String, Value>) -> Vec<String> {
+    format_csl_authors_list_impl(csl, true)
+}
+
+fn format_csl_authors_ris(csl: &Map<String, Value>) -> Vec<String> {
+    format_csl_authors_list_impl(csl, false)
 }
 
 fn sanitize_bibtex_field_val(val: &str) -> String {
@@ -687,7 +724,7 @@ fn serialize_bibtex(entries: &[MergedEntry], keys: &[String]) -> String {
         let bib_type = csl_type_to_bibtex(csl_type);
         let mut fields: Vec<(&str, String)> = Vec::new();
 
-        let authors = format_csl_authors_list(&entry.csl);
+        let authors = format_csl_authors_bibtex(&entry.csl);
         if !authors.is_empty() {
             fields.push(("author", authors.join(" and ")));
         }
@@ -758,7 +795,7 @@ fn serialize_ris(entries: &[MergedEntry], keys: &[String]) -> String {
             .unwrap_or("article-journal");
         out.push_str(&format!("TY  - {}\n", csl_type_to_ris(csl_type)));
         out.push_str(&format!("ID  - {key}\n"));
-        for author in format_csl_authors_list(&entry.csl) {
+        for author in format_csl_authors_ris(&entry.csl) {
             out.push_str(&format!("AU  - {author}\n"));
         }
         if let Some(title) = str_or_num(entry.csl.get("title")) {
@@ -999,6 +1036,123 @@ mod tests {
             rep.warnings[0].contains("SYNKEY2") && rep.warnings[0].contains("SYNKEY1"),
             "unexpected warning: {:?}",
             rep.warnings
+        );
+    }
+
+    #[test]
+    fn exports_author_suffix_and_particle_to_bibtex_and_ris_roundtrip() {
+        let entry = BibEntry {
+            key: "LEE2024".to_string(),
+            uri: "http://zotero.org/users/1/items/LEE2024".to_string(),
+            title: "Three Part Author".to_string(),
+            first_author: "Lee".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": "LEE2024",
+                "type": "article-journal",
+                "title": "Three Part Author",
+                "author": [
+                    { "family": "Lee", "given": "Robert B.", "suffix": "III" },
+                    { "family": "Beethoven", "given": "Ludwig", "non-dropping-particle": "van", "suffix": "Jr." }
+                ],
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+        let zf = ZoteroLiveBuilder::build_field_xml("csfx", &[entry], "1", true).unwrap();
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf}</w:p></w:body></w:document>"#
+        );
+
+        let bib_rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+        assert!(
+            bib_rep
+                .content
+                .contains("Lee, III, Robert B. and van Beethoven, Jr., Ludwig"),
+            "unexpected bibtex: {}",
+            bib_rep.content
+        );
+        let parsed_bib = parse_bibtex(&bib_rep.content).unwrap();
+        assert_eq!(parsed_bib[0].csl_json["author"][0]["suffix"], "III");
+        assert_eq!(
+            parsed_bib[0].csl_json["author"][1]["non-dropping-particle"],
+            "van"
+        );
+
+        let ris_rep = export_embedded_citations(&doc, BibExportFormat::Ris).unwrap();
+        assert!(ris_rep.content.contains("AU  - Lee, Robert B., III"));
+        let parsed_ris = parse_ris(&ris_rep.content).unwrap();
+        assert_eq!(parsed_ris[0].csl_json["author"][0]["suffix"], "III");
+    }
+
+    #[test]
+    fn issue_324_endnote_export_handles_suffix_corporate_cjk_and_html_titles() {
+        let endnote_xml = concat!(
+            "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
+            "<w:r><w:instrText xml:space=\"preserve\"> ADDIN EN.CITE &lt;EndNote&gt;",
+            "&lt;Cite&gt;&lt;Author&gt;Doe&lt;/Author&gt;&lt;Year&gt;2024&lt;/Year&gt;&lt;RecNum&gt;88&lt;/RecNum&gt;",
+            "&lt;record&gt;&lt;rec-number&gt;88&lt;/rec-number&gt;&lt;ref-type name=\"Journal Article\"&gt;17&lt;/ref-type&gt;",
+            "&lt;contributors&gt;&lt;authors&gt;",
+            "&lt;author&gt;Doe, Robert B., III&lt;/author&gt;",
+            "&lt;author&gt;World Health Organization&lt;/author&gt;",
+            "&lt;author&gt;World Health Organization,&lt;/author&gt;",
+            "&lt;author&gt;Org,, Dept&lt;/author&gt;",
+            "&lt;author&gt;李 四&lt;/author&gt;",
+            "&lt;author&gt;张三&lt;/author&gt;",
+            "&lt;/authors&gt;&lt;/contributors&gt;",
+            "&lt;titles&gt;&lt;title&gt;CH&amp;lt;sub&amp;gt;4&amp;lt;/sub&amp;gt; and &amp;lt;i&amp;gt;in vivo&amp;lt;/i&amp;gt; warming (p &amp;lt; 0.01)&lt;/title&gt;&lt;/titles&gt;",
+            "&lt;dates&gt;&lt;year&gt;2024&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;",
+            "&lt;/EndNote&gt; </w:instrText></w:r>",
+            "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
+            "<w:r><w:t>(Doe et al., 2024)</w:t></w:r>",
+            "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+        );
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{endnote_xml}</w:p></w:body></w:document>"#
+        );
+
+        let json_rep = export_embedded_citations(&doc, BibExportFormat::CslJson).unwrap();
+        let parsed_json: Vec<Value> = serde_json::from_str(&json_rep.content).unwrap();
+        assert_eq!(
+            parsed_json[0]["title"],
+            "CH4 and in vivo warming (p < 0.01)"
+        );
+        assert_eq!(
+            parsed_json[0]["author"][0],
+            json!({"family": "Doe", "given": "Robert B.", "suffix": "III"})
+        );
+        assert_eq!(
+            parsed_json[0]["author"][1],
+            json!({"literal": "World Health Organization"})
+        );
+        assert_eq!(
+            parsed_json[0]["author"][2],
+            json!({"literal": "World Health Organization"})
+        );
+        assert_eq!(parsed_json[0]["author"][3], json!({"literal": "Org, Dept"}));
+        assert_eq!(
+            parsed_json[0]["author"][4],
+            json!({"family": "李", "given": "四"})
+        );
+        assert_eq!(parsed_json[0]["author"][5], json!({"literal": "张三"}));
+
+        let bib_rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+        assert!(bib_rep.content.contains("Doe, III, Robert B."));
+        assert!(bib_rep.content.contains("World Health Organization"));
+        assert!(bib_rep.content.contains("李, 四"));
+        assert!(!bib_rep.content.contains("四, 李"));
+        assert!(
+            bib_rep
+                .content
+                .contains("CH4 and in vivo warming (p < 0.01)")
+        );
+
+        let ris_rep = export_embedded_citations(&doc, BibExportFormat::Ris).unwrap();
+        assert!(ris_rep.content.contains("AU  - Doe, Robert B., III"));
+        assert!(ris_rep.content.contains("AU  - 李, 四"));
+        assert!(
+            ris_rep
+                .content
+                .contains("TI  - CH4 and in vivo warming (p < 0.01)")
         );
     }
 }

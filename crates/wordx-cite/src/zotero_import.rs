@@ -598,6 +598,10 @@ fn format_csl_date(entry: &BibEntry) -> Option<String> {
 fn push_csl_creator(
     family: Option<&str>,
     given: Option<&str>,
+    non_dropping_particle: Option<&str>,
+    dropping_particle: Option<&str>,
+    suffix: Option<&str>,
+    comma_suffix: bool,
     literal: Option<&str>,
     creator_type: &str,
     split_cjk_names: bool,
@@ -605,23 +609,51 @@ fn push_csl_creator(
 ) {
     let family = family.map(str::trim).filter(|s| !s.is_empty());
     let given = given.map(str::trim).filter(|s| !s.is_empty());
+    let ndp = non_dropping_particle
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dp = dropping_particle.map(str::trim).filter(|s| !s.is_empty());
+    let suffix = suffix.map(str::trim).filter(|s| !s.is_empty());
     let literal = literal.map(str::trim).filter(|s| !s.is_empty());
 
-    if let Some(last) = family {
-        if let Some(first) = given {
+    if let Some(last_core) = family {
+        let last = match ndp {
+            Some(p) => format!("{p} {last_core}"),
+            None => last_core.to_string(),
+        };
+        let given_base = match (given, dp) {
+            (Some(g), Some(d)) => Some(format!("{g} {d}")),
+            (Some(g), None) => Some(g.to_string()),
+            (None, Some(d)) => Some(d.to_string()),
+            (None, None) => None,
+        };
+        let composed_first = match (given_base, suffix) {
+            (Some(g), Some(s)) => {
+                let delim = if comma_suffix { ",! " } else { ", " };
+                Some(format!("{g}{delim}{s}"))
+            }
+            (None, Some(s)) => {
+                let delim = if comma_suffix { ",! " } else { ", " };
+                Some(format!("{delim}{s}"))
+            }
+            (Some(g), None) => Some(g),
+            (None, None) => None,
+        };
+
+        if let Some(first) = composed_first {
             out.push(json!({
                 "creatorType": creator_type,
                 "firstName": first,
                 "lastName": last,
             }));
         } else if split_cjk_names {
-            if let Some((fam, giv)) = split_cjk_personal_name(last) {
+            if let Some((fam, giv)) = split_cjk_personal_name(&last) {
                 out.push(json!({
                     "creatorType": creator_type,
                     "firstName": giv,
                     "lastName": fam,
                 }));
-            } else if is_cjk_institutional_name(last) {
+            } else if is_cjk_institutional_name(&last) {
                 out.push(json!({
                     "creatorType": creator_type,
                     "name": last,
@@ -633,7 +665,7 @@ fn push_csl_creator(
                     "lastName": last,
                 }));
             }
-        } else if is_unsplit_cjk_personal_name(last) || is_cjk_institutional_name(last) {
+        } else if is_unsplit_cjk_personal_name(&last) || is_cjk_institutional_name(&last) {
             out.push(json!({
                 "creatorType": creator_type,
                 "name": last,
@@ -678,6 +710,13 @@ fn append_creators_from_array(
         };
         let family = obj.get("family").and_then(csl_scalar_string);
         let given = obj.get("given").and_then(csl_scalar_string);
+        let ndp = obj.get("non-dropping-particle").and_then(csl_scalar_string);
+        let dp = obj.get("dropping-particle").and_then(csl_scalar_string);
+        let suffix = obj.get("suffix").and_then(csl_scalar_string);
+        let comma_suffix = obj
+            .get("comma-suffix")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let literal = obj
             .get("literal")
             .and_then(csl_scalar_string)
@@ -685,6 +724,10 @@ fn append_creators_from_array(
         push_csl_creator(
             family.as_deref(),
             given.as_deref(),
+            ndp.as_deref(),
+            dp.as_deref(),
+            suffix.as_deref(),
+            comma_suffix,
             literal.as_deref(),
             creator_type,
             split_cjk_names,
@@ -741,6 +784,10 @@ pub fn bib_entry_to_connector_item_with_options(
             push_csl_creator(
                 Some(fa),
                 None,
+                None,
+                None,
+                None,
+                false,
                 None,
                 "author",
                 split_cjk_names,
@@ -2597,5 +2644,35 @@ mod tests {
         assert!(err.contains("--skip-duplicates false"), "err was: {err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connector_item_serializes_author_suffixes_and_particles() {
+        let entry = BibEntry {
+            key: "CON1".to_string(),
+            uri: "http://zotero.org/users/1/items/CON1".to_string(),
+            title: "Connector Suffix Test".to_string(),
+            first_author: "Lee".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": "CON1",
+                "type": "article-journal",
+                "title": "Connector Suffix Test",
+                "author": [
+                    { "family": "Lee", "given": "Robert B.", "suffix": "III" },
+                    { "family": "Doe", "given": "John", "suffix": "Jr.", "comma-suffix": true },
+                    { "family": "Beethoven", "given": "Ludwig", "non-dropping-particle": "van" }
+                ]
+            }),
+        };
+        let conn = bib_entry_to_connector_item(&entry, &[]);
+        assert_eq!(
+            conn["creators"],
+            json!([
+                { "creatorType": "author", "firstName": "Robert B., III", "lastName": "Lee" },
+                { "creatorType": "author", "firstName": "John,! Jr.", "lastName": "Doe" },
+                { "creatorType": "author", "firstName": "Ludwig", "lastName": "van Beethoven" }
+            ])
+        );
     }
 }

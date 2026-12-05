@@ -12,15 +12,29 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{
     BridgeError, FieldSyncBridgeReport, PageLine, WordBridge, absolutize_path,
-    export_pdf_libreoffice, move_file_cross_fs, run_command_with_timeout,
+    export_pdf_libreoffice, move_file_cross_fs, run_command_with_timeout, sanitize_locate_query,
+    truncate_at_word_or_char_boundary,
 };
 
 pub struct MacOsWordBridge;
 
 const OSASCRIPT_TIMEOUT_SECS: u64 = 15;
+const APPLE_EVENT_1708_RETRY_CHARS: usize = 32;
 
 fn escape_applescript(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\r' => out.push_str(r"\r"),
+            '\n' => out.push_str(r"\n"),
+            '\t' => out.push_str(r"\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn lock_file_path(doc_path: &Path) -> Option<PathBuf> {
@@ -77,10 +91,9 @@ fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
 fn strip_dirty_attr_from_tag(tag: &str, prefix_len: usize) -> Option<String> {
     let (inner, suffix) = if let Some(prefix) = tag.strip_suffix("/>") {
         (&prefix[prefix_len..], "/>")
-    } else if let Some(prefix) = tag.strip_suffix('>') {
-        (&prefix[prefix_len..], ">")
     } else {
-        return None;
+        let prefix = tag.strip_suffix('>')?;
+        (&prefix[prefix_len..], ">")
     };
 
     let bytes = inner.as_bytes();
@@ -405,9 +418,13 @@ fn stage_docx_without_dirty_fields(
 }
 
 fn run_osascript(script: &str) -> Result<Output, BridgeError> {
+    run_osascript_with_timeout(script, Duration::from_secs(OSASCRIPT_TIMEOUT_SECS + 2))
+}
+
+fn run_osascript_with_timeout(script: &str, timeout: Duration) -> Result<Output, BridgeError> {
     let mut cmd = Command::new("osascript");
     cmd.args(["-e", script]);
-    run_command_with_timeout(cmd, Duration::from_secs(OSASCRIPT_TIMEOUT_SECS + 2))
+    run_command_with_timeout(cmd, timeout)
 }
 
 fn launch_services_open(abs_path: &Path) -> Result<(), BridgeError> {
@@ -529,10 +546,10 @@ fn build_pdf_temp_candidates(doc_path: &Path, out_pdf: &Path) -> Vec<PathBuf> {
             dirs.push(abs);
         }
     }
-    if let Some(container_tmp) = word_container_tmp_dir() {
-        if !dirs.contains(&container_tmp) {
-            dirs.push(container_tmp);
-        }
+    if let Some(container_tmp) = word_container_tmp_dir()
+        && !dirs.contains(&container_tmp)
+    {
+        dirs.push(container_tmp);
     }
     dirs.into_iter().map(|d| d.join(&tmp_name)).collect()
 }
@@ -557,10 +574,10 @@ end timeout"#
     );
     let deadline = Instant::now() + max_wait;
     while Instant::now() < deadline {
-        if let Ok(out) = run_osascript(&probe) {
-            if String::from_utf8_lossy(&out.stdout).trim() == "YES" {
-                return true;
-            }
+        if let Ok(out) = run_osascript(&probe)
+            && String::from_utf8_lossy(&out.stdout).trim() == "YES"
+        {
+            return true;
         }
         thread::sleep(Duration::from_millis(150));
     }
@@ -638,6 +655,455 @@ fn parse_save_and_close_output(
     }
 }
 
+struct LocateTarget {
+    was_already_open: bool,
+    target_abs: PathBuf,
+    target_raw: PathBuf,
+    target_name: String,
+    _staged_guard: Option<TempDirGuard>,
+}
+
+fn prepare_locate_target(
+    bridge: &MacOsWordBridge,
+    doc_path: &Path,
+) -> Result<LocateTarget, BridgeError> {
+    let raw_abs = absolutize_path(doc_path);
+    let abs = fs::canonicalize(&raw_abs).unwrap_or_else(|_| raw_abs.clone());
+    let doc_name = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?
+        .to_string();
+
+    // Open a staged field-safe copy via LaunchServices if Word isn't running or doesn't have it open.
+    let was_already_open = bridge.is_live()
+        && wait_until_doc_open(&abs, &raw_abs, &doc_name, Duration::from_millis(400));
+    let mut staged_guard: Option<TempDirGuard> = None;
+    let (target_abs, target_raw, target_name) = if was_already_open {
+        (abs, raw_abs, doc_name)
+    } else {
+        if !abs.exists() {
+            return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
+        }
+        match stage_docx_without_dirty_fields(&abs)? {
+            Some((guard, staged_path)) => {
+                staged_guard = Some(guard);
+                let staged_abs =
+                    fs::canonicalize(&staged_path).unwrap_or_else(|_| staged_path.clone());
+                let staged_name = staged_abs
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&doc_name)
+                    .to_string();
+                launch_services_open(&staged_abs)?;
+                let _ = wait_until_doc_open(
+                    &staged_abs,
+                    &staged_path,
+                    &staged_name,
+                    Duration::from_secs(4),
+                );
+                (staged_abs, staged_path, staged_name)
+            }
+            None => {
+                launch_services_open(&abs)?;
+                let _ = wait_until_doc_open(&abs, &raw_abs, &doc_name, Duration::from_secs(4));
+                (abs, raw_abs, doc_name)
+            }
+        }
+    };
+
+    Ok(LocateTarget {
+        was_already_open,
+        target_abs,
+        target_raw,
+        target_name,
+        _staged_guard: staged_guard,
+    })
+}
+
+pub(crate) fn is_apple_event_1708_error(msg: &str) -> bool {
+    msg.contains("-1708")
+        || msg.contains("doesn't understand")
+        || msg.contains("doesn\u{2019}t understand")
+        || msg.contains("不理解")
+}
+
+pub(crate) fn shorten_for_1708_retry(sanitized: &str) -> String {
+    if sanitized.chars().count() <= APPLE_EVENT_1708_RETRY_CHARS
+        && sanitized.encode_utf16().count() <= APPLE_EVENT_1708_RETRY_CHARS
+    {
+        return sanitized.to_string();
+    }
+    truncate_at_word_or_char_boundary(sanitized, APPLE_EVENT_1708_RETRY_CHARS)
+}
+
+pub(crate) fn format_apple_event_1708_error(detail: &str, phrase: &str) -> String {
+    let preview: String = phrase.chars().take(48).collect();
+    let ellipsis = if phrase.chars().count() > 48 {
+        "..."
+    } else {
+        ""
+    };
+    format!(
+        "Microsoft Word rejected AppleEvent `execute find` (-1708) even after retrying on a fresh range with a shorter literal sub-phrase for '{preview}{ellipsis}': {}. Save/focus the document in Microsoft Word (or close it so wordx can open a clean session) or retry with a shorter plain-text `--query` away from complex field boundaries.",
+        detail.trim()
+    )
+}
+
+pub(crate) fn build_locate_phrase_script(
+    target_abs: &Path,
+    target_raw: &Path,
+    target_name: &str,
+    phrase: &str,
+    was_already_open: bool,
+) -> String {
+    let find_block = applescript_find_doc_block(target_abs, target_raw, target_name);
+    let was_open_flag = if was_already_open { "true" } else { "false" };
+    let sanitized = sanitize_locate_query(phrase);
+    let escaped_phrase = escape_applescript(&sanitized);
+    format!(
+        r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
+    tell application "Microsoft Word"
+        try
+{find_block}
+            if targetDoc is missing value then
+                return "ERR:document not open in Microsoft Word"
+            end if
+            set origRange to missing value
+            if {was_open_flag} then
+                try
+                    set origRange to text object of selection
+                end try
+            end if
+            set wasFound to false
+            tell targetDoc
+                set myRange to create range start 0 end 0
+                set myFind to find object of myRange
+                clear formatting myFind
+                set match wildcards of myFind to false
+                set match case of myFind to false
+                set match whole word of myFind to false
+                set match sounds like of myFind to false
+                set match all word forms of myFind to false
+                set format of myFind to false
+                set forward of myFind to true
+                set wrap of myFind to find stop
+                set content of myFind to "{escaped_phrase}"
+                execute find myFind
+                if (found of myFind) is false then
+                    set wasFound to false
+                else if (found of myFind) is true then
+                    set wasFound to true
+                    select myRange
+                end if
+            end tell
+            if wasFound is false then
+                set outVal to "NOT_FOUND"
+            else
+                set sel to missing value
+                try
+                    set sel to selection of (active window of targetDoc)
+                on error
+                    set sel to selection
+                end try
+                if sel is missing value then
+                    set sel to selection
+                end if
+                set pageNum to (get selection information sel information type active end adjusted page number)
+                set lineNum to (get selection information sel information type first character line number)
+                set outVal to (pageNum as string) & "," & (lineNum as string)
+                if origRange is not missing value then
+                    try
+                        select origRange
+                    end try
+                end if
+            end if
+            if not {was_open_flag} then
+                close targetDoc saving no
+            end if
+            return outVal
+        on error errMsg number errNum
+            if not {was_open_flag} then
+                try
+                    close targetDoc saving no
+                end try
+            end if
+            return "ERR:" & (errNum as string) & ":" & errMsg
+        end try
+    end tell
+end timeout"#
+    )
+}
+
+pub(crate) fn parse_locate_phrase_output(
+    status_ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Option<PageLine>, BridgeError> {
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    if !status_ok {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if let Some(err) = stdout.strip_prefix("ERR:") {
+            err.trim()
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            "osascript locate_phrase failed with non-zero exit status"
+        };
+        return Err(BridgeError::Automation(detail.to_string()));
+    }
+    if let Some(err) = stdout.strip_prefix("ERR:") {
+        return Err(BridgeError::Automation(err.trim().to_string()));
+    }
+    if stdout == "NOT_FOUND" {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = stdout.split(',').collect();
+    if parts.len() == 2
+        && let (Ok(page), Ok(line)) = (parts[0].trim().parse(), parts[1].trim().parse())
+    {
+        return Ok(Some(PageLine { page, line }));
+    }
+    Err(BridgeError::Automation(format!(
+        "unexpected osascript locate output: {stdout}"
+    )))
+}
+
+pub(crate) fn build_locate_phrases_script(
+    target_abs: &Path,
+    target_raw: &Path,
+    target_name: &str,
+    phrases: &[&str],
+    was_already_open: bool,
+) -> String {
+    let find_block = applescript_find_doc_block(target_abs, target_raw, target_name);
+    let was_open_flag = if was_already_open { "true" } else { "false" };
+    let timeout_secs = (OSASCRIPT_TIMEOUT_SECS + (phrases.len() as u64).saturating_mul(2)).min(120);
+    let query_items: Vec<String> = phrases
+        .iter()
+        .map(|p| {
+            let s = sanitize_locate_query(p);
+            format!("\"{}\"", escape_applescript(&s))
+        })
+        .collect();
+    let retry_items: Vec<String> = phrases
+        .iter()
+        .map(|p| {
+            let s = sanitize_locate_query(p);
+            let r = shorten_for_1708_retry(&s);
+            format!("\"{}\"", escape_applescript(&r))
+        })
+        .collect();
+    let queries_lit = query_items.join(", ");
+    let retries_lit = retry_items.join(", ");
+
+    format!(
+        r#"with timeout of {timeout_secs} seconds
+    tell application "Microsoft Word"
+        try
+{find_block}
+            if targetDoc is missing value then
+                return "ERR:document not open in Microsoft Word"
+            end if
+            set origRange to missing value
+            if {was_open_flag} then
+                try
+                    set origRange to text object of selection
+                end try
+            end if
+            set queryList to {{{queries_lit}}}
+            set retryList to {{{retries_lit}}}
+            set anyHit to false
+            set outLines to ""
+            repeat with qIdx from 1 to (count of queryList)
+                set qText to item qIdx of queryList
+                set rText to item qIdx of retryList
+                if qText is "" then
+                    set lineOut to (qIdx as string) & ":NOT_FOUND"
+                else
+                    set lineOut to ""
+                    set qAttempt to 1
+                    set qNeedle to qText
+                    repeat while qAttempt <= 2
+                        try
+                            set wasFound to false
+                            tell targetDoc
+                                set myRange to create range start 0 end 0
+                                set myFind to find object of myRange
+                                clear formatting myFind
+                                set match wildcards of myFind to false
+                                set match case of myFind to false
+                                set match whole word of myFind to false
+                                set match sounds like of myFind to false
+                                set match all word forms of myFind to false
+                                set format of myFind to false
+                                set forward of myFind to true
+                                set wrap of myFind to find stop
+                                set content of myFind to qNeedle
+                                execute find myFind
+                                if (found of myFind) is false then
+                                    set wasFound to false
+                                else if (found of myFind) is true then
+                                    set wasFound to true
+                                    select myRange
+                                end if
+                            end tell
+                            if wasFound is false then
+                                set lineOut to (qIdx as string) & ":NOT_FOUND"
+                            else
+                                set anyHit to true
+                                set sel to missing value
+                                try
+                                    set sel to selection of (active window of targetDoc)
+                                on error
+                                    set sel to selection
+                                end try
+                                if sel is missing value then
+                                    set sel to selection
+                                end if
+                                set pageNum to (get selection information sel information type active end adjusted page number)
+                                set lineNum to (get selection information sel information type first character line number)
+                                set lineOut to (qIdx as string) & ":FOUND:" & (pageNum as string) & "," & (lineNum as string)
+                            end if
+                            exit repeat
+                        on error errMsg number errNum
+                            if qAttempt is 1 and (errNum is -1708 or errMsg contains "doesn't understand" or errMsg contains "doesn’t understand" or errMsg contains "不理解") then
+                                set qAttempt to 2
+                                set qNeedle to rText
+                                delay 0.15
+                            else
+                                set lineOut to (qIdx as string) & ":ERR:" & (errNum as string) & ":" & errMsg
+                                exit repeat
+                            end if
+                        end try
+                    end repeat
+                end if
+                if outLines is "" then
+                    set outLines to lineOut
+                else
+                    set outLines to outLines & linefeed & lineOut
+                end if
+            end repeat
+            if anyHit and origRange is not missing value then
+                try
+                    select origRange
+                end try
+            end if
+            if not {was_open_flag} then
+                close targetDoc saving no
+            end if
+            return outLines
+        on error errMsg number errNum
+            if not {was_open_flag} then
+                try
+                    close targetDoc saving no
+                end try
+            end if
+            return "ERR:" & (errNum as string) & ":" & errMsg
+        end try
+    end tell
+end timeout"#
+    )
+}
+
+pub(crate) fn parse_locate_phrases_output(
+    status_ok: bool,
+    stdout: &str,
+    stderr: &str,
+    phrases: &[&str],
+) -> Result<Vec<Option<PageLine>>, BridgeError> {
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    if !status_ok {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if let Some(err) = stdout.strip_prefix("ERR:") {
+            err.trim()
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            "osascript locate_phrases failed with non-zero exit status"
+        };
+        return Err(BridgeError::Automation(detail.to_string()));
+    }
+    if let Some(err) = stdout.strip_prefix("ERR:") {
+        let trimmed = err.trim();
+        if is_apple_event_1708_error(trimmed) {
+            let first = phrases.first().copied().unwrap_or("");
+            return Err(BridgeError::Automation(format_apple_event_1708_error(
+                trimmed, first,
+            )));
+        }
+        return Err(BridgeError::Automation(trimmed.to_string()));
+    }
+
+    let count = phrases.len();
+    let mut out = vec![None; count];
+    let mut seen = vec![false; count];
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((idx_raw, rest)) = line.split_once(':') else {
+            return Err(BridgeError::Automation(format!(
+                "unexpected osascript locate_phrases line: {line}"
+            )));
+        };
+        let idx_1based: usize = idx_raw.trim().parse().map_err(|_| {
+            BridgeError::Automation(format!("invalid osascript locate_phrases index: {line}"))
+        })?;
+        if idx_1based == 0 || idx_1based > count {
+            return Err(BridgeError::Automation(format!(
+                "out-of-range osascript locate_phrases index {idx_1based} (expected 1..={count})"
+            )));
+        }
+        let idx = idx_1based - 1;
+        if rest == "NOT_FOUND" {
+            out[idx] = None;
+            seen[idx] = true;
+        } else if let Some(coords) = rest.strip_prefix("FOUND:") {
+            let parts: Vec<&str> = coords.split(',').collect();
+            if parts.len() == 2
+                && let (Ok(page), Ok(line_num)) = (parts[0].trim().parse(), parts[1].trim().parse())
+            {
+                out[idx] = Some(PageLine {
+                    page,
+                    line: line_num,
+                });
+                seen[idx] = true;
+            } else {
+                return Err(BridgeError::Automation(format!(
+                    "unexpected osascript locate_phrases coordinates: {line}"
+                )));
+            }
+        } else if let Some(err_detail) = rest.strip_prefix("ERR:") {
+            let trimmed_err = err_detail.trim();
+            if is_apple_event_1708_error(trimmed_err) {
+                return Err(BridgeError::Automation(format_apple_event_1708_error(
+                    trimmed_err,
+                    phrases[idx],
+                )));
+            }
+            return Err(BridgeError::Automation(trimmed_err.to_string()));
+        } else {
+            return Err(BridgeError::Automation(format!(
+                "unexpected osascript locate_phrases output: {line}"
+            )));
+        }
+    }
+
+    if seen.iter().any(|&s| !s) {
+        return Err(BridgeError::Automation(format!(
+            "incomplete osascript locate_phrases output (got {} of {count} results): {stdout}",
+            seen.iter().filter(|&&s| s).count()
+        )));
+    }
+    Ok(out)
+}
+
 impl WordBridge for MacOsWordBridge {
     fn is_live(&self) -> bool {
         let out = Command::new("pgrep")
@@ -688,124 +1154,95 @@ impl WordBridge for MacOsWordBridge {
         doc_path: &Path,
         phrase: &str,
     ) -> Result<Option<PageLine>, BridgeError> {
-        let raw_abs = absolutize_path(doc_path);
-        let abs = fs::canonicalize(&raw_abs).unwrap_or_else(|_| raw_abs.clone());
-        let doc_name = abs
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
-        let escaped_phrase = escape_applescript(phrase);
-
-        // Open a staged field-safe copy via LaunchServices if Word isn't running or doesn't have it open.
-        let was_already_open = self.is_live()
-            && wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(400));
-        let mut _staged_guard: Option<TempDirGuard> = None;
-        let (target_abs, target_raw, target_name) = if was_already_open {
-            (abs.clone(), raw_abs.clone(), doc_name.to_string())
-        } else {
-            if !abs.exists() {
-                return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
-            }
-            match stage_docx_without_dirty_fields(&abs)? {
-                Some((guard, staged_path)) => {
-                    _staged_guard = Some(guard);
-                    let staged_abs =
-                        fs::canonicalize(&staged_path).unwrap_or_else(|_| staged_path.clone());
-                    let staged_name = staged_abs
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(doc_name)
-                        .to_string();
-                    launch_services_open(&staged_abs)?;
-                    let _ = wait_until_doc_open(
-                        &staged_abs,
-                        &staged_path,
-                        &staged_name,
-                        Duration::from_secs(4),
-                    );
-                    (staged_abs, staged_path, staged_name)
-                }
-                None => {
-                    launch_services_open(&abs)?;
-                    let _ = wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_secs(4));
-                    (abs.clone(), raw_abs.clone(), doc_name.to_string())
-                }
-            }
-        };
-
-        let find_block = applescript_find_doc_block(&target_abs, &target_raw, &target_name);
-        let was_open_flag = if was_already_open { "true" } else { "false" };
-        let script = format!(
-            r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
-    tell application "Microsoft Word"
-        try
-{find_block}
-            if targetDoc is missing value then
-                return "ERR:document not open in Microsoft Word"
-            end if
-            tell targetDoc
-                set myRange to create range start 0 end 0
-                select myRange
-            end tell
-            set sel to selection
-            set myFind to find object of sel
-            set content of myFind to "{escaped_phrase}"
-            set found to execute find myFind
-            if found is false then
-                set outVal to "NOT_FOUND"
-            else
-                set pageNum to (get selection information sel information type active end page number)
-                set lineNum to (get selection information sel information type first character line number)
-                set outVal to (pageNum as string) & "," & (lineNum as string)
-            end if
-            if not {was_open_flag} then
-                close targetDoc saving no
-            end if
-            return outVal
-        on error errMsg
-            if not {was_open_flag} then
-                try
-                    close targetDoc saving no
-                end try
-            end if
-            return "ERR:" & errMsg
-        end try
-    end tell
-end timeout"#
-        );
-
-        let out = run_osascript(&script)?;
-        if !out.status.success() {
-            return Err(BridgeError::Automation(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if let Some(err) = stdout.strip_prefix("ERR:") {
-            return Err(BridgeError::Automation(err.to_string()));
-        }
-        if stdout == "NOT_FOUND" || stdout.is_empty() {
+        let sanitized = sanitize_locate_query(phrase);
+        if sanitized.is_empty() {
             return Ok(None);
         }
-        let parts: Vec<&str> = stdout.split(',').collect();
-        if parts.len() == 2 {
-            if let (Ok(page), Ok(line)) = (parts[0].trim().parse(), parts[1].trim().parse()) {
-                return Ok(Some(PageLine { page, line }));
+        let target = prepare_locate_target(self, doc_path)?;
+        let script = build_locate_phrase_script(
+            &target.target_abs,
+            &target.target_raw,
+            &target.target_name,
+            &sanitized,
+            target.was_already_open,
+        );
+        let out = run_osascript(&script)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match parse_locate_phrase_output(out.status.success(), &stdout, &stderr) {
+            Err(BridgeError::Automation(ref err)) if is_apple_event_1708_error(err) => {
+                let retry_phrase = shorten_for_1708_retry(&sanitized);
+                thread::sleep(Duration::from_millis(150));
+                if !target.was_already_open {
+                    launch_services_open(&target.target_abs)?;
+                    let _ = wait_until_doc_open(
+                        &target.target_abs,
+                        &target.target_raw,
+                        &target.target_name,
+                        Duration::from_secs(4),
+                    );
+                }
+                let retry_script = build_locate_phrase_script(
+                    &target.target_abs,
+                    &target.target_raw,
+                    &target.target_name,
+                    &retry_phrase,
+                    target.was_already_open,
+                );
+                let retry_out = run_osascript(&retry_script)?;
+                let retry_stdout = String::from_utf8_lossy(&retry_out.stdout);
+                let retry_stderr = String::from_utf8_lossy(&retry_out.stderr);
+                match parse_locate_phrase_output(
+                    retry_out.status.success(),
+                    &retry_stdout,
+                    &retry_stderr,
+                ) {
+                    Err(BridgeError::Automation(err2)) if is_apple_event_1708_error(&err2) => Err(
+                        BridgeError::Automation(format_apple_event_1708_error(&err2, &sanitized)),
+                    ),
+                    other => other,
+                }
             }
+            other => other,
         }
-        Err(BridgeError::Automation(format!(
-            "unexpected osascript locate output: {stdout}"
-        )))
+    }
+
+    fn locate_phrases(
+        &self,
+        doc_path: &Path,
+        phrases: &[&str],
+    ) -> Result<Vec<Option<PageLine>>, BridgeError> {
+        if phrases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sanitized: Vec<String> = phrases.iter().map(|p| sanitize_locate_query(p)).collect();
+        if sanitized.iter().all(|s| s.is_empty()) {
+            return Ok(vec![None; phrases.len()]);
+        }
+        let target = prepare_locate_target(self, doc_path)?;
+        let script = build_locate_phrases_script(
+            &target.target_abs,
+            &target.target_raw,
+            &target.target_name,
+            phrases,
+            target.was_already_open,
+        );
+        let timeout_secs =
+            (OSASCRIPT_TIMEOUT_SECS + (phrases.len() as u64).saturating_mul(2)).min(120);
+        let out = run_osascript_with_timeout(&script, Duration::from_secs(timeout_secs + 2))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        parse_locate_phrases_output(out.status.success(), &stdout, &stderr, phrases)
     }
 
     fn export_pdf(&self, doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError> {
         if !doc_path.exists() {
             return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
         }
-        if let Some(parent) = out_pdf.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = out_pdf.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
 
         let mut word_err: Option<String> = None;
@@ -1063,29 +1500,28 @@ end timeout"#
             return Err(BridgeError::Automation(err.to_string()));
         }
         let parts: Vec<&str> = stdout.split(',').collect();
-        if parts.len() == 2 {
-            if let (Ok(stories_updated), Ok(fields_updated)) = (
+        if parts.len() == 2
+            && let (Ok(stories_updated), Ok(fields_updated)) = (
                 parts[0].trim().parse::<usize>(),
                 parts[1].trim().parse::<usize>(),
-            ) {
-                return Ok(FieldSyncBridgeReport {
-                    updated_via: "macos_word_applescript".to_string(),
-                    stories_updated,
-                    fields_updated,
-                    zotero_running: None,
-                    notes: if was_already_open {
-                        vec![
-                            "Updated fields and saved already-open Microsoft Word document"
-                                .to_string(),
-                        ]
-                    } else {
-                        vec![
-                            "Opened document in Microsoft Word, updated fields, saved, and closed"
-                                .to_string(),
-                        ]
-                    },
-                });
-            }
+            )
+        {
+            return Ok(FieldSyncBridgeReport {
+                updated_via: "macos_word_applescript".to_string(),
+                stories_updated,
+                fields_updated,
+                zotero_running: None,
+                notes: if was_already_open {
+                    vec![
+                        "Updated fields and saved already-open Microsoft Word document".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "Opened document in Microsoft Word, updated fields, saved, and closed"
+                            .to_string(),
+                    ]
+                },
+            });
         }
         Err(BridgeError::Automation(format!(
             "unexpected osascript sync_fields output: {stdout}"
@@ -1100,6 +1536,10 @@ mod tests {
     #[test]
     fn escapes_applescript_and_resolves_word_lock_file() {
         assert_eq!(escape_applescript(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(
+            escape_applescript("line1\r\nline2\tcol\0"),
+            r"line1\r\nline2\tcol"
+        );
         let lock = lock_file_path(Path::new("/tmp/manuscript.docx")).unwrap();
         assert_eq!(lock, Path::new("/tmp/~$manuscript.docx"));
     }
@@ -1397,5 +1837,135 @@ mod tests {
 
         let unexpected_ok = parse_save_and_close_output(true, "MAYBE", "").unwrap_err();
         assert!(matches!(unexpected_ok, BridgeError::Automation(ref m) if m.contains("MAYBE")));
+    }
+
+    #[test]
+    fn locate_phrase_script_uses_range_find_resets_state_and_caps_255_chars() {
+        let p = Path::new("/tmp/manuscript.docx");
+        let script =
+            build_locate_phrase_script(p, p, "manuscript.docx", "alpha\r\nbeta\tgamma", true);
+
+        assert!(script.contains("create range start 0 end 0"));
+        assert!(script.contains("find object of myRange"));
+        assert!(!script.contains("find object of sel"));
+        assert!(!script.contains("find object of selection"));
+        assert!(script.contains("clear formatting myFind"));
+        assert!(script.contains("set match wildcards of myFind to false"));
+        assert!(script.contains("set forward of myFind to true"));
+        assert!(script.contains("set wrap of myFind to find stop"));
+        assert!(script.contains("(found of myFind) is false"));
+        assert!(!script.contains("set found to execute find"));
+        assert!(script.contains("active end adjusted page number"));
+        assert!(script.contains("first character line number"));
+        assert!(script.contains(r#"set content of myFind to "alpha beta gamma""#));
+
+        // Ensure `select myRange` is never executed before `execute find myFind` (prevents miss pollution).
+        let exec_idx = script.find("execute find myFind").unwrap();
+        let sel_idx = script.find("select myRange").unwrap();
+        assert!(sel_idx > exec_idx);
+
+        // Verify >255-char CJK and ASCII truncation in generated script.
+        let cjk_long = "全球变暖导致环流减弱".repeat(30); // 300 CJK chars
+        let cjk_script = build_locate_phrase_script(p, p, "manuscript.docx", &cjk_long, false);
+        let cjk_marker = "set content of myFind to \"";
+        let cjk_start = cjk_script.find(cjk_marker).unwrap() + cjk_marker.len();
+        let cjk_end = cjk_start + cjk_script[cjk_start..].find('"').unwrap();
+        let cjk_needle = &cjk_script[cjk_start..cjk_end];
+        assert_eq!(cjk_needle.chars().count(), 200);
+
+        let ascii_long = "circulation ".repeat(30); // 360 chars
+        let ascii_script = build_locate_phrase_script(p, p, "manuscript.docx", &ascii_long, false);
+        let ascii_start = ascii_script.find(cjk_marker).unwrap() + cjk_marker.len();
+        let ascii_end = ascii_start + ascii_script[ascii_start..].find('"').unwrap();
+        let ascii_needle = &ascii_script[ascii_start..ascii_end];
+        assert!(ascii_needle.chars().count() <= 200);
+        assert!(ascii_needle.ends_with("circulation"));
+    }
+
+    #[test]
+    fn locate_phrase_1708_helpers_and_output_parser_handle_misses_and_errors() {
+        assert_eq!(
+            parse_locate_phrase_output(true, "NOT_FOUND\n", "").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_locate_phrase_output(true, " 7 , 18 \n", "").unwrap(),
+            Some(PageLine { page: 7, line: 18 })
+        );
+        // Empty stdout on exit 0 must never silently resolve to Page 1, Line 1.
+        assert!(matches!(
+            parse_locate_phrase_output(true, "", ""),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrase_output(true, "ERR:-1708:not understood", ""),
+            Err(BridgeError::Automation(ref m)) if is_apple_event_1708_error(m)
+        ));
+
+        assert!(is_apple_event_1708_error(
+            "“Microsoft Word”遇到一个错误：“find”不理解“execute find”信息。"
+        ));
+        assert!(is_apple_event_1708_error(
+            "Microsoft Word got an error: find doesn’t understand the execute find message."
+        ));
+
+        let shortened = shorten_for_1708_retry("Hadley cell widening under greenhouse forcing");
+        assert!(shortened.chars().count() <= 32);
+        assert_eq!(shortened, "Hadley cell widening under");
+
+        let cjk_shortened = shorten_for_1708_retry(&"气候变化".repeat(15));
+        assert_eq!(cjk_shortened.chars().count(), 32);
+
+        let diag = format_apple_event_1708_error("-1708:not understood", "Hadley cell widening");
+        assert!(diag.contains("-1708"));
+        assert!(diag.contains("execute find"));
+        assert!(diag.contains("Hadley cell widening"));
+    }
+
+    #[test]
+    fn locate_phrases_batch_script_and_parser_handle_multi_queries() {
+        let p = Path::new("/tmp/manuscript.docx");
+        let script = build_locate_phrases_script(
+            p,
+            p,
+            "manuscript.docx",
+            &["first\nclause", "second\tclause", "missing"],
+            true,
+        );
+        assert!(
+            script.contains("set queryList to {\"first clause\", \"second clause\", \"missing\"}")
+        );
+        assert!(script.contains("create range start 0 end 0"));
+        assert!(script.contains("clear formatting myFind"));
+        assert!(script.contains("set match wildcards of myFind to false"));
+        assert!(script.contains("(found of myFind) is false"));
+        assert!(script.contains("repeat with qIdx from 1 to (count of queryList)"));
+
+        let parsed = parse_locate_phrases_output(
+            true,
+            "1:FOUND:2,14\n2:NOT_FOUND\n3:FOUND:9,4\n",
+            "",
+            &["first clause", "second clause", "missing"],
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                Some(PageLine { page: 2, line: 14 }),
+                None,
+                Some(PageLine { page: 9, line: 4 }),
+            ]
+        );
+
+        let err_1708 = parse_locate_phrases_output(
+            true,
+            "1:FOUND:2,14\n2:ERR:-1708:不理解\n",
+            "",
+            &["first", "second"],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_1708, BridgeError::Automation(ref m) if m.contains("-1708") && m.contains("second"))
+        );
     }
 }

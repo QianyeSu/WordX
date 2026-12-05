@@ -40,25 +40,24 @@ fn decode_attrs(e: &quick_xml::events::BytesStart<'_>) -> Result<Vec<(String, St
     Ok(attrs)
 }
 
-fn mark_parent_run_attr_val(
-    stack: &mut [(String, Vec<(String, String)>, Vec<Node>)],
-    key: &str,
-    val: String,
-) {
-    if let Some(parent) = stack.last_mut() {
-        if parent.0 == "m:r" && !parent.1.iter().any(|(k, _)| k == key) {
-            parent.1.push((key.to_string(), val));
-        }
+type StackFrame = (String, Vec<(String, String)>, Vec<Node>);
+
+fn mark_parent_run_attr_val(stack: &mut [StackFrame], key: &str, val: String) {
+    if let Some(parent) = stack.last_mut()
+        && parent.0 == "m:r"
+        && !parent.1.iter().any(|(k, _)| k == key)
+    {
+        parent.1.push((key.to_string(), val));
     }
 }
 
-fn mark_parent_run_attr(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)], key: &str) {
+fn mark_parent_run_attr(stack: &mut [StackFrame], key: &str) {
     mark_parent_run_attr_val(stack, key, "1".to_string());
 }
 
 fn inspect_rpr_child(
     e: &quick_xml::events::BytesStart<'_>,
-    stack: &mut [(String, Vec<(String, String)>, Vec<Node>)],
+    stack: &mut [StackFrame],
 ) -> Result<(), OmmlError> {
     match e.name().as_ref() {
         "m:nor" => {
@@ -92,7 +91,7 @@ fn inspect_rpr_child(
 fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut stack: Vec<(String, Vec<(String, String)>, Vec<Node>)> = Vec::new();
+    let mut stack: Vec<StackFrame> = Vec::new();
     let mut roots = Vec::new();
     let mut skip_depth = 0usize;
     let mut mrpr_depth = 0usize;
@@ -299,10 +298,10 @@ fn strip_mathrm(s: &str) -> &str {
     if let Some(inner) = t
         .strip_prefix(r"\mathrm{")
         .and_then(|x| x.strip_suffix('}'))
+        && !inner.contains('{')
+        && !inner.contains('}')
     {
-        if !inner.contains('{') && !inner.contains('}') {
-            return inner.trim();
-        }
+        return inner.trim();
     }
     t
 }
@@ -365,12 +364,18 @@ fn push_limit_base(base: &str, out: &mut String) {
     out.push_str(mapped);
 }
 
+fn frac_type(node: &Node) -> Option<&str> {
+    if !matches!(node, Node::Elem { name, .. } if name == "m:f") {
+        return None;
+    }
+    find_child(node, "m:fPr")
+        .and_then(|p| find_child(p, "m:type"))
+        .and_then(|t| attr_val(t, "m:val"))
+        .map(str::trim)
+}
+
 fn is_nobar_frac(node: &Node) -> bool {
-    matches!(node, Node::Elem { name, .. } if name == "m:f")
-        && find_child(node, "m:fPr")
-            .and_then(|p| find_child(p, "m:type"))
-            .and_then(|t| attr_val(t, "m:val"))
-            == Some("noBar")
+    frac_type(node) == Some("noBar")
 }
 
 fn run_ends_with_hash(node: &Node) -> bool {
@@ -387,14 +392,13 @@ fn run_ends_with_hash(node: &Node) -> bool {
             children: tchildren,
             ..
         } = c
+            && cn == "m:t"
         {
-            if cn == "m:t" {
-                for tc in tchildren {
-                    if let Node::Text(txt) = tc {
-                        if let Some(ch) = txt.trim_end().chars().next_back() {
-                            last_non_ws = Some(ch);
-                        }
-                    }
+            for tc in tchildren {
+                if let Node::Text(txt) = tc
+                    && let Some(ch) = txt.trim_end().chars().next_back()
+                {
+                    last_non_ws = Some(ch);
                 }
             }
         }
@@ -437,49 +441,48 @@ fn render_delim(node: &Node, children: &[Node], out: &mut String) {
         .iter()
         .filter(|c| matches!(c, Node::Elem { name, .. } if name == "m:e"))
         .collect();
-    if e_children.len() == 1 {
-        if let Node::Elem {
+    if e_children.len() == 1
+        && let Node::Elem {
             children: inner_nodes,
             ..
         } = e_children[0]
-        {
-            let non_empty: Vec<&Node> = inner_nodes
-                .iter()
-                .filter(|n| !matches!(n, Node::Text(t) if t.is_empty()))
-                .collect();
-            if non_empty.len() == 1 {
-                if matches!(non_empty[0], Node::Elem { name, .. } if name == "m:m") {
-                    let env = match (beg, end) {
-                        ("(", ")") => Some("pmatrix"),
-                        ("[", "]") => Some("bmatrix"),
-                        ("{", "}") => Some("Bmatrix"),
-                        ("|", "|") => Some("vmatrix"),
-                        ("‖", "‖") => Some("Vmatrix"),
-                        ("{", "") => Some("cases"),
-                        _ => None,
-                    };
-                    if let Some(env_name) = env {
-                        out.push_str(r"\begin{");
-                        out.push_str(env_name);
-                        out.push_str("} ");
-                        render_matrix_rows_into(non_empty[0], out);
-                        out.push_str(r" \end{");
-                        out.push_str(env_name);
-                        out.push('}');
-                        return;
-                    }
-                } else if beg == "(" && end == ")" && is_nobar_frac(non_empty[0]) {
-                    out.push_str(r"\binom{");
-                    if let Some(num) = find_child(non_empty[0], "m:num") {
-                        render_into(num, out);
-                    }
-                    out.push_str("}{");
-                    if let Some(den) = find_child(non_empty[0], "m:den") {
-                        render_into(den, out);
-                    }
+    {
+        let non_empty: Vec<&Node> = inner_nodes
+            .iter()
+            .filter(|n| !matches!(n, Node::Text(t) if t.is_empty()))
+            .collect();
+        if non_empty.len() == 1 {
+            if matches!(non_empty[0], Node::Elem { name, .. } if name == "m:m") {
+                let env = match (beg, end) {
+                    ("(", ")") => Some("pmatrix"),
+                    ("[", "]") => Some("bmatrix"),
+                    ("{", "}") => Some("Bmatrix"),
+                    ("|", "|") => Some("vmatrix"),
+                    ("‖", "‖") => Some("Vmatrix"),
+                    ("{", "") => Some("cases"),
+                    _ => None,
+                };
+                if let Some(env_name) = env {
+                    out.push_str(r"\begin{");
+                    out.push_str(env_name);
+                    out.push_str("} ");
+                    render_matrix_rows_into(non_empty[0], out);
+                    out.push_str(r" \end{");
+                    out.push_str(env_name);
                     out.push('}');
                     return;
                 }
+            } else if beg == "(" && end == ")" && is_nobar_frac(non_empty[0]) {
+                out.push_str(r"\binom{");
+                if let Some(num) = find_child(non_empty[0], "m:num") {
+                    render_into(num, out);
+                }
+                out.push_str("}{");
+                if let Some(den) = find_child(non_empty[0], "m:den") {
+                    render_into(den, out);
+                }
+                out.push('}');
+                return;
             }
         }
     }
@@ -637,10 +640,10 @@ fn render_into(node: &Node, out: &mut String) {
                 };
                 let mut run_text = String::new();
                 for c in children {
-                    if let Node::Elem { name: cn, .. } = c {
-                        if cn == "m:t" {
-                            render_children_into(c, &mut run_text);
-                        }
+                    if let Node::Elem { name: cn, .. } = c
+                        && cn == "m:t"
+                    {
+                        render_children_into(c, &mut run_text);
                     }
                 }
                 if is_nor {
@@ -681,8 +684,8 @@ fn render_into(node: &Node, out: &mut String) {
             }
             "m:aln" => out.push('&'),
             "m:t" => render_children_into(node, out),
-            "m:f" => {
-                if is_nobar_frac(node) {
+            "m:f" => match frac_type(node) {
+                Some("noBar") => {
                     out.push_str(r"\substack{");
                     if let Some(num) = find_child(node, "m:num") {
                         render_into(num, out);
@@ -692,7 +695,17 @@ fn render_into(node: &Node, out: &mut String) {
                         render_into(den, out);
                     }
                     out.push('}');
-                } else {
+                }
+                Some("lin") => {
+                    if let Some(num) = find_child(node, "m:num") {
+                        render_into(num, out);
+                    }
+                    out.push('/');
+                    if let Some(den) = find_child(node, "m:den") {
+                        render_into(den, out);
+                    }
+                }
+                _ => {
                     out.push_str(r"\frac{");
                     if let Some(num) = find_child(node, "m:num") {
                         render_into(num, out);
@@ -703,7 +716,7 @@ fn render_into(node: &Node, out: &mut String) {
                     }
                     out.push('}');
                 }
-            }
+            },
             "m:sSup" => {
                 if let Some(base) = find_child(node, "m:e") {
                     render_into(base, out);
@@ -1217,5 +1230,28 @@ mod tests {
         let extracted_sum = extract_readable_math(blank_nary_sup);
         assert_eq!(extracted_sum, r"\sum_{i=1} a");
         assert!(compile_latex_to_omml(&extracted_sum, false).is_ok());
+    }
+
+    #[test]
+    fn extracts_linear_fraction_with_slash() {
+        let lin_frac = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:f><m:fPr><m:type m:val="lin"/></m:fPr>"#,
+            r#"<m:num><m:r><m:t>a</m:t></m:r></m:num>"#,
+            r#"<m:den><m:r><m:t>b</m:t></m:r></m:den>"#,
+            r#"</m:f>"#,
+            r#"</m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(lin_frac), "a/b");
+
+        let bar_frac = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:f><m:fPr><m:type m:val="bar"/></m:fPr>"#,
+            r#"<m:num><m:r><m:t>a</m:t></m:r></m:num>"#,
+            r#"<m:den><m:r><m:t>b</m:t></m:r></m:den>"#,
+            r#"</m:f>"#,
+            r#"</m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(bar_frac), r"\frac{a}{b}");
     }
 }

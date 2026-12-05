@@ -1,7 +1,12 @@
 use std::any::Any;
 use std::io::{self, Write};
 use std::panic::UnwindSafe;
+use std::path::Path;
 use std::process::ExitCode;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use wordx_pkg::{SaveReport, sha256_file_hex};
 
 pub const EXIT_PANIC: u8 = 101;
 
@@ -188,6 +193,78 @@ pub fn flush_stdout_ignoring_broken_pipe() -> io::Result<()> {
     flush_ignoring_broken_pipe(&mut out)
 }
 
+/// Pre-write and post-write SHA-256 digests emitted on mutating CLI `--json` responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteHashes {
+    pub sha256_before: Option<String>,
+    pub sha256_after: Option<String>,
+}
+
+impl WriteHashes {
+    /// Derives `sha256_before` and `sha256_after` from an optional [`SaveReport`], falling back
+    /// to hashing `dest` on disk for `--dry-run` (with `sha256_after: None`).
+    pub fn from_commit(dest: &Path, dry_run: bool, save_rep: Option<&SaveReport>) -> Self {
+        if let Some(rep) = save_rep {
+            return Self {
+                sha256_before: rep.sha256_before.clone(),
+                sha256_after: Some(rep.sha256_after.clone()),
+            };
+        }
+        let sha256_before = if dest.exists() {
+            sha256_file_hex(dest).ok()
+        } else {
+            None
+        };
+        Self {
+            sha256_before: sha256_before.clone(),
+            sha256_after: if dry_run { None } else { sha256_before },
+        }
+    }
+}
+
+/// Serializes `payload` as a JSON object and attaches top-level `sha256_before` and `sha256_after`.
+pub fn attach_write_hashes<T: Serialize>(
+    payload: &T,
+    hashes: &WriteHashes,
+) -> Result<Value, String> {
+    let mut val = serde_json::to_value(payload).map_err(|e| e.to_string())?;
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| "write JSON payload must serialize to a JSON object".to_string())?;
+    obj.insert(
+        "sha256_before".to_string(),
+        serde_json::to_value(&hashes.sha256_before).map_err(|e| e.to_string())?,
+    );
+    obj.insert(
+        "sha256_after".to_string(),
+        serde_json::to_value(&hashes.sha256_after).map_err(|e| e.to_string())?,
+    );
+    Ok(val)
+}
+
+/// Serializes `payload` with explicit [`WriteHashes`] and prints pretty JSON to stdout.
+pub fn emit_write_json_with_hashes<T: Serialize>(
+    payload: &T,
+    hashes: &WriteHashes,
+) -> Result<(), String> {
+    let val = attach_write_hashes(payload, hashes)?;
+    let s = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    println!("{s}");
+    Ok(())
+}
+
+/// Serializes `payload` with `sha256_before` / `sha256_after` derived from `save_rep`
+/// (or `dest` on `--dry-run`) and prints pretty JSON to stdout.
+pub fn emit_write_json<T: Serialize>(
+    payload: &T,
+    dest: &Path,
+    dry_run: bool,
+    save_rep: Option<&SaveReport>,
+) -> Result<(), String> {
+    let hashes = WriteHashes::from_commit(dest, dry_run, save_rep);
+    emit_write_json_with_hashes(payload, &hashes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +441,54 @@ mod tests {
             panic!("failed printing to stderr: Broken pipe (os error 32)");
         });
         assert_eq!(stderr_bp_code, EXIT_PANIC);
+    }
+
+    #[test]
+    fn write_hashes_attach_preserves_existing_keys_and_handles_dry_run() {
+        use std::path::PathBuf;
+
+        let dir =
+            std::env::temp_dir().join(format!("wordx_output_hash_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("sample.docx");
+        std::fs::write(&file, b"dummy docx payload").unwrap();
+        let disk_hash = sha256_file_hex(&file).unwrap();
+
+        let dry = WriteHashes::from_commit(&file, true, None);
+        assert_eq!(dry.sha256_before.as_deref(), Some(disk_hash.as_str()));
+        assert_eq!(dry.sha256_after, None);
+
+        let missing = dir.join("missing.docx");
+        let dry_missing = WriteHashes::from_commit(&missing, true, None);
+        assert_eq!(dry_missing.sha256_before, None);
+        assert_eq!(dry_missing.sha256_after, None);
+
+        let rep = SaveReport {
+            destination: PathBuf::from(&file),
+            backup_path: None,
+            bytes_written: 42,
+            raw_copied_entries: 1,
+            rewritten_entries: 1,
+            sha256_before: Some("a".repeat(64)),
+            sha256_after: "b".repeat(64),
+        };
+        let committed = WriteHashes::from_commit(&file, false, Some(&rep));
+        let payload = serde_json::json!({
+            "action": "replace",
+            "para_idx": 2,
+            "dry_run": false,
+        });
+        let merged = attach_write_hashes(&payload, &committed).unwrap();
+        assert_eq!(merged["action"], "replace");
+        assert_eq!(merged["para_idx"], 2);
+        assert_eq!(merged["dry_run"], false);
+        assert_eq!(merged["sha256_before"], "a".repeat(64));
+        assert_eq!(merged["sha256_after"], "b".repeat(64));
+
+        let dry_merged = attach_write_hashes(&payload, &dry).unwrap();
+        assert_eq!(dry_merged["sha256_before"], disk_hash);
+        assert!(dry_merged["sha256_after"].is_null());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

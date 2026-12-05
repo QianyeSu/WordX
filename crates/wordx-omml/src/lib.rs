@@ -4,9 +4,12 @@ pub mod lint;
 
 use thiserror::Error;
 
-pub use compile::{MAX_OMML_DEPTH, compile_latex_to_omml};
+pub use compile::{MAX_OMML_DEPTH, compile_latex_to_omml, strip_outer_math_delimiters};
 pub use extract::{extract_readable_math, try_extract_readable_math};
-pub use lint::{MathFormatOptions, MathFormatReport, OmmlIssue, lint_omml, normalize_omml_xml};
+pub use lint::{
+    MathFormatOptions, MathFormatReport, OmmlIssue, lint_omml, normalize_omml_xml,
+    normalize_omml_xml_in_spans,
+};
 
 #[derive(Debug, Error)]
 pub enum OmmlError {
@@ -24,6 +27,8 @@ pub enum OmmlError {
     NestingLimitExceeded,
     #[error("OMML XML parse error: {0}")]
     XmlParse(String),
+    #[error(transparent)]
+    Span(#[from] wordx_span::SpanError),
 }
 
 #[cfg(test)]

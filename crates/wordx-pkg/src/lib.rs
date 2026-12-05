@@ -19,6 +19,17 @@ pub use scaffold::{
     build_scaffold_bytes, create_new_docx, instantiate_from_dotx,
 };
 
+/// Streams any [`std::io::Read`] source through a fixed 64 KiB stack buffer to compute
+/// its lowercase hexadecimal SHA-256 digest in `O(1)` memory.
+pub fn sha256_reader_hex<R: std::io::Read>(reader: &mut R) -> Result<String, PkgError> {
+    atomic::sha256_reader_hex(reader)
+}
+
+/// Computes the lowercase hexadecimal SHA-256 digest of `bytes` in pure Rust.
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    sha256_hex(bytes)
+}
+
 /// Errors produced while reading, modifying, or atomically writing `.docx` packages.
 #[derive(Debug, Error)]
 pub enum PkgError {
@@ -102,6 +113,8 @@ pub struct SaveReport {
     pub bytes_written: usize,
     pub raw_copied_entries: usize,
     pub rewritten_entries: usize,
+    pub sha256_before: Option<String>,
+    pub sha256_after: String,
 }
 
 /// Decodes XML/text bytes from a `.docx` part into a UTF-8 `String`, cleanly
@@ -1175,37 +1188,41 @@ impl DocxPackage {
         opts: SaveOptions,
     ) -> Result<SaveReport, PkgError> {
         let dest = dest.as_ref();
+        let sha256_before = if dest.exists() {
+            Some(sha256_file_hex(dest)?)
+        } else {
+            None
+        };
         if let Some(ref expected) = opts.expected_sha256 {
             let expected_norm = expected.trim().to_ascii_lowercase();
-            let actual = if dest.exists() {
-                sha256_file_hex(dest)?
-            } else {
-                "<missing>".to_string()
-            };
+            let actual = sha256_before.as_deref().unwrap_or("<missing>");
             if actual != expected_norm {
                 return Err(PkgError::ConcurrentModification {
                     expected: expected_norm,
-                    actual,
+                    actual: actual.to_string(),
                 });
             }
         }
 
         if let PackageSource::File(ref src) = self.source {
-            if dest.exists()
+            if sha256_before.is_some()
                 && canonical_same_existing_file(src, dest)
                 && !self.has_effective_changes()?
             {
+                let sha256_after = sha256_before.clone().unwrap_or_default();
                 return Ok(SaveReport {
                     destination: dest.to_path_buf(),
                     backup_path: None,
                     bytes_written: 0,
                     raw_copied_entries: 0,
                     rewritten_entries: 0,
+                    sha256_before,
+                    sha256_after,
                 });
             }
         }
 
-        let wants_backup = opts.session_backup && dest.exists();
+        let wants_backup = opts.session_backup && sha256_before.is_some();
         #[cfg(not(windows))]
         let backup_path = if wants_backup {
             Some(refresh_session_backup(dest)?)
@@ -1224,8 +1241,9 @@ impl DocxPackage {
         }
 
         let tmp_path = atomic::temp_path_for(dest);
-        let write_res = (|| -> Result<(usize, usize, usize), PkgError> {
+        let write_res = (|| -> Result<(usize, usize, usize, String), PkgError> {
             let tmp_file = fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)?;
@@ -1234,8 +1252,10 @@ impl DocxPackage {
             let (raw_copied_entries, rewritten_entries) = self.write_to_zip(&mut zip_writer)?;
             let mut buf_writer = zip_writer.finish()?;
             buf_writer.flush()?;
-            let tmp_file = buf_writer.into_inner().map_err(|e| e.into_error())?;
+            let mut tmp_file = buf_writer.into_inner().map_err(|e| e.into_error())?;
             let bytes_written = tmp_file.metadata()?.len() as usize;
+            tmp_file.rewind()?;
+            let sha256_after = sha256_reader_hex(&mut tmp_file)?;
             tmp_file.sync_all()?;
             drop(tmp_file);
             // Any read File handle inside `write_to_zip` is already dropped before replacing `dest`.
@@ -1247,13 +1267,18 @@ impl DocxPackage {
                 dest,
                 windows_backup_target.as_deref(),
             )?;
-            Ok((bytes_written, raw_copied_entries, rewritten_entries))
+            Ok((
+                bytes_written,
+                raw_copied_entries,
+                rewritten_entries,
+                sha256_after,
+            ))
         })();
 
         if write_res.is_err() && tmp_path.exists() {
             let _ = fs::remove_file(&tmp_path);
         }
-        let (bytes_written, raw_copied_entries, rewritten_entries) = write_res?;
+        let (bytes_written, raw_copied_entries, rewritten_entries, sha256_after) = write_res?;
         #[cfg(windows)]
         let backup_path = windows_backup_target;
 
@@ -1267,6 +1292,8 @@ impl DocxPackage {
             bytes_written,
             raw_copied_entries,
             rewritten_entries,
+            sha256_before,
+            sha256_after,
         })
     }
 }
@@ -2475,5 +2502,126 @@ mod tests {
             pkg.modified_part_names(),
             vec!["word/document.xml", "word/styles.xml"]
         );
+    }
+
+    #[test]
+    fn sha256_bytes_hex_and_reader_hex_match_nist_vectors_and_multi_chunk_boundaries() {
+        struct FlakyReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupted_once: bool,
+        }
+
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "retry",
+                    ));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = buf.len().min(37).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut empty = Cursor::new(b"");
+        assert_eq!(
+            sha256_reader_hex(&mut empty).unwrap(),
+            sha256_bytes_hex(b"")
+        );
+
+        let payload: Vec<u8> = (0..(135 * 1024 + 29))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let mut flaky = FlakyReader {
+            data: &payload,
+            pos: 0,
+            interrupted_once: false,
+        };
+        assert_eq!(
+            sha256_reader_hex(&mut flaky).unwrap(),
+            sha256_bytes_hex(&payload)
+        );
+    }
+
+    #[test]
+    fn save_atomic_reports_sha256_before_and_after_for_new_overwrite_and_zero_touch() {
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_save_sha");
+        let dir = _dir_guard.path().to_path_buf();
+
+        // 1. Brand-new destination -> sha256_before is None, sha256_after matches disk.
+        let new_dest = dir.join("brand_new.docx");
+        let v1_bytes =
+            build_sample_docx_bytes(&[("word/tag.txt", b"v1", CompressionMethod::Stored)]);
+        let pkg_new = DocxPackage::from_bytes(v1_bytes).unwrap();
+        let rep_new = pkg_new
+            .save_atomic(
+                &new_dest,
+                SaveOptions {
+                    session_backup: true,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep_new.sha256_before, None);
+        assert_eq!(rep_new.sha256_after, sha256_file_hex(&new_dest).unwrap());
+        assert_eq!(rep_new.sha256_after.len(), 64);
+
+        // 2. Zero-touch in-place short-circuit -> bytes_written == 0 and sha256_after == sha256_before.
+        let pre_hash = sha256_file_hex(&new_dest).unwrap();
+        let pkg_unchanged = DocxPackage::open(&new_dest).unwrap();
+        let rep_noop = pkg_unchanged
+            .save_atomic(
+                &new_dest,
+                SaveOptions {
+                    session_backup: true,
+                    strip_quarantine: false,
+                    expected_sha256: Some(pre_hash.clone()),
+                },
+            )
+            .unwrap();
+        assert_eq!(rep_noop.bytes_written, 0);
+        assert_eq!(rep_noop.sha256_before.as_deref(), Some(pre_hash.as_str()));
+        assert_eq!(
+            rep_noop.sha256_after,
+            rep_noop.sha256_before.clone().unwrap()
+        );
+
+        // 3. Overwrite existing target -> sha256_before matches pre-save, sha256_after matches post-save.
+        let mut pkg_edit = DocxPackage::open(&new_dest).unwrap();
+        pkg_edit.set_part_bytes("word/tag.txt", b"v2-updated".to_vec());
+        let rep_edit = pkg_edit
+            .save_atomic(
+                &new_dest,
+                SaveOptions {
+                    session_backup: true,
+                    strip_quarantine: false,
+                    expected_sha256: Some(pre_hash.clone()),
+                },
+            )
+            .unwrap();
+        let post_hash = sha256_file_hex(&new_dest).unwrap();
+        assert_eq!(rep_edit.sha256_before.as_deref(), Some(pre_hash.as_str()));
+        assert_eq!(rep_edit.sha256_after, post_hash);
+        assert_ne!(rep_edit.sha256_after, pre_hash);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

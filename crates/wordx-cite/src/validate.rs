@@ -1,5 +1,3 @@
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wordx_span::DocumentIndex;
@@ -23,6 +21,8 @@ pub struct CitationValidationReport {
     pub zotero_items: usize,
     pub zotero_bibs: usize,
     pub endnote_cites: usize,
+    #[serde(default)]
+    pub endnote_bibs: usize,
     pub mendeley_cites: usize,
     pub noteexpress_cites: usize,
     pub errors: Vec<CitationErrorItem>,
@@ -46,6 +46,7 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
         zotero_items: 0,
         zotero_bibs: 0,
         endnote_cites: 0,
+        endnote_bibs: 0,
         mendeley_cites: index.sdt_citation_spans.len(),
         noteexpress_cites: 0,
         errors: Vec::new(),
@@ -134,26 +135,27 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
                     &field.instr_text,
                     field.fld_data.as_deref(),
                 ) {
-                    Ok(Some(xml_part)) if xml_part.trim_start().starts_with('<') => {
-                        let mut reader = Reader::from_str(&xml_part);
-                        loop {
-                            match reader.read_event() {
-                                Ok(Event::Eof) => break,
-                                Ok(_) => {}
-                                Err(err) => {
-                                    report.errors.push(CitationErrorItem {
-                                        field_index: field.index,
-                                        kind,
-                                        para_idx: field.para_idx,
-                                        message: format!("corrupted EndNote EN.CITE XML: {err}"),
-                                        snippet: snippet(&xml_part),
-                                    });
-                                    break;
-                                }
-                            }
+                    Ok(Some(xml_part)) => {
+                        if let Err(msg) = crate::endnote::validate_endnote_xml_body(&xml_part) {
+                            report.errors.push(CitationErrorItem {
+                                field_index: field.index,
+                                kind,
+                                para_idx: field.para_idx,
+                                message: msg,
+                                snippet: snippet(&xml_part),
+                            });
                         }
                     }
-                    Ok(_) => {}
+                    Ok(None) => {
+                        report.errors.push(CitationErrorItem {
+                            field_index: field.index,
+                            kind,
+                            para_idx: field.para_idx,
+                            message: "missing EndNote EN.CITE XML payload (empty instrText and no <w:fldData>)"
+                                .to_string(),
+                            snippet: snippet(field.instr_text.trim()),
+                        });
+                    }
                     Err(err) => {
                         report.errors.push(CitationErrorItem {
                             field_index: field.index,
@@ -168,7 +170,7 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
                 }
             }
             CitationKind::EndNoteReflist => {
-                report.endnote_cites += 1;
+                report.endnote_bibs += 1;
             }
             CitationKind::MendeleyLegacy => {
                 report.mendeley_cites += 1;
@@ -193,4 +195,40 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
     }
 
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_323_rejects_corrupted_truncated_empty_endnote_and_separates_endnote_bibs() {
+        let valid_b64 = "PEVuZE5vdGU+PENpdGU+PEF1dGhvcj5TbWl0aDwvQXV0aG9yPjxZZWFyPjIwMjQ8L1llYXI+PC9DaXRlPjwvRW5kTm90ZT4=";
+        let doc = format!(
+            concat!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                // 0: non-XML payload
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN EN.CITE CORRUPT_NON_XML </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                // 1: truncated unclosed XML
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Broken </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                // 2: empty ADDIN EN.CITE.DATA with no fldData
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN EN.CITE.DATA </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                // 3: valid ADDIN EN.CITE.DATA with fldData
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"><w:fldData>{b64}</w:fldData></w:fldChar></w:r><w:r><w:instrText> ADDIN EN.CITE.DATA </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2024)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                // 4: EN.REFLIST bibliography container
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN EN.REFLIST </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Smith (2024)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            b64 = valid_b64
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let rep = validate_citations(&doc, &idx);
+        assert!(!rep.is_ok());
+        assert_eq!(rep.endnote_cites, 4);
+        assert_eq!(rep.endnote_bibs, 1);
+        assert_eq!(rep.errors.len(), 3, "errors: {:?}", rep.errors);
+        assert_eq!(rep.errors[0].field_index, 0);
+        assert_eq!(rep.errors[1].field_index, 1);
+        assert_eq!(rep.errors[2].field_index, 2);
+    }
 }
