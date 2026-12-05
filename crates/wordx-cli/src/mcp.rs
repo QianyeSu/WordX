@@ -8665,7 +8665,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_edit_replace_text",
-            "Surgically replace text inside a target paragraph or textbox, or inspect/fill {{key}} template placeholders across body/tables/headers/footers/notes (supporting rich markup, table-row cloning, --strict, Track Changes, and if_match).",
+            "Surgically replace text inside a target paragraph or textbox (including across protected <m:oMath>/field barriers via visible-text anchors or {{MATH}}/{{FIELD}}/{{BARRIER}} placeholders while keeping math & fields untouched), or inspect/fill {{key}} template placeholders across body/tables/headers/footers/notes (supporting rich markup, table-row cloning, --strict, Track Changes, and if_match).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
@@ -21261,5 +21261,139 @@ mod tests {
         assert_eq!(body["report"]["engine"], "csl-1.0.2");
         assert_eq!(body["report"]["changes"][0]["after"], "{{1}}");
         assert_eq!(body["report"]["bib_entries_updated"], 1);
+    }
+
+    #[test]
+    fn mcp_edit_replace_text_across_omath_and_zotero_field_barriers_passes_lint() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_barrier_replace_333");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("barrier.docx");
+
+        wordx_pkg::create_new_docx(
+            &doc_path,
+            &wordx_pkg::NewDocOptions {
+                preset: wordx_pkg::NewDocPreset::Blank,
+                paper: wordx_pkg::PaperPreset::A4,
+                title: None,
+                author: None,
+                force: true,
+            },
+        )
+        .unwrap();
+
+        let math_xml =
+            r#"<m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>ψ</m:t></m:r></m:oMath>"#;
+        let zot_xml = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c333","citationItems":[{"id":1}]} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>(Smith, 2024)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                    r#"<w:p><w:r><w:t xml:space="preserve">The metric </w:t></w:r>{math_xml}<w:r><w:t xml:space="preserve"> scales as shown in </w:t></w:r>{zot_xml}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+                math_xml = math_xml,
+                zot_xml = zot_xml,
+            ),
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let doc_s = doc_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &doc_s,
+                        "para": "p0",
+                        "old": "The metric ψ scales as shown in (Smith, 2024).",
+                        "new": "The normalized metric ψ varies as reported in (Smith, 2024).",
+                        "track": true,
+                        "word_diff": true,
+                        "author": "Reviewer"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &doc_s,
+                        "para": "p0",
+                        "old": "{{FIELD}}.",
+                        "new": "{{FIELD}} cleanly!",
+                        "track": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_lint",
+                    "arguments": {
+                        "file": &doc_s,
+                        "profile": "academic"
+                    }
+                }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+
+        let lint_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+        let lint_val: Value = serde_json::from_str(lint_txt).unwrap();
+        let w007_issues: Vec<&Value> = lint_val["issues"]
+            .as_array()
+            .map(|arr| arr.iter().filter(|it| it["code"] == "W007").collect())
+            .unwrap_or_default();
+        assert!(
+            w007_issues.is_empty(),
+            "unexpected W007 issues: {w007_issues:?}"
+        );
+
+        let final_pkg = DocxPackage::open(&doc_path).unwrap();
+        let final_xml = final_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(final_xml.contains(math_xml));
+        assert!(final_xml.contains(zot_xml));
+        assert!(final_xml.contains("cleanly!"));
+        let final_idx = DocumentIndex::parse(&final_xml).unwrap();
+        assert_eq!(final_idx.math_spans.len(), 1);
+        assert!(!final_idx.math_spans[0].wrapped_in_revision);
+        assert_eq!(final_idx.fields.len(), 1);
+        assert!(!final_idx.fields[0].in_revision);
     }
 }
