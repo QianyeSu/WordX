@@ -3327,7 +3327,7 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Harden Bibliography and Zotero Bibliography styles (Latin/CJK fonts, snapToGrid=0, hanging indent)
+    /// Harden Bibliography and Zotero Bibliography styles (Latin/CJK fonts, `snapToGrid=0`, hanging indent), clear stale paragraph-level `w:firstLine` / `w:firstLineChars`, and normalize `<w:pPr><w:rPr>`
     BibStyle {
         file: PathBuf,
         #[arg(long)]

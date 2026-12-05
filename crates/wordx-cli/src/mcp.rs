@@ -8964,7 +8964,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_apply",
-            "Apply text/para/page/math formatting, inspect or upgrade w:compat mode (target=compat), package-wide font rename (replace_font), unused fontTable cleanup (clean_unused_fonts), presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style & paragraph hardening, or stray outline-level cleanup.",
+            "Apply text/para/page/math formatting, inspect or upgrade w:compat mode (target=compat), package-wide font rename (replace_font), unused fontTable cleanup (clean_unused_fonts), presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style & paragraph hardening (bib_style/harden_bib_style also clears stale paragraph w:firstLine/w:firstLineChars and normalizes <w:pPr><w:rPr>), or stray outline-level cleanup.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },

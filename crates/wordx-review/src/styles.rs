@@ -2537,15 +2537,15 @@ fn build_bib_ind_xml(existing: Option<&str>, hanging_twips: u32) -> (String, boo
         if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
             let mut left = None;
             let mut hanging = None;
-            let mut has_first_line = false;
+            let mut has_stale_attr = false;
             for attr in e.attributes().flatten() {
                 let k = attr.key.as_ref().to_string();
                 let v = attr.value.to_string();
                 match k.as_str() {
                     "w:left" => left = Some(v.clone()),
                     "w:hanging" => hanging = Some(v.clone()),
-                    "w:firstLine" => {
-                        has_first_line = true;
+                    "w:firstLine" | "w:firstLineChars" | "w:leftChars" | "w:hangingChars" => {
+                        has_stale_attr = true;
                         continue;
                     }
                     _ => {}
@@ -2554,7 +2554,7 @@ fn build_bib_ind_xml(existing: Option<&str>, hanging_twips: u32) -> (String, boo
             }
             if left.as_deref() == Some(target_str.as_str())
                 && hanging.as_deref() == Some(target_str.as_str())
-                && !has_first_line
+                && !has_stale_attr
             {
                 already_matches = true;
             }
@@ -3027,6 +3027,27 @@ pub struct BibParaHardeningOptions {
     /// immediately following paragraph is an unnumbered parallel Latin/English entry.
     #[serde(default)]
     pub keep_next_bilingual: bool,
+    /// When `true`, strip stale paragraph-level `w:firstLine`, `w:firstLineChars`,
+    /// `w:leftChars`, `w:hangingChars`, and conflicting `w:hanging="0"` overrides on
+    /// bibliography paragraphs.
+    #[serde(default)]
+    pub clear_first_line_indent: bool,
+    /// Optional target hanging indent in twips used when rewriting stale `<w:ind>`
+    /// attributes under `clear_first_line_indent`.
+    #[serde(default)]
+    pub hanging_twips: Option<u32>,
+    /// Optional target Latin font (`w:ascii`, `w:hAnsi`, `w:cs`) applied when normalizing
+    /// paragraph-mark `<w:pPr><w:rPr>`.
+    #[serde(default)]
+    pub latin_font: Option<String>,
+    /// Optional target East Asian font (`w:eastAsia`) applied when normalizing
+    /// paragraph-mark `<w:pPr><w:rPr>`.
+    #[serde(default)]
+    pub east_asia_font: Option<String>,
+    /// When `true`, normalize existing `<w:pPr><w:rPr>` elements (and insert `<w:rPr>`
+    /// when `font_size_half_pt` is set) on bibliography paragraphs.
+    #[serde(default)]
+    pub normalize_ppr_rpr: bool,
     /// When `true`, compute the report without mutating `doc_xml`.
     #[serde(default)]
     pub dry_run: bool,
@@ -3041,6 +3062,10 @@ pub struct BibParaHardeningReport {
     pub keep_next_para_indices: Vec<usize>,
     pub runs_resized: usize,
     pub paras_resized: usize,
+    #[serde(default)]
+    pub first_line_cleared: usize,
+    #[serde(default)]
+    pub ppr_rpr_normalized: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size_half_pt: Option<u32>,
     pub keep_next_bilingual: bool,
@@ -3458,12 +3483,241 @@ fn keep_next_elem_is_enabled(raw: &str) -> bool {
     false
 }
 
-fn patch_para_add_keep_next(
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BibPprPatchOutcome {
+    keep_next_added: bool,
+    first_line_cleared: bool,
+    ppr_rpr_normalized: bool,
+}
+
+fn normalize_bib_para_ind(
+    existing_ind: &str,
+    hanging_twips: Option<u32>,
+) -> (Option<String>, bool) {
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    let mut has_stale_indent = false;
+    let mut hanging_val: Option<String> = None;
+
+    let mut reader = Reader::from_str(existing_ind);
+    if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+        for attr in e.attributes().flatten() {
+            let k = attr.key.as_ref().to_string();
+            let v = attr.value.to_string();
+            match k.as_str() {
+                "w:firstLine" | "w:firstLineChars" | "w:leftChars" | "w:hangingChars" => {
+                    has_stale_indent = true;
+                    continue;
+                }
+                "w:hanging" => {
+                    hanging_val = Some(v.clone());
+                }
+                _ => {}
+            }
+            attrs.insert(k, v);
+        }
+    }
+
+    let has_conflicting_hanging_zero = hanging_val.as_deref().map(str::trim) == Some("0");
+    if let Some(tw) = hanging_twips.filter(|&tw| tw > 0) {
+        if !has_stale_indent && !has_conflicting_hanging_zero {
+            return (Some(existing_ind.to_string()), false);
+        }
+        let (new_ind, changed) = build_bib_ind_xml(Some(existing_ind), tw);
+        return (Some(new_ind), changed);
+    }
+
+    if !has_stale_indent {
+        return (Some(existing_ind.to_string()), false);
+    }
+    if attrs.is_empty() {
+        return (None, true);
+    }
+    let rendered: Vec<String> = attrs
+        .into_iter()
+        .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(&v)))
+        .collect();
+    (Some(format!("<w:ind {}/>", rendered.join(" "))), true)
+}
+
+fn rfonts_matches_opts(
+    existing: Option<&str>,
+    latin: Option<&str>,
+    east_asia: Option<&str>,
+) -> bool {
+    if latin.is_none() && east_asia.is_none() {
+        return true;
+    }
+    if let (Some(l), Some(ea)) = (latin, east_asia) {
+        return rfonts_already_hardened(existing, l, ea);
+    }
+    let Some(raw) = existing else {
+        return false;
+    };
+    let mut reader = Reader::from_str(raw);
+    let (Ok(Event::Empty(e)) | Ok(Event::Start(e))) = reader.read_event() else {
+        return false;
+    };
+    let mut ascii = None;
+    let mut h_ansi = None;
+    let mut cs = None;
+    let mut ea_val = None;
+    for attr in e.attributes().flatten() {
+        let k = attr.key.as_ref();
+        if latin.is_some() && matches!(k, "w:asciiTheme" | "w:hAnsiTheme" | "w:cstheme") {
+            return false;
+        }
+        if east_asia.is_some() && k == "w:eastAsiaTheme" {
+            return false;
+        }
+        let val = attr.value.to_string();
+        match k {
+            "w:ascii" => ascii = Some(val),
+            "w:hAnsi" => h_ansi = Some(val),
+            "w:cs" => cs = Some(val),
+            "w:eastAsia" => ea_val = Some(val),
+            _ => {}
+        }
+    }
+    let latin_ok = latin.is_none_or(|l| {
+        ascii.as_deref() == Some(l) && h_ansi.as_deref() == Some(l) && cs.as_deref() == Some(l)
+    });
+    let ea_ok = east_asia.is_none_or(|ea| ea_val.as_deref() == Some(ea));
+    latin_ok && ea_ok
+}
+
+fn merge_rfonts_opts(
+    existing: Option<&str>,
+    latin: Option<&str>,
+    east_asia: Option<&str>,
+) -> String {
+    if let (Some(l), Some(ea)) = (latin, east_asia) {
+        return merge_rfonts_explicit(existing, l, ea);
+    }
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw) = existing {
+        let mut reader = Reader::from_str(raw);
+        if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+            for attr in e.attributes().flatten() {
+                let k = attr.key.as_ref();
+                if latin.is_some() && matches!(k, "w:asciiTheme" | "w:hAnsiTheme" | "w:cstheme") {
+                    continue;
+                }
+                if east_asia.is_some() && k == "w:eastAsiaTheme" {
+                    continue;
+                }
+                attrs.insert(k.to_string(), attr.value.to_string());
+            }
+        }
+    }
+    if let Some(l) = latin {
+        attrs.insert("w:ascii".to_string(), l.to_string());
+        attrs.insert("w:hAnsi".to_string(), l.to_string());
+        attrs.insert("w:cs".to_string(), l.to_string());
+    }
+    if let Some(ea) = east_asia {
+        attrs.insert("w:eastAsia".to_string(), ea.to_string());
+    }
+    let rendered: Vec<String> = attrs
+        .into_iter()
+        .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(&v)))
+        .collect();
+    format!("<w:rFonts {}/>", rendered.join(" "))
+}
+
+fn normalize_bib_ppr_rpr(
+    existing_rpr: Option<&str>,
+    opts: &BibParaHardeningOptions,
+) -> Result<Option<String>, ReviewError> {
+    let latin = opts
+        .latin_font
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let east_asia = opts
+        .east_asia_font
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(raw_rpr) = existing_rpr {
+        let (rpr_open, mut rpr_children) = parse_direct_children(raw_rpr)?;
+        let mut changed = false;
+
+        if latin.is_some() || east_asia.is_some() {
+            let existing_rfonts = rpr_children
+                .iter()
+                .find(|(n, _)| n == "w:rFonts")
+                .map(|(_, r)| r.as_str());
+            if !rfonts_matches_opts(existing_rfonts, latin, east_asia) {
+                let new_rfonts = merge_rfonts_opts(existing_rfonts, latin, east_asia);
+                upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+                changed = true;
+            }
+        }
+
+        if let Some(sz) = opts.font_size_half_pt {
+            let existing_sz = rpr_children
+                .iter()
+                .find(|(n, _)| n == "w:sz")
+                .map(|(_, r)| r.as_str());
+            if !sz_elem_already_matches(existing_sz, sz) {
+                upsert_ranked_child(
+                    &mut rpr_children,
+                    "w:sz",
+                    format!(r#"<w:sz w:val="{sz}"/>"#),
+                    ln_rpr_child_rank,
+                );
+                changed = true;
+            }
+            let existing_sz_cs = rpr_children
+                .iter()
+                .find(|(n, _)| n == "w:szCs")
+                .map(|(_, r)| r.as_str());
+            if !sz_elem_already_matches(existing_sz_cs, sz) {
+                upsert_ranked_child(
+                    &mut rpr_children,
+                    "w:szCs",
+                    format!(r#"<w:szCs w:val="{sz}"/>"#),
+                    ln_rpr_child_rank,
+                );
+                changed = true;
+            }
+        }
+
+        let already_sorted = rpr_children
+            .windows(2)
+            .all(|w| ln_rpr_child_rank(&w[0].0) <= ln_rpr_child_rank(&w[1].0));
+        if !changed && already_sorted {
+            return Ok(None);
+        }
+        ensure_sorted_by_rank(&mut rpr_children, ln_rpr_child_rank);
+        let inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
+        let new_rpr = format!("{rpr_open}{inner}</w:rPr>");
+        if new_rpr == raw_rpr {
+            Ok(None)
+        } else {
+            Ok(Some(new_rpr))
+        }
+    } else if let Some(sz) = opts.font_size_half_pt {
+        let mut inner = String::new();
+        if latin.is_some() || east_asia.is_some() {
+            inner.push_str(&merge_rfonts_opts(None, latin, east_asia));
+        }
+        inner.push_str(&format!(r#"<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>"#));
+        Ok(Some(format!("<w:rPr>{inner}</w:rPr>")))
+    } else {
+        Ok(None)
+    }
+}
+
+fn patch_bib_para_ppr(
     doc_xml: &str,
     para_xml: &str,
     para_base: usize,
+    need_keep_next: bool,
+    opts: &BibParaHardeningOptions,
     patches: &mut PatchSet,
-) -> Result<bool, ReviewError> {
+) -> Result<BibPprPatchOutcome, ReviewError> {
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
 
@@ -3535,36 +3789,92 @@ fn patch_para_add_keep_next(
     }
 
     if p_is_empty {
-        return Ok(false);
+        return Ok(BibPprPatchOutcome::default());
     }
 
-    if let Some(sp) = ppr_span {
+    let (existing_ppr_opt, ppr_open, mut ppr_children) = if let Some(sp) = ppr_span {
         let existing_ppr = sp.slice(doc_xml);
-        let (ppr_open, mut ppr_children) = parse_direct_children(existing_ppr)?;
-        if let Some((_, raw_kn)) = ppr_children.iter().find(|(n, _)| n == "w:keepNext")
-            && keep_next_elem_is_enabled(raw_kn)
-        {
-            return Ok(false);
-        }
-        upsert_ranked_child(
-            &mut ppr_children,
-            "w:keepNext",
-            "<w:keepNext/>".to_string(),
-            toc_ppr_child_rank,
-        );
-        let inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
-        let new_ppr = format!("{ppr_open}{inner}</w:pPr>");
-        if new_ppr == existing_ppr {
-            return Ok(false);
-        }
-        patches.replace(sp, new_ppr);
-        Ok(true)
-    } else if let Some(open_end) = p_open_end {
-        patches.insert_at(open_end, "<w:pPr><w:keepNext/></w:pPr>");
-        Ok(true)
+        let (open, children) = parse_direct_children(existing_ppr)?;
+        (Some((sp, existing_ppr)), open, children)
     } else {
-        Ok(false)
+        (None, "<w:pPr>".to_string(), Vec::new())
+    };
+
+    let mut outcome = BibPprPatchOutcome::default();
+
+    if need_keep_next {
+        let already_enabled = ppr_children
+            .iter()
+            .find(|(n, _)| n == "w:keepNext")
+            .is_some_and(|(_, raw_kn)| keep_next_elem_is_enabled(raw_kn));
+        if !already_enabled {
+            upsert_ranked_child(
+                &mut ppr_children,
+                "w:keepNext",
+                "<w:keepNext/>".to_string(),
+                toc_ppr_child_rank,
+            );
+            outcome.keep_next_added = true;
+        }
     }
+
+    if opts.clear_first_line_indent
+        && let Some(existing_ind) = ppr_children
+            .iter()
+            .find(|(n, _)| n == "w:ind")
+            .map(|(_, r)| r.as_str())
+    {
+        let (new_ind_opt, ind_changed) = normalize_bib_para_ind(existing_ind, opts.hanging_twips);
+        if ind_changed {
+            match new_ind_opt {
+                Some(new_ind) => {
+                    upsert_ranked_child(&mut ppr_children, "w:ind", new_ind, toc_ppr_child_rank);
+                }
+                None => {
+                    ppr_children.retain(|(n, _)| n != "w:ind");
+                }
+            }
+            outcome.first_line_cleared = true;
+        }
+    }
+
+    if opts.normalize_ppr_rpr {
+        let existing_rpr = ppr_children
+            .iter()
+            .find(|(n, _)| n == "w:rPr")
+            .map(|(_, r)| r.as_str());
+        if let Some(new_rpr) = normalize_bib_ppr_rpr(existing_rpr, opts)? {
+            upsert_ranked_child(&mut ppr_children, "w:rPr", new_rpr, toc_ppr_child_rank);
+            outcome.ppr_rpr_normalized = true;
+        }
+    }
+
+    let any_change =
+        outcome.keep_next_added || outcome.first_line_cleared || outcome.ppr_rpr_normalized;
+    if !any_change {
+        return Ok(BibPprPatchOutcome::default());
+    }
+
+    ensure_sorted_by_rank(&mut ppr_children, toc_ppr_child_rank);
+    let inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
+    if let Some((sp, existing_ppr)) = existing_ppr_opt {
+        let new_ppr = if inner.is_empty() {
+            String::new()
+        } else {
+            format!("{ppr_open}{inner}</w:pPr>")
+        };
+        if new_ppr != existing_ppr {
+            patches.replace(sp, new_ppr);
+            return Ok(outcome);
+        }
+    } else if !inner.is_empty()
+        && let Some(open_end) = p_open_end
+    {
+        patches.insert_at(open_end, format!("{ppr_open}{inner}</w:pPr>"));
+        return Ok(outcome);
+    }
+
+    Ok(BibPprPatchOutcome::default())
 }
 
 fn patch_run_rpr_font_size(existing_rpr: &str, sz: u32) -> Result<String, ReviewError> {
@@ -3818,7 +4128,11 @@ pub fn harden_bibliography_paragraphs_with_opts(
         validate_font_size_half_pt(sz)?;
     }
 
-    if opts.font_size_half_pt.is_none() && !opts.keep_next_bilingual {
+    if opts.font_size_half_pt.is_none()
+        && !opts.keep_next_bilingual
+        && !opts.clear_first_line_indent
+        && !opts.normalize_ppr_rpr
+    {
         return Ok((
             doc_xml.to_string(),
             BibParaHardeningReport {
@@ -3846,28 +4160,49 @@ pub fn harden_bibliography_paragraphs_with_opts(
     let mut keep_next_para_indices = Vec::new();
     let mut runs_resized = 0usize;
     let mut paras_resized = 0usize;
+    let mut first_line_cleared = 0usize;
+    let mut ppr_rpr_normalized = 0usize;
 
     for &p_idx in &bib_paras {
         let p = &index.paragraphs[p_idx];
         let p_xml = p.span.slice(doc_xml);
         let trimmed = p.final_text.trim();
 
-        if opts.keep_next_bilingual {
+        let need_keep_next = if opts.keep_next_bilingual {
             let is_numbered_cjk = (starts_with_bib_number(trimmed) || para_ppr_flags(p_xml).0)
                 && trimmed.chars().any(crate::stats::is_cjk_ideograph);
-            if is_numbered_cjk
-                && let Some(next_p) = index.paragraphs.get(p_idx + 1)
-                && next_p.in_table == p.in_table
-                && next_p.in_textbox == p.in_textbox
-                && bib_paras.contains(&next_p.index)
-                && is_parallel_latin_bib_entry(
-                    next_p.final_text.trim(),
-                    next_p.style.as_deref(),
-                    next_p.span.slice(doc_xml),
-                )
-                && patch_para_add_keep_next(doc_xml, p_xml, p.span.start, &mut patches)?
-            {
+            is_numbered_cjk
+                && index.paragraphs.get(p_idx + 1).is_some_and(|next_p| {
+                    next_p.in_table == p.in_table
+                        && next_p.in_textbox == p.in_textbox
+                        && bib_paras.contains(&next_p.index)
+                        && is_parallel_latin_bib_entry(
+                            next_p.final_text.trim(),
+                            next_p.style.as_deref(),
+                            next_p.span.slice(doc_xml),
+                        )
+                })
+        } else {
+            false
+        };
+
+        if need_keep_next || opts.clear_first_line_indent || opts.normalize_ppr_rpr {
+            let outcome = patch_bib_para_ppr(
+                doc_xml,
+                p_xml,
+                p.span.start,
+                need_keep_next,
+                opts,
+                &mut patches,
+            )?;
+            if outcome.keep_next_added {
                 keep_next_para_indices.push(p_idx);
+            }
+            if outcome.first_line_cleared {
+                first_line_cleared += 1;
+            }
+            if outcome.ppr_rpr_normalized {
+                ppr_rpr_normalized += 1;
             }
         }
 
@@ -3901,6 +4236,8 @@ pub fn harden_bibliography_paragraphs_with_opts(
             keep_next_para_indices,
             runs_resized,
             paras_resized,
+            first_line_cleared,
+            ppr_rpr_normalized,
             font_size_half_pt: opts.font_size_half_pt,
             keep_next_bilingual: opts.keep_next_bilingual,
             dry_run: opts.dry_run,
@@ -3920,6 +4257,7 @@ pub fn harden_bibliography_paragraphs(
             font_size_half_pt,
             keep_next_bilingual,
             dry_run: false,
+            ..Default::default()
         },
     )
 }
@@ -5106,6 +5444,7 @@ mod tests {
                 font_size_half_pt: Some(15),
                 keep_next_bilingual: true,
                 dry_run: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5199,5 +5538,144 @@ mod tests {
             })
             .count();
         assert_eq!(dup_toc_count, 2);
+    }
+
+    #[test]
+    fn issue_335_build_bib_ind_xml_strips_char_indents() {
+        let existing = r#"<w:ind w:left="420" w:hanging="420" w:firstLine="240" w:firstLineChars="200" w:leftChars="100" w:hangingChars="100"/>"#;
+        let (rebuilt, changed) = build_bib_ind_xml(Some(existing), 420);
+        assert!(changed);
+        assert!(!rebuilt.contains("w:firstLine"));
+        assert!(!rebuilt.contains("w:firstLineChars"));
+        assert!(!rebuilt.contains("w:leftChars"));
+        assert!(!rebuilt.contains("w:hangingChars"));
+        assert!(rebuilt.contains(r#"w:left="420""#));
+        assert!(rebuilt.contains(r#"w:hanging="420""#));
+
+        let (again, changed_again) = build_bib_ind_xml(Some(&rebuilt), 420);
+        assert!(!changed_again);
+        assert_eq!(again, rebuilt);
+    }
+
+    #[test]
+    fn issue_335_harden_bib_paragraphs_clears_first_line_normalizes_ppr_rpr_and_is_idempotent() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            // p0: Body prose with firstLine/firstLineChars (must remain untouched)
+            r#"<w:p><w:pPr><w:ind w:firstLine="420" w:firstLineChars="200"/></w:pPr><w:r><w:t>Body text.</w:t></w:r></w:p>"#,
+            // p1: Bilingual CJK bib entry needing keepNext + clearing firstLine/firstLineChars + normalizing <w:pPr><w:rPr> before pPrChange
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:firstLine="420" w:firstLineChars="200"/><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="等线"/><w:sz w:val="24"/></w:rPr><w:pPrChange w:id="1" w:author="Tester" w:date="2025-01-01T00:00:00Z"><w:pPr><w:ind w:firstLine="420"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>[1] 张三. 气候研究[J]. 示例学报, 2024, 1(1): 1-5.</w:t></w:r></w:p>"#,
+            // p2: Parallel English entry with leftChars/hangingChars/hanging="0" and no <w:rPr>
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:leftChars="100" w:hangingChars="200" w:hanging="0"/></w:pPr><w:r><w:t>Zhang S. Climate study[J]. Journal of Examples, 2024, 1(1): 1-5.</w:t></w:r></w:p>"#,
+            // p3: Clean bib entry with proper hanging indent and no <w:rPr>
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:left="420" w:hanging="420"/></w:pPr><w:r><w:t>[2] Smith A. Clean entry. Nature, 2023, 600: 1-2.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let opts = BibParaHardeningOptions {
+            font_size_half_pt: Some(15),
+            keep_next_bilingual: true,
+            clear_first_line_indent: true,
+            hanging_twips: Some(420),
+            latin_font: Some("Times New Roman".to_string()),
+            east_asia_font: Some("SimSun".to_string()),
+            normalize_ppr_rpr: true,
+            dry_run: false,
+        };
+
+        // Dry run reports exact counts without mutating XML
+        let dry_opts = BibParaHardeningOptions {
+            dry_run: true,
+            ..opts.clone()
+        };
+        let (dry_xml, dry_rep) = harden_bibliography_paragraphs_with_opts(doc, &dry_opts).unwrap();
+        assert_eq!(dry_xml, doc);
+        assert!(dry_rep.dry_run);
+        assert_eq!(dry_rep.bib_paragraphs_scanned, 3);
+        assert_eq!(dry_rep.keep_next_added, 1);
+        assert_eq!(dry_rep.first_line_cleared, 2);
+        assert_eq!(dry_rep.ppr_rpr_normalized, 3);
+
+        // Apply mutations
+        let (updated, rep) = harden_bibliography_paragraphs_with_opts(doc, &opts).unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+        assert_eq!(rep.bib_paragraphs_scanned, 3);
+        assert_eq!(rep.keep_next_added, 1);
+        assert_eq!(rep.keep_next_para_indices, vec![1]);
+        assert_eq!(rep.first_line_cleared, 2);
+        assert_eq!(rep.ppr_rpr_normalized, 3);
+        assert_eq!(rep.paras_resized, 3);
+
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        // p0 body remains untouched
+        let p0_xml = idx.paragraphs[0].span.slice(&updated);
+        assert!(p0_xml.contains(r#"w:firstLine="420""#));
+        assert!(p0_xml.contains(r#"w:firstLineChars="200""#));
+
+        // p1 has keepNext, hanging ind, normalized <w:pPr><w:rPr> in strict CT_PPr order before pPrChange
+        let p1_xml = idx.paragraphs[1].span.slice(&updated);
+        assert!(p1_xml.contains("<w:keepNext/>"));
+        assert!(p1_xml.contains(r#"<w:ind w:hanging="420" w:left="420"/>"#));
+        assert!(!p1_xml.contains("w:firstLineChars"));
+        assert!(p1_xml.contains(r#"w:ascii="Times New Roman""#));
+        assert!(p1_xml.contains(r#"w:eastAsia="SimSun""#));
+        assert!(p1_xml.contains(r#"<w:sz w:val="15"/><w:szCs w:val="15"/>"#));
+        assert!(p1_xml.find("<w:pStyle").unwrap() < p1_xml.find("<w:keepNext/>").unwrap());
+        assert!(p1_xml.find("<w:keepNext/>").unwrap() < p1_xml.find("<w:ind").unwrap());
+        assert!(p1_xml.find("<w:ind").unwrap() < p1_xml.find("<w:rPr>").unwrap());
+        assert!(p1_xml.find("</w:rPr>").unwrap() < p1_xml.find("<w:pPrChange").unwrap());
+        // Tracked pPrChange inner <w:ind w:firstLine="420"/> preserved untouched
+        assert!(p1_xml.contains(r#"<w:pPrChange w:id="1""#));
+
+        // p2 cleared leftChars/hangingChars/hanging="0" -> 420tw hanging indent and inserted <w:rPr>
+        let p2_xml = idx.paragraphs[2].span.slice(&updated);
+        assert!(p2_xml.contains(r#"<w:ind w:hanging="420" w:left="420"/>"#));
+        assert!(!p2_xml.contains("w:leftChars"));
+        assert!(!p2_xml.contains("w:hangingChars"));
+
+        // Second pass must be 100% zero-touch
+        let (again, rep2) = harden_bibliography_paragraphs_with_opts(&updated, &opts).unwrap();
+        assert_eq!(again, updated);
+        assert_eq!(rep2.keep_next_added, 0);
+        assert_eq!(rep2.first_line_cleared, 0);
+        assert_eq!(rep2.ppr_rpr_normalized, 0);
+        assert_eq!(rep2.runs_resized, 0);
+        assert_eq!(rep2.paras_resized, 0);
+
+        // Clean bib paragraph with hanging_twips: None and font_size_half_pt: None strips <w:ind> completely when empty
+        let stale_no_hanging = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:firstLine="420" w:firstLineChars="200"/></w:pPr><w:r><w:t>[1] Author. Title. 2024.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:left="420" w:hanging="420"/></w:pPr><w:r><w:t>[2] Clean. Title. 2024.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let no_size_opts = BibParaHardeningOptions {
+            clear_first_line_indent: true,
+            hanging_twips: None,
+            latin_font: Some("Times New Roman".to_string()),
+            east_asia_font: Some("SimSun".to_string()),
+            normalize_ppr_rpr: true,
+            ..Default::default()
+        };
+        let (stripped, strip_rep) =
+            harden_bibliography_paragraphs_with_opts(stale_no_hanging, &no_size_opts).unwrap();
+        verify_well_formed_xml(&stripped).unwrap();
+        assert_eq!(strip_rep.first_line_cleared, 1);
+        assert_eq!(strip_rep.ppr_rpr_normalized, 0);
+        let sidx = DocumentIndex::parse(&stripped).unwrap();
+        assert!(!sidx.paragraphs[0].span.slice(&stripped).contains("<w:ind"));
+        assert!(
+            sidx.paragraphs[1]
+                .span
+                .slice(&stripped)
+                .contains(r#"<w:ind w:left="420" w:hanging="420"/>"#)
+        );
+        let (stripped2, strip_rep2) =
+            harden_bibliography_paragraphs_with_opts(&stripped, &no_size_opts).unwrap();
+        assert_eq!(stripped2, stripped);
+        assert_eq!(strip_rep2.first_line_cleared, 0);
     }
 }

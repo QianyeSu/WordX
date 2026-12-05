@@ -2292,10 +2292,13 @@ impl FormatBibStyleFullReport {
     pub fn total_changes(&self) -> usize {
         self.styles.styles_updated
             + self.styles.styles_created
-            + self
-                .paragraphs
-                .as_ref()
-                .map_or(0, |p| p.keep_next_added + p.runs_resized + p.paras_resized)
+            + self.paragraphs.as_ref().map_or(0, |p| {
+                p.keep_next_added
+                    + p.runs_resized
+                    + p.paras_resized
+                    + p.first_line_cleared
+                    + p.ppr_rpr_normalized
+            })
     }
 }
 
@@ -2353,22 +2356,28 @@ pub fn apply_format_bib_style_full(
         }
     }
 
-    let paragraphs = if (font_size_half_pt.is_some() || opts.keep_next_bilingual)
-        && pkg.has_part("word/document.xml")
-    {
+    let paragraphs = if pkg.has_part("word/document.xml") {
         let doc_xml = pkg
             .read_part_string("word/document.xml")
             .map_err(|e| e.to_string())?;
         let para_opts = BibParaHardeningOptions {
             font_size_half_pt,
             keep_next_bilingual: opts.keep_next_bilingual,
+            clear_first_line_indent: true,
+            hanging_twips: Some(harden_opts.hanging_twips),
+            latin_font: Some(rep.latin_font.clone()),
+            east_asia_font: Some(rep.east_asia_font.clone()),
+            normalize_ppr_rpr: true,
             dry_run: opts.dry_run,
         };
         let (updated_doc, para_rep) =
             harden_bibliography_paragraphs_with_opts(&doc_xml, &para_opts)
                 .map_err(|e| e.to_string())?;
-        let para_changed =
-            para_rep.keep_next_added + para_rep.runs_resized + para_rep.paras_resized;
+        let para_changed = para_rep.keep_next_added
+            + para_rep.runs_resized
+            + para_rep.paras_resized
+            + para_rep.first_line_cleared
+            + para_rep.ppr_rpr_normalized;
         if !opts.dry_run && para_changed > 0 && updated_doc != doc_xml {
             pkg.set_part_string("word/document.xml", &updated_doc);
         }
@@ -2433,8 +2442,15 @@ pub fn cmd_format_bib_style(
             .paragraphs
             .as_ref()
             .map(|p| {
+                let mut extras = String::new();
+                if p.first_line_cleared > 0 {
+                    extras.push_str(&format!(", first_line_cleared={}", p.first_line_cleared));
+                }
+                if p.ppr_rpr_normalized > 0 {
+                    extras.push_str(&format!(", ppr_rpr_normalized={}", p.ppr_rpr_normalized));
+                }
                 format!(
-                    ", bib_paras={}, keep_next_added={}, runs_resized={}, paras_resized={}",
+                    ", bib_paras={}, keep_next_added={}, runs_resized={}, paras_resized={}{extras}",
                     p.bib_paragraphs_scanned, p.keep_next_added, p.runs_resized, p.paras_resized
                 )
             })
@@ -4040,5 +4056,58 @@ mod tests {
         );
         assert!(doc_after.contains("<m:t>lat-p</m:t>"), "{doc_after}");
         assert!(wordx_omml::lint_omml(&doc_after).is_empty());
+    }
+
+    #[test]
+    fn issue_335_format_bib_style_clears_first_line_chars_and_normalizes_ppr_rpr_without_size_or_keep_next()
+     {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_bib_335_test");
+        let dir = _dir_guard.path();
+        let path = dir.join("bib335.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Bib335"), Some("Tester"), false)
+            .unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:ind w:firstLine="420" w:firstLineChars="200"/></w:pPr><w:r><w:t>Body text.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:firstLine="420" w:firstLineChars="200"/><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="等线"/><w:sz w:val="24"/></w:rPr></w:pPr><w:r><w:t>[1] Author A. Title. Journal, 2024.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let opts = FormatBibStyleOptions {
+            latin_font: Some("Times New Roman".to_string()),
+            cjk_font: Some("SimSun".to_string()),
+            hanging_indent: Some("420".to_string()),
+            size: None,
+            keep_next_bilingual: false,
+            ..Default::default()
+        };
+        let mut pkg1 = DocxPackage::open(&path).unwrap();
+        let full1 = apply_format_bib_style_full(&mut pkg1, &opts).unwrap();
+        let p_rep = full1.paragraphs.as_ref().expect("paragraphs report");
+        assert_eq!(p_rep.first_line_cleared, 1, "{p_rep:?}");
+        assert_eq!(p_rep.ppr_rpr_normalized, 1, "{p_rep:?}");
+        assert!(full1.total_changes() >= 2);
+        commit_package(&mut pkg1, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let mut pkg2 = DocxPackage::open(&path).unwrap();
+        let doc2 = pkg2.read_part_string("word/document.xml").unwrap();
+        // Body paragraph firstLineChars preserved; bib paragraph cleared & normalized
+        assert!(doc2.contains(r#"<w:p><w:pPr><w:ind w:firstLine="420" w:firstLineChars="200"/></w:pPr><w:r><w:t>Body text.</w:t></w:r></w:p>"#));
+        assert!(doc2.contains(r#"<w:ind w:hanging="420" w:left="420"/>"#));
+        assert!(doc2.contains(r#"w:ascii="Times New Roman""#));
+        assert!(doc2.contains(r#"w:eastAsia="SimSun""#));
+        assert!(!doc2.contains("Calibri"));
+
+        // Second pass must be zero-touch
+        let full2 = apply_format_bib_style_full(&mut pkg2, &opts).unwrap();
+        assert_eq!(full2.total_changes(), 0, "{full2:?}");
+        assert!(pkg2.modified_part_names().is_empty());
     }
 }
