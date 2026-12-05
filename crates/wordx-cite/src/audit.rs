@@ -755,54 +755,6 @@ const SUPERSCRIPT_UNIT_TOKENS: &[&str] = &[
     "Hz", "kHz", "MHz", "GHz", "V", "A", "L", "mL", "%", "°",
 ];
 
-const BODY_SECTION_PREFIXES: &[&str] = &[
-    "abstract",
-    "summary",
-    "introduction",
-    "background",
-    "methods",
-    "materials and methods",
-    "results",
-    "discussion",
-    "conclusions",
-    "references",
-    "acknowledg",
-    "摘要",
-    "引言",
-    "前言",
-    "正文",
-    "方法",
-    "结果",
-    "讨论",
-    "参考文献",
-];
-
-const AFFILIATION_KEYWORDS: &[&str] = &[
-    "university",
-    "department",
-    "institute",
-    "laboratory",
-    "key lab",
-    "college",
-    "school of",
-    "academy of",
-    "center for",
-    "centre for",
-    "faculty of",
-    "correspondence",
-    "corresponding author",
-    "affiliation",
-    "大学",
-    "学院",
-    "研究所",
-    "研究院",
-    "实验室",
-    "重点实验室",
-    "通讯作者",
-    "通信作者",
-    "邮箱",
-];
-
 #[derive(Debug, Clone)]
 struct RunPiece {
     text: String,
@@ -813,27 +765,49 @@ fn is_corresponding_marker(c: char) -> bool {
     matches!(c, '*' | '†' | '‡' | '§' | '∗' | '✉')
 }
 
-fn looks_like_affiliation_block(para_text: &str) -> bool {
-    let trimmed = para_text.trim();
-    if trimmed.is_empty() {
+fn has_postal_code_token(s: &str) -> bool {
+    s.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '(' | ')' | '（' | '）')
+    })
+    .any(|tok| matches!(tok.len(), 5 | 6) && tok.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn count_capitalized_tokens(s: &str) -> usize {
+    s.split_whitespace()
+        .filter(|tok| {
+            let trimmed = tok.trim_start_matches(|c: char| {
+                c.is_ascii_digit() || matches!(c, '(' | '（' | '.' | ')' | '）')
+            });
+            trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+        })
+        .count()
+}
+
+fn has_address_or_institution_structure(s: &str) -> bool {
+    if ends_with_prose_sentence(s) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains('@') {
-        return true;
-    }
-    if !AFFILIATION_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
-        return false;
-    }
-    if (trimmed.starts_with('(') && trimmed.ends_with(')'))
-        || (trimmed.starts_with('（') && trimmed.ends_with('）'))
-    {
-        return true;
-    }
-    let bytes = trimmed.as_bytes();
+    let lower = s.to_ascii_lowercase();
+    lower.contains('@')
+        || lower.contains("orcid.org/")
+        || s.contains(',')
+        || s.contains('，')
+        || s.contains(';')
+        || s.contains('；')
+        || s.contains('/')
+        || s.contains('·')
+        || has_postal_code_token(s)
+        || count_capitalized_tokens(s) >= 2
+}
+
+fn starts_with_affiliation_marker(s: &str) -> bool {
+    let bytes = s.as_bytes();
     let digit_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if digit_len > 0 && digit_len <= 2 {
-        let rest = &trimmed[digit_len..];
+        let rest = &s[digit_len..];
         if rest.starts_with('.')
             || rest.starts_with('、')
             || rest.starts_with(')')
@@ -848,22 +822,184 @@ fn looks_like_affiliation_block(para_text: &str) -> bool {
             return true;
         }
     }
-    trimmed.starts_with(|c: char| matches!(c, '①'..='⑩') || is_corresponding_marker(c))
+    let mut chars = s.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, '①'..='⑩') || is_corresponding_marker(first) {
+            return true;
+        }
+        if first.is_ascii_alphabetic() {
+            if let Some(second) = chars.next() {
+                if matches!(second, '.' | ')' | '）' | ' ' | '\t') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
-fn is_affiliation_paragraph(para_idx: usize, para_text: &str, seen_body_section: bool) -> bool {
+fn looks_like_affiliation_block(para_text: &str) -> bool {
     let trimmed = para_text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || looks_like_bib_reference_line(trimmed) {
         return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains('@') || lower.contains("orcid.org/") {
+        return true;
+    }
+    let paren_inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('（')
+                .and_then(|s| s.strip_suffix('）'))
+        });
+    if let Some(inner) = paren_inner {
+        let inner_t = inner.trim();
+        if !inner_t.is_empty() && !ends_with_prose_sentence(inner_t) {
+            if (starts_with_affiliation_marker(inner_t)
+                && has_address_or_institution_structure(inner_t))
+                || ((inner_t.contains(';') || inner_t.contains('；'))
+                    && has_address_or_institution_structure(inner_t))
+                || (has_postal_code_token(inner_t)
+                    && (inner_t.contains(',') || inner_t.contains('，')))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if starts_with_affiliation_marker(trimmed)
+        && !ends_with_prose_sentence(trimmed)
+        && trimmed.chars().count() <= 350
+        && (has_postal_code_token(trimmed)
+            || trimmed.contains(',')
+            || trimmed.contains('，')
+            || trimmed.contains(';')
+            || trimmed.contains('；')
+            || count_capitalized_tokens(trimmed) >= 2)
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_byline_markers(runs: &[RunPiece]) -> HashSet<String> {
+    let mut markers = HashSet::new();
+    for r in runs {
+        if !r.is_superscript {
+            continue;
+        }
+        let t = r.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        for c in t.chars() {
+            if is_corresponding_marker(c) {
+                markers.insert(c.to_string());
+            }
+        }
+        for part in t.split(|c: char| {
+            matches!(
+                c,
+                ',' | '，' | ';' | '；' | ' ' | '-' | '\u{2013}' | '\u{2014}' | '\u{2212}'
+            ) || is_corresponding_marker(c)
+        }) {
+            let p = part.trim().to_ascii_lowercase();
+            if !p.is_empty() {
+                markers.insert(p);
+            }
+        }
+    }
+    markers
+}
+
+/// Ensures every non-unit, non-corresponding superscript in an affiliation candidate
+/// sits at a clause/delimiter start (e.g. `^1NOAA`, `(...; ^2ECMWF)`), never trailing
+/// after prose words (e.g. `1. Tropospheric warming accelerates^12`).
+fn collect_leading_affiliation_sups(runs: &[RunPiece]) -> Option<Vec<String>> {
+    let mut preceding = String::new();
+    let mut markers = Vec::new();
+    for piece in runs {
+        if piece.is_superscript {
+            let sup_trim = piece.text.trim();
+            if !sup_trim.is_empty() && !is_unit_or_exponent_context(sup_trim, &preceding) {
+                if !sup_trim.chars().all(is_corresponding_marker) {
+                    let tail = preceding
+                        .rsplit([';', '；', '(', '（', ':', '：', '\n'])
+                        .next()
+                        .unwrap_or(preceding.as_str());
+                    if tail.chars().any(char::is_alphabetic) {
+                        return None;
+                    }
+                    for part in sup_trim.split(|c: char| {
+                        matches!(c, ',' | '，' | ';' | '；' | ' ') || is_corresponding_marker(c)
+                    }) {
+                        let p = part.trim().to_ascii_lowercase();
+                        if !p.is_empty() {
+                            markers.push(p);
+                        }
+                    }
+                } else {
+                    for c in sup_trim.chars().filter(|c| is_corresponding_marker(*c)) {
+                        markers.push(c.to_string());
+                    }
+                }
+            }
+        }
+        preceding.push_str(&piece.text);
+    }
+    Some(markers)
+}
+
+fn is_affiliation_paragraph(
+    para_idx: usize,
+    para_text: &str,
+    runs: &[RunPiece],
+    entered_body: bool,
+    active_byline_markers: &HashSet<String>,
+    last_byline_para: Option<usize>,
+) -> bool {
+    let trimmed = para_text.trim();
+    if trimmed.is_empty() || ends_with_prose_sentence(trimmed) {
+        return false;
+    }
+    let Some(leading_markers) = collect_leading_affiliation_sups(runs) else {
+        return false;
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains('@') || lower.contains("orcid.org/") {
+        return true;
     }
     if looks_like_affiliation_block(trimmed) {
         return true;
     }
-    if para_idx < 30 && !seen_body_section && !ends_with_prose_sentence(trimmed) {
-        let lower = trimmed.to_ascii_lowercase();
-        return AFFILIATION_KEYWORDS.iter().any(|kw| lower.contains(kw));
+    let marker_matches_byline = !leading_markers.is_empty()
+        && leading_markers
+            .iter()
+            .any(|m| active_byline_markers.contains(m));
+    if last_byline_para.is_some_and(|b| para_idx > b && para_idx <= b.saturating_add(15))
+        && marker_matches_byline
+    {
+        return true;
     }
-    false
+    para_idx < 30
+        && !entered_body
+        && (marker_matches_byline || has_address_or_institution_structure(trimmed))
+}
+
+fn is_body_heading_para(style: Option<&str>, para_xml: Option<&str>) -> bool {
+    if let Some(st) = style {
+        let sl = st.to_ascii_lowercase();
+        if sl.starts_with("title") || sl.starts_with("subtitle") {
+            return false;
+        }
+        if sl.starts_with("heading") {
+            return true;
+        }
+    }
+    para_xml.is_some_and(|px| px.contains("<w:outlineLvl"))
 }
 
 fn ends_with_prose_sentence(para_text: &str) -> bool {
@@ -1336,13 +1472,31 @@ pub fn scan_superscript_findings_in_part(
         balanced_field_spans.push(sp);
     }
 
+    let citation_field_spans: Vec<ByteSpan> = index
+        .fields
+        .iter()
+        .filter(|f| {
+            f.balanced
+                && matches!(
+                    classify_instr(&f.instr_text),
+                    CitationKind::ZoteroItem
+                        | CitationKind::EndNoteCite
+                        | CitationKind::MendeleyLegacy
+                        | CitationKind::NoteExpressRef
+                )
+        })
+        .map(|f| f.full_span)
+        .collect();
+
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
     let mut findings = Vec::new();
     let mut next_para_idx = 0usize;
     let mut para_stack: Vec<(usize, Option<String>, Vec<RunPiece>)> = Vec::new();
-    let mut seen_body_section = false;
+    let mut entered_body = false;
+    let mut active_byline_markers: HashSet<String> = HashSet::new();
+    let mut last_byline_para: Option<usize> = None;
 
     let mut fallback_depth = 0usize;
     let mut ppr_depth = 0usize;
@@ -1376,12 +1530,28 @@ pub fn scan_superscript_findings_in_part(
         let para_text: String = coalesced.iter().map(|r| r.text.as_str()).collect();
         let trimmed_para = para_text.trim();
         let para_lower = trimmed_para.to_ascii_lowercase();
-        if part_name == "word/document.xml"
-            && BODY_SECTION_PREFIXES
-                .iter()
-                .any(|pfx| para_lower.starts_with(pfx))
-        {
-            seen_body_section = true;
+        let para_meta = para_by_idx.get(p_idx).and_then(|o| *o);
+        if part_name == "word/document.xml" && !entered_body {
+            let has_cite_field = para_meta.is_some_and(|pm| {
+                citation_field_spans
+                    .iter()
+                    .any(|cf| pm.span.start < cf.end && cf.start < pm.span.end)
+            });
+            let is_body_heading = p_idx > 0
+                && para_meta.is_some_and(|pm| {
+                    is_body_heading_para(pm.style.as_deref(), Some(pm.span.slice(xml)))
+                });
+            let is_parenthesized = (trimmed_para.starts_with('(') && trimmed_para.ends_with(')'))
+                || (trimmed_para.starts_with('（') && trimmed_para.ends_with('）'));
+            let has_contact = para_lower.contains('@') || para_lower.contains("orcid.org/");
+            let is_prose_body_start = !trimmed_para.is_empty()
+                && ends_with_prose_sentence(trimmed_para)
+                && !is_parenthesized
+                && !has_contact
+                && !looks_like_affiliation_block(trimmed_para);
+            if has_cite_field || is_body_heading || is_prose_body_start {
+                entered_body = true;
+            }
         }
 
         if coalesced.iter().all(|r| !r.is_superscript) {
@@ -1398,15 +1568,30 @@ pub fn scan_superscript_findings_in_part(
             .filter_map(|k| para_by_idx.get(k).and_then(|o| *o))
             .find(|p| !p.plain_text.trim().is_empty());
 
-        let skip_naked_citation = is_affiliation_paragraph(p_idx, trimmed_para, seen_body_section)
-            || is_author_list_paragraph(
-                part_name,
+        let is_author = is_author_list_paragraph(
+            part_name,
+            p_idx,
+            trimmed_para,
+            &coalesced,
+            entered_body,
+            prev_non_empty,
+            next_non_empty,
+        );
+        if is_author {
+            for tok in extract_byline_markers(&coalesced) {
+                active_byline_markers.insert(tok);
+            }
+            last_byline_para = Some(p_idx);
+        }
+
+        let skip_naked_citation = is_author
+            || is_affiliation_paragraph(
                 p_idx,
                 trimmed_para,
                 &coalesced,
-                seen_body_section,
-                prev_non_empty,
-                next_non_empty,
+                entered_body,
+                &active_byline_markers,
+                last_byline_para,
             );
 
         let mut preceding = String::new();
@@ -5442,9 +5627,14 @@ fn is_post_ref_byline_or_affiliation(text: &str, para_xml: &str) -> bool {
     if looks_like_affiliation_block(trimmed) {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
     if !ends_with_prose_sentence(trimmed)
-        && AFFILIATION_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        && parse_leading_bib_number(trimmed).is_none()
+        && trimmed.chars().count() <= 250
+        && has_postal_code_token(trimmed)
+        && (trimmed.contains(',')
+            || trimmed.contains('，')
+            || trimmed.contains(';')
+            || trimmed.contains('；'))
     {
         return true;
     }
@@ -7167,5 +7357,57 @@ mod tests {
             vec![(Some(2), "leaked prose fragment")],
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn issue_328_nature_style_no_abstract_and_non_wordlist_affiliations() {
+        let doc = wrap_doc(concat!(
+            r#"<w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Tropical overturning response to radiative forcing</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Alice Chen</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r><w:r><w:t>, Bob Lee</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>, San Zhang</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>3</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>NOAA Geophysical Fluid Dynamics Laboratory, Princeton, NJ, USA</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>European Centre for Medium-Range Weather Forecasts, Reading, UK</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>3</w:t></w:r><w:r><w:t>China Meteorological Administration, Beijing, China</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r><w:r><w:t>Correspondence: alice@example.org</w:t></w:r></w:p>"#,
+            // Bold Nature-style opening summary prose (NO "Abstract" / "Introduction" heading!) with naked citation "12"
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Equatorial subsidence weakens under greenhouse forcing across coupled models</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/><w:b/></w:rPr><w:t>12</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>.</w:t></w:r></w:p>"#,
+            // Body paragraph directly after, with naked citation range "3–5"
+            r#"<w:p><w:r><w:t>Observational reanalyses confirm this shift</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>3–5</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"</w:body>"#,
+        ));
+
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", &doc, &idx);
+        let naked: Vec<(Option<usize>, &str)> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .map(|f| (f.para_idx, f.text.as_str()))
+            .collect();
+        assert_eq!(
+            naked,
+            vec![(Some(6), "12"), (Some(7), "3–5")],
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn issue_328_numbered_body_line_with_trailing_naked_citation_is_flagged() {
+        let doc = wrap_doc(concat!(
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t>Alice Chen</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>, Bob Lee</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>NOAA Geophysical Fluid Dynamics Laboratory, Princeton, NJ, USA</w:t></w:r></w:p>"#,
+            // Numbered body point WITHOUT trailing period, carrying trailing naked citation "12"
+            r#"<w:p><w:r><w:t>1. Tropospheric warming accelerates</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>12</w:t></w:r></w:p>"#,
+            r#"</w:body>"#,
+        ));
+
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", &doc, &idx);
+        let naked: Vec<(Option<usize>, &str)> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .map(|f| (f.para_idx, f.text.as_str()))
+            .collect();
+        assert_eq!(naked, vec![(Some(2), "12")], "{findings:?}");
     }
 }
