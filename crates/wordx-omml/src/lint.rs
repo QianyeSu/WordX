@@ -1,7 +1,7 @@
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
-use wordx_span::{ByteSpan, PatchSet, SpanError, escape_xml_attr};
+use wordx_span::{ByteSpan, PatchSet, SpanError, escape_xml_attr, escape_xml_text};
 
 use crate::OmmlError;
 
@@ -19,6 +19,8 @@ pub struct MathFormatOptions {
     pub font: String,
     pub fix_minus: bool,
     pub normalize_sty: bool,
+    #[serde(default)]
+    pub upright_tokens: Vec<String>,
 }
 
 impl Default for MathFormatOptions {
@@ -27,6 +29,7 @@ impl Default for MathFormatOptions {
             font: "Cambria Math".to_string(),
             fix_minus: false,
             normalize_sty: true,
+            upright_tokens: Vec::new(),
         }
     }
 }
@@ -40,7 +43,13 @@ pub struct MathFormatReport {
     pub fonts_updated: usize,
     pub fonts_inserted: usize,
     pub sty_normalized: usize,
+    #[serde(default)]
+    pub runs_split: usize,
     pub minus_fixed: usize,
+    #[serde(default)]
+    pub ascii_minus_remaining: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub total_patches: usize,
     #[serde(default)]
     pub patched_paras: Vec<usize>,
@@ -400,7 +409,23 @@ fn rfonts_matches_target(e: &BytesStart<'_>, target_font: &str, skip_east_asia: 
             .is_some_and(|v| v.eq_ignore_ascii_case(target_font))
 }
 
-fn is_plain_math_token(s: &str) -> bool {
+const CHEMICAL_ELEMENTS_1: &[u8] = b"BCFHIKNOPSUWYV";
+const CHEMICAL_ELEMENTS_2: &[&str] = &[
+    "Ac", "Ag", "Al", "Am", "Ar", "As", "At", "Au", "Ba", "Be", "Bh", "Bi", "Bk", "Br", "Ca", "Cd",
+    "Ce", "Cf", "Cl", "Cm", "Cn", "Co", "Cr", "Cs", "Cu", "Db", "Ds", "Dy", "Er", "Es", "Eu", "Fe",
+    "Fl", "Fm", "Fr", "Ga", "Gd", "Ge", "He", "Hf", "Hg", "Ho", "Hs", "In", "Ir", "Kr", "La", "Li",
+    "Lr", "Lu", "Lv", "Mc", "Md", "Mg", "Mn", "Mo", "Mt", "Na", "Nb", "Nd", "Ne", "Nh", "Ni", "No",
+    "Np", "Og", "Os", "Pa", "Pb", "Pd", "Pm", "Po", "Pr", "Pt", "Pu", "Ra", "Rb", "Re", "Rf", "Rg",
+    "Rh", "Rn", "Ru", "Sb", "Sc", "Se", "Sg", "Si", "Sm", "Sn", "Sr", "Ta", "Tb", "Tc", "Te", "Th",
+    "Ti", "Tl", "Tm", "Ts", "Xe", "Yb", "Zn", "Zr",
+];
+
+const KNOWN_2LETTER_ROMAN_TOKENS: &[&str] = &[
+    "ln", "tr", "Re", "Im", "eq", "up", "dn", "in", "sw", "lw", "sh", "lh", "ke", "pe", "oc", "at",
+    "cr", "ef", "to", "st",
+];
+
+fn is_pure_plain_math_token(s: &str) -> bool {
     let mut has_non_ws = false;
     for c in s.chars() {
         if c.is_whitespace() {
@@ -417,6 +442,129 @@ fn is_plain_math_token(s: &str) -> bool {
         }
     }
     has_non_ws
+}
+
+fn is_chemical_formula(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !s.is_ascii() {
+        return false;
+    }
+    let mut i = 0;
+    let mut has_digit = false;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_uppercase() {
+            return false;
+        }
+        if i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase() {
+            let sym = &s[i..i + 2];
+            if CHEMICAL_ELEMENTS_2.binary_search(&sym).is_err() {
+                return false;
+            }
+            i += 2;
+        } else {
+            if !CHEMICAL_ELEMENTS_1.contains(&bytes[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    has_digit
+}
+
+fn should_be_plain_math_token(s: &str, in_sub: bool, extra_upright: &[String]) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if extra_upright.iter().any(|tok| tok.trim() == trimmed) {
+        return true;
+    }
+    if is_pure_plain_math_token(s) {
+        return true;
+    }
+    if trimmed
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_uppercase)
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && trimmed.bytes().filter(u8::is_ascii_uppercase).count() >= 2
+    {
+        return true;
+    }
+    if is_chemical_formula(trimmed) {
+        return true;
+    }
+    if trimmed.len() >= 3 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return true;
+    }
+    if KNOWN_2LETTER_ROMAN_TOKENS.contains(&trimmed) {
+        return true;
+    }
+    if in_sub {
+        if trimmed.len() >= 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return true;
+        }
+        if trimmed.len() == 1 {
+            let b = trimmed.as_bytes()[0];
+            if b.is_ascii_uppercase()
+                && !matches!(b, b'I' | b'J' | b'K' | b'M' | b'N' | b'X' | b'Y' | b'Z')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_math_split_delim(c: char) -> bool {
+    matches!(c, '+' | '-' | '\u{2212}' | '=' | ',' | '(' | ')')
+}
+
+fn tokenize_math_run(text: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut start = 0;
+    for (idx, ch) in text.char_indices() {
+        if is_math_split_delim(ch) {
+            if start < idx {
+                raw.push(text[start..idx].to_string());
+            }
+            let end = idx + ch.len_utf8();
+            raw.push(text[idx..end].to_string());
+            start = end;
+        }
+    }
+    if start < text.len() {
+        raw.push(text[start..].to_string());
+    }
+    // Merge whitespace-only slices into an adjacent segment so we never emit
+    // standalone whitespace-only <m:r> runs.
+    let mut merged: Vec<String> = Vec::with_capacity(raw.len());
+    let mut pending_ws = String::new();
+    for seg in raw {
+        if seg.trim().is_empty() {
+            if let Some(prev) = merged.last_mut() {
+                prev.push_str(&seg);
+            } else {
+                pending_ws.push_str(&seg);
+            }
+        } else if !pending_ws.is_empty() {
+            let mut combined = std::mem::take(&mut pending_ws);
+            combined.push_str(&seg);
+            merged.push(combined);
+        } else {
+            merged.push(seg);
+        }
+    }
+    if !pending_ws.is_empty() {
+        merged.push(pending_ws);
+    }
+    merged
 }
 
 fn normalize_sty_val(raw: Option<&str>) -> Option<&'static str> {
@@ -438,7 +586,9 @@ fn normalize_sty_val(raw: Option<&str>) -> Option<&'static str> {
 
 #[derive(Default)]
 struct WrprScan {
+    tag_start: usize,
     open_tag_end: usize,
+    full_span: Option<ByteSpan>,
     empty_span: Option<ByteSpan>,
     rstyle_end: Option<usize>,
     open_rfonts: Option<(usize, bool)>,
@@ -450,8 +600,9 @@ struct WrprScan {
 }
 
 impl WrprScan {
-    fn new_open(open_tag_end: usize) -> Self {
+    fn new_open(tag_start: usize, open_tag_end: usize) -> Self {
         Self {
+            tag_start,
             open_tag_end,
             ..Default::default()
         }
@@ -459,6 +610,8 @@ impl WrprScan {
 
     fn new_empty(span: ByteSpan) -> Self {
         Self {
+            tag_start: span.start,
+            full_span: Some(span),
             empty_span: Some(span),
             ..Default::default()
         }
@@ -472,40 +625,128 @@ struct CtrlPrScan {
 }
 
 struct MrScan {
+    tag_start: usize,
     open_tag_end: usize,
+    in_sub: bool,
     in_mrpr: bool,
     mrpr_empty_span: Option<ByteSpan>,
     mrpr_end_tag_start: Option<usize>,
     mrpr_after_end: Option<usize>,
     mrpr_post_sty_pos: Option<usize>,
     has_nor: bool,
+    has_rpr_change: bool,
+    has_complex_children: bool,
     open_sty: Option<(usize, Option<String>)>,
     sty_span: Option<(ByteSpan, Option<String>)>,
     in_wrpr: bool,
     wrpr: Option<WrprScan>,
     in_mt: bool,
+    mt_count: usize,
     mt_text: String,
     mt_text_spans: Vec<(ByteSpan, usize)>,
 }
 
 impl MrScan {
-    fn new(open_tag_end: usize) -> Self {
+    fn new(tag_start: usize, open_tag_end: usize, in_sub: bool) -> Self {
         Self {
+            tag_start,
             open_tag_end,
+            in_sub,
             in_mrpr: false,
             mrpr_empty_span: None,
             mrpr_end_tag_start: None,
             mrpr_after_end: None,
             mrpr_post_sty_pos: None,
             has_nor: false,
+            has_rpr_change: false,
+            has_complex_children: false,
             open_sty: None,
             sty_span: None,
             in_wrpr: false,
             wrpr: None,
             in_mt: false,
+            mt_count: 0,
             mt_text: String::new(),
             mt_text_spans: Vec::new(),
         }
+    }
+}
+
+fn desired_sty_for_token(
+    token: &str,
+    in_sub: bool,
+    wrpr: Option<&WrprScan>,
+    extra_upright: &[String],
+) -> Option<&'static str> {
+    let is_plain = should_be_plain_math_token(token, in_sub, extra_upright);
+    if let Some(wrpr) = wrpr {
+        if wrpr.has_bold && !wrpr.bold_off && wrpr.has_italic && !wrpr.italic_off {
+            if is_plain { Some("b") } else { Some("bi") }
+        } else if wrpr.has_bold && !wrpr.bold_off {
+            Some("b")
+        } else if wrpr.italic_off || is_plain {
+            Some("p")
+        } else {
+            None
+        }
+    } else if is_plain {
+        Some("p")
+    } else {
+        None
+    }
+}
+
+fn build_upgraded_wrpr_xml(
+    xml: &str,
+    wrpr_opt: Option<&WrprScan>,
+    target_font: &str,
+    rep: &mut MathFormatReport,
+) -> String {
+    let rfonts = canonical_rfonts_xml(target_font);
+    let Some(wrpr) = wrpr_opt else {
+        rep.fonts_inserted += 1;
+        return format!("<w:rPr>{rfonts}</w:rPr>");
+    };
+    let Some(full_span) = wrpr.full_span else {
+        rep.fonts_inserted += 1;
+        return format!("<w:rPr>{rfonts}</w:rPr>");
+    };
+    let mut sub_patches = PatchSet::new();
+    let base = full_span.start;
+    if !wrpr.rfonts_spans.is_empty() {
+        for (span, matches) in &wrpr.rfonts_spans {
+            if !*matches {
+                sub_patches.replace(
+                    ByteSpan {
+                        start: span.start - base,
+                        end: span.end - base,
+                    },
+                    rfonts.clone(),
+                );
+                rep.fonts_updated += 1;
+            }
+        }
+    } else if let Some(empty_span) = wrpr.empty_span {
+        sub_patches.replace(
+            ByteSpan {
+                start: empty_span.start - base,
+                end: empty_span.end - base,
+            },
+            format!("<w:rPr>{rfonts}</w:rPr>"),
+        );
+        rep.fonts_inserted += 1;
+    } else {
+        let pos = wrpr.rstyle_end.unwrap_or(wrpr.open_tag_end) - base;
+        sub_patches.insert_at(pos, rfonts);
+        rep.fonts_inserted += 1;
+    }
+    let slice = &xml[full_span.start..full_span.end];
+    if sub_patches.is_empty() {
+        slice.to_string()
+    } else {
+        sub_patches
+            .apply(slice)
+            .unwrap_or_else(|_| slice.to_string())
     }
 }
 
@@ -703,6 +944,7 @@ pub fn normalize_omml_xml_in_spans(
     let mut active_math_para: Option<usize> = None;
     let mut next_para_idx: usize = 0;
     let mut p_stack: Vec<ParaFrame> = Vec::new();
+    let mut sub_sup_stack: Vec<bool> = Vec::new();
     let mut cur_ctrl: Option<CtrlPrScan> = None;
     let mut cur_mr: Option<MrScan> = None;
 
@@ -735,6 +977,9 @@ pub fn normalize_omml_xml_in_spans(
                     continue;
                 }
                 if qn.as_ref() == "w:rPrChange" {
+                    if let Some(mr) = cur_mr.as_mut() {
+                        mr.has_rpr_change = true;
+                    }
                     rpr_change_depth += 1;
                     continue;
                 }
@@ -764,6 +1009,12 @@ pub fn normalize_omml_xml_in_spans(
                         math_depth += 1;
                     }
                     _ if math_depth > 0 && active_math_in_scope => match qn.as_ref() {
+                        "m:sub" if cur_mr.is_none() => {
+                            sub_sup_stack.push(true);
+                        }
+                        "m:sup" if cur_mr.is_none() => {
+                            sub_sup_stack.push(false);
+                        }
                         "m:ctrlPr" if cur_mr.is_none() => {
                             cur_ctrl = Some(CtrlPrScan {
                                 open_tag_end: ev_end,
@@ -771,62 +1022,79 @@ pub fn normalize_omml_xml_in_spans(
                                 wrpr: None,
                             });
                         }
-                        "m:r" => {
+                        "m:r" if cur_mr.is_none() => {
                             rep.runs_scanned += 1;
-                            cur_mr = Some(MrScan::new(ev_end));
+                            let in_sub = sub_sup_stack.last().copied().unwrap_or(false);
+                            cur_mr = Some(MrScan::new(ev_start, ev_end, in_sub));
                         }
-                        "m:rPr" => {
+                        "m:rPr" if cur_mr.as_ref().is_some_and(|mr| !mr.in_wrpr && !mr.in_mt) => {
                             if let Some(mr) = cur_mr.as_mut() {
+                                if mr.in_mrpr
+                                    || mr.mrpr_empty_span.is_some()
+                                    || mr.mrpr_after_end.is_some()
+                                {
+                                    mr.has_complex_children = true;
+                                }
                                 mr.in_mrpr = true;
                             }
                         }
-                        "m:nor" => {
+                        "m:nor" if cur_mr.as_ref().is_some_and(|mr| mr.in_mrpr) => {
                             if let Some(mr) = cur_mr.as_mut()
-                                && mr.in_mrpr
                                 && attr_is_on(e)
                             {
                                 mr.has_nor = true;
                             }
                         }
-                        "m:sty" => {
-                            if let Some(mr) = cur_mr.as_mut()
-                                && mr.in_mrpr
-                            {
+                        "m:sty" if cur_mr.as_ref().is_some_and(|mr| mr.in_mrpr) => {
+                            if let Some(mr) = cur_mr.as_mut() {
                                 mr.open_sty = Some((ev_start, extract_m_val(e)));
                             }
                         }
-                        "m:brk" | "m:aln" => {
-                            if let Some(mr) = cur_mr.as_mut()
-                                && mr.in_mrpr
-                                && mr.mrpr_post_sty_pos.is_none()
-                            {
-                                mr.mrpr_post_sty_pos = Some(ev_start);
+                        "m:brk" | "m:aln" if cur_mr.as_ref().is_some_and(|mr| mr.in_mrpr) => {
+                            if let Some(mr) = cur_mr.as_mut() {
+                                mr.has_complex_children = true;
+                                if mr.mrpr_post_sty_pos.is_none() {
+                                    mr.mrpr_post_sty_pos = Some(ev_start);
+                                }
                             }
                         }
-                        "w:rPr" => {
+                        "w:rPr" if cur_mr.as_ref().is_some_and(|mr| !mr.in_mrpr && !mr.in_mt) => {
                             if let Some(mr) = cur_mr.as_mut() {
-                                mr.in_wrpr = true;
-                                if mr.wrpr.is_none() {
-                                    mr.wrpr = Some(WrprScan::new_open(ev_end));
+                                if mr.wrpr.is_some() {
+                                    mr.has_complex_children = true;
+                                } else {
+                                    mr.in_wrpr = true;
+                                    mr.wrpr = Some(WrprScan::new_open(ev_start, ev_end));
                                 }
-                            } else if let Some(ctrl) = cur_ctrl.as_mut() {
+                            }
+                        }
+                        "w:rPr" if cur_mr.is_none() => {
+                            if let Some(ctrl) = cur_ctrl.as_mut() {
                                 ctrl.in_wrpr = true;
                                 if ctrl.wrpr.is_none() {
-                                    ctrl.wrpr = Some(WrprScan::new_open(ev_end));
+                                    ctrl.wrpr = Some(WrprScan::new_open(ev_start, ev_end));
                                 }
                             }
                         }
-                        "m:t" => {
+                        "m:t"
+                            if cur_mr
+                                .as_ref()
+                                .is_some_and(|mr| !mr.in_mrpr && !mr.in_wrpr && !mr.in_mt) =>
+                        {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_mt = true;
+                                mr.mt_count += 1;
                             }
                         }
                         _ => {
-                            if let Some(mr) = cur_mr.as_mut()
-                                && mr.in_wrpr
-                                && let Some(wrpr) = mr.wrpr.as_mut()
-                            {
-                                handle_wrpr_start(wrpr, e, ev_start, target_font, mr.has_nor);
+                            if let Some(mr) = cur_mr.as_mut() {
+                                if mr.in_wrpr
+                                    && let Some(wrpr) = mr.wrpr.as_mut()
+                                {
+                                    handle_wrpr_start(wrpr, e, ev_start, target_font, mr.has_nor);
+                                } else {
+                                    mr.has_complex_children = true;
+                                }
                             } else if let Some(ctrl) = cur_ctrl.as_mut()
                                 && ctrl.in_wrpr
                                 && let Some(wrpr) = ctrl.wrpr.as_mut()
@@ -846,10 +1114,13 @@ pub fn normalize_omml_xml_in_spans(
                     next_para_idx += 1;
                     continue;
                 }
-                if rpr_change_depth > 0 || math_depth == 0 || !active_math_in_scope {
+                if e.name().as_ref() == "w:rPrChange" {
+                    if let Some(mr) = cur_mr.as_mut() {
+                        mr.has_rpr_change = true;
+                    }
                     continue;
                 }
-                if e.name().as_ref() == "w:rPrChange" {
+                if rpr_change_depth > 0 || math_depth == 0 || !active_math_in_scope {
                     continue;
                 }
                 match e.name().as_ref() {
@@ -869,27 +1140,31 @@ pub fn normalize_omml_xml_in_spans(
                             rep.patched_paras.push(p_idx);
                         }
                     }
-                    "m:rPr" => {
+                    "m:rPr" if cur_mr.as_ref().is_some_and(|mr| !mr.in_wrpr && !mr.in_mt) => {
                         if let Some(mr) = cur_mr.as_mut() {
-                            mr.mrpr_empty_span = Some(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
-                            mr.mrpr_after_end = Some(ev_end);
+                            if mr.in_mrpr
+                                || mr.mrpr_empty_span.is_some()
+                                || mr.mrpr_after_end.is_some()
+                            {
+                                mr.has_complex_children = true;
+                            } else {
+                                mr.mrpr_empty_span = Some(ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                });
+                                mr.mrpr_after_end = Some(ev_end);
+                            }
                         }
                     }
-                    "m:nor" => {
+                    "m:nor" if cur_mr.as_ref().is_some_and(|mr| mr.in_mrpr) => {
                         if let Some(mr) = cur_mr.as_mut()
-                            && mr.in_mrpr
                             && attr_is_on(e)
                         {
                             mr.has_nor = true;
                         }
                     }
-                    "m:sty" => {
-                        if let Some(mr) = cur_mr.as_mut()
-                            && mr.in_mrpr
-                        {
+                    "m:sty" if cur_mr.as_ref().is_some_and(|mr| mr.in_mrpr) => {
+                        if let Some(mr) = cur_mr.as_mut() {
                             mr.sty_span = Some((
                                 ByteSpan {
                                     start: ev_start,
@@ -899,35 +1174,63 @@ pub fn normalize_omml_xml_in_spans(
                             ));
                         }
                     }
-                    "m:brk" | "m:aln" => {
-                        if let Some(mr) = cur_mr.as_mut()
-                            && mr.in_mrpr
-                            && mr.mrpr_post_sty_pos.is_none()
-                        {
-                            mr.mrpr_post_sty_pos = Some(ev_start);
+                    "m:brk" | "m:aln" if cur_mr.as_ref().is_some_and(|mr| mr.in_mrpr) => {
+                        if let Some(mr) = cur_mr.as_mut() {
+                            mr.has_complex_children = true;
+                            if mr.mrpr_post_sty_pos.is_none() {
+                                mr.mrpr_post_sty_pos = Some(ev_start);
+                            }
                         }
                     }
-                    "w:rPr" => {
+                    "w:rPr" if cur_mr.as_ref().is_some_and(|mr| !mr.in_mrpr && !mr.in_mt) => {
                         let span = ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         };
                         if let Some(mr) = cur_mr.as_mut() {
-                            if mr.wrpr.is_none() {
+                            if mr.wrpr.is_some() {
+                                mr.has_complex_children = true;
+                            } else {
                                 mr.wrpr = Some(WrprScan::new_empty(span));
                             }
-                        } else if let Some(ctrl) = cur_ctrl.as_mut()
+                        }
+                    }
+                    "w:rPr" if cur_mr.is_none() => {
+                        let span = ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        };
+                        if let Some(ctrl) = cur_ctrl.as_mut()
                             && ctrl.wrpr.is_none()
                         {
                             ctrl.wrpr = Some(WrprScan::new_empty(span));
                         }
                     }
+                    "m:t"
+                        if cur_mr
+                            .as_ref()
+                            .is_some_and(|mr| !mr.in_mrpr && !mr.in_wrpr && !mr.in_mt) =>
+                    {
+                        if let Some(mr) = cur_mr.as_mut() {
+                            mr.mt_count += 1;
+                        }
+                    }
                     _ => {
-                        if let Some(mr) = cur_mr.as_mut()
-                            && mr.in_wrpr
-                            && let Some(wrpr) = mr.wrpr.as_mut()
-                        {
-                            handle_wrpr_empty(wrpr, e, ev_start, ev_end, target_font, mr.has_nor);
+                        if let Some(mr) = cur_mr.as_mut() {
+                            if mr.in_wrpr
+                                && let Some(wrpr) = mr.wrpr.as_mut()
+                            {
+                                handle_wrpr_empty(
+                                    wrpr,
+                                    e,
+                                    ev_start,
+                                    ev_end,
+                                    target_font,
+                                    mr.has_nor,
+                                );
+                            } else {
+                                mr.has_complex_children = true;
+                            }
                         } else if let Some(ctrl) = cur_ctrl.as_mut()
                             && ctrl.in_wrpr
                             && let Some(wrpr) = ctrl.wrpr.as_mut()
@@ -1012,11 +1315,15 @@ pub fn normalize_omml_xml_in_spans(
                         if math_depth == 0 {
                             active_math_in_scope = false;
                             active_math_para = None;
+                            sub_sup_stack.clear();
                             cur_ctrl = None;
                             cur_mr = None;
                         }
                     }
                     _ if math_depth > 0 && active_math_in_scope => match qn.as_ref() {
+                        "m:sub" | "m:sup" if cur_mr.is_none() => {
+                            sub_sup_stack.pop();
+                        }
                         "m:rPr" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_mrpr = false;
@@ -1035,8 +1342,24 @@ pub fn normalize_omml_xml_in_spans(
                         "w:rPr" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_wrpr = false;
+                                if let Some(wrpr) = mr.wrpr.as_mut()
+                                    && wrpr.full_span.is_none()
+                                {
+                                    wrpr.full_span = Some(ByteSpan {
+                                        start: wrpr.tag_start,
+                                        end: ev_end,
+                                    });
+                                }
                             } else if let Some(ctrl) = cur_ctrl.as_mut() {
                                 ctrl.in_wrpr = false;
+                                if let Some(wrpr) = ctrl.wrpr.as_mut()
+                                    && wrpr.full_span.is_none()
+                                {
+                                    wrpr.full_span = Some(ByteSpan {
+                                        start: wrpr.tag_start,
+                                        end: ev_end,
+                                    });
+                                }
                             }
                         }
                         "w:rStyle" => {
@@ -1099,124 +1422,211 @@ pub fn normalize_omml_xml_in_spans(
                         "m:r" => {
                             if let Some(mr) = cur_mr.take() {
                                 let before = patches.len();
-                                let desired_sty: Option<&'static str> =
-                                    if opts.normalize_sty && !mr.has_nor && mr.sty_span.is_none() {
-                                        if let Some(wrpr) = mr.wrpr.as_ref() {
-                                            if wrpr.has_bold
-                                                && !wrpr.bold_off
-                                                && wrpr.has_italic
-                                                && !wrpr.italic_off
-                                            {
-                                                Some("bi")
-                                            } else if wrpr.has_bold && !wrpr.bold_off {
-                                                Some("b")
-                                            } else if wrpr.italic_off
-                                                || is_plain_math_token(&mr.mt_text)
-                                            {
-                                                Some("p")
-                                            } else {
-                                                None
-                                            }
-                                        } else if is_plain_math_token(&mr.mt_text) {
-                                            Some("p")
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
+                                let can_split = opts.normalize_sty
+                                    && !mr.has_nor
+                                    && mr.sty_span.is_none()
+                                    && !mr.has_rpr_change
+                                    && !mr.has_complex_children
+                                    && mr.mt_count == 1
+                                    && !is_coordinate_pair_label(&mr.mt_text);
+                                let split_segments = if can_split {
+                                    let segs = tokenize_math_run(&mr.mt_text);
+                                    let has_plain_alpha = segs.len() >= 2
+                                        && segs.iter().any(|seg| {
+                                            seg.chars().any(char::is_alphabetic)
+                                                && should_be_plain_math_token(
+                                                    seg,
+                                                    mr.in_sub,
+                                                    &opts.upright_tokens,
+                                                )
+                                        });
+                                    if has_plain_alpha { Some(segs) } else { None }
+                                } else {
+                                    None
+                                };
 
-                                let rfonts = canonical_rfonts_xml(target_font);
-                                match (mr.mrpr_empty_span, mr.mrpr_after_end, mr.wrpr.as_ref()) {
-                                    (None, None, None) => {
-                                        let mut ins = String::new();
-                                        if let Some(sty) = desired_sty {
-                                            ins.push_str(&format!(
+                                if let Some(segments) = split_segments {
+                                    let mr_open_tag = &xml[mr.tag_start..mr.open_tag_end];
+                                    let upgraded_wrpr = build_upgraded_wrpr_xml(
+                                        xml,
+                                        mr.wrpr.as_ref(),
+                                        target_font,
+                                        &mut rep,
+                                    );
+                                    let mut rebuilt = String::new();
+                                    for seg in &segments {
+                                        let seg_sty = desired_sty_for_token(
+                                            seg,
+                                            mr.in_sub,
+                                            mr.wrpr.as_ref(),
+                                            &opts.upright_tokens,
+                                        );
+                                        let seg_text = if opts.fix_minus && seg.contains('-') {
+                                            rep.minus_fixed += seg.matches('-').count();
+                                            seg.replace('-', "\u{2212}")
+                                        } else {
+                                            seg.clone()
+                                        };
+                                        rebuilt.push_str(mr_open_tag);
+                                        if let Some(sty) = seg_sty {
+                                            rebuilt.push_str(&format!(
                                                 r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
                                             ));
                                             rep.sty_normalized += 1;
                                         }
-                                        ins.push_str(&format!("<w:rPr>{rfonts}</w:rPr>"));
-                                        rep.fonts_inserted += 1;
-                                        patches.insert_at(mr.open_tag_end, ins);
-                                    }
-                                    (None, None, Some(wrpr)) => {
-                                        if let Some(sty) = desired_sty {
-                                            patches.insert_at(
-                                                mr.open_tag_end,
-                                                format!(r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#),
-                                            );
-                                            rep.sty_normalized += 1;
-                                        }
-                                        process_wrpr(wrpr, target_font, &mut patches, &mut rep);
-                                    }
-                                    (Some(mrpr_span), _, None) => {
-                                        if let Some(sty) = desired_sty {
-                                            patches.replace(
-                                                mrpr_span,
-                                                format!(
-                                                    r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr><w:rPr>{rfonts}</w:rPr>"#
-                                                ),
-                                            );
-                                            rep.sty_normalized += 1;
+                                        rebuilt.push_str(&upgraded_wrpr);
+                                        let escaped = escape_xml_text(&seg_text);
+                                        if seg_text.starts_with(char::is_whitespace)
+                                            || seg_text.ends_with(char::is_whitespace)
+                                        {
+                                            rebuilt.push_str(&format!(
+                                                r#"<m:t xml:space="preserve">{escaped}</m:t>"#
+                                            ));
                                         } else {
-                                            patches.insert_at(
-                                                mrpr_span.end,
-                                                format!("<w:rPr>{rfonts}</w:rPr>"),
-                                            );
+                                            rebuilt.push_str(&format!("<m:t>{escaped}</m:t>"));
                                         }
-                                        rep.fonts_inserted += 1;
+                                        rebuilt.push_str("</m:r>");
                                     }
-                                    (Some(mrpr_span), _, Some(wrpr)) => {
-                                        if let Some(sty) = desired_sty {
-                                            patches.replace(
-                                                mrpr_span,
-                                                format!(r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#),
-                                            );
-                                            rep.sty_normalized += 1;
+                                    if !opts.fix_minus && has_disallowed_ascii_minus(&mr.mt_text) {
+                                        let cnt: usize =
+                                            mr.mt_text_spans.iter().map(|(_, c)| *c).sum();
+                                        rep.ascii_minus_remaining += cnt;
+                                    }
+                                    patches.replace(
+                                        ByteSpan {
+                                            start: mr.tag_start,
+                                            end: ev_end,
+                                        },
+                                        rebuilt,
+                                    );
+                                    rep.runs_split += 1;
+                                } else {
+                                    let desired_sty: Option<&'static str> = if opts.normalize_sty
+                                        && !mr.has_nor
+                                        && mr.sty_span.is_none()
+                                    {
+                                        desired_sty_for_token(
+                                            &mr.mt_text,
+                                            mr.in_sub,
+                                            mr.wrpr.as_ref(),
+                                            &opts.upright_tokens,
+                                        )
+                                    } else {
+                                        None
+                                    };
+
+                                    let rfonts = canonical_rfonts_xml(target_font);
+                                    match (mr.mrpr_empty_span, mr.mrpr_after_end, mr.wrpr.as_ref())
+                                    {
+                                        (None, None, None) => {
+                                            let mut ins = String::new();
+                                            if let Some(sty) = desired_sty {
+                                                ins.push_str(&format!(
+                                                    r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
+                                                ));
+                                                rep.sty_normalized += 1;
+                                            }
+                                            ins.push_str(&format!("<w:rPr>{rfonts}</w:rPr>"));
+                                            rep.fonts_inserted += 1;
+                                            patches.insert_at(mr.open_tag_end, ins);
                                         }
-                                        process_wrpr(wrpr, target_font, &mut patches, &mut rep);
-                                    }
-                                    (None, Some(after_mrpr), wrpr_opt) => {
-                                        if let Some((span, cur_val)) = mr.sty_span.as_ref() {
-                                            if opts.normalize_sty
-                                                && let Some(norm) =
-                                                    normalize_sty_val(cur_val.as_deref())
-                                            {
-                                                patches.replace(
-                                                    *span,
-                                                    format!(r#"<m:sty m:val="{norm}"/>"#),
+                                        (None, None, Some(wrpr)) => {
+                                            if let Some(sty) = desired_sty {
+                                                patches.insert_at(
+                                                    mr.open_tag_end,
+                                                    format!(
+                                                        r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
+                                                    ),
                                                 );
                                                 rep.sty_normalized += 1;
                                             }
-                                        } else if let Some(sty) = desired_sty
-                                            && let Some(end_mrpr) = mr.mrpr_end_tag_start
-                                        {
-                                            let pos = mr.mrpr_post_sty_pos.unwrap_or(end_mrpr);
-                                            patches.insert_at(
-                                                pos,
-                                                format!(r#"<m:sty m:val="{sty}"/>"#),
-                                            );
-                                            rep.sty_normalized += 1;
-                                        }
-                                        if let Some(wrpr) = wrpr_opt {
                                             process_wrpr(wrpr, target_font, &mut patches, &mut rep);
-                                        } else {
-                                            patches.insert_at(
-                                                after_mrpr,
-                                                format!("<w:rPr>{rfonts}</w:rPr>"),
-                                            );
+                                        }
+                                        (Some(mrpr_span), _, None) => {
+                                            if let Some(sty) = desired_sty {
+                                                patches.replace(
+                                                    mrpr_span,
+                                                    format!(
+                                                        r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr><w:rPr>{rfonts}</w:rPr>"#
+                                                    ),
+                                                );
+                                                rep.sty_normalized += 1;
+                                            } else {
+                                                patches.insert_at(
+                                                    mrpr_span.end,
+                                                    format!("<w:rPr>{rfonts}</w:rPr>"),
+                                                );
+                                            }
                                             rep.fonts_inserted += 1;
                                         }
+                                        (Some(mrpr_span), _, Some(wrpr)) => {
+                                            if let Some(sty) = desired_sty {
+                                                patches.replace(
+                                                    mrpr_span,
+                                                    format!(
+                                                        r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
+                                                    ),
+                                                );
+                                                rep.sty_normalized += 1;
+                                            }
+                                            process_wrpr(wrpr, target_font, &mut patches, &mut rep);
+                                        }
+                                        (None, Some(after_mrpr), wrpr_opt) => {
+                                            if let Some((span, cur_val)) = mr.sty_span.as_ref() {
+                                                if opts.normalize_sty
+                                                    && let Some(norm) =
+                                                        normalize_sty_val(cur_val.as_deref())
+                                                {
+                                                    patches.replace(
+                                                        *span,
+                                                        format!(r#"<m:sty m:val="{norm}"/>"#),
+                                                    );
+                                                    rep.sty_normalized += 1;
+                                                }
+                                            } else if let Some(sty) = desired_sty
+                                                && let Some(end_mrpr) = mr.mrpr_end_tag_start
+                                            {
+                                                let pos = mr.mrpr_post_sty_pos.unwrap_or(end_mrpr);
+                                                patches.insert_at(
+                                                    pos,
+                                                    format!(r#"<m:sty m:val="{sty}"/>"#),
+                                                );
+                                                rep.sty_normalized += 1;
+                                            }
+                                            if let Some(wrpr) = wrpr_opt {
+                                                process_wrpr(
+                                                    wrpr,
+                                                    target_font,
+                                                    &mut patches,
+                                                    &mut rep,
+                                                );
+                                            } else {
+                                                patches.insert_at(
+                                                    after_mrpr,
+                                                    format!("<w:rPr>{rfonts}</w:rPr>"),
+                                                );
+                                                rep.fonts_inserted += 1;
+                                            }
+                                        }
                                     }
-                                }
 
-                                if opts.fix_minus && !mr.has_nor {
-                                    for (span, minus_cnt) in &mr.mt_text_spans {
-                                        let fixed =
-                                            xml[span.start..span.end].replace('-', "\u{2212}");
-                                        patches.replace(*span, fixed);
-                                        rep.minus_fixed += *minus_cnt;
+                                    if !mr.has_nor && has_disallowed_ascii_minus(&mr.mt_text) {
+                                        if opts.fix_minus {
+                                            for (span, minus_cnt) in &mr.mt_text_spans {
+                                                let raw_slice = &xml[span.start..span.end];
+                                                let fixed = if raw_slice.contains('-') {
+                                                    raw_slice.replace('-', "\u{2212}")
+                                                } else {
+                                                    "\u{2212}".to_string()
+                                                };
+                                                patches.replace(*span, fixed);
+                                                rep.minus_fixed += *minus_cnt;
+                                            }
+                                        } else {
+                                            let cnt: usize =
+                                                mr.mt_text_spans.iter().map(|(_, c)| *c).sum();
+                                            rep.ascii_minus_remaining += cnt;
+                                        }
                                     }
                                 }
                                 if patches.len() > before
@@ -1231,8 +1641,25 @@ pub fn normalize_omml_xml_in_spans(
                     _ => {}
                 }
             }
+            Event::Comment(_) | Event::CData(_) | Event::PI(_)
+                if fallback_depth == 0
+                    && rpr_change_depth == 0
+                    && math_depth > 0
+                    && active_math_in_scope =>
+            {
+                if let Some(mr) = cur_mr.as_mut() {
+                    mr.has_complex_children = true;
+                }
+            }
             _ => {}
         }
+    }
+
+    if rep.ascii_minus_remaining > 0 {
+        rep.warnings.push(format!(
+            "{} ASCII hyphen '-' character(s) (OMML003) remain inside math <m:t> runs because `fix_minus` is false; pass `--fix-minus` (CLI) or `fix_minus: true` (MCP) to convert them to Unicode minus '−' (U+2212)",
+            rep.ascii_minus_remaining
+        ));
     }
 
     rep.patched_paras.sort_unstable();
@@ -1285,6 +1712,7 @@ mod tests {
             font: "Cambria Math".to_string(),
             fix_minus: true,
             normalize_sty: true,
+            ..Default::default()
         };
         let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
         assert_eq!(rep.math_blocks_scanned, 1);
@@ -1533,6 +1961,7 @@ mod tests {
             font: "Cambria Math".to_string(),
             fix_minus: true,
             normalize_sty: true,
+            ..Default::default()
         };
 
         // Scope strictly to paragraphs 1 (already clean) and 2 (dirty): paragraph 0 must remain untouched.
@@ -1562,5 +1991,175 @@ mod tests {
         let (_full, rep_full) =
             normalize_omml_xml_in_spans(&xml, &opts, Some(&all_targets)).unwrap();
         assert_eq!(rep_full.patched_paras, vec![0, 2]);
+    }
+
+    #[test]
+    fn issue_334_roman_identifiers_subscripts_and_upright_tokens() {
+        let xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
+            r#"<m:r><m:t>SH</m:t></m:r>"#,
+            r#"<m:r><m:t>LH</m:t></m:r>"#,
+            r#"<m:r><m:t>TOA</m:t></m:r>"#,
+            r#"<m:r><m:t>CO2</m:t></m:r>"#,
+            r#"<m:r><m:t>O2</m:t></m:r>"#,
+            r#"<m:r><m:t>O3</m:t></m:r>"#,
+            r#"<m:r><m:t>N2</m:t></m:r>"#,
+            r#"<m:r><m:t>Na2</m:t></m:r>"#,
+            r#"<m:r><m:t>sin</m:t></m:r>"#,
+            r#"<m:r><m:t>net</m:t></m:r>"#,
+            r#"<m:r><m:t>eff</m:t></m:r>"#,
+            r#"<m:r><m:t>ln</m:t></m:r>"#,
+            r#"<m:r><m:t>Re</m:t></m:r>"#,
+            r#"<m:r><m:t>x</m:t></m:r>"#,
+            r#"<m:r><m:t>O</m:t></m:r>"#,
+            r#"<m:r><m:t>c</m:t></m:r>"#,
+            r#"<m:sSub><m:e><m:r><m:t>F</m:t></m:r></m:e><m:sub><m:r><m:t>O</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSub><m:e><m:r><m:t>F</m:t></m:r></m:e><m:sub><m:r><m:t>A</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSub><m:e><m:r><m:t>T</m:t></m:r></m:e><m:sub><m:r><m:t>S</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSub><m:e><m:r><m:t>a</m:t></m:r></m:e><m:sub><m:r><m:t>I</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSub><m:e><m:r><m:t>a</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSub><m:e><m:r><m:t>Q</m:t></m:r></m:e><m:sub><m:r><m:t>ab</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSubSup><m:e><m:r><m:t>Q</m:t></m:r></m:e><m:sub><m:r><m:t>E</m:t></m:r></m:sub><m:sup><m:r><m:t>S</m:t></m:r></m:sup></m:sSubSup>"#,
+            r#"</m:oMath></w:p></w:body></w:document>"#,
+        );
+
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+            upright_tokens: vec!["c".to_string()],
+        };
+        let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
+
+        for tok in [
+            "SH", "LH", "TOA", "CO2", "O2", "O3", "N2", "Na2", "sin", "net", "eff", "ln", "Re",
+            "c", "ab",
+        ] {
+            assert!(
+                updated.contains(&format!(
+                    r#"<m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{tok}</m:t>"#
+                )),
+                "expected upright sty for {tok}: {updated}"
+            );
+        }
+        // Outside <m:sub>, single letters `x` and `O` remain italic (no <m:sty>).
+        assert!(updated.contains(
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>x</m:t></m:r>"#
+        ));
+        assert!(updated.contains(
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>O</m:t></m:r>"#
+        ));
+        // Inside <m:sub>, descriptive uppercase letters O, A, S, E get upright sty, while index I and lowercase i remain italic.
+        for sub_tok in ["O", "A", "S", "E"] {
+            assert!(
+                updated.contains(&format!(
+                    r#"<m:sub><m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{sub_tok}</m:t></m:r></m:sub>"#
+                )),
+                "expected upright subscript for {sub_tok}: {updated}"
+            );
+        }
+        assert!(updated.contains(
+            r#"<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>I</m:t></m:r></m:sub>"#
+        ));
+        assert!(updated.contains(
+            r#"<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>i</m:t></m:r></m:sub>"#
+        ));
+        // Inside <m:sup>, single uppercase `S` is NOT in <m:sub>, so remains italic.
+        assert!(updated.contains(
+            r#"<m:sup><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>S</m:t></m:r></m:sup>"#
+        ));
+        assert!(rep.warnings.is_empty());
+        assert!(lint_omml(&updated).is_empty());
+
+        let (updated2, rep2) = normalize_omml_xml(&updated, &opts).unwrap();
+        assert_eq!(updated2, updated);
+        assert_eq!(rep2.total_patches, 0);
+    }
+
+    #[test]
+    fn issue_334_splits_merged_operator_identifier_runs_and_preserves_wrpr_children() {
+        let xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr><m:t>x+SH-LH</m:t></m:r>"#,
+            r#"<m:r><m:t>+SH+LH</m:t></m:r>"#,
+            r#"<m:r><m:t>lat-p</m:t></m:r>"#,
+            r#"<m:r><m:t>φ-p</m:t></m:r>"#,
+            r#"</m:oMath></w:p></w:body></w:document>"#,
+        );
+
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+            upright_tokens: Vec::new(),
+        };
+        let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
+        assert_eq!(rep.runs_split, 2);
+        assert_eq!(rep.minus_fixed, 1);
+        assert_eq!(rep.ascii_minus_remaining, 0);
+        assert!(rep.warnings.is_empty());
+
+        // Merged `x+SH-LH` splits into italic `x` and upright `+`, `SH`, `−`, `LH`,
+        // preserving `<w:color>` and `<w:sz>` while upgrading `<w:rFonts>`.
+        let expected_wrpr = r#"<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr>"#;
+        assert!(updated.contains(&format!(r#"<m:r>{expected_wrpr}<m:t>x</m:t></m:r>"#)));
+        assert!(updated.contains(&format!(
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>+</m:t></m:r>"#
+        )));
+        assert!(updated.contains(&format!(
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>SH</m:t></m:r>"#
+        )));
+        assert!(updated.contains(&format!(
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>−</m:t></m:r>"#
+        )));
+        assert!(updated.contains(&format!(
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>LH</m:t></m:r>"#
+        )));
+        // Coordinate pairs remain unsplit and keep ASCII hyphen.
+        assert!(updated.contains("<m:t>lat-p</m:t>"));
+        assert!(updated.contains("<m:t>φ-p</m:t>"));
+        assert!(lint_omml(&updated).is_empty(), "{:?}", lint_omml(&updated));
+
+        // Second pass must be a 0-patch no-op.
+        let (updated2, rep2) = normalize_omml_xml(&updated, &opts).unwrap();
+        assert_eq!(updated2, updated);
+        assert_eq!(rep2.total_patches, 0);
+        assert_eq!(rep2.runs_split, 0);
+    }
+
+    #[test]
+    fn issue_334_warns_when_fix_minus_false_and_omml003_remains() {
+        let xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>"#,
+            r#"<m:oMath>"#,
+            r#"<m:r><m:t>x+SH-LH</m:t></m:r>"#,
+            r#"<m:r><m:t>-1</m:t></m:r>"#,
+            r#"<m:r><m:t>lat-p</m:t></m:r>"#,
+            r#"<m:r><m:t>φ-p</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:nor/></m:rPr><m:t>multi-model</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+            r#"<mc:Fallback><m:oMath><m:r><m:t>a-b</m:t></m:r></m:oMath></mc:Fallback>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+
+        let opts = MathFormatOptions::default(); // fix_minus: false
+        let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
+        assert_eq!(rep.runs_split, 1);
+        assert_eq!(rep.minus_fixed, 0);
+        assert_eq!(rep.ascii_minus_remaining, 2); // `x+SH-LH` and `-1`; skips lat-p, φ-p, multi-model, Fallback
+        assert_eq!(rep.warnings.len(), 1);
+        assert!(
+            rep.warnings[0].contains("--fix-minus"),
+            "{:?}",
+            rep.warnings
+        );
+        assert!(rep.warnings[0].contains("OMML003"), "{:?}", rep.warnings);
+
+        // Second pass with fix_minus=false is 0-patch idempotent and still warns.
+        let (updated2, rep2) = normalize_omml_xml(&updated, &opts).unwrap();
+        assert_eq!(updated2, updated);
+        assert_eq!(rep2.total_patches, 0);
+        assert_eq!(rep2.ascii_minus_remaining, 2);
+        assert_eq!(rep2.warnings.len(), 1);
     }
 }

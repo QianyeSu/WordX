@@ -3393,12 +3393,15 @@ enum FormatCmd {
         /// Target OMML math font family
         #[arg(long, default_value = "Cambria Math")]
         font: String,
-        /// Replace ASCII `-` inside `<m:t>` with Unicode minus U+2212 (`−`)
+        /// Replace ASCII `-` inside `<m:t>` with Unicode minus U+2212 (`−`); defaults to `false` unless `--fix-minus` is passed
         #[arg(long)]
         fix_minus: bool,
-        /// Normalize `<m:sty>` style tags on math runs
+        /// Normalize `<m:sty>` style tags on math runs and split merged operator+identifier runs (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         normalize_sty: bool,
+        /// Additional tokens to force upright (`<m:sty m:val="p"/>`), comma-separated (e.g. `--upright-tokens O,A,c`)
+        #[arg(long, value_delimiter = ',')]
+        upright_tokens: Vec<String>,
         #[command(flatten)]
         commit: CommitArgs,
         /// Emit machine-readable JSON output
@@ -4754,6 +4757,7 @@ fn run_main() -> u8 {
                 font,
                 fix_minus,
                 normalize_sty,
+                upright_tokens,
                 commit,
                 json,
             } => cmd_format_math_with_scope(
@@ -4767,6 +4771,7 @@ fn run_main() -> u8 {
                 &font,
                 fix_minus,
                 normalize_sty,
+                &upright_tokens,
                 make_commit_args(&commit, &cfg),
                 json,
             ),
