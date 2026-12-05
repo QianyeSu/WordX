@@ -3,6 +3,7 @@ pub mod backend;
 pub mod bbt;
 pub mod bib_file;
 pub mod bib_sync;
+pub mod csl_engine;
 pub mod csl_styles;
 pub mod custom_props;
 pub mod detect;
@@ -92,9 +93,15 @@ pub use bib_sync::{
     mutate_zotero_citation_items, mutate_zotero_citation_items_with_opts,
     mutate_zotero_citation_items_with_specs, remove_zotero_citation_fields, strip_csl_inline_html,
     sync_zotero_citation_previews, sync_zotero_citation_previews_in_parts,
+    sync_zotero_citation_previews_in_parts_with_csl,
     sync_zotero_citation_previews_in_parts_with_options,
-    sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_options,
-    sync_zotero_citation_previews_with_opts,
+    sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_csl,
+    sync_zotero_citation_previews_with_options, sync_zotero_citation_previews_with_opts,
+};
+pub use csl_engine::{
+    CollapseMode, CompiledCslStyle, CslBibliographySection, CslCitationInput, CslCitationSection,
+    CslFormatting, CslInheritableOptions, CslLayout, CslNode, CslRenderedCitation,
+    CslRenderedDocument, CslStyleClass, DemoteNonDroppingParticle, PageRangeFormat, TextCase,
 };
 pub use csl_styles::{
     CslFetchOptions, CslRemoteSearchOptions, CslSourceOverride, CslStyleInfo, JournalAlias,
@@ -149,7 +156,7 @@ pub use word_sources::{WordSourceEntry, parse_word_sources_xml, scan_word_source
 pub use zotero_db::{
     ZoteroDbDiscovery, ZoteroDbInfo, ZoteroExtraMetadata, ZoteroLibraryInfo, ZoteroSearchFilter,
     ZoteroSqliteBackend, apply_auto_language_normalization, discover_zotero_data_dir,
-    discover_zotero_db, discover_zotero_db_with_roots, discover_zotero_styles_dir,
+    discover_zotero_db, discover_zotero_db_with_roots, discover_zotero_styles_dir, expand_tilde,
     infer_entry_language, normalize_bcp47_language, open_zotero_readonly, parse_profiles_ini,
     parse_zotero_data_dir_from_prefs, parse_zotero_extra, resolve_db_candidate,
     wordx_fallback_styles_dir,

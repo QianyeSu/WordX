@@ -1095,7 +1095,7 @@ pub fn search_csl_styles(
     })
 }
 
-fn infer_preview_style(
+pub(crate) fn infer_preview_style(
     slug: &str,
     citation_format: Option<&str>,
     default_locale: Option<&str>,
