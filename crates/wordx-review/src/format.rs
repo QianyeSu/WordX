@@ -4423,6 +4423,7 @@ mod tests {
             font: "Cambria Math".to_string(),
             fix_minus: true,
             normalize_sty: true,
+            ..Default::default()
         };
 
         // Scoped to p1 + table cell p2 (Range(1, 3)): p0 must remain untouched.

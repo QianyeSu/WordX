@@ -2933,6 +2933,7 @@ pub fn apply_format_math(
         font: font.to_string(),
         fix_minus,
         normalize_sty,
+        ..Default::default()
     };
     let (updated, rep) = format_math(&doc_xml, &opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
@@ -2960,6 +2961,7 @@ pub fn cmd_format_math(
         font,
         fix_minus,
         normalize_sty,
+        &[],
         commit,
         json_out,
     )
@@ -2977,6 +2979,7 @@ pub fn cmd_format_math_with_scope(
     font: &str,
     fix_minus: bool,
     normalize_sty: bool,
+    upright_tokens: &[String],
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -3006,6 +3009,11 @@ pub fn cmd_format_math_with_scope(
         font: font.to_string(),
         fix_minus,
         normalize_sty,
+        upright_tokens: upright_tokens
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
     };
     let (updated, report) =
         format_math_in_scope(&doc_xml, styles_xml.as_deref(), scope.as_ref(), &opts)
@@ -3041,13 +3049,14 @@ pub fn cmd_format_math_with_scope(
             format!(", patched_paras=[{}]", list.join(","))
         };
         println!(
-            "{prefix} Normalized math ({} block(s), {} run(s)): font='{}' (updated={}, inserted={}), sty={}, minus_fixed={}{}{}",
+            "{prefix} Normalized math ({} block(s), {} run(s)): font='{}' (updated={}, inserted={}), sty={}, runs_split={}, minus_fixed={}{}{}",
             out.report.math_blocks_scanned,
             out.report.runs_scanned,
             out.report.font,
             out.report.fonts_updated,
             out.report.fonts_inserted,
             out.report.sty_normalized,
+            out.report.runs_split,
             out.report.minus_fixed,
             patched_note,
             out.destination
@@ -3055,6 +3064,9 @@ pub fn cmd_format_math_with_scope(
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
         );
+        for warn in &out.report.warnings {
+            println!("[WARN] {warn}");
+        }
     }
     Ok(())
 }
@@ -3925,6 +3937,7 @@ mod tests {
             "Cambria Math",
             true,
             true,
+            &[],
             CommitOptions::default(),
             false,
         )
@@ -3949,5 +3962,83 @@ mod tests {
         );
         let settings_after = pkg_after.read_part_string("word/settings.xml").unwrap();
         assert_eq!(parse_compatibility_mode(&settings_after), Some(15));
+    }
+
+    #[test]
+    fn issue_334_cmd_format_math_upright_tokens_and_fix_minus_warning() {
+        let dir = crate::config::TempDirGuard::create_unique("wordx_format_math_334");
+        let path = dir.path().join("math_334.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Math 334"), None, true).unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><m:oMath><m:r><m:t>x+SH-LH+c</m:t></m:r><m:r><m:t>lat-p</m:t></m:r></m:oMath></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // First pass with fix_minus=false and upright_tokens=["c"] splits run and retains ASCII '-'
+        cmd_format_math_with_scope(
+            &path,
+            None,
+            true,
+            false,
+            None,
+            None,
+            &ScopeQuery::default(),
+            "Cambria Math",
+            false,
+            true,
+            &["c".to_string()],
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_mid = DocxPackage::open(&path).unwrap();
+        let doc_mid = pkg_mid.read_part_string("word/document.xml").unwrap();
+        assert!(doc_mid.contains(r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>c</m:t></m:r>"#), "{doc_mid}");
+        assert!(doc_mid.contains("<m:t>-</m:t>"), "{doc_mid}");
+        assert!(doc_mid.contains("<m:t>lat-p</m:t>"), "{doc_mid}");
+
+        // Second pass with fix_minus=true fixes the split '-' run to U+2212 while leaving lat-p intact
+        cmd_format_math_with_scope(
+            &path,
+            None,
+            true,
+            false,
+            None,
+            None,
+            &ScopeQuery::default(),
+            "Cambria Math",
+            true,
+            true,
+            &["c".to_string()],
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_after = DocxPackage::open(&path).unwrap();
+        let doc_after = pkg_after.read_part_string("word/document.xml").unwrap();
+        assert!(
+            doc_after.contains("<m:t>− </m:t>") || doc_after.contains("<m:t>−</m:t>"),
+            "{doc_after}"
+        );
+        assert!(doc_after.contains("<m:t>lat-p</m:t>"), "{doc_after}");
+        assert!(wordx_omml::lint_omml(&doc_after).is_empty());
     }
 }

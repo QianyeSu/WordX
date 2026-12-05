@@ -5549,6 +5549,7 @@ fn dispatch_tool_with_hashes(
                         .unwrap_or("Cambria Math");
                     let fix_minus = opt_bool(args, "fix_minus", false);
                     let normalize_sty = opt_bool(args, "normalize_sty", true);
+                    let upright_tokens = parse_str_list_arg(args, "upright_tokens");
                     let scope_query = parse_mcp_scope_query(args)?;
                     let scope = if !opt_bool(args, "all", false)
                         && opt_str(args, "range").is_none()
@@ -5569,6 +5570,7 @@ fn dispatch_tool_with_hashes(
                         font: font.to_string(),
                         fix_minus,
                         normalize_sty,
+                        upright_tokens,
                     };
                     let (updated_math, rep) = format_math_in_scope(
                         &doc_xml,
@@ -9056,8 +9058,9 @@ fn build_tool_definitions() -> Vec<Value> {
                     "update_fields_on_open": { "type": "boolean" },
                     "latin_font": { "type": "string" },
                     "cjk_font": { "type": "string" },
-                    "fix_minus": { "type": "boolean" },
-                    "normalize_sty": { "type": "boolean" },
+                    "fix_minus": { "type": "boolean", "description": "For target=math: convert ASCII '-' inside <m:t> to Unicode minus '−' (U+2212); defaults to false" },
+                    "normalize_sty": { "type": "boolean", "description": "For target=math: normalize <m:sty> and split merged operator/Roman-identifier math runs; defaults to true" },
+                    "upright_tokens": { "type": ["string", "array"], "items": { "type": "string" }, "description": "For target=math: additional tokens to force upright (<m:sty m:val=\"p\"/>), comma-separated string or array (e.g. 'O,A,c')" },
                     "text": { "type": "string" },
                     "angle": { "type": "integer" },
                     "clear": { "type": "boolean" },
@@ -12739,6 +12742,93 @@ mod tests {
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_format_math_upright_tokens_split_and_fix_minus_warning() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_math_334");
+        let dir = _dir_guard.path().to_path_buf();
+        let docx_path = dir.join("math_334.docx");
+        apply_new(&docx_path, "blank", "a4", Some("Math 334"), None, true).unwrap();
+
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><m:oMath><m:r><m:t>x+SH-LH+c</m:t></m:r><m:r><m:t>lat-p</m:t></m:r></m:oMath></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p_s = docx_path.display().to_string();
+
+        // Call without fix_minus (defaults to false) and with upright_tokens="O,A,c".
+        let reqs = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "math", "upright_tokens": "O,A,c" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "math", "fix_minus": true, "upright_tokens": ["O", "A", "c"] } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp}");
+        }
+
+        let r1: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r1["report"]["runs_split"], 1);
+        assert_eq!(r1["report"]["ascii_minus_remaining"], 1);
+        assert_eq!(r1["report"]["warnings"].as_array().unwrap().len(), 1);
+        assert!(
+            r1["report"]["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("--fix-minus")
+        );
+
+        let r2: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r2["report"]["minus_fixed"], 1);
+        assert_eq!(r2["report"]["ascii_minus_remaining"], 0);
+        assert!(r2["report"]["warnings"].as_array().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

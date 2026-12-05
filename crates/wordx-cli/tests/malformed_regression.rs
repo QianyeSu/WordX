@@ -335,6 +335,7 @@ fn skips_deeply_nested_mc_fallback_without_leakage_or_corruption() {
             font: "Cambria Math".to_string(),
             fix_minus: true,
             normalize_sty: true,
+            ..Default::default()
         },
     )
     .unwrap();
