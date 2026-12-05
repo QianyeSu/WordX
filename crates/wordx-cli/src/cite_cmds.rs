@@ -8,28 +8,30 @@ use wordx_cite::{
     AuthorCase, BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationAuditOptions,
     CitationInsertMode, CitationItemSpec, CitationKind, CiteAuditReport, CiteImportOptions,
     CiteMergeOptions, CiteMergeReport, CiteRemoveOptions, CiteRemoveReport, CiteRepairReport,
-    CslFetchOptions, CslRemoteSearchOptions, CslSourceOverride, CustomXmlCiteMetadata,
-    DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport,
-    MutateCitationResult, PreviewCiteStyle, RelinkPlainReport, RemoteStyleSearchReport,
-    RepairOptions, ResolvedCitationItem, ResolvedJournalStyle, StyleFetchReport,
-    StyleInstallReport, StyleListReport, StyleRemoveReport, StyleSearchReport, SyncItemDataOptions,
-    SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport,
-    UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
-    ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
-    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts_with_options,
-    build_zotero_bib_field_xml, collect_cited_keys_and_dois, detect_citations_in_part,
-    discover_zotero_styles_dir, ensure_custom_props_in_content_types,
-    ensure_custom_props_in_root_rels, ensure_zotero_prefs, export_embedded_citations_in_parts,
-    fetch_csl_style, format_author_year_items, generate_citation_id, get_csl_style_info,
-    import_bib_files_to_zotero_with_opts, inspect_custom_xml_zotero_metadata, install_csl_style,
-    list_csl_styles, mark_zotero_has_bibliography, merge_zotero_citation_fields_in_parts,
+    CompiledCslStyle, CslFetchOptions, CslRemoteSearchOptions, CslSourceOverride,
+    CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder,
+    ExportedBibReport, MutateCitationResult, PreviewCiteStyle, RelinkPlainReport,
+    RemoteStyleSearchReport, RepairOptions, ResolvedCitationItem, ResolvedJournalStyle,
+    StyleFetchReport, StyleInstallReport, StyleListReport, StyleRemoveReport, StyleSearchReport,
+    SyncItemDataOptions, SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions,
+    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
+    ZoteroImportReport, ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
+    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
+    audit_citations_in_parts_with_options, build_zotero_bib_field_xml, collect_cited_keys_and_dois,
+    detect_citations_in_part, discover_zotero_styles_dir, ensure_custom_props_in_content_types,
+    ensure_custom_props_in_root_rels, ensure_zotero_prefs, expand_tilde,
+    export_embedded_citations_in_parts, fetch_csl_style, format_author_year_items,
+    generate_citation_id, get_csl_style_info, import_bib_files_to_zotero_with_opts,
+    inspect_custom_xml_zotero_metadata, install_csl_style, list_csl_styles,
+    mark_zotero_has_bibliography, merge_zotero_citation_fields_in_parts,
     mutate_zotero_citation_items_with_opts, parse_bib_export_format, read_zotero_prefs,
     redact_home_path, relink_plain_citations_in_parts, remove_csl_style,
     remove_zotero_citation_fields, repair_citations_in_parts_with_options, resolve_journal_style,
     resolved_item_to_citation_item, scan_word_sources_in_parts, search_csl_styles,
-    search_remote_csl_styles, sync_zotero_citation_previews_in_parts_with_options,
-    sync_zotero_itemdata_in_parts, unformat_endnote_citations_in_parts,
-    upgrade_temp_citations_in_parts, validate_citations, write_zotero_prefs,
+    search_remote_csl_styles, sync_zotero_citation_previews_in_parts_with_csl,
+    sync_zotero_citation_previews_in_parts_with_options, sync_zotero_itemdata_in_parts,
+    unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, validate_citations,
+    write_zotero_prefs,
 };
 use wordx_pkg::{DocxPackage, decode_xml_bytes_to_string};
 use wordx_review::{
@@ -2232,11 +2234,10 @@ pub fn parse_preview_cite_style(raw: &str) -> Result<PreviewCiteStyle, String> {
     }
 }
 
-pub fn apply_cite_sync_preview_with_options(
-    pkg: &mut DocxPackage,
-    style_mode: PreviewCiteStyle,
-    opts: SyncPreviewOptions,
-) -> Result<SyncPreviewReport, String> {
+fn collect_sync_preview_parts(
+    pkg: &DocxPackage,
+    with_bib: bool,
+) -> Result<Vec<(String, String)>, String> {
     let mut part_pairs = Vec::new();
     for fixed in [
         "word/document.xml",
@@ -2248,12 +2249,45 @@ pub fn apply_cite_sync_preview_with_options(
             part_pairs.push((fixed.to_string(), xml));
         }
     }
-    if opts.with_bib && pkg.has_part("word/styles.xml") {
+    if with_bib && pkg.has_part("word/styles.xml") {
         let styles_xml = pkg
             .read_part_string("word/styles.xml")
             .map_err(|e| e.to_string())?;
         part_pairs.push(("word/styles.xml".to_string(), styles_xml));
     }
+    Ok(part_pairs)
+}
+
+pub fn resolve_compiled_csl_style(
+    csl_ref: &str,
+    styles_dir: Option<&Path>,
+) -> Result<CompiledCslStyle, String> {
+    let raw = csl_ref.trim();
+    if raw.is_empty() {
+        return Err("empty CSL style reference".to_string());
+    }
+    let direct = expand_tilde(Path::new(raw));
+    if direct.is_file() {
+        return CompiledCslStyle::from_file(&direct, styles_dir).map_err(|e| e.to_string());
+    }
+    let resolved = resolve_journal_style(raw, styles_dir).map_err(|e| e.to_string())?;
+    if let Some(ref inst) = resolved.installed_path {
+        let p = expand_tilde(Path::new(inst));
+        if p.is_file() {
+            return CompiledCslStyle::from_file(&p, styles_dir).map_err(|e| e.to_string());
+        }
+    }
+    Err(format!(
+        "CSL style '{raw}' has no local .csl file installed (pass a path to a .csl file or install it into --styles-dir)"
+    ))
+}
+
+pub fn apply_cite_sync_preview_with_options(
+    pkg: &mut DocxPackage,
+    style_mode: PreviewCiteStyle,
+    opts: SyncPreviewOptions,
+) -> Result<SyncPreviewReport, String> {
+    let part_pairs = collect_sync_preview_parts(pkg, opts.with_bib)?;
     let parts_ref: Vec<(&str, &str)> = part_pairs
         .iter()
         .map(|(n, x)| (n.as_str(), x.as_str()))
@@ -2265,6 +2299,40 @@ pub fn apply_cite_sync_preview_with_options(
         pkg.set_part_string(&part_name, &updated_xml);
     }
     Ok(rep)
+}
+
+pub fn apply_cite_sync_preview_with_compiled_csl(
+    pkg: &mut DocxPackage,
+    csl_style: &CompiledCslStyle,
+    opts: SyncPreviewOptions,
+) -> Result<SyncPreviewReport, String> {
+    let part_pairs = collect_sync_preview_parts(pkg, opts.with_bib)?;
+    let parts_ref: Vec<(&str, &str)> = part_pairs
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let (updated_parts, rep) =
+        sync_zotero_citation_previews_in_parts_with_csl(&parts_ref, csl_style, opts)
+            .map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in updated_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+    Ok(rep)
+}
+
+pub fn apply_cite_sync_preview_with_csl(
+    pkg: &mut DocxPackage,
+    style_mode: PreviewCiteStyle,
+    csl_ref: Option<&str>,
+    styles_dir: Option<&Path>,
+    opts: SyncPreviewOptions,
+) -> Result<SyncPreviewReport, String> {
+    if let Some(raw) = csl_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let compiled = resolve_compiled_csl_style(raw, styles_dir)?;
+        apply_cite_sync_preview_with_compiled_csl(pkg, &compiled, opts)
+    } else {
+        apply_cite_sync_preview_with_options(pkg, style_mode, opts)
+    }
 }
 
 pub fn parse_author_case(raw: &str) -> Result<AuthorCase, String> {
@@ -2293,6 +2361,7 @@ pub fn apply_cite_sync_preview_with_opts(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_cite_sync_preview(
     input: &Path,
@@ -2304,14 +2373,43 @@ pub fn cmd_cite_sync_preview(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_cite_sync_preview_with_csl(
+        input,
+        output,
+        style_mode_raw,
+        None,
+        None,
+        with_bib,
+        bilingual,
+        author_case_raw,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_sync_preview_with_csl(
+    input: &Path,
+    output: Option<&Path>,
+    style_mode_raw: &str,
+    csl_ref: Option<&str>,
+    styles_dir: Option<&Path>,
+    with_bib: bool,
+    bilingual: bool,
+    author_case_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let style_mode = parse_preview_cite_style(style_mode_raw)?;
     let author_case = parse_author_case(author_case_raw)?;
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_cite_sync_preview_with_options(
+    let rep = apply_cite_sync_preview_with_csl(
         &mut pkg,
         style_mode,
+        csl_ref,
+        styles_dir,
         SyncPreviewOptions {
             with_bib,
             bilingual,
@@ -2329,8 +2427,13 @@ pub fn cmd_cite_sync_preview(
         } else {
             String::new()
         };
+        let engine_note = rep
+            .engine
+            .as_deref()
+            .map(|e| format!(", engine={e}"))
+            .unwrap_or_default();
         println!(
-            "{prefix} Synced {} of {} Zotero citation preview(s) ({} unique reference(s), mode={:?}{bib_note}){}",
+            "{prefix} Synced {} of {} Zotero citation preview(s) ({} unique reference(s), mode={:?}{engine_note}{bib_note}){}",
             rep.fields_updated,
             rep.fields_scanned,
             rep.unique_references,
@@ -2345,6 +2448,9 @@ pub fn cmd_cite_sync_preview(
                 "  field #{}: '{}' -> '{}'",
                 c.field_index, c.before, c.after
             );
+        }
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
         }
     }
     Ok(())
@@ -4268,6 +4374,8 @@ pub struct CiteSwitchStyleReport {
     pub title: String,
     pub citation_format: String,
     pub preview_style: PreviewCiteStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub locale: String,
     pub installed_in_zotero: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4525,28 +4633,81 @@ pub fn apply_cite_switch_style(
     let custom_props_created =
         prefs_created || (!had_custom_props_before && pkg.has_part("docProps/custom.xml"));
 
-    let (fields_scanned, fields_updated, unique_references, bib_entries_updated, preview_changes) =
-        if opts.sync_preview {
-            let preview_rep =
-                apply_cite_sync_preview_with_opts(pkg, resolved.preview_style, opts.with_bib)?;
-            if preview_rep.bib_entries_updated > 0 && prefs.has_bibliography != Some(true) {
-                let bib_patch = ZoteroPrefsPatch {
-                    has_bibliography: Some(true),
-                    ..Default::default()
-                };
-                let (updated, _, _) = apply_cite_prefs_set(pkg, &bib_patch)?;
-                prefs = updated;
+    let (
+        engine,
+        fields_scanned,
+        fields_updated,
+        unique_references,
+        bib_entries_updated,
+        preview_changes,
+    ) = if opts.sync_preview {
+        let mut used_engine: Option<String> = None;
+        let mut preview_rep: Option<SyncPreviewReport> = None;
+        if let Some(ref inst_path) = resolved.installed_path {
+            let expanded = expand_tilde(Path::new(inst_path));
+            let candidate = if expanded.is_file() {
+                Some(expanded)
+            } else {
+                let direct = expand_tilde(Path::new(opts.style.trim()));
+                if direct.is_file() { Some(direct) } else { None }
+            };
+            if let Some(csl_path) = candidate {
+                match CompiledCslStyle::from_file(&csl_path, opts.styles_dir.as_deref()) {
+                    Ok(mut compiled) if !compiled.is_stub() => {
+                        if opts.locale.as_deref().is_some_and(|l| !l.trim().is_empty()) {
+                            compiled.set_locale_override(&effective_locale);
+                        }
+                        let rep = apply_cite_sync_preview_with_compiled_csl(
+                            pkg,
+                            &compiled,
+                            SyncPreviewOptions {
+                                with_bib: opts.with_bib,
+                                bilingual: false,
+                                author_case: AuthorCase::Upper,
+                            },
+                        )?;
+                        warnings.extend(rep.warnings.iter().cloned());
+                        used_engine = Some("csl-1.0.2".to_string());
+                        preview_rep = Some(rep);
+                    }
+                    Ok(_) => {
+                        // Minimal stub .csl without layout nodes: preserve seamless builtin preview.
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "CSL 1.0.2 engine fallback to builtin preview ({:?}): {err}",
+                            resolved.preview_style
+                        ));
+                    }
+                }
             }
-            (
-                preview_rep.fields_scanned,
-                preview_rep.fields_updated,
-                preview_rep.unique_references,
-                preview_rep.bib_entries_updated,
-                preview_rep.changes,
-            )
-        } else {
-            (0, 0, 0, 0, Vec::new())
+        }
+        let preview_rep = match preview_rep {
+            Some(rep) => rep,
+            None => {
+                used_engine = Some("builtin".to_string());
+                apply_cite_sync_preview_with_opts(pkg, resolved.preview_style, opts.with_bib)?
+            }
         };
+        if preview_rep.bib_entries_updated > 0 && prefs.has_bibliography != Some(true) {
+            let bib_patch = ZoteroPrefsPatch {
+                has_bibliography: Some(true),
+                ..Default::default()
+            };
+            let (updated, _, _) = apply_cite_prefs_set(pkg, &bib_patch)?;
+            prefs = updated;
+        }
+        (
+            used_engine,
+            preview_rep.fields_scanned,
+            preview_rep.fields_updated,
+            preview_rep.unique_references,
+            preview_rep.bib_entries_updated,
+            preview_rep.changes,
+        )
+    } else {
+        (None, 0, 0, 0, 0, Vec::new())
+    };
 
     if !resolved.installed {
         let dir_hint = styles_dir_display
@@ -4573,6 +4734,7 @@ pub fn apply_cite_switch_style(
         title: resolved.title,
         citation_format: resolved.citation_format,
         preview_style: resolved.preview_style,
+        engine,
         locale: effective_locale,
         installed_in_zotero: resolved.installed,
         installed_path: resolved.installed_path.map(|p| redact_home_path(&p)),
@@ -6218,5 +6380,111 @@ mod tests {
 
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_style_uses_csl_102_engine_for_full_csl_and_falls_back_on_missing_parent() {
+        let dir = temp_dir("csl102_switch");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        let parent_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>Custom Brackets</title>
+    <id>http://www.zotero.org/styles/custom-brackets</id>
+    <category citation-format="numeric"/>
+  </info>
+  <macro name="author">
+    <names variable="author">
+      <name name-as-sort-order="all" sort-separator=", " initialize-with=". "/>
+    </names>
+  </macro>
+  <citation collapse="citation-number">
+    <sort><key variable="citation-number"/></sort>
+    <layout prefix="[REF-" suffix="]" delimiter=",">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <text variable="citation-number" prefix="[REF-" suffix="] "/>
+      <text macro="author" suffix=". "/>
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+        fs::write(styles_dir.join("custom-brackets.csl"), parent_csl).unwrap();
+
+        let dep_ok_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" default-locale="en-GB">
+  <info>
+    <title>Custom Brackets Dependent</title>
+    <id>http://www.zotero.org/styles/custom-brackets-dep</id>
+    <link rel="independent-parent" href="http://www.zotero.org/styles/custom-brackets"/>
+    <category citation-format="numeric"/>
+  </info>
+</style>"#;
+        fs::write(styles_dir.join("custom-brackets-dep.csl"), dep_ok_csl).unwrap();
+
+        let dep_missing_parent_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" default-locale="en-US">
+  <info>
+    <title>Orphan Dependent</title>
+    <id>http://www.zotero.org/styles/orphan-dep</id>
+    <link rel="independent-parent" href="http://www.zotero.org/styles/nonexistent-parent"/>
+    <category citation-format="numeric"/>
+  </info>
+</style>"#;
+        fs::write(styles_dir.join("orphan-dep.csl"), dep_missing_parent_csl).unwrap();
+
+        // 1. Installed dependent style loads parent from styles_dir and renders via csl-1.0.2
+        let mut pkg = build_switch_style_fixture(true);
+        let rep = apply_cite_switch_style(
+            &mut pkg,
+            &CiteSwitchStyleOptions {
+                style: "custom-brackets-dep".to_string(),
+                locale: None,
+                sync_preview: true,
+                with_bib: true,
+                init_bib_after: None,
+                styles_dir: Some(styles_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.engine.as_deref(), Some("csl-1.0.2"));
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        assert_eq!(idx.fields[0].display_text, "[REF-1]");
+        assert!(
+            doc_xml.contains("[REF-1] Smith, A. Numerical Solver Study SMITH2022."),
+            "{doc_xml}"
+        );
+
+        // 2. Dependent style whose parent is missing falls back cleanly to builtin with warning
+        let rep_fb = apply_cite_switch_style(
+            &mut pkg,
+            &CiteSwitchStyleOptions {
+                style: "orphan-dep".to_string(),
+                locale: None,
+                sync_preview: true,
+                with_bib: true,
+                init_bib_after: None,
+                styles_dir: Some(styles_dir),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_fb.engine.as_deref(), Some("builtin"));
+        assert!(
+            rep_fb
+                .warnings
+                .iter()
+                .any(|w| w.contains("CSL 1.0.2 engine fallback")),
+            "{:?}",
+            rep_fb.warnings
+        );
     }
 }

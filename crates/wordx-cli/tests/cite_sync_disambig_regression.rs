@@ -406,3 +406,150 @@ fn cli_sync_preview_numeric_preserves_prefix_label_locator_and_suffix() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zotero_free_e2e_bib_inject_bib_init_csl_sync_preview_validate_and_unlink() {
+    let dir = temp_test_dir("zotero_free_csl_e2e");
+    let docx_path = dir.join("manuscript.docx");
+    let bib_path = dir.join("refs.bib");
+    let csl_path = dir.join("nature-e2e.csl");
+
+    fs::write(
+        &bib_path,
+        r#"@article{Smith2023,
+  author = {Smith, Alice and Doe, Bob},
+  title = {Hadley Cell Widening},
+  journal = {Nature},
+  year = {2023},
+  volume = {615},
+  pages = {100-108}
+}
+@article{Lee2024,
+  author = {Lee, Chris},
+  title = {Walker Circulation Trends},
+  journal = {Science},
+  year = {2024},
+  volume = {384},
+  pages = {20-28}
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &csl_path,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US" page-range-format="minimal">
+  <info>
+    <title>Nature E2E</title>
+    <id>http://www.zotero.org/styles/nature-e2e</id>
+    <category citation-format="numeric"/>
+  </info>
+  <macro name="author">
+    <names variable="author">
+      <name name-as-sort-order="all" sort-separator=", " initialize-with=". " and="symbol" delimiter=", " delimiter-precedes-last="never"/>
+    </names>
+  </macro>
+  <citation collapse="citation-number">
+    <sort><key variable="citation-number"/></sort>
+    <layout vertical-align="sup" delimiter=",">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography second-field-align="flush">
+    <layout suffix=".">
+      <text variable="citation-number" suffix="."/>
+      <group delimiter=". ">
+        <text macro="author"/>
+        <text variable="title"/>
+        <group delimiter=", ">
+          <text variable="container-title" font-style="italic"/>
+          <text variable="volume" font-weight="bold"/>
+          <text variable="page"/>
+        </group>
+        <date variable="issued" prefix="(" suffix=")">
+          <date-part name="year"/>
+        </date>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#,
+    )
+    .unwrap();
+
+    save_doc_with_paragraphs(
+        &docx_path,
+        &[
+            "<w:r><w:t>Tropical circulation shifts.</w:t></w:r>".to_string(),
+            "<w:r><w:t>References</w:t></w:r>".to_string(),
+        ],
+    );
+
+    let bin = env!("CARGO_BIN_EXE_wordx");
+    let run_ok = |args: &[&str]| -> String {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "cmd {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let doc_s = docx_path.to_str().unwrap();
+    let bib_s = bib_path.to_str().unwrap();
+    let csl_s = csl_path.to_str().unwrap();
+
+    // 1. cite inject from .bib
+    run_ok(&[
+        "cite",
+        "inject",
+        doc_s,
+        "--para",
+        "p0",
+        "--keys",
+        "Smith2023,Lee2024",
+        "--bib",
+        bib_s,
+    ]);
+
+    // 2. cite bib-init
+    run_ok(&["cite", "bib-init", doc_s, "--after", "p1"]);
+
+    // 3. cite sync-preview --csl <file.csl> --with-bib
+    let sync_json = run_ok(&[
+        "cite",
+        "sync-preview",
+        doc_s,
+        "--csl",
+        csl_s,
+        "--with-bib",
+        "--json",
+    ]);
+    let sync_val: Value = serde_json::from_str(&sync_json).unwrap();
+    assert_eq!(sync_val["engine"], "csl-1.0.2");
+    assert_eq!(sync_val["bib_entries_updated"], 2);
+    assert_eq!(sync_val["changes"][0]["after"], "1,2");
+
+    // 4. validate
+    run_ok(&["validate", doc_s]);
+
+    // 5. cite unlink
+    let unlinked_path = dir.join("manuscript_unlinked.docx");
+    let unlinked_s = unlinked_path.to_str().unwrap();
+    run_ok(&[
+        "cite", "unlink", doc_s, "--output", unlinked_s, "--kinds", "all",
+    ]);
+    run_ok(&["validate", unlinked_s]);
+
+    let final_pkg = DocxPackage::open(&unlinked_path).unwrap();
+    let final_xml = final_pkg.read_part_string("word/document.xml").unwrap();
+    assert!(!final_xml.contains("ADDIN ZOTERO_ITEM"));
+    assert!(!final_xml.contains("ADDIN ZOTERO_BIBL"));
+    assert!(final_xml.contains("Smith, A. &amp; Doe, B."));
+    assert!(final_xml.contains("100\u{2013}8"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

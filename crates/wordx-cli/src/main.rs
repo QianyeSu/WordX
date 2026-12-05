@@ -23,7 +23,7 @@ use cite_cmds::{
     cmd_cite_repair_with_options, cmd_cite_search_with_bbt_and_library, cmd_cite_styles_fetch,
     cmd_cite_styles_info, cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_remove,
     cmd_cite_styles_search, cmd_cite_styles_search_remote, cmd_cite_switch_style,
-    cmd_cite_sync_itemdata, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
+    cmd_cite_sync_itemdata, cmd_cite_sync_preview_with_csl, cmd_cite_unformat_endnote,
     cmd_cite_upgrade_temp_in_library, parse_citation_mode,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -1923,6 +1923,12 @@ enum CiteCmd {
         file: PathBuf,
         #[arg(long, default_value = "nature")]
         style_mode: String,
+        /// Optional path to a .csl file or installed CSL style slug/alias to evaluate via CSL 1.0.2 engine
+        #[arg(long)]
+        csl: Option<String>,
+        /// Optional Zotero styles directory used to resolve CSL slugs or dependent style parents
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
         #[arg(long)]
         with_bib: bool,
         #[arg(long)]
@@ -5837,6 +5843,8 @@ fn run_main() -> u8 {
             CiteCmd::SyncPreview {
                 file,
                 style_mode,
+                csl,
+                styles_dir,
                 with_bib,
                 bilingual,
                 author_case,
@@ -5845,10 +5853,12 @@ fn run_main() -> u8 {
                 word_sync,
                 if_match,
                 json,
-            } => cmd_cite_sync_preview(
+            } => cmd_cite_sync_preview_with_csl(
                 &file,
                 output.as_deref(),
                 &style_mode,
+                csl.as_deref(),
+                styles_dir.as_deref(),
                 with_bib,
                 bilingual,
                 &author_case,

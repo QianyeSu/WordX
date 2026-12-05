@@ -51,7 +51,7 @@ use crate::cite_cmds::{
     apply_cite_repair_with_options, apply_cite_styles_fetch, apply_cite_styles_info,
     apply_cite_styles_install, apply_cite_styles_list, apply_cite_styles_remove,
     apply_cite_styles_search, apply_cite_styles_search_remote, apply_cite_switch_style,
-    apply_cite_sync_itemdata, apply_cite_sync_preview_with_options, apply_cite_unformat_endnote,
+    apply_cite_sync_itemdata, apply_cite_sync_preview_with_csl, apply_cite_unformat_endnote,
     apply_cite_upgrade_temp_in_library, build_inject_item_specs, list_zotero_libraries,
     parse_author_case, parse_citation_mode, parse_csl_json_items_str, parse_preview_cite_style,
     read_csl_json_items_file, resolve_bib_export_format, resolve_inject_display_and_locator_label,
@@ -7358,10 +7358,20 @@ fn dispatch_tool_with_hashes(
                         parse_author_case(opt_str(args, "author_case").unwrap_or("upper"))?;
                     let mode =
                         parse_preview_cite_style(opt_str(args, "style_mode").unwrap_or("nature"))?;
+                    let csl_ref = match opt_str(args, "csl") {
+                        Some(raw) => Some(validate_mcp_style_ref(raw, sandbox)?),
+                        None => None,
+                    };
+                    let styles_dir = match opt_str(args, "styles_dir") {
+                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
+                        None => None,
+                    };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_sync_preview_with_options(
+                    let rep = apply_cite_sync_preview_with_csl(
                         &mut pkg,
                         mode,
+                        csl_ref.as_deref(),
+                        styles_dir.as_deref(),
                         wordx_cite::SyncPreviewOptions {
                             with_bib,
                             bilingual,
@@ -9461,6 +9471,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "harden_bib_style": { "type": "boolean" },
                     "superscript": { "type": "boolean" },
                     "style": { "type": "string" },
+                    "csl": { "type": "string" },
                     "style_ref": { "type": "string" },
                     "styles_dir": { "type": "string" },
                     "slug_or_url": { "type": "string" },
@@ -21125,5 +21136,130 @@ mod tests {
         assert!(final_xml.contains("PlotAlpha"));
         assert!(final_xml.contains("PlotAlpha_2"));
         assert!(final_xml.contains("Arial"));
+    }
+
+    #[test]
+    fn mcp_cite_sync_preview_supports_csl_and_styles_dir_keeping_50_tools() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50, "MCP tool ceiling must stay exactly 50");
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("mcp_csl_102");
+        let dir = _dir_guard.path().to_path_buf();
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+        let csl_path = styles_dir.join("custom-mcp.csl");
+        fs::write(
+            &csl_path,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>Custom MCP Style</title>
+    <id>http://www.zotero.org/styles/custom-mcp</id>
+    <category citation-format="numeric"/>
+  </info>
+  <citation>
+    <layout prefix="{{" suffix="}}" delimiter=",">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <text variable="citation-number" prefix="{{" suffix="}} "/>
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#,
+        )
+        .unwrap();
+
+        let doc_path = dir.join("paper.docx");
+        let e1 = wordx_cite::BibEntry {
+            key: "K1".to_string(),
+            uri: "http://zotero.org/users/1/items/K1".to_string(),
+            title: "Atmospheric Overturning".to_string(),
+            first_author: "Smith".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": "K1",
+                "type": "article-journal",
+                "title": "Atmospheric Overturning",
+                "author": [{ "family": "Smith", "given": "Alice" }],
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+        let f1 = wordx_cite::ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "?", false).unwrap();
+        let bibl = wordx_cite::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
+        wordx_pkg::create_new_docx(
+            &doc_path,
+            &wordx_pkg::NewDocOptions {
+                preset: wordx_pkg::NewDocPreset::Blank,
+                paper: wordx_pkg::PaperPreset::A4,
+                title: None,
+                author: None,
+                force: true,
+            },
+        )
+        .unwrap();
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Test</w:t></w:r>{f1}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:p>{bibl}</w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+                f1 = f1,
+                bibl = bibl,
+            ),
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let doc_s = doc_path.display().to_string();
+        let sd_s = styles_dir.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "sync",
+                        "file": &doc_s,
+                        "csl": "custom-mcp",
+                        "styles_dir": &sd_s,
+                        "with_bib": true
+                    }
+                }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let body: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(body["report"]["engine"], "csl-1.0.2");
+        assert_eq!(body["report"]["changes"][0]["after"], "{{1}}");
+        assert_eq!(body["report"]["bib_entries_updated"], 1);
     }
 }

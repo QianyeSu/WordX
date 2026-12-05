@@ -15,6 +15,7 @@ use crate::CiteError;
 use crate::backend::{
     BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item,
 };
+use crate::csl_engine::{CompiledCslStyle, CslCitationInput};
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 use crate::validate::validate_citations;
 use crate::zotero_db::{normalize_doi_value, parse_zotero_extra};
@@ -69,12 +70,18 @@ pub struct SyncPreviewItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPreviewReport {
     pub style: PreviewCiteStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csl_id: Option<String>,
     pub fields_scanned: usize,
     pub fields_updated: usize,
     pub unique_references: usize,
     #[serde(default)]
     pub bib_entries_updated: usize,
     pub changes: Vec<SyncPreviewItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Summary returned by `mutate_zotero_citation_items`.
@@ -1316,10 +1323,64 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
     )
 }
 
+/// Recomputes `ZOTERO_ITEM` (and optionally `ADDIN ZOTERO_BIBL`) previews using an arbitrary
+/// compiled CSL 1.0.2 stylesheet.
+pub fn sync_zotero_citation_previews_with_csl(
+    doc_xml: &str,
+    csl_style: &CompiledCslStyle,
+    opts: SyncPreviewOptions,
+) -> Result<(String, SyncPreviewReport), CiteError> {
+    let (mut updated_parts, mut report) = sync_zotero_citation_previews_in_parts_with_csl(
+        &[("word/document.xml", doc_xml)],
+        csl_style,
+        opts,
+    )?;
+    for c in &mut report.changes {
+        c.part = None;
+    }
+    let updated_doc = updated_parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc_xml.to_string());
+    Ok((updated_doc, report))
+}
+
+enum PreviewRenderBackend<'a> {
+    Builtin(PreviewCiteStyle),
+    Csl(&'a CompiledCslStyle),
+}
+
 /// Multi-part version of `sync_zotero_citation_previews_with_options`.
 pub fn sync_zotero_citation_previews_in_parts_with_options(
     parts: &[(&str, &str)],
     style_mode: PreviewCiteStyle,
+    opts: SyncPreviewOptions,
+) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
+    sync_zotero_citation_previews_in_parts_internal(
+        parts,
+        PreviewRenderBackend::Builtin(style_mode),
+        opts,
+    )
+}
+
+/// Multi-part CSL 1.0.2 preview synchronization using an arbitrary compiled `.csl` stylesheet,
+/// sharing the exact `PatchSet` / `ZoteroItem` / `ZoteroBibl` / `snapToGrid` / `csl_html_to_ooxml_runs`
+/// pipeline.
+pub fn sync_zotero_citation_previews_in_parts_with_csl(
+    parts: &[(&str, &str)],
+    csl_style: &CompiledCslStyle,
+    opts: SyncPreviewOptions,
+) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
+    sync_zotero_citation_previews_in_parts_internal(
+        parts,
+        PreviewRenderBackend::Csl(csl_style),
+        opts,
+    )
+}
+
+fn sync_zotero_citation_previews_in_parts_internal(
+    parts: &[(&str, &str)],
+    backend: PreviewRenderBackend<'_>,
     opts: SyncPreviewOptions,
 ) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
     let with_bib = opts.with_bib;
@@ -1330,6 +1391,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
         field: wordx_span::FieldSpan,
         payload: Value,
         items: Vec<Value>,
+        note_index: u64,
     }
     struct ParsedBibField {
         part_idx: usize,
@@ -1374,6 +1436,11 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                                 field.index
                             ))
                         })?;
+                    let note_index = payload
+                        .get("properties")
+                        .and_then(|p| p.get("noteIndex"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
 
                     for item in &items {
                         let key = canonical_item_key(item);
@@ -1394,6 +1461,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                         field,
                         payload,
                         items,
+                        note_index,
                     });
                 }
                 CitationKind::ZoteroBibl if with_bib => {
@@ -1406,28 +1474,97 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
         }
     }
 
-    let disambig = build_year_disambiguation(&unique_refs, style_mode);
+    let (
+        report_style,
+        engine_name,
+        csl_id,
+        csl_warnings,
+        rendered_citations,
+        rendered_bib_lines,
+        unique_references,
+    ) = match backend {
+        PreviewRenderBackend::Builtin(style_mode) => {
+            let disambig = build_year_disambiguation(&unique_refs, style_mode);
+            let mut cit_outputs = Vec::with_capacity(parsed_fields.len());
+            for pf in &parsed_fields {
+                let pair = match style_mode {
+                    PreviewCiteStyle::NatureNumeric
+                    | PreviewCiteStyle::Gbt7714Numeric
+                    | PreviewCiteStyle::IeeeNumeric => {
+                        format_numeric_items(&pf.items, style_mode, &ref_to_num)
+                    }
+                    PreviewCiteStyle::AuthorYear
+                    | PreviewCiteStyle::Gbt7714AuthorYear
+                    | PreviewCiteStyle::Apa7 => (
+                        format_author_year_items_with_style(&pf.items, style_mode, &disambig),
+                        false,
+                    ),
+                };
+                cit_outputs.push(pair);
+            }
+            let bib_lines = if with_bib && !bib_fields.is_empty() {
+                format_bibliography_entries(
+                    &unique_refs,
+                    style_mode,
+                    &disambig,
+                    bilingual,
+                    author_case,
+                )
+            } else {
+                Vec::new()
+            };
+            (
+                style_mode,
+                Some("builtin".to_string()),
+                None,
+                Vec::new(),
+                cit_outputs,
+                bib_lines,
+                ref_to_num.len(),
+            )
+        }
+        PreviewRenderBackend::Csl(csl_style) => {
+            let inputs: Vec<CslCitationInput> = parsed_fields
+                .iter()
+                .map(|pf| CslCitationInput {
+                    items: pf.items.clone(),
+                    note_index: pf.note_index,
+                })
+                .collect();
+            let rendered = csl_style.render_document(&inputs, canonical_item_key);
+            let cit_outputs: Vec<(String, bool)> = rendered
+                .citations
+                .into_iter()
+                .map(|c| (c.html, c.superscript))
+                .collect();
+            let bib_lines = if with_bib && !bib_fields.is_empty() {
+                rendered.bibliography
+            } else {
+                Vec::new()
+            };
+            (
+                csl_style.inferred_preview_style(),
+                Some("csl-1.0.2".to_string()),
+                if csl_style.id.is_empty() {
+                    None
+                } else {
+                    Some(csl_style.id.clone())
+                },
+                rendered.warnings,
+                cit_outputs,
+                bib_lines,
+                rendered.unique_references,
+            )
+        }
+    };
+
     let fields_scanned = parsed_fields.len();
-    let unique_references = ref_to_num.len();
     let mut part_patches: Vec<PatchSet> = (0..parts.len()).map(|_| PatchSet::new()).collect();
     let mut changes = Vec::new();
 
-    for mut pf in parsed_fields {
+    for (mut pf, (new_label, superscript)) in parsed_fields.into_iter().zip(rendered_citations) {
         let part_name = parts[pf.part_idx].0;
         let part_xml = parts[pf.part_idx].1;
-        let (new_label, superscript) = match style_mode {
-            PreviewCiteStyle::NatureNumeric
-            | PreviewCiteStyle::Gbt7714Numeric
-            | PreviewCiteStyle::IeeeNumeric => {
-                format_numeric_items(&pf.items, style_mode, &ref_to_num)
-            }
-            PreviewCiteStyle::AuthorYear
-            | PreviewCiteStyle::Gbt7714AuthorYear
-            | PreviewCiteStyle::Apa7 => (
-                format_author_year_items_with_style(&pf.items, style_mode, &disambig),
-                false,
-            ),
-        };
 
         let plain_label = strip_csl_inline_html(&new_label);
         let expected_formatted = csl_html_to_rtf_with_base(&new_label, superscript);
@@ -1483,13 +1620,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
     let mut bib_entries_updated = 0usize;
     let doc_has_grid = parts.iter().any(|(_, xml)| xml.contains("<w:docGrid"));
     if with_bib && !bib_fields.is_empty() {
-        let bib_lines = format_bibliography_entries(
-            &unique_refs,
-            style_mode,
-            &disambig,
-            bilingual,
-            author_case,
-        );
+        let bib_lines = rendered_bib_lines;
         for bf in bib_fields {
             let part_xml = parts[bf.part_idx].1;
             let field_slice = bf.field.full_span.slice(part_xml);
@@ -1616,12 +1747,15 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
     Ok((
         updated_parts,
         SyncPreviewReport {
-            style: style_mode,
+            style: report_style,
+            engine: engine_name,
+            csl_id,
             fields_scanned,
             fields_updated,
             unique_references,
             bib_entries_updated,
             changes,
+            warnings: csl_warnings,
         },
     ))
 }
@@ -7594,5 +7728,153 @@ mod tests {
         assert_eq!(trk_idx.paragraphs[0].final_text, "Alpha .");
         assert_eq!(trk_idx.paragraphs[0].original_text, "Alpha [1].");
         assert!(!trk_xml.contains("cidTrk2"));
+    }
+
+    #[test]
+    fn sync_previews_with_csl_renders_superscript_italic_bold_bib_and_preserves_ignorable() {
+        let csl_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>Custom Nature</title>
+    <id>http://www.zotero.org/styles/custom-nature</id>
+    <category citation-format="numeric"/>
+  </info>
+  <macro name="author">
+    <names variable="author">
+      <name name-as-sort-order="all" sort-separator=", " initialize-with=". " and="symbol" delimiter=", " delimiter-precedes-last="never"/>
+    </names>
+  </macro>
+  <citation collapse="citation-number">
+    <sort><key variable="citation-number"/></sort>
+    <layout vertical-align="sup" delimiter=",">
+      <text variable="citation-number"/>
+    </layout>
+  </citation>
+  <bibliography second-field-align="flush">
+    <layout suffix=".">
+      <text variable="citation-number" suffix="."/>
+      <group delimiter=". ">
+        <text macro="author"/>
+        <text variable="title"/>
+        <group delimiter=", ">
+          <text variable="container-title" font-style="italic"/>
+          <text variable="volume" font-weight="bold"/>
+          <text variable="page"/>
+        </group>
+        <date variable="issued" prefix="(" suffix=")">
+          <date-part name="year"/>
+        </date>
+      </group>
+    </layout>
+  </bibliography>
+</style>"#;
+        let compiled = CompiledCslStyle::parse_xml(csl_xml).unwrap();
+
+        let e1 = BibEntry {
+            key: "K1".to_string(),
+            uri: "http://zotero.org/users/1/items/K1".to_string(),
+            title: "Energy Budget".to_string(),
+            first_author: "Smith".to_string(),
+            year: "2023".to_string(),
+            csl_json: json!({
+                "id": "K1",
+                "type": "article-journal",
+                "title": "Energy Budget",
+                "author": [{ "family": "Smith", "given": "Alice" }],
+                "container-title": "Nature",
+                "volume": "620",
+                "page": "100-110",
+                "issued": { "date-parts": [[2023]] }
+            }),
+        };
+        let e2 = BibEntry {
+            key: "K2".to_string(),
+            uri: "http://zotero.org/users/1/items/K2".to_string(),
+            title: "Jet Stream".to_string(),
+            first_author: "Doe".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": "K2",
+                "type": "article-journal",
+                "title": "Jet Stream",
+                "author": [{ "family": "Doe", "given": "Bob" }],
+                "container-title": "Science",
+                "volume": "385",
+                "page": "20-25",
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+        let e3 = BibEntry {
+            key: "K3".to_string(),
+            uri: "http://zotero.org/users/1/items/K3".to_string(),
+            title: "Monsoon Shift".to_string(),
+            first_author: "Lee".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": "K3",
+                "type": "article-journal",
+                "title": "Monsoon Shift",
+                "author": [{ "family": "Lee", "given": "Chris" }],
+                "container-title": "Nat. Geosci.",
+                "volume": "17",
+                "page": "50-55",
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1, e2, e3], "?", false).unwrap();
+        let bibl = concat!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {"uncited":[]} CSL_BIBLIOGRAPHY </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>placeholder</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+        let doc_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"mc:Ignorable="w14">"#,
+                r#"<w:body><w:docGrid w:linePitch="312"/>"#,
+                r#"<w:p><w:r><w:t>Results</w:t></w:r>{f1}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                r#"{bibl}"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+            f1 = f1,
+            bibl = bibl,
+        );
+
+        let (updated, rep) = sync_zotero_citation_previews_in_parts_with_csl(
+            &[("word/document.xml", &doc_xml)],
+            &compiled,
+            SyncPreviewOptions {
+                with_bib: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.engine.as_deref(), Some("csl-1.0.2"));
+        assert_eq!(
+            rep.csl_id.as_deref(),
+            Some("http://www.zotero.org/styles/custom-nature")
+        );
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert_eq!(rep.fields_updated, 1);
+        assert_eq!(rep.unique_references, 3);
+        assert_eq!(rep.bib_entries_updated, 3);
+        assert_eq!(rep.changes[0].after, "1\u{2013}3");
+
+        let out_xml = &updated[0].1;
+        verify_well_formed_xml(out_xml).unwrap();
+        let idx = DocumentIndex::parse(out_xml).unwrap();
+        assert!(idx.ignorable_ok);
+        assert!(validate_citations(out_xml, &idx).is_ok());
+        assert!(out_xml.contains(r#"w:val="superscript""#));
+        assert!(out_xml.contains("<w:i/>"));
+        assert!(out_xml.contains("<w:b/>"));
+        assert!(out_xml.contains(r#"<w:snapToGrid w:val="0"/>"#));
     }
 }
