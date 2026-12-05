@@ -451,16 +451,124 @@ pub fn discover_zotero_data_dir(config_override: Option<&Path>) -> Option<PathBu
     home_dir().map(|h| h.join("Zotero"))
 }
 
-/// Discovers the local Zotero `styles` directory (`<zotero_data_dir>/styles`), honoring
-/// an explicit `--styles-dir` override when supplied.
-pub fn discover_zotero_styles_dir(
+/// Returns wordx's standalone CSL styles directory when Zotero Desktop is not installed:
+/// `~/.config/wordx/styles` on Unix or `%APPDATA%\wordx\styles` on Windows.
+pub fn wordx_fallback_styles_dir() -> Option<PathBuf> {
+    let appdata = env::var_os("APPDATA").map(PathBuf::from);
+    wordx_fallback_styles_dir_with_roots(home_dir().as_deref(), appdata.as_deref())
+}
+
+pub(crate) fn wordx_fallback_styles_dir_with_roots(
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        appdata
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("wordx").join("styles"))
+            .or_else(|| home.map(|h| h.join(".config").join("wordx").join("styles")))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = appdata;
+        home.map(|h| h.join(".config").join("wordx").join("styles"))
+    }
+}
+
+pub(crate) fn discover_zotero_styles_dir_with_roots(
     explicit_styles_dir: Option<&Path>,
     config_override: Option<&Path>,
+    env_zotero_data_dir: Option<&Path>,
+    env_wordx_zotero_db: Option<&Path>,
+    profile_roots: &[PathBuf],
+    home: Option<&Path>,
+    appdata: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(explicit) = explicit_styles_dir {
         return Some(expand_tilde(explicit));
     }
-    discover_zotero_data_dir(config_override).map(|d| d.join("styles"))
+    if let Some(p) = env_zotero_data_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir_from_db_or_dir_candidate(p).join("styles"));
+    }
+    if let Some(p) = env_wordx_zotero_db.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir_from_db_or_dir_candidate(p).join("styles"));
+    }
+    if let Some(p) = config_override {
+        return Some(dir_from_db_or_dir_candidate(p).join("styles"));
+    }
+    for root in profile_roots {
+        let ini_path = root.join("profiles.ini");
+        if !ini_path.is_file() {
+            continue;
+        }
+        if let Ok(ini_text) = fs::read_to_string(&ini_path) {
+            for profile_dir in parse_profiles_ini(root, &ini_text) {
+                let prefs_path = profile_dir.join("prefs.js");
+                if let Ok(prefs_text) = fs::read_to_string(&prefs_path) {
+                    if let Some(custom_dir) = parse_zotero_data_dir_from_prefs(&prefs_text) {
+                        let candidate = dir_from_db_or_dir_candidate(&custom_dir).join("styles");
+                        if candidate.is_dir() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(default_zotero_styles) = home.map(|h| h.join("Zotero").join("styles")) {
+        if default_zotero_styles.is_dir() {
+            return Some(default_zotero_styles);
+        }
+    }
+    wordx_fallback_styles_dir_with_roots(home, appdata)
+}
+
+/// Discovers the local Zotero `styles` directory (`<zotero_data_dir>/styles`), honoring
+/// an explicit `--styles-dir` override when supplied, and falling back to
+/// `~/.config/wordx/styles` (Unix) or `%APPDATA%\wordx\styles` (Windows) when `~/Zotero/styles`
+/// does not exist.
+pub fn discover_zotero_styles_dir(
+    explicit_styles_dir: Option<&Path>,
+    config_override: Option<&Path>,
+) -> Option<PathBuf> {
+    let env_data = env::var_os("ZOTERO_DATA_DIR").map(PathBuf::from);
+    let env_db = env::var_os("WORDX_ZOTERO_DB").map(PathBuf::from);
+    let appdata = env::var_os("APPDATA").map(PathBuf::from);
+    let roots = default_profile_roots();
+    discover_zotero_styles_dir_with_roots(
+        explicit_styles_dir,
+        config_override,
+        env_data.as_deref(),
+        env_db.as_deref(),
+        &roots,
+        home_dir().as_deref(),
+        appdata.as_deref(),
+    )
+}
+
+/// Returns candidate local styles directories for reading/listing/resolving installed `.csl` files.
+/// When `explicit_styles_dir` is supplied, only that directory is returned; otherwise both
+/// `~/Zotero/styles` (if present) and the wordx fallback directory (if present) are included.
+pub(crate) fn candidate_csl_styles_dirs(
+    explicit_styles_dir: Option<&Path>,
+    config_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    if let Some(explicit) = explicit_styles_dir {
+        return vec![expand_tilde(explicit)];
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: Option<PathBuf>| {
+        if let Some(dir) = p {
+            if !out.iter().any(|existing| existing == &dir) {
+                out.push(dir);
+            }
+        }
+    };
+    push_unique(discover_zotero_styles_dir(None, config_override));
+    push_unique(home_dir().map(|h| h.join("Zotero").join("styles")));
+    push_unique(wordx_fallback_styles_dir());
+    out
 }
 
 /// Parses Mozilla/Zotero `profiles.ini` and returns profile directories ordered

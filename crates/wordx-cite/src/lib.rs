@@ -97,11 +97,13 @@ pub use bib_sync::{
     sync_zotero_citation_previews_with_opts,
 };
 pub use csl_styles::{
-    CslStyleInfo, JournalAlias, ResolvedJournalStyle, StyleInstallReport, StyleListReport,
-    StyleSearchReport, builtin_catalog_by_slug, builtin_journal_catalog, get_csl_style_info,
+    CslFetchOptions, CslRemoteSearchOptions, CslSourceOverride, CslStyleInfo, JournalAlias,
+    RemoteCslStyleEntry, RemoteStyleSearchReport, ResolvedJournalStyle, StyleFetchReport,
+    StyleInstallReport, StyleListReport, StyleRemoveReport, StyleSearchReport,
+    builtin_catalog_by_slug, builtin_journal_catalog, fetch_csl_style, get_csl_style_info,
     install_csl_style, list_csl_styles, parse_csl_style_file, parse_csl_style_header,
-    parse_csl_style_header_from_reader, redact_home_path, resolve_journal_style,
-    scan_installed_csl_styles, search_csl_styles,
+    parse_csl_style_header_from_reader, redact_home_path, remove_csl_style, resolve_journal_style,
+    scan_installed_csl_styles, search_csl_styles, search_remote_csl_styles,
 };
 pub use custom_props::{
     CustomXmlCiteMetadata, ZoteroPrefs, ZoteroPrefsPatch, chunk_zotero_pref,
@@ -150,6 +152,7 @@ pub use zotero_db::{
     discover_zotero_db, discover_zotero_db_with_roots, discover_zotero_styles_dir,
     infer_entry_language, normalize_bcp47_language, open_zotero_readonly, parse_profiles_ini,
     parse_zotero_data_dir_from_prefs, parse_zotero_extra, resolve_db_candidate,
+    wordx_fallback_styles_dir,
 };
 pub use zotero_import::{
     CiteImportOptions, DEFAULT_CONNECTOR_BATCH_SIZE, DEFAULT_ZOTERO_PORT, SkippedImportItem,

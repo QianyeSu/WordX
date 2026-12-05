@@ -8,26 +8,28 @@ use wordx_cite::{
     AuthorCase, BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationAuditOptions,
     CitationInsertMode, CitationItemSpec, CitationKind, CiteAuditReport, CiteImportOptions,
     CiteMergeOptions, CiteMergeReport, CiteRemoveOptions, CiteRemoveReport, CiteRepairReport,
-    CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder,
-    ExportedBibReport, MutateCitationResult, PreviewCiteStyle, RelinkPlainReport, RepairOptions,
-    ResolvedCitationItem, StyleInstallReport, StyleListReport, StyleSearchReport,
-    SyncItemDataOptions, SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions,
-    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
-    ZoteroImportReport, ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
-    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
-    audit_citations_in_parts_with_options, build_zotero_bib_field_xml, collect_cited_keys_and_dois,
-    detect_citations_in_part, discover_zotero_styles_dir, ensure_custom_props_in_content_types,
+    CslFetchOptions, CslRemoteSearchOptions, CslSourceOverride, CustomXmlCiteMetadata,
+    DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport,
+    MutateCitationResult, PreviewCiteStyle, RelinkPlainReport, RemoteStyleSearchReport,
+    RepairOptions, ResolvedCitationItem, ResolvedJournalStyle, StyleFetchReport,
+    StyleInstallReport, StyleListReport, StyleRemoveReport, StyleSearchReport, SyncItemDataOptions,
+    SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport,
+    UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
+    ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
+    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts_with_options,
+    build_zotero_bib_field_xml, collect_cited_keys_and_dois, detect_citations_in_part,
+    discover_zotero_styles_dir, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, export_embedded_citations_in_parts,
-    format_author_year_items, generate_citation_id, get_csl_style_info,
+    fetch_csl_style, format_author_year_items, generate_citation_id, get_csl_style_info,
     import_bib_files_to_zotero_with_opts, inspect_custom_xml_zotero_metadata, install_csl_style,
     list_csl_styles, mark_zotero_has_bibliography, merge_zotero_citation_fields_in_parts,
     mutate_zotero_citation_items_with_opts, parse_bib_export_format, read_zotero_prefs,
-    redact_home_path, relink_plain_citations_in_parts, remove_zotero_citation_fields,
-    repair_citations_in_parts_with_options, resolve_journal_style, resolved_item_to_citation_item,
-    scan_word_sources_in_parts, search_csl_styles,
-    sync_zotero_citation_previews_in_parts_with_options, sync_zotero_itemdata_in_parts,
-    unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, validate_citations,
-    write_zotero_prefs,
+    redact_home_path, relink_plain_citations_in_parts, remove_csl_style,
+    remove_zotero_citation_fields, repair_citations_in_parts_with_options, resolve_journal_style,
+    resolved_item_to_citation_item, scan_word_sources_in_parts, search_csl_styles,
+    search_remote_csl_styles, sync_zotero_citation_previews_in_parts_with_options,
+    sync_zotero_itemdata_in_parts, unformat_endnote_citations_in_parts,
+    upgrade_temp_citations_in_parts, validate_citations, write_zotero_prefs,
 };
 use wordx_pkg::{DocxPackage, decode_xml_bytes_to_string};
 use wordx_review::{
@@ -3925,6 +3927,15 @@ pub fn apply_cite_styles_search(
     search_csl_styles(query, styles_dir).map_err(|e| e.to_string())
 }
 
+pub fn apply_cite_styles_search_remote(
+    query: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslRemoteSearchOptions,
+) -> Result<RemoteStyleSearchReport, String> {
+    search_remote_csl_styles(query, styles_dir, opts).map_err(|e| e.to_string())
+}
+
+#[allow(dead_code)]
 pub fn cmd_cite_styles_search(
     query: &str,
     styles_dir: Option<&Path>,
@@ -3942,6 +3953,37 @@ pub fn cmd_cite_styles_search(
             let fmt = s.citation_format.as_deref().unwrap_or("unknown");
             let status = if s.installed { "installed" } else { "catalog" };
             println!("  [{status}] {} ({fmt}) — {} ({})", s.slug, s.title, s.id);
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_cite_styles_search_remote(
+    query: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslRemoteSearchOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_cite_styles_search_remote(query, styles_dir, opts)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Remote matches for '{}' from {} ({} found across {} index entries):",
+            rep.query, rep.source, rep.total_matches, rep.total_index_entries
+        );
+        for s in &rep.matches {
+            let fmt = s.citation_format.as_deref().unwrap_or("unknown");
+            let status = if s.installed { "installed" } else { "remote" };
+            let href = s.href.as_deref().unwrap_or("");
+            if href.is_empty() {
+                println!("  [{status}] {} ({fmt}) — {}", s.slug, s.title);
+            } else {
+                println!("  [{status}] {} ({fmt}) — {} ({href})", s.slug, s.title);
+            }
         }
     }
     Ok(())
@@ -4016,6 +4058,66 @@ pub fn cmd_cite_styles_install(
         println!(
             "{prefix} Installed '{}' ({}) -> {}",
             rep.style.title, rep.style.slug, rep.destination_path
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_cite_styles_fetch(
+    slug_or_url: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslFetchOptions,
+) -> Result<StyleFetchReport, String> {
+    fetch_csl_style(slug_or_url, styles_dir, opts).map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_styles_fetch(
+    slug_or_url: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslFetchOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_cite_styles_fetch(slug_or_url, styles_dir, opts)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Fetched '{}' ({}) from {} -> {}",
+            rep.style.title, rep.style.slug, rep.fetched_url, rep.destination_path
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_cite_styles_remove(
+    slug_or_name: &str,
+    styles_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<StyleRemoveReport, String> {
+    remove_csl_style(slug_or_name, styles_dir, dry_run).map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_styles_remove(
+    slug_or_name: &str,
+    styles_dir: Option<&Path>,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_cite_styles_remove(slug_or_name, styles_dir, dry_run)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Removed CSL style '{}' ({})",
+            rep.slug, rep.removed_path
         );
     }
     Ok(())
@@ -4142,7 +4244,7 @@ pub fn cmd_cite_import(
     cmd_cite_import_with_opts(files, &opts, json_out)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CiteSwitchStyleOptions {
     pub style: String,
     pub locale: Option<String>,
@@ -4150,6 +4252,12 @@ pub struct CiteSwitchStyleOptions {
     pub with_bib: bool,
     pub init_bib_after: Option<String>,
     pub styles_dir: Option<std::path::PathBuf>,
+    pub auto_fetch: bool,
+    pub source: Option<String>,
+    pub repo_url: Option<String>,
+    pub allow_http: bool,
+    pub configured_sources: std::collections::BTreeMap<String, CslSourceOverride>,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -4168,6 +4276,8 @@ pub struct CiteSwitchStyleReport {
     pub styles_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_fetched: Option<StyleFetchReport>,
     pub prefs_changed: bool,
     pub custom_props_created: bool,
     pub prefs: ZoteroPrefs,
@@ -4226,12 +4336,141 @@ fn validate_package_parts_for_cite(pkg: &DocxPackage) -> Result<(), String> {
     Ok(())
 }
 
+fn infer_preview_style_from_csl_info(info: &wordx_cite::CslStyleInfo) -> PreviewCiteStyle {
+    let low = info.slug.to_ascii_lowercase();
+    let is_zh = info
+        .default_locale
+        .as_deref()
+        .is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"))
+        || low.contains("gb7714")
+        || low.contains("gbt7714")
+        || low.contains("gb-t-7714");
+    let is_numeric = info
+        .citation_format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("numeric"))
+        || (info.citation_format.is_none() && (low.contains("numeric") || low.contains("number")));
+    if is_zh {
+        return if is_numeric {
+            PreviewCiteStyle::Gbt7714Numeric
+        } else {
+            PreviewCiteStyle::Gbt7714AuthorYear
+        };
+    }
+    if low.contains("ieee") || low.contains("vancouver") {
+        return PreviewCiteStyle::IeeeNumeric;
+    }
+    if low == "apa" || low.starts_with("apa-") || low == "apa7" {
+        return PreviewCiteStyle::Apa7;
+    }
+    if is_numeric {
+        PreviewCiteStyle::NatureNumeric
+    } else {
+        PreviewCiteStyle::AuthorYear
+    }
+}
+
 pub fn apply_cite_switch_style(
     pkg: &mut DocxPackage,
     opts: &CiteSwitchStyleOptions,
 ) -> Result<CiteSwitchStyleReport, String> {
-    let resolved = resolve_journal_style(&opts.style, opts.styles_dir.as_deref())
-        .map_err(|e| e.to_string())?;
+    let mut auto_fetched: Option<StyleFetchReport> = None;
+    let initial_resolved = resolve_journal_style(&opts.style, opts.styles_dir.as_deref());
+    let resolved = match initial_resolved {
+        Ok(r) if r.installed || !opts.auto_fetch => r,
+        Ok(r) => {
+            let fetch_rep = fetch_csl_style(
+                &opts.style,
+                opts.styles_dir.as_deref(),
+                &CslFetchOptions {
+                    source: opts.source.clone(),
+                    repo_url: opts.repo_url.clone(),
+                    allow_http: opts.allow_http,
+                    dry_run: opts.dry_run,
+                    configured_sources: opts.configured_sources.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let slug = fetch_rep.style.slug.clone();
+            auto_fetched = Some(fetch_rep.clone());
+            if !opts.dry_run {
+                resolve_journal_style(&slug, opts.styles_dir.as_deref())
+                    .or_else(|_| resolve_journal_style(&opts.style, opts.styles_dir.as_deref()))
+                    .map_err(|e| e.to_string())?
+            } else {
+                ResolvedJournalStyle {
+                    style_uri: fetch_rep.style.id.clone(),
+                    slug: fetch_rep.style.slug.clone(),
+                    title: fetch_rep.style.title.clone(),
+                    default_locale: fetch_rep
+                        .style
+                        .default_locale
+                        .clone()
+                        .unwrap_or_else(|| r.default_locale.clone()),
+                    citation_format: fetch_rep
+                        .style
+                        .citation_format
+                        .clone()
+                        .unwrap_or_else(|| r.citation_format.clone()),
+                    preview_style: infer_preview_style_from_csl_info(&fetch_rep.style),
+                    installed: fetch_rep.overwrote_existing,
+                    installed_path: if fetch_rep.overwrote_existing {
+                        Some(fetch_rep.destination_path.clone())
+                    } else {
+                        None
+                    },
+                    matched_alias: r.matched_alias,
+                }
+            }
+        }
+        Err(err) => {
+            if !opts.auto_fetch {
+                return Err(err.to_string());
+            }
+            let fetch_rep = fetch_csl_style(
+                &opts.style,
+                opts.styles_dir.as_deref(),
+                &CslFetchOptions {
+                    source: opts.source.clone(),
+                    repo_url: opts.repo_url.clone(),
+                    allow_http: opts.allow_http,
+                    dry_run: opts.dry_run,
+                    configured_sources: opts.configured_sources.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let slug = fetch_rep.style.slug.clone();
+            auto_fetched = Some(fetch_rep.clone());
+            if !opts.dry_run {
+                resolve_journal_style(&slug, opts.styles_dir.as_deref())
+                    .map_err(|e| e.to_string())?
+            } else {
+                ResolvedJournalStyle {
+                    style_uri: fetch_rep.style.id.clone(),
+                    slug: fetch_rep.style.slug.clone(),
+                    title: fetch_rep.style.title.clone(),
+                    default_locale: fetch_rep
+                        .style
+                        .default_locale
+                        .clone()
+                        .unwrap_or_else(|| "en-US".to_string()),
+                    citation_format: fetch_rep
+                        .style
+                        .citation_format
+                        .clone()
+                        .unwrap_or_else(|| "author-date".to_string()),
+                    preview_style: infer_preview_style_from_csl_info(&fetch_rep.style),
+                    installed: fetch_rep.overwrote_existing,
+                    installed_path: if fetch_rep.overwrote_existing {
+                        Some(fetch_rep.destination_path.clone())
+                    } else {
+                        None
+                    },
+                    matched_alias: None,
+                }
+            }
+        }
+    };
     let styles_dir_display = discover_zotero_styles_dir(opts.styles_dir.as_deref(), None)
         .map(|d| redact_home_path(&d.display().to_string()));
     let effective_locale = opts
@@ -4339,6 +4578,7 @@ pub fn apply_cite_switch_style(
         installed_path: resolved.installed_path.map(|p| redact_home_path(&p)),
         styles_dir: styles_dir_display,
         matched_alias: resolved.matched_alias,
+        auto_fetched,
         prefs_changed,
         custom_props_created,
         prefs,
@@ -4365,8 +4605,10 @@ pub fn cmd_cite_switch_style(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
+    let mut effective_opts = opts.clone();
+    effective_opts.dry_run = effective_opts.dry_run || dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut rep = apply_cite_switch_style(&mut pkg, opts)?;
+    let mut rep = apply_cite_switch_style(&mut pkg, &effective_opts)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
     let hashes = WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     rep.dry_run = dry_run;
@@ -4680,6 +4922,7 @@ mod tests {
                 with_bib: true,
                 init_bib_after: Some("p1".to_string()),
                 styles_dir: Some(styles_dir.clone()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4721,6 +4964,7 @@ mod tests {
                 with_bib: true,
                 init_bib_after: Some("p1".to_string()),
                 styles_dir: Some(styles_dir),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4815,6 +5059,7 @@ mod tests {
             with_bib: false,
             init_bib_after: None,
             styles_dir: Some(empty_styles),
+            ..Default::default()
         };
         cmd_cite_switch_style(
             &in_path,
@@ -5862,5 +6107,116 @@ mod tests {
         let pkg_after = DocxPackage::open(&docx_path).unwrap();
         let xml_after = pkg_after.read_part_string("word/document.xml").unwrap();
         assert!(!xml_after.contains("ADDIN ZOTERO_ITEM"), "{xml_after}");
+    }
+
+    #[test]
+    fn switch_style_auto_fetch_installs_missing_style_and_respects_dry_run() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = temp_dir("switch_auto_fetch");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        let fetched_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+            r#"<info><title>Mock Ocean Climate Journal</title><id>https://example.org/styles/mock-ocean-climate</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        )
+        .as_bytes()
+        .to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let mut total = 0usize;
+                while total < buf.len() {
+                    match stream.read(&mut buf[total..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n;
+                            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    fetched_csl.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&fetched_csl);
+                let _ = stream.flush();
+            }
+        });
+
+        let in_path = dir.join("paper.docx");
+        let pkg = build_switch_style_fixture(false);
+        pkg.save_atomic(
+            &in_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let repo_tpl = format!("http://127.0.0.1:{port}/styles/{{slug}}.csl");
+
+        // 1. Dry-run --auto-fetch must NOT write .csl file to disk
+        let dry_opts = CiteSwitchStyleOptions {
+            style: "mock-ocean-climate".to_string(),
+            sync_preview: true,
+            styles_dir: Some(styles_dir.clone()),
+            auto_fetch: true,
+            repo_url: Some(repo_tpl.clone()),
+            allow_http: true,
+            dry_run: true,
+            ..Default::default()
+        };
+        cmd_cite_switch_style(
+            &in_path,
+            None,
+            &dry_opts,
+            CommitOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!styles_dir.join("mock-ocean-climate.csl").exists());
+
+        // 2. Live --auto-fetch installs .csl file and updates prefs + preview
+        let live_opts = CiteSwitchStyleOptions {
+            style: "mock-ocean-climate".to_string(),
+            sync_preview: true,
+            styles_dir: Some(styles_dir.clone()),
+            auto_fetch: true,
+            repo_url: Some(repo_tpl),
+            allow_http: true,
+            ..Default::default()
+        };
+        let mut live_pkg = DocxPackage::open(&in_path).unwrap();
+        let rep = apply_cite_switch_style(&mut live_pkg, &live_opts).unwrap();
+        assert!(rep.installed_in_zotero);
+        assert!(rep.auto_fetched.is_some());
+        assert_eq!(rep.slug, "mock-ocean-climate");
+        assert_eq!(
+            rep.style_id,
+            "https://example.org/styles/mock-ocean-climate"
+        );
+        assert!(styles_dir.join("mock-ocean-climate.csl").is_file());
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,15 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::CiteError;
 use crate::bib_sync::PreviewCiteStyle;
-use crate::zotero_db::discover_zotero_styles_dir;
+use crate::zotero_db::{candidate_csl_styles_dirs, discover_zotero_styles_dir};
+
+const MAX_REMOTE_CSL_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_ZOTERO_REPO_URL: &str = "https://www.zotero.org/styles/{slug}";
+const DEFAULT_ZOTERO_INDEX_URL: &str = "https://www.zotero.org/styles-files/styles.json";
+const DEFAULT_CSL_CN_REPO_URL: &str =
+    "https://raw.githubusercontent.com/zotero-chinese/styles/main/src/{slug}/{slug}.csl";
 
 fn strip_verbatim_drive_prefix(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -226,6 +234,88 @@ pub struct StyleInstallReport {
     pub style: CslStyleInfo,
 }
 
+/// Report returned by `remove_csl_style`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StyleRemoveReport {
+    pub slug: String,
+    pub removed_path: String,
+    pub styles_dir: String,
+    pub dry_run: bool,
+    pub existed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<CslStyleInfo>,
+}
+
+/// Configured remote CSL source endpoints (`[csl_sources.<name>]` in `config.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CslSourceOverride {
+    pub repo_url: Option<String>,
+    pub index_url: Option<String>,
+}
+
+/// Options for `fetch_csl_style`.
+#[derive(Debug, Clone, Default)]
+pub struct CslFetchOptions {
+    pub source: Option<String>,
+    pub repo_url: Option<String>,
+    pub allow_http: bool,
+    pub dry_run: bool,
+    pub configured_sources: BTreeMap<String, CslSourceOverride>,
+}
+
+/// Report returned by `fetch_csl_style`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StyleFetchReport {
+    pub query: String,
+    pub source: String,
+    pub fetched_url: String,
+    pub destination_path: String,
+    pub styles_dir: String,
+    pub dry_run: bool,
+    pub overwrote_existing: bool,
+    pub style: CslStyleInfo,
+}
+
+/// Options for `search_remote_csl_styles`.
+#[derive(Debug, Clone, Default)]
+pub struct CslRemoteSearchOptions {
+    pub source: Option<String>,
+    pub index_url: Option<String>,
+    pub allow_http: bool,
+    pub limit: usize,
+    pub configured_sources: BTreeMap<String, CslSourceOverride>,
+}
+
+/// Single entry returned by `search_remote_csl_styles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCslStyleEntry {
+    pub slug: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation_format: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_path: Option<String>,
+}
+
+/// Report returned by `search_remote_csl_styles`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteStyleSearchReport {
+    pub query: String,
+    pub source: String,
+    pub index_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub styles_dir: Option<String>,
+    pub total_index_entries: usize,
+    pub total_matches: usize,
+    pub matches: Vec<RemoteCslStyleEntry>,
+}
+
 fn catalog_entry(
     alias: &str,
     slug: &str,
@@ -368,16 +458,7 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
                 "en-US",
                 "author-date",
                 PreviewCiteStyle::Apa7,
-                &["apa-7th"],
-            ),
-            catalog_entry(
-                "apa7",
-                "apa",
-                "American Psychological Association 7th edition",
-                "en-US",
-                "author-date",
-                PreviewCiteStyle::Apa7,
-                &["apa-7th-edition"],
+                &["apa7", "apa-7th", "apa-7th-edition"],
             ),
             catalog_entry(
                 "chicago",
@@ -408,6 +489,7 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
                     "gbt7714",
                     "chinese-gb7714-2015-numeric",
                     "gb-t-7714-numeric",
+                    "china-national-standard-gb-t-7714-2015-numeric",
                 ],
             ),
             catalog_entry(
@@ -421,6 +503,7 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
                     "chinese-gb7714-2015-author-date",
                     "gbt7714-author-date",
                     "gb-t-7714-author-date",
+                    "china-national-standard-gb-t-7714-2015-author-date",
                 ],
             ),
             catalog_entry(
@@ -475,10 +558,14 @@ fn catalog_aliases_for(slug: &str, id_uri: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
     let tail = slug_from_id_or_path(id_uri, None);
     for entry in builtin_journal_catalog() {
-        if entry.slug.eq_ignore_ascii_case(slug)
+        let matches = entry.slug.eq_ignore_ascii_case(slug)
             || entry.slug.eq_ignore_ascii_case(&tail)
             || entry.style_uri.eq_ignore_ascii_case(id_uri.trim())
-        {
+            || entry
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(slug) || a.eq_ignore_ascii_case(&tail));
+        if matches {
             out.insert(entry.alias.clone());
             for a in &entry.aliases {
                 out.insert(a.clone());
@@ -862,19 +949,42 @@ pub fn scan_installed_csl_styles(styles_dir: &Path) -> Result<Vec<CslStyleInfo>,
     Ok(out)
 }
 
+fn scan_installed_csl_styles_in_dirs(dirs: &[PathBuf]) -> Result<Vec<CslStyleInfo>, CiteError> {
+    let mut seen_slugs = BTreeSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for info in scan_installed_csl_styles(dir)? {
+            if seen_slugs.insert(info.slug.to_ascii_lowercase()) {
+                out.push(info);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.slug.to_lowercase().cmp(&b.slug.to_lowercase()));
+    Ok(out)
+}
+
 fn find_installed_match<'a>(
     installed: &'a [CslStyleInfo],
     alias_entry: &JournalAlias,
 ) -> Option<&'a CslStyleInfo> {
-    installed.iter().find(|s| {
-        s.slug.eq_ignore_ascii_case(&alias_entry.slug)
-            || s.id.eq_ignore_ascii_case(&alias_entry.style_uri)
-            || s.slug.eq_ignore_ascii_case(&alias_entry.alias)
-            || alias_entry
-                .aliases
-                .iter()
-                .any(|a| s.slug.eq_ignore_ascii_case(a))
-    })
+    installed
+        .iter()
+        .find(|s| {
+            s.slug.eq_ignore_ascii_case(&alias_entry.slug)
+                || s.id.eq_ignore_ascii_case(&alias_entry.style_uri)
+        })
+        .or_else(|| {
+            installed.iter().find(|s| {
+                s.slug.eq_ignore_ascii_case(&alias_entry.alias)
+                    || alias_entry
+                        .aliases
+                        .iter()
+                        .any(|a| s.slug.eq_ignore_ascii_case(a))
+            })
+        })
 }
 
 /// Lists installed local `.csl` styles (or built-in curated catalog entries when
@@ -886,11 +996,9 @@ pub fn list_csl_styles(
     builtin_only: bool,
 ) -> Result<StyleListReport, CiteError> {
     let resolved_dir = discover_zotero_styles_dir(styles_dir, None);
-    let dir_exists = resolved_dir.as_ref().is_some_and(|d| d.is_dir());
-    let installed = match resolved_dir.as_deref() {
-        Some(d) if d.is_dir() => scan_installed_csl_styles(d)?,
-        _ => Vec::new(),
-    };
+    let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
+    let dir_exists = candidate_dirs.iter().any(|d| d.is_dir());
+    let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
     let installed_count = installed.len();
     let catalog = builtin_journal_catalog();
     let fmt_norm = format_filter
@@ -937,10 +1045,8 @@ pub fn search_csl_styles(
     }
     let q_low = q.to_ascii_lowercase();
     let resolved_dir = discover_zotero_styles_dir(styles_dir, None);
-    let installed = match resolved_dir.as_deref() {
-        Some(d) if d.is_dir() => scan_installed_csl_styles(d)?,
-        _ => Vec::new(),
-    };
+    let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
+    let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
 
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut matches: Vec<CslStyleInfo> = Vec::new();
@@ -1057,11 +1163,8 @@ pub fn resolve_journal_style(
         });
     }
 
-    let resolved_dir = discover_zotero_styles_dir(styles_dir, None);
-    let installed = match resolved_dir.as_deref() {
-        Some(d) if d.is_dir() => scan_installed_csl_styles(d)?,
-        _ => Vec::new(),
-    };
+    let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
+    let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
 
     let low = raw.to_ascii_lowercase();
     for entry in builtin_journal_catalog() {
@@ -1176,11 +1279,8 @@ pub fn get_csl_style_info(
         return parse_csl_style_file(direct);
     }
 
-    let resolved_dir = discover_zotero_styles_dir(styles_dir, None);
-    let installed = match resolved_dir.as_deref() {
-        Some(d) if d.is_dir() => scan_installed_csl_styles(d)?,
-        _ => Vec::new(),
-    };
+    let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
+    let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
 
     let low = raw.to_ascii_lowercase();
     for entry in builtin_journal_catalog() {
@@ -1210,10 +1310,15 @@ pub fn get_csl_style_info(
 }
 
 fn validate_safe_csl_slug(raw_slug: &str) -> Result<String, CiteError> {
-    let clean = raw_slug.trim().trim_end_matches(".csl");
+    let trimmed = raw_slug.trim();
+    let clean = trimmed
+        .strip_suffix(".csl")
+        .or_else(|| trimmed.strip_suffix(".CSL"))
+        .unwrap_or(trimmed);
     if clean.is_empty()
         || clean == "."
         || clean == ".."
+        || clean.starts_with('.')
         || clean.contains('/')
         || clean.contains('\\')
         || clean.contains("..")
@@ -1226,6 +1331,33 @@ fn validate_safe_csl_slug(raw_slug: &str) -> Result<String, CiteError> {
         )));
     }
     Ok(clean.to_string())
+}
+
+fn write_csl_bytes_atomic(
+    bytes: &[u8],
+    dest_dir: &Path,
+    slug: &str,
+    dry_run: bool,
+) -> Result<(PathBuf, bool), CiteError> {
+    let dest_path = dest_dir.join(format!("{slug}.csl"));
+    let overwrote_existing = dest_path.exists();
+
+    if !dry_run {
+        fs::create_dir_all(dest_dir)?;
+        let tmp_name = format!(".{slug}.{}.tmp.csl", std::process::id());
+        let tmp_path = dest_dir.join(tmp_name);
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+        }
+        if let Err(err) = fs::rename(&tmp_path, &dest_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+
+    Ok((dest_path, overwrote_existing))
 }
 
 /// Validates a local `.csl` file's XML header (`<style>` + `<info>` + non-empty `<id>`/`<title>`)
@@ -1250,24 +1382,9 @@ pub fn install_csl_style(
             "unable to determine Zotero styles directory; pass --styles-dir explicitly".to_string(),
         )
     })?;
-    let dest_path = dest_dir.join(format!("{slug}.csl"));
-    let overwrote_existing = dest_path.exists();
-
-    if !dry_run {
-        fs::create_dir_all(&dest_dir)?;
-        let bytes = fs::read(csl_file)?;
-        let tmp_name = format!(".{slug}.{}.tmp.csl", std::process::id());
-        let tmp_path = dest_dir.join(tmp_name);
-        {
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        if let Err(err) = fs::rename(&tmp_path, &dest_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-    }
+    let bytes = fs::read(csl_file)?;
+    let (dest_path, overwrote_existing) =
+        write_csl_bytes_atomic(&bytes, &dest_dir, &slug, dry_run)?;
 
     let dest_redacted = redact_home_path(&dest_path.display().to_string());
     style.path = Some(dest_redacted.clone());
@@ -1280,6 +1397,592 @@ pub fn install_csl_style(
         dry_run,
         overwrote_existing,
         style,
+    })
+}
+
+/// Safely removes an installed `.csl` style by slug (or catalog alias) from the local styles
+/// directory, enforcing `validate_safe_csl_slug` and canonical parent containment.
+pub fn remove_csl_style(
+    slug_or_name: &str,
+    styles_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<StyleRemoveReport, CiteError> {
+    let requested_slug = validate_safe_csl_slug(slug_or_name)?;
+    let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
+    if candidate_dirs.is_empty() {
+        return Err(CiteError::BibParse(
+            "unable to determine CSL styles directory; pass --styles-dir explicitly".to_string(),
+        ));
+    }
+
+    let mut matched: Option<(PathBuf, String, PathBuf)> = None;
+    for dir in &candidate_dirs {
+        let direct_target = dir.join(format!("{requested_slug}.csl"));
+        if fs::symlink_metadata(&direct_target).is_ok() {
+            matched = Some((dir.clone(), requested_slug.clone(), direct_target));
+            break;
+        }
+    }
+
+    if matched.is_none() {
+        for entry in builtin_journal_catalog() {
+            let matches_alias = entry.alias.eq_ignore_ascii_case(&requested_slug)
+                || entry
+                    .aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&requested_slug));
+            if !matches_alias {
+                continue;
+            }
+            let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
+            if let Some(inst) = find_installed_match(&installed, entry) {
+                let safe_inst_slug = validate_safe_csl_slug(&inst.slug)?;
+                for dir in &candidate_dirs {
+                    let target = dir.join(format!("{safe_inst_slug}.csl"));
+                    if fs::symlink_metadata(&target).is_ok() {
+                        matched = Some((dir.clone(), safe_inst_slug, target));
+                        break;
+                    }
+                }
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+    }
+
+    let (dest_dir, slug, target_path) = matched.ok_or_else(|| {
+        let primary_dir = candidate_dirs
+            .first()
+            .map(|d| redact_home_path(&d.display().to_string()))
+            .unwrap_or_else(|| "unknown".to_string());
+        CiteError::BibParse(format!(
+            "CSL style '{requested_slug}' is not installed in {primary_dir}"
+        ))
+    })?;
+
+    let canon_dir = fs::canonicalize(&dest_dir)?;
+    let canon_target = fs::canonicalize(&target_path).map_err(|err| {
+        CiteError::BibParse(format!(
+            "cannot resolve CSL target '{}' inside styles directory: {err}",
+            redact_home_path(&target_path.display().to_string())
+        ))
+    })?;
+
+    if !canon_target.starts_with(&canon_dir)
+        || canon_target.parent() != Some(canon_dir.as_path())
+        || !canon_target.is_file()
+    {
+        return Err(CiteError::BibParse(format!(
+            "unsafe CSL removal target outside styles directory: {}",
+            redact_home_path(&target_path.display().to_string())
+        )));
+    }
+
+    let style_info = parse_csl_style_file(&canon_target).ok();
+    if !dry_run {
+        fs::remove_file(&target_path)?;
+    }
+
+    Ok(StyleRemoveReport {
+        slug,
+        removed_path: redact_home_path(&target_path.display().to_string()),
+        styles_dir: redact_home_path(&dest_dir.display().to_string()),
+        dry_run,
+        existed: true,
+        style: style_info,
+    })
+}
+
+fn validate_remote_url(raw_url: &str, allow_http: bool) -> Result<String, CiteError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(CiteError::BibParse("empty remote CSL URL".to_string()));
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(CiteError::BibParse(format!(
+            "invalid whitespace or control character in remote URL '{trimmed}'"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    if lower.starts_with("http://") {
+        if allow_http {
+            return Ok(trimmed.to_string());
+        }
+        return Err(CiteError::BibParse(format!(
+            "refusing insecure http:// URL '{trimmed}' without --allow-http"
+        )));
+    }
+    Err(CiteError::BibParse(format!(
+        "unsupported remote URL scheme in '{trimmed}' (expected https:// or http:// with --allow-http)"
+    )))
+}
+
+fn curl_fetch_bytes(url: &str, allow_http: bool) -> Result<Vec<u8>, CiteError> {
+    let checked_url = validate_remote_url(url, allow_http)?;
+
+    #[cfg(windows)]
+    const CURL_BIN: &str = "curl.exe";
+    #[cfg(not(windows))]
+    const CURL_BIN: &str = "curl";
+
+    let mut cmd = Command::new(CURL_BIN);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--location",
+        "--max-time",
+        "20",
+        "--max-filesize",
+        "2097152",
+        &checked_url,
+    ]);
+
+    let output = cmd.output().map_err(|err| {
+        CiteError::Connector(format!(
+            "failed to invoke {CURL_BIN} for '{checked_url}': {err}"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(CiteError::Connector(format!(
+            "remote CSL fetch failed for '{checked_url}': {detail}"
+        )));
+    }
+    if output.stdout.len() > MAX_REMOTE_CSL_BYTES {
+        return Err(CiteError::BibParse(format!(
+            "remote payload from '{checked_url}' exceeds {} byte limit",
+            MAX_REMOTE_CSL_BYTES
+        )));
+    }
+    if output.stdout.is_empty() {
+        return Err(CiteError::BibParse(format!(
+            "remote payload from '{checked_url}' is empty"
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn find_configured_source<'a>(
+    configured_sources: &'a BTreeMap<String, CslSourceOverride>,
+    source_name: &str,
+) -> Option<&'a CslSourceOverride> {
+    configured_sources.get(source_name).or_else(|| {
+        configured_sources
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(source_name))
+            .map(|(_, v)| v)
+    })
+}
+
+fn non_empty_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) fn resolve_source_endpoints(
+    source_opt: Option<&str>,
+    cli_repo_url: Option<&str>,
+    cli_index_url: Option<&str>,
+    env_repo_url: Option<&str>,
+    env_index_url: Option<&str>,
+    configured_sources: &BTreeMap<String, CslSourceOverride>,
+) -> Result<(String, Option<String>, Option<String>), CiteError> {
+    let source_name = non_empty_opt(source_opt).unwrap_or_else(|| "zotero".to_string());
+    let source_low = source_name.to_ascii_lowercase();
+    let cfg_entry = find_configured_source(configured_sources, &source_name);
+
+    let (default_repo, default_index) = match source_low.as_str() {
+        "zotero" => (
+            Some(DEFAULT_ZOTERO_REPO_URL.to_string()),
+            Some(DEFAULT_ZOTERO_INDEX_URL.to_string()),
+        ),
+        "csl-cn" => (Some(DEFAULT_CSL_CN_REPO_URL.to_string()), None),
+        _ => (None, None),
+    };
+
+    let has_cli_or_env = non_empty_opt(cli_repo_url).is_some()
+        || non_empty_opt(cli_index_url).is_some()
+        || non_empty_opt(env_repo_url).is_some()
+        || non_empty_opt(env_index_url).is_some();
+
+    if default_repo.is_none() && cfg_entry.is_none() && !has_cli_or_env {
+        return Err(CiteError::BibParse(format!(
+            "unknown CSL source '{source_name}' (expected 'zotero', 'csl-cn', or [csl_sources.{source_name}] in config.toml)"
+        )));
+    }
+
+    let resolved_repo = non_empty_opt(cli_repo_url)
+        .or_else(|| non_empty_opt(env_repo_url))
+        .or_else(|| cfg_entry.and_then(|c| non_empty_opt(c.repo_url.as_deref())))
+        .or(default_repo);
+
+    let resolved_index = non_empty_opt(cli_index_url)
+        .or_else(|| non_empty_opt(env_index_url))
+        .or_else(|| cfg_entry.and_then(|c| non_empty_opt(c.index_url.as_deref())))
+        .or(default_index);
+
+    Ok((source_name, resolved_repo, resolved_index))
+}
+
+fn expand_repo_url_template(template: &str, slug: &str) -> String {
+    let trimmed = template.trim();
+    if trimmed.contains("{slug}") {
+        trimmed.replace("{slug}", slug)
+    } else {
+        format!("{}/{slug}.csl", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn canonical_slug_for_remote_fetch(slug: &str, source_name: &str) -> String {
+    if source_name.eq_ignore_ascii_case("csl-cn") {
+        return slug.to_string();
+    }
+    for entry in builtin_journal_catalog() {
+        if entry.slug.eq_ignore_ascii_case(slug)
+            || entry.alias.eq_ignore_ascii_case(slug)
+            || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(slug))
+        {
+            return entry.slug.clone();
+        }
+    }
+    slug.to_string()
+}
+
+fn url_tail_slug_hint(raw_url: &str) -> Option<String> {
+    let no_frag = raw_url.split('#').next().unwrap_or(raw_url);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let tail = no_query.trim_end_matches('/').rsplit('/').next()?;
+    validate_safe_csl_slug(tail).ok()
+}
+
+fn derive_safe_installed_slug(
+    parsed_slug: &str,
+    fallback_hint: Option<&str>,
+) -> Result<String, CiteError> {
+    let trimmed = parsed_slug.trim();
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return validate_safe_csl_slug(parsed_slug);
+    }
+    match validate_safe_csl_slug(parsed_slug) {
+        Ok(s) => Ok(s),
+        Err(orig_err) => {
+            if let Some(hint) = fallback_hint {
+                if let Ok(s) = validate_safe_csl_slug(hint) {
+                    return Ok(s);
+                }
+            }
+            Err(orig_err)
+        }
+    }
+}
+
+/// Fetches a `.csl` style from a direct URL, named source (`zotero`, `csl-cn`, or configured
+/// `[csl_sources.<name>]`), or `--repo-url` template, validates its XML header (`<style>` + `<info>`
+/// + `<id>` + `<title>`), and atomically installs it into `<styles_dir>/<slug>.csl`.
+pub fn fetch_csl_style(
+    slug_or_url: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslFetchOptions,
+) -> Result<StyleFetchReport, CiteError> {
+    let raw = slug_or_url.trim();
+    if raw.is_empty() {
+        return Err(CiteError::BibParse("empty style slug or URL".to_string()));
+    }
+    let env_repo = std::env::var("WORDX_CSL_REPO_URL").ok();
+    fetch_csl_style_with_env(raw, styles_dir, opts, env_repo.as_deref())
+}
+
+pub(crate) fn fetch_csl_style_with_env(
+    raw: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslFetchOptions,
+    env_repo_url: Option<&str>,
+) -> Result<StyleFetchReport, CiteError> {
+    let low = raw.to_ascii_lowercase();
+    let (source_label, fetch_url, fallback_slug_hint) = if low.starts_with("http://")
+        || low.starts_with("https://")
+    {
+        let checked = validate_remote_url(raw, opts.allow_http)?;
+        let hint = url_tail_slug_hint(&checked);
+        ("direct-url".to_string(), checked, hint)
+    } else if raw.contains("://") {
+        return Err(CiteError::BibParse(format!(
+            "unsupported remote URL scheme in '{raw}' (expected https:// or http:// with --allow-http)"
+        )));
+    } else {
+        let safe_slug = validate_safe_csl_slug(raw)?;
+        let (source_name, repo_opt, _) = resolve_source_endpoints(
+            opts.source.as_deref(),
+            opts.repo_url.as_deref(),
+            None,
+            env_repo_url,
+            None,
+            &opts.configured_sources,
+        )?;
+        let repo_url = repo_opt.ok_or_else(|| {
+            CiteError::BibParse(format!(
+                "CSL source '{source_name}' has no repo_url configured; pass --repo-url"
+            ))
+        })?;
+        let effective_slug = canonical_slug_for_remote_fetch(&safe_slug, &source_name);
+        let expanded = expand_repo_url_template(&repo_url, &effective_slug);
+        let checked = validate_remote_url(&expanded, opts.allow_http)?;
+        (source_name, checked, Some(effective_slug))
+    };
+
+    let dest_dir = discover_zotero_styles_dir(styles_dir, None).ok_or_else(|| {
+        CiteError::BibParse(
+            "unable to determine CSL styles directory; pass --styles-dir explicitly".to_string(),
+        )
+    })?;
+
+    let bytes = curl_fetch_bytes(&fetch_url, opts.allow_http)?;
+    let mut style = parse_csl_style_header_from_reader(Cursor::new(&bytes), None)?;
+    let install_slug = derive_safe_installed_slug(&style.slug, fallback_slug_hint.as_deref())?;
+    style.slug = install_slug.clone();
+    style.builtin_aliases = catalog_aliases_for(&install_slug, &style.id);
+
+    let (dest_path, overwrote_existing) =
+        write_csl_bytes_atomic(&bytes, &dest_dir, &install_slug, opts.dry_run)?;
+    let dest_redacted = redact_home_path(&dest_path.display().to_string());
+    style.path = Some(dest_redacted.clone());
+    style.installed = !opts.dry_run || overwrote_existing;
+
+    Ok(StyleFetchReport {
+        query: raw.to_string(),
+        source: source_label,
+        fetched_url: fetch_url,
+        destination_path: dest_redacted,
+        styles_dir: redact_home_path(&dest_dir.display().to_string()),
+        dry_run: opts.dry_run,
+        overwrote_existing,
+        style,
+    })
+}
+
+fn parse_remote_styles_json(
+    bytes: &[u8],
+    query_tokens: &[String],
+    query_full_lower: &str,
+    installed: &[CslStyleInfo],
+    limit: usize,
+) -> Result<(usize, Vec<RemoteCslStyleEntry>), CiteError> {
+    let root: Value = serde_json::from_slice(bytes)?;
+    let arr = match root {
+        Value::Array(items) => items,
+        Value::Object(ref map) => map
+            .get("styles")
+            .or_else(|| map.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                CiteError::BibParse(
+                    "invalid remote CSL styles index JSON: expected array or object with 'styles'"
+                        .to_string(),
+                )
+            })?,
+        _ => {
+            return Err(CiteError::BibParse(
+                "invalid remote CSL styles index JSON: expected top-level array".to_string(),
+            ));
+        }
+    };
+
+    let installed_by_slug: BTreeMap<String, &CslStyleInfo> = installed
+        .iter()
+        .map(|s| (s.slug.to_ascii_lowercase(), s))
+        .collect();
+
+    let total_index_entries = arr.len();
+    let effective_limit = if limit == 0 { 50 } else { limit };
+    let mut matches = Vec::new();
+
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let href = obj
+            .get("href")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let raw_slug = obj
+            .get("name")
+            .or_else(|| obj.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| href.as_deref().map(|h| slug_from_id_or_path(h, None)));
+        let Some(slug) = raw_slug.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+
+        let categories: Vec<String> = obj
+            .get("categories")
+            .or_else(|| obj.get("fields"))
+            .and_then(Value::as_array)
+            .map(|vals| {
+                vals.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let citation_format = obj
+            .get("citation_format")
+            .or_else(|| obj.get("citation-format"))
+            .or_else(|| obj.get("format"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                categories
+                    .iter()
+                    .find(|c| {
+                        matches!(
+                            c.to_ascii_lowercase().as_str(),
+                            "numeric" | "author-date" | "note" | "label" | "author"
+                        )
+                    })
+                    .cloned()
+            });
+
+        let slug_low = slug.to_ascii_lowercase();
+        let title_low = title.to_ascii_lowercase();
+        let href_low = href.as_deref().unwrap_or("").to_ascii_lowercase();
+        let cats_low: Vec<String> = categories.iter().map(|c| c.to_ascii_lowercase()).collect();
+
+        let phrase_hit = slug_low.contains(query_full_lower)
+            || title_low.contains(query_full_lower)
+            || href_low.contains(query_full_lower)
+            || cats_low.iter().any(|c| c.contains(query_full_lower));
+        let token_hit = !query_tokens.is_empty()
+            && query_tokens.iter().all(|tok| {
+                slug_low.contains(tok)
+                    || title_low.contains(tok)
+                    || href_low.contains(tok)
+                    || cats_low.iter().any(|c| c.contains(tok))
+            });
+
+        if phrase_hit || token_hit {
+            let inst = installed_by_slug.get(&slug_low).copied();
+            matches.push(RemoteCslStyleEntry {
+                slug,
+                title: if title.is_empty() {
+                    href.clone().unwrap_or_default()
+                } else {
+                    title
+                },
+                href,
+                citation_format,
+                categories,
+                installed: inst.is_some(),
+                installed_path: inst.and_then(|s| s.path.clone()),
+            });
+            if matches.len() >= effective_limit {
+                break;
+            }
+        }
+    }
+
+    Ok((total_index_entries, matches))
+}
+
+/// Queries a remote Zotero-compatible `styles.json` index via system `curl` and matches
+/// styles against `query`. Never executes unless explicitly requested (`--remote`).
+pub fn search_remote_csl_styles(
+    query: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslRemoteSearchOptions,
+) -> Result<RemoteStyleSearchReport, CiteError> {
+    let env_index = std::env::var("WORDX_CSL_INDEX_URL").ok();
+    search_remote_csl_styles_with_env(query, styles_dir, opts, env_index.as_deref())
+}
+
+pub(crate) fn search_remote_csl_styles_with_env(
+    query: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslRemoteSearchOptions,
+    env_index_url: Option<&str>,
+) -> Result<RemoteStyleSearchReport, CiteError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err(CiteError::BibParse("empty style search query".to_string()));
+    }
+    let q_low = q.to_ascii_lowercase();
+    let tokens: Vec<String> = q_low
+        .split_whitespace()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let (source_name, _, index_opt) = resolve_source_endpoints(
+        opts.source.as_deref(),
+        None,
+        opts.index_url.as_deref(),
+        None,
+        env_index_url,
+        &opts.configured_sources,
+    )?;
+    let raw_index_url = index_opt.ok_or_else(|| {
+        CiteError::BibParse(format!(
+            "CSL source '{source_name}' has no default remote index_url; pass --index-url or configure [csl_sources.{source_name}].index_url"
+        ))
+    })?;
+    let index_url = validate_remote_url(&raw_index_url, opts.allow_http)?;
+
+    let resolved_dir = discover_zotero_styles_dir(styles_dir, None);
+    let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
+    let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
+
+    let bytes = curl_fetch_bytes(&index_url, opts.allow_http)?;
+    let (total_index_entries, matches) =
+        parse_remote_styles_json(&bytes, &tokens, &q_low, &installed, opts.limit)?;
+
+    Ok(RemoteStyleSearchReport {
+        query: q.to_string(),
+        source: source_name,
+        index_url,
+        styles_dir: resolved_dir.map(|d| redact_home_path(&d.display().to_string())),
+        total_index_entries,
+        total_matches: matches.len(),
+        matches,
     })
 }
 
@@ -1339,12 +2042,13 @@ mod tests {
 
     #[test]
     fn alias_catalog_resolves_required_academic_journals() {
-        let r_nat = resolve_journal_style("nature", None).unwrap();
+        let empty_styles = temp_test_dir("catalog_empty");
+        let r_nat = resolve_journal_style("nature", Some(empty_styles.path())).unwrap();
         assert_eq!(r_nat.style_uri, "http://www.zotero.org/styles/nature");
         assert_eq!(r_nat.preview_style, PreviewCiteStyle::NatureNumeric);
         assert_eq!(r_nat.citation_format, "numeric");
 
-        let r_gb = resolve_journal_style("gbt7714-numeric", None).unwrap();
+        let r_gb = resolve_journal_style("gbt7714-numeric", Some(empty_styles.path())).unwrap();
         assert_eq!(
             r_gb.style_uri,
             "http://www.zotero.org/styles/chinese-gb7714-2015-numeric"
@@ -1352,7 +2056,7 @@ mod tests {
         assert_eq!(r_gb.default_locale, "zh-CN");
         assert_eq!(r_gb.preview_style, PreviewCiteStyle::Gbt7714Numeric);
 
-        let r_jclim = resolve_journal_style("jclim", None).unwrap();
+        let r_jclim = resolve_journal_style("jclim", Some(empty_styles.path())).unwrap();
         assert_eq!(
             r_jclim.style_uri,
             "http://www.zotero.org/styles/journal-of-climate"
@@ -1419,7 +2123,11 @@ mod tests {
         assert_eq!(num_only.styles[0].slug, "nature");
 
         let builtins = list_csl_styles(Some(&styles_dir), None, true).unwrap();
-        assert_eq!(builtins.styles.len(), 20);
+        assert_eq!(builtins.styles.len(), 19);
+        assert_eq!(
+            builtins.styles.iter().filter(|s| s.slug == "apa").count(),
+            1
+        );
         assert!(
             builtins
                 .styles
@@ -1485,5 +2193,472 @@ mod tests {
             redact_home_with("/home/Alice/doc.docx", Some("/home/alice")),
             "/home/Alice/doc.docx"
         );
+    }
+
+    fn spawn_mock_http_server(
+        routes: Vec<(&'static str, &'static str, Vec<u8>)>,
+        max_requests: usize,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let mut total = 0usize;
+                while total < req_buf.len() {
+                    match stream.read(&mut req_buf[total..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n;
+                            if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..total]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some((_, status, body)) = routes.iter().find(|(p, _, _)| *p == path) {
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let body = b"<html><body>404 Not Found</body></html>";
+                    let hdr = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn apa_dedup_and_official_gbt7714_slug_matching_work() {
+        let dir = temp_test_dir("apa_gbt");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        let catalog = builtin_journal_catalog();
+        let apa_entries: Vec<_> = catalog.iter().filter(|e| e.slug == "apa").collect();
+        assert_eq!(apa_entries.len(), 1);
+        assert!(apa_entries[0].aliases.contains(&"apa7".to_string()));
+        assert!(
+            apa_entries[0]
+                .aliases
+                .contains(&"apa-7th-edition".to_string())
+        );
+
+        let apa_by_apa7 = resolve_journal_style("apa7", Some(&styles_dir)).unwrap();
+        assert_eq!(apa_by_apa7.slug, "apa");
+        assert_eq!(apa_by_apa7.matched_alias.as_deref(), Some("apa"));
+
+        let official_num_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="zh-CN">"#,
+            r#"<info><title>China National Standard GB/T 7714-2015 (numeric, 中文)</title>"#,
+            r#"<id>http://www.zotero.org/styles/china-national-standard-gb-t-7714-2015-numeric</id>"#,
+            r#"<category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        );
+        fs::write(
+            styles_dir.join("china-national-standard-gb-t-7714-2015-numeric.csl"),
+            official_num_csl,
+        )
+        .unwrap();
+
+        let official_ay_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="zh-CN">"#,
+            r#"<info><title>China National Standard GB/T 7714-2015 (author-date, 中文)</title>"#,
+            r#"<id>http://www.zotero.org/styles/china-national-standard-gb-t-7714-2015-author-date</id>"#,
+            r#"<category citation-format="author-date"/></info><citation><layout/></citation></style>"#,
+        );
+        fs::write(
+            styles_dir.join("china-national-standard-gb-t-7714-2015-author-date.csl"),
+            official_ay_csl,
+        )
+        .unwrap();
+
+        let builtins = list_csl_styles(Some(&styles_dir), None, true).unwrap();
+        assert_eq!(
+            builtins.styles.iter().filter(|s| s.slug == "apa").count(),
+            1
+        );
+        assert!(
+            builtins
+                .styles
+                .iter()
+                .any(|s| s.slug == "china-national-standard-gb-t-7714-2015-numeric" && s.installed)
+        );
+        assert!(builtins.styles.iter().any(|s| s.slug
+            == "china-national-standard-gb-t-7714-2015-author-date"
+            && s.installed));
+
+        let r_num = resolve_journal_style("gbt7714-numeric", Some(&styles_dir)).unwrap();
+        assert!(r_num.installed);
+        assert_eq!(r_num.slug, "china-national-standard-gb-t-7714-2015-numeric");
+        assert_eq!(r_num.preview_style, PreviewCiteStyle::Gbt7714Numeric);
+
+        let r_ay = resolve_journal_style("gbt7714-author-date", Some(&styles_dir)).unwrap();
+        assert!(r_ay.installed);
+        assert_eq!(
+            r_ay.slug,
+            "china-national-standard-gb-t-7714-2015-author-date"
+        );
+        assert_eq!(r_ay.preview_style, PreviewCiteStyle::Gbt7714AuthorYear);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zotero_free_fallback_dir_and_multi_dir_scan_work() {
+        let dir = temp_test_dir("zotero_free_fallback");
+        let fake_home = dir.join("home");
+        let fake_appdata = dir.join("appdata");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&fake_appdata).unwrap();
+
+        // Without ~/Zotero/styles, falls back to ~/.config/wordx/styles (Unix) or %APPDATA%\wordx\styles (Windows)
+        let resolved_no_zotero = crate::zotero_db::discover_zotero_styles_dir_with_roots(
+            None,
+            None,
+            None,
+            None,
+            &[],
+            Some(&fake_home),
+            Some(&fake_appdata),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            resolved_no_zotero,
+            fake_appdata.join("wordx").join("styles")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            resolved_no_zotero,
+            fake_home.join(".config").join("wordx").join("styles")
+        );
+
+        // Once ~/Zotero/styles exists, it takes precedence over fallback
+        let zotero_styles = fake_home.join("Zotero").join("styles");
+        fs::create_dir_all(&zotero_styles).unwrap();
+        let resolved_with_zotero = crate::zotero_db::discover_zotero_styles_dir_with_roots(
+            None,
+            None,
+            None,
+            None,
+            &[],
+            Some(&fake_home),
+            Some(&fake_appdata),
+        )
+        .unwrap();
+        assert_eq!(resolved_with_zotero, zotero_styles);
+
+        // Multi-dir merge scans both directories without requiring Zotero Desktop
+        let fallback_styles = fake_home.join(".config").join("wordx").join("styles");
+        fs::create_dir_all(&fallback_styles).unwrap();
+        fs::write(
+            zotero_styles.join("nature.csl"),
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">"#,
+                r#"<info><title>Nature</title><id>http://www.zotero.org/styles/nature</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            fallback_styles.join("ieee.csl"),
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">"#,
+                r#"<info><title>IEEE</title><id>http://www.zotero.org/styles/ieee</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+        let merged = scan_installed_csl_styles_in_dirs(&[zotero_styles, fallback_styles]).unwrap();
+        let slugs: Vec<&str> = merged.iter().map(|s| s.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["ieee", "nature"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_http_fetch_search_remove_and_security_guards_work() {
+        let dir = temp_test_dir("mock_http");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        let custom_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+            r#"<info><title>Custom Hydrological Journal</title><id>https://example.org/styles/custom-hydro</id><category citation-format="author-date"/></info><citation><layout/></citation></style>"#,
+        )
+        .as_bytes()
+        .to_vec();
+
+        let tpl_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="zh-CN">"#,
+            r#"<info><title>Template CN Numeric</title><id>https://example.org/styles/cn-num-test</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        )
+        .as_bytes()
+        .to_vec();
+
+        let html_err = b"<!DOCTYPE html><html><body>Error 500</body></html>".to_vec();
+        let index_json = serde_json::json!([
+            {
+                "title": "Custom Hydrological Journal",
+                "name": "custom-hydro",
+                "href": "https://example.org/styles/custom-hydro",
+                "categories": ["author-date", "geology"]
+            },
+            {
+                "title": "Ocean Science Letters",
+                "name": "ocean-science-letters",
+                "href": "https://example.org/styles/ocean-science-letters",
+                "categories": ["numeric", "science"]
+            }
+        ])
+        .to_string()
+        .into_bytes();
+
+        // 5 expected HTTP requests:
+        // 1. direct URL fetch (dry_run)
+        // 2. direct URL fetch (live)
+        // 3. repo_url template fetch
+        // 4. HTML rejection
+        // 5. styles.json remote search
+        let (port, handle) = spawn_mock_http_server(
+            vec![
+                ("/direct/custom-hydro.csl", "200 OK", custom_csl),
+                ("/styles/cn-num-test.csl", "200 OK", tpl_csl),
+                ("/bad.csl", "200 OK", html_err),
+                ("/styles.json", "200 OK", index_json),
+            ],
+            5,
+        );
+
+        let direct_url = format!("http://127.0.0.1:{port}/direct/custom-hydro.csl");
+
+        // http:// refused when allow_http == false
+        let denied = fetch_csl_style(
+            &direct_url,
+            Some(&styles_dir),
+            &CslFetchOptions {
+                allow_http: false,
+                ..Default::default()
+            },
+        );
+        assert!(denied.is_err());
+
+        // Path traversal rejected immediately
+        assert!(
+            fetch_csl_style("../evil", Some(&styles_dir), &CslFetchOptions::default()).is_err()
+        );
+        assert!(remove_csl_style("../evil", Some(&styles_dir), false).is_err());
+        assert!(remove_csl_style("a/b", Some(&styles_dir), false).is_err());
+
+        // 1. Direct URL dry-run does not write
+        let dry_fetch = fetch_csl_style(
+            &direct_url,
+            Some(&styles_dir),
+            &CslFetchOptions {
+                allow_http: true,
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry_fetch.dry_run);
+        assert_eq!(dry_fetch.style.slug, "custom-hydro");
+        assert!(!styles_dir.join("custom-hydro.csl").exists());
+
+        // 2. Direct URL live install
+        let live_fetch = fetch_csl_style(
+            &direct_url,
+            Some(&styles_dir),
+            &CslFetchOptions {
+                allow_http: true,
+                dry_run: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!live_fetch.dry_run);
+        assert!(styles_dir.join("custom-hydro.csl").is_file());
+
+        // 3. --repo-url template fetch
+        let tpl_fetch = fetch_csl_style(
+            "cn-num-test",
+            Some(&styles_dir),
+            &CslFetchOptions {
+                repo_url: Some(format!("http://127.0.0.1:{port}/styles/{{slug}}.csl")),
+                allow_http: true,
+                dry_run: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tpl_fetch.style.slug, "cn-num-test");
+        assert!(styles_dir.join("cn-num-test.csl").is_file());
+
+        // 4. Rejects HTML error page
+        let bad_url = format!("http://127.0.0.1:{port}/bad.csl");
+        let bad_res = fetch_csl_style(
+            &bad_url,
+            Some(&styles_dir),
+            &CslFetchOptions {
+                allow_http: true,
+                ..Default::default()
+            },
+        );
+        assert!(bad_res.is_err());
+
+        // 5. Remote search against mock styles.json marks locally installed custom-hydro as installed
+        let remote_rep = search_remote_csl_styles(
+            "custom",
+            Some(&styles_dir),
+            &CslRemoteSearchOptions {
+                index_url: Some(format!("http://127.0.0.1:{port}/styles.json")),
+                allow_http: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(remote_rep.total_index_entries, 2);
+        assert_eq!(remote_rep.total_matches, 1);
+        assert_eq!(remote_rep.matches[0].slug, "custom-hydro");
+        assert!(remote_rep.matches[0].installed);
+        assert_eq!(
+            remote_rep.matches[0].citation_format.as_deref(),
+            Some("author-date")
+        );
+
+        // Safe remove: dry-run preserves file, live removes file
+        let rm_dry = remove_csl_style("custom-hydro", Some(&styles_dir), true).unwrap();
+        assert!(rm_dry.dry_run);
+        assert!(styles_dir.join("custom-hydro.csl").is_file());
+
+        let rm_live = remove_csl_style("custom-hydro", Some(&styles_dir), false).unwrap();
+        assert!(!rm_live.dry_run);
+        assert!(!styles_dir.join("custom-hydro.csl").exists());
+        assert!(remove_csl_style("custom-hydro", Some(&styles_dir), false).is_err());
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_endpoint_precedence_cli_gt_env_gt_config_gt_default() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert(
+            "zotero".to_string(),
+            CslSourceOverride {
+                repo_url: Some("https://cfg.example.org/{slug}.csl".to_string()),
+                index_url: Some("https://cfg.example.org/styles.json".to_string()),
+            },
+        );
+        cfg.insert(
+            "lab".to_string(),
+            CslSourceOverride {
+                repo_url: Some("https://lab.example.org/{slug}.csl".to_string()),
+                index_url: None,
+            },
+        );
+
+        // 1. Built-in default when no overrides
+        let (src, repo, idx) =
+            resolve_source_endpoints(None, None, None, None, None, &BTreeMap::new()).unwrap();
+        assert_eq!(src, "zotero");
+        assert_eq!(repo.as_deref(), Some(DEFAULT_ZOTERO_REPO_URL));
+        assert_eq!(idx.as_deref(), Some(DEFAULT_ZOTERO_INDEX_URL));
+
+        // 2. config.toml overrides built-in default
+        let (_, repo, idx) =
+            resolve_source_endpoints(Some("zotero"), None, None, None, None, &cfg).unwrap();
+        assert_eq!(repo.as_deref(), Some("https://cfg.example.org/{slug}.csl"));
+        assert_eq!(idx.as_deref(), Some("https://cfg.example.org/styles.json"));
+
+        // 3. Env overrides config.toml
+        let (_, repo, idx) = resolve_source_endpoints(
+            Some("zotero"),
+            None,
+            None,
+            Some("https://env.example.org/{slug}.csl"),
+            Some("https://env.example.org/styles.json"),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(repo.as_deref(), Some("https://env.example.org/{slug}.csl"));
+        assert_eq!(idx.as_deref(), Some("https://env.example.org/styles.json"));
+
+        // 4. CLI overrides env and config.toml
+        let (_, repo, idx) = resolve_source_endpoints(
+            Some("zotero"),
+            Some("https://cli.example.org/{slug}.csl"),
+            Some("https://cli.example.org/styles.json"),
+            Some("https://env.example.org/{slug}.csl"),
+            Some("https://env.example.org/styles.json"),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(repo.as_deref(), Some("https://cli.example.org/{slug}.csl"));
+        assert_eq!(idx.as_deref(), Some("https://cli.example.org/styles.json"));
+
+        // 5. Named custom source from config.toml
+        let (src, repo, _) =
+            resolve_source_endpoints(Some("lab"), None, None, None, None, &cfg).unwrap();
+        assert_eq!(src, "lab");
+        assert_eq!(repo.as_deref(), Some("https://lab.example.org/{slug}.csl"));
+
+        // 6. csl-cn default
+        let (src, repo, idx) =
+            resolve_source_endpoints(Some("csl-cn"), None, None, None, None, &cfg).unwrap();
+        assert_eq!(src, "csl-cn");
+        assert_eq!(repo.as_deref(), Some(DEFAULT_CSL_CN_REPO_URL));
+        assert!(idx.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_csl_style_rejects_symlink_escape() {
+        let dir = temp_test_dir("rm_symlink_escape");
+        let styles_dir = dir.join("styles");
+        let outside_dir = dir.join("outside");
+        fs::create_dir_all(&styles_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("outside.csl");
+        fs::write(&outside_file, "do-not-delete").unwrap();
+        let symlink_path = styles_dir.join("escape.csl");
+        std::os::unix::fs::symlink(&outside_file, &symlink_path).unwrap();
+
+        let err = remove_csl_style("escape", Some(&styles_dir), false).unwrap_err();
+        assert!(
+            err.to_string().contains("outside styles directory"),
+            "unexpected error: {err}"
+        );
+        assert!(outside_file.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

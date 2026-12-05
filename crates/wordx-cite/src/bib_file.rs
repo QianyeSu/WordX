@@ -18,24 +18,73 @@ pub struct BibFileBackend {
     entries: Vec<BibEntry>,
 }
 
-impl BibFileBackend {
-    /// Opens and parses a `.bib`, `.ris`, or CSL-JSON (`.json`) bibliography file (read-only).
-    pub fn open(path: &Path) -> Result<Self, CiteError> {
-        let raw = wordx_span::read_text_file_bom_aware(path)?;
-        let trimmed = raw.trim_start_matches('\u{FEFF}').trim_start();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let is_json = ext.eq_ignore_ascii_case("json")
-            || trimmed.starts_with('[')
-            || trimmed.starts_with('{');
-        let is_ris = !is_json && (ext.eq_ignore_ascii_case("ris") || trimmed.starts_with("TY  -"));
+fn parse_single_bib_file(path: &Path) -> Result<Vec<BibEntry>, CiteError> {
+    let raw = wordx_span::read_text_file_bom_aware(path)?;
+    let trimmed = raw.trim_start_matches('\u{FEFF}').trim_start();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is_json =
+        ext.eq_ignore_ascii_case("json") || trimmed.starts_with('[') || trimmed.starts_with('{');
+    let is_ris = !is_json && (ext.eq_ignore_ascii_case("ris") || trimmed.starts_with("TY  -"));
 
-        let entries = if is_json {
-            parse_csl_json(&raw)?
-        } else if is_ris {
-            parse_ris(&raw)?
-        } else {
-            parse_bibtex(&raw)?
-        };
+    if is_json {
+        parse_csl_json(&raw)
+    } else if is_ris {
+        parse_ris(&raw)
+    } else {
+        parse_bibtex(&raw)
+    }
+}
+
+impl BibFileBackend {
+    /// Opens and parses a `.bib`, `.ris`, or CSL-JSON (`.json`) bibliography file (read-only),
+    /// or scans a directory non-recursively for sorted non-hidden `.bib`, `.ris`, and `.json` files
+    /// (preferring `.bib` over `.ris`/`.json` on duplicate citation keys).
+    pub fn open(path: &Path) -> Result<Self, CiteError> {
+        if path.is_dir() {
+            let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let priority = match p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("bib") => 0u8,
+                    Some("json") => 1u8,
+                    Some("ris") => 2u8,
+                    _ => continue,
+                };
+                candidates.push((priority, p));
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut entries = Vec::new();
+            let mut seen_keys: HashSet<String> = HashSet::new();
+            for (_, file_path) in candidates {
+                for item in parse_single_bib_file(&file_path)? {
+                    if seen_keys.insert(item.key.clone()) {
+                        entries.push(item);
+                    }
+                }
+            }
+            return Ok(Self {
+                path: path.to_path_buf(),
+                entries,
+            });
+        }
+
+        let entries = parse_single_bib_file(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             entries,
@@ -2850,5 +2899,75 @@ ER  -
             ris_entries[0].csl_json["author"],
             json!([{ "family": "Lee", "given": "Robert B.", "suffix": "III" }])
         );
+    }
+
+    #[test]
+    fn bib_backend_open_directory_prefers_bib_over_ris_and_keeps_unique_ris_json() {
+        let dir = crate::TempDirGuard::create_unique("wordx_bib_dir");
+        let root = dir.path();
+
+        // Paired .bib + .ris sharing key "Chen2024": .bib MUST win.
+        std::fs::write(
+            root.join("Chen_2024.bib"),
+            r#"@article{Chen2024,
+  author = {Chen, Wei},
+  title = {Preferred BibTeX Title},
+  journal = {Nature Climate Change},
+  year = {2024},
+  doi = {10.1038/s41558-024-0001-0}
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Chen_2024.ris"),
+            "TY  - JOUR\nID  - Chen2024\nAU  - Chen, Wei\nTI  - Duplicate RIS Title That Must Be Skipped\nPY  - 2024\nER  - \n\nTY  - JOUR\nID  - Li2023\nAU  - Li, Ming\nTI  - Unique RIS Entry\nPY  - 2023\nER  - \n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("extra.json"),
+            serde_json::json!([
+                {
+                    "id": "Wang2025",
+                    "citation-key": "Wang2025",
+                    "type": "article-journal",
+                    "title": "Unique JSON Entry",
+                    "author": [{"family": "Wang", "given": "Lin"}],
+                    "issued": {"date-parts": [[2025]]}
+                },
+                {
+                    "id": "Chen2024",
+                    "citation-key": "Chen2024",
+                    "type": "article-journal",
+                    "title": "Duplicate JSON Title"
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        // Hidden file and non-bib file and subdirectory MUST be ignored.
+        std::fs::write(
+            root.join(".hidden.bib"),
+            "@article{Hidden2024, author={Ghost}, title={Hidden}, year={2024}}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("notes.txt"), "not a bib file").unwrap();
+        let sub = root.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("nested.bib"),
+            "@article{Nested2024, author={Sub}, title={Nested}, year={2024}}\n",
+        )
+        .unwrap();
+
+        let backend = BibFileBackend::open(root).unwrap();
+        let keys: Vec<&str> = backend.entries().iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["Chen2024", "Wang2025", "Li2023"]);
+
+        let chen = backend.get_by_keys(&["Chen2024"]).unwrap();
+        assert_eq!(chen[0].title, "Preferred BibTeX Title");
+        assert!(backend.get_by_keys(&["Hidden2024"]).is_err());
+        assert!(backend.get_by_keys(&["Nested2024"]).is_err());
     }
 }
