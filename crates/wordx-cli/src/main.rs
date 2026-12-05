@@ -239,73 +239,105 @@ impl FormatScopeArgs {
 enum Commands {
     /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, or Markdown (--from-md)
     New {
+        /// Output path for the newly created `.docx` file
         file: PathBuf,
+        /// Built-in OOXML template preset (`blank`, `academic-en`, `academic-zh`, `nature`, `cover-letter`)
         #[arg(long, default_value = "blank")]
         preset: String,
+        /// Create `.docx` from an existing Word `.dotx` template file
         #[arg(long)]
         from_dotx: Option<PathBuf>,
+        /// Convert a Markdown file (with headings, lists, tables, `$...$`/`$$...$$` math) into `.docx`
         #[arg(long)]
         from_md: Option<PathBuf>,
+        /// Strip sample body paragraphs when creating from `--from-dotx` (keep styles, headers, footers, numbering)
         #[arg(long)]
         clear_body: bool,
+        /// Document title written to `docProps/core.xml` (`dc:title`)
         #[arg(long)]
         title: Option<String>,
+        /// Document creator written to `docProps/core.xml` (`dc:creator`)
         #[arg(long)]
         author: Option<String>,
+        /// Page paper size (`a4` or `letter`)
         #[arg(long, default_value = "a4")]
         paper: String,
+        /// Overwrite destination file if it already exists
         #[arg(long)]
         force: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Inspect package structure, namespaces, citations, math, and revision stats
     Inspect {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Skip expensive deep scans for faster summary output
         #[arg(long)]
         fast: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Inspect heading hierarchy, section spans, and per-section table/figure counts
     Outline {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target OOXML part (`body` or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Compute EN/CJK word counts, reading time, structural totals, and per-section breakdowns
     Stats {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Revision view for word/character counts (`final` or `original`)
         #[arg(long, default_value = "final")]
         view: String,
+        /// Include per-section word count breakdown
         #[arg(long)]
         by_section: bool,
+        /// Exclude text inside `<w:tbl>` tables from counts
         #[arg(long)]
         exclude_tables: bool,
+        /// Include footnote and endnote text in counts
         #[arg(long)]
         include_footnotes: bool,
+        /// Restrict statistics to the section whose heading matches this substring
         #[arg(long)]
         section: Option<String>,
+        /// Count only body paragraphs (exclude headings, captions, and references)
         #[arg(long)]
         body_only: bool,
+        /// Exclude bibliography/reference sections from counts
         #[arg(long)]
         exclude_refs: bool,
+        /// Exclude figure and table caption paragraphs from counts
         #[arg(long)]
         exclude_captions: bool,
+        /// Comma-separated section heading substrings to exclude from counts
         #[arg(long, value_delimiter = ',')]
         exclude_sections: Vec<String>,
+        /// Write computed word/character counts back to `docProps/app.xml`
         #[arg(long)]
         sync_app_xml: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -378,9 +410,12 @@ enum Commands {
     },
     /// Validate XML well-formedness, mc:Ignorable namespaces, and citation JSON/XML integrity
     Validate {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Treat validation warnings as errors (exit non-zero)
         #[arg(long)]
         strict: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -410,14 +445,19 @@ enum Commands {
     CheckDir {
         /// Directory path or glob pattern (e.g. papers or papers/**/*.docx)
         target: String,
+        /// Lint rule profile (`general`, `academic`, `nature`, or `submission`)
         #[arg(long, value_enum)]
         profile: Option<ProfileArg>,
+        /// Exit non-zero on findings at or above this severity (`none`, `error`, or `warning`)
         #[arg(long, value_enum, default_value_t = FailOn::Error)]
         fail_on: FailOn,
+        /// Recurse into subdirectories when `target` is a directory
         #[arg(short, long)]
         recursive: bool,
+        /// Enable strict validation mode for each `.docx` file
         #[arg(long)]
         strict: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -445,21 +485,30 @@ enum Commands {
         "]}"
     ))]
     Batch {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Path to JSON batch script file (`{"ops": [...]}`)
         #[arg(long)]
         script: PathBuf,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Default Track Changes mode (`<w:ins>`/`<w:del>`) for batch ops that support it
         #[arg(long)]
         track: bool,
+        /// Default Track Changes author name for batch ops
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -516,73 +565,105 @@ enum Commands {
     },
     /// Generate word-level Track Changes redline diff between two .docx manuscripts
     Diff {
+        /// Path to the original/baseline `.docx` manuscript
         old: PathBuf,
+        /// Path to the revised `.docx` manuscript
         new: PathBuf,
+        /// Output path for the redlined `.docx` containing Track Changes
         #[arg(short, long)]
         output: PathBuf,
+        /// Author name recorded on generated `<w:ins>`/`<w:del>` Track Changes
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Concatenate multiple .docx documents onto a base .docx with ID, style, and media remapping
     Merge {
+        /// Path to the primary base `.docx` file
         base: PathBuf,
+        /// One or more `.docx` files to append onto `base` in order
         #[arg(required = true, num_args = 1..)]
         parts: Vec<PathBuf>,
+        /// Output path for the merged `.docx` file
         #[arg(short, long)]
         output: PathBuf,
+        /// Break inserted between merged documents (`page`, `section`, or `none`)
         #[arg(long = "break", default_value = "page")]
         break_kind: String,
+        /// Keep source document style definitions by renaming conflicting style IDs
         #[arg(long)]
         preserve_styles: bool,
+        /// Overwrite output file if it already exists
         #[arg(long)]
         force: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Split a .docx manuscript by heading level, section break, or paragraph range into valid standalone .docx files
     Split {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Destination directory where split `.docx` files are written
         #[arg(long)]
         out_dir: PathBuf,
+        /// Split boundary mode (`heading1`, `heading2`, or `section`)
         #[arg(long)]
         by: Option<String>,
+        /// Comma-separated paragraph ranges to extract (e.g. `p0..p15,p16..p40`)
         #[arg(long)]
         ranges: Option<String>,
+        /// Filename prefix for generated split `.docx` files
         #[arg(long)]
         prefix: Option<String>,
+        /// Overwrite existing split `.docx` files in `--out-dir`
         #[arg(long)]
         force: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Restore a .docx file from its single rolling *.backup_session.docx backup
     #[command(visible_alias = "restore-backup")]
     Undo {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -699,66 +780,92 @@ enum Commands {
     },
     /// Sync TOC/TOF/LOT, SEQ/REF/PAGEREF & offline Zotero previews (quiet-open by default), and optionally probe Zotero/Word
     SyncFields {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Recompute offline Zotero citation display runs before saving
         #[arg(long)]
         offline_cite_preview: bool,
+        /// Citation preview style when `--offline-cite-preview` is set (`nature`, `author-year`, `gbt7714-numeric`, `gbt7714-author-year`, `ieee`, `apa7`)
         #[arg(long)]
         cite_style: Option<String>,
+        /// Refresh fields via live Microsoft Word after saving
         #[arg(long)]
         word_refresh: bool,
+        /// Trigger Zotero Desktop Connector refresh if available
         #[arg(long)]
         zotero_refresh: bool,
+        /// Override Zotero Desktop local HTTP port (default `23119`)
         #[arg(long)]
         zotero_port: Option<u16>,
+        /// Set `<w:updateFields w:val="true"/>` in `word/settings.xml` (prompts Word on open)
         #[arg(long)]
         update_fields_on_open: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Sync leading front-matter (title, authors+superscripts, affiliations, corresponding author) from a source .docx into sibling target .docx files
     SyncFrontmatter {
+        /// Source `.docx` whose leading front-matter paragraphs are copied
         source: PathBuf,
+        /// One or more sibling `.docx` target files to update
         #[arg(required = true)]
         targets: Vec<PathBuf>,
+        /// Number of leading front-matter paragraphs to sync (auto-detected if omitted)
         #[arg(long)]
         paragraphs: Option<usize>,
+        /// Verify front-matter parity without writing changes (exit non-zero on mismatch)
         #[arg(long)]
         check_only: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
     Doctor {
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Generate shell completion script for bash, zsh, fish, or powershell
     Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, or `powershell`)
         #[arg(value_enum)]
         shell: CompletionShell,
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
+        /// Sandbox directory root(s) allowed for MCP file access (repeatable; defaults to current dir)
         #[arg(long = "allow-dir")]
         allow_dirs: Vec<PathBuf>,
+        /// Disable all mutating MCP tools (allow read/inspect/validate/lint only)
         #[arg(long)]
         read_only: bool,
+        /// Comma-separated MCP toolsets to expose (`core`, `cite`, `xref`, `review`, `layout`, `all`)
         #[arg(long = "toolset", value_delimiter = ',')]
         toolsets: Vec<String>,
+        /// Wrap document-derived text in untrusted-content delimiter fences in MCP responses
         #[arg(long)]
         untrusted_fence: bool,
+        /// Disallow overwriting input files in place (require explicit `output` path)
         #[arg(long)]
         no_overwrite: bool,
     },
@@ -768,143 +875,206 @@ enum Commands {
 enum EditCmd {
     /// Surgically replace text inside a paragraph, including across `<m:oMath>` and citation field barriers via visible-text anchors or `{{MATH}}`/`{{FIELD}}`/`{{BARRIER}}` placeholders (keeps math & fields untouched)
     ReplaceText {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Target paragraph by unique substring anchor
         #[arg(long)]
         anchor: Option<String>,
+        /// Existing text substring to replace (supports `{{MATH}}`/`{{FIELD}}`/`{{BARRIER}}` placeholders)
         #[arg(long)]
         old: String,
+        /// Replacement text (supports `**bold**`, `*italic*`, `^sup^`, `~sub~`, `$math$`, or plain with `--plain`)
         #[arg(long)]
         new: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Replace all matching occurrences across the document/part instead of requiring a single match
         #[arg(long)]
         all: bool,
+        /// Treat `--new` as literal plain text without inline Markdown/math parsing
         #[arg(long)]
         plain: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Emit word-level `<w:ins>`/`<w:del>` Track Changes diffs instead of whole-match replacement (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         word_diff: bool,
+        /// Include paragraphs inside `<w:sdt>` Content Controls when matching
         #[arg(long)]
         include_sdt: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Insert a new styled paragraph after the anchor paragraph
     InsertAfter {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Anchor paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Anchor paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Text for the new paragraph (supports inline Markdown/`$math$` unless `--plain` is set)
         #[arg(long)]
         text: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Treat `--text` as literal plain text without inline Markdown/math parsing
         #[arg(long)]
         plain: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
         /// Preserve cloned heading layout properties (<w:keepNext/> and <w:outlineLvl>) from the anchor paragraph
         #[arg(long)]
         preserve_heading_props: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Insert a new styled paragraph before the anchor paragraph
     InsertBefore {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Anchor paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Anchor paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Text for the new paragraph (supports inline Markdown/`$math$` unless `--plain` is set)
         #[arg(long)]
         text: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Treat `--text` as literal plain text without inline Markdown/math parsing
         #[arg(long)]
         plain: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
         /// Preserve cloned heading layout properties (<w:keepNext/> and <w:outlineLvl>) from the anchor paragraph
         #[arg(long)]
         preserve_heading_props: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Delete a paragraph (or mark as <w:del> when --track is set)
     DeletePara {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Target paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Allow deleting a paragraph that contains live Zotero/EndNote citation fields
         #[arg(long)]
         allow_citation_delete: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Parse Markdown (headings, lists, tables, $...$/$$...$$ math) and append OOXML blocks via PatchSet
     AppendMd {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Inline Markdown string to convert and append
         #[arg(long)]
         md: Option<String>,
+        /// Path to Markdown file to convert and append
         #[arg(long)]
         md_file: Option<PathBuf>,
+        /// Insert converted blocks after this paragraph selector or anchor (appends to body end if omitted)
         #[arg(long)]
         after: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -950,422 +1120,612 @@ enum EditCmd {
 enum TableCmd {
     /// List tables with dimensions
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Read a table's cells in Markdown or JSON
     Read {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index in document order
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Output format (`md` or `json`)
         #[arg(long, value_enum, default_value_t = ReadFormat::Md)]
         format: ReadFormat,
     },
     /// Update a cell's content while preserving borders, widths, and styles
     SetCell {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// 0-based row index
         #[arg(long)]
         row: usize,
+        /// 0-based column index
         #[arg(long)]
         col: usize,
+        /// New cell text (or inline Markdown/`$math$` when `--markup` is set)
         #[arg(long)]
         text: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Parse inline Markdown (`**bold**`, `*italic*`, `^sup^`, `~sub~`, `$math$`) in `--text`
         #[arg(long)]
         markup: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
     },
     /// Append a new row cloning the last row's exact styling
     AppendRow {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Delimited cell values for the new row (split by `--delimiter`)
         #[arg(long)]
         cells: String,
+        /// Column delimiter splitting `--cells` (default `|`)
         #[arg(long, default_value = "|")]
         delimiter: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Parse inline Markdown/`$math$` in each cell value
         #[arg(long)]
         markup: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
     },
     /// Toggle a Unicode checkbox (□/☑) by label
     Checkbox {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Label substring identifying the target checkbox cell/paragraph
         #[arg(long)]
         label: String,
+        /// Checkbox state (`true` for ☑, `false` for ☐)
         #[arg(long, action = clap::ArgAction::Set)]
         checked: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
     },
     /// Auto-sync table numbers 1..N (or chapter-numbered e.g. 表1-2) across captions and prose mentions
     Sync {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
         #[arg(long, default_value = "main")]
         scope: String,
+        /// Numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Explicit chapter prefix for chapter-style numbering (e.g. `1` or `2`)
         #[arg(long)]
         chapter: Option<String>,
+        /// Custom table caption label prefix(es) (comma-separated, e.g. `Table,表`)
         #[arg(long)]
         label: Option<String>,
+        /// Sibling `.docx` files whose cross-references to these tables should also be updated
         #[arg(long = "cross-docs", num_args = 1..)]
         cross_docs: Vec<PathBuf>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Physically delete/reorder table+caption blocks (e.g. --delete 1-2 or --delete 4) and auto-sync all cross-references
     Reorder {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
         #[arg(long, default_value = "main")]
         scope: String,
+        /// New 1-based table sequence permutation (comma-separated, e.g. `2,1,3`)
         #[arg(long)]
         order: Option<String>,
+        /// 1-based table number(s) or range to delete (e.g. `4` or `1-2`)
         #[arg(long)]
         delete: Option<String>,
+        /// Numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Explicit chapter prefix for chapter-style numbering
         #[arg(long)]
         chapter: Option<String>,
+        /// Custom table caption label prefix(es) (comma-separated)
         #[arg(long)]
         label: Option<String>,
+        /// Sibling `.docx` files whose cross-references should be updated alongside reorder/delete
         #[arg(long = "cross-docs", num_args = 1..)]
         cross_docs: Vec<PathBuf>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Upgrade plain-text table captions & prose mentions into native bookmarks + SEQ/REF fields
     Link {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
         #[arg(long, default_value = "main")]
         scope: String,
+        /// Numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Custom table caption label prefix(es) (comma-separated)
         #[arg(long)]
         label: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Apply a table formatting preset (three-line, apa, ieee, grid)
     Style {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Table border/layout preset (`three-line`, `apa`, `ieee`, or `grid`)
         #[arg(long, default_value = "three-line")]
         preset: String,
+        /// Do not set `<w:tblHeader/>` on the first row
         #[arg(long)]
         no_repeat_header: bool,
+        /// Allow table rows to split across page breaks (omit `<w:cantSplit/>`)
         #[arg(long)]
         allow_row_split: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Insert a new row before --before-row cloning exact border and cell styles
     InsertRow {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// 0-based row index before which the new row is inserted (alias `--row`)
         #[arg(long, alias = "row")]
         before_row: usize,
+        /// Delimited cell values for the inserted row (split by `--delimiter`)
         #[arg(long)]
         cells: String,
+        /// Column delimiter splitting `--cells` (default `|`)
         #[arg(long, default_value = "|")]
         delimiter: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Parse inline Markdown/`$math$` in each cell value
         #[arg(long)]
         markup: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Delete a table row by index
     DeleteRow {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// 0-based row index to delete
         #[arg(long)]
         row: usize,
+        /// Allow deleting a row that contains live Zotero/EndNote citation fields
         #[arg(long)]
         allow_citation_delete: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Merge a rectangular range of cells (r1,c1)..(r2,c2) using gridSpan and vMerge
     Merge {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Top-left 0-based row index
         #[arg(long)]
         r1: usize,
+        /// Top-left 0-based column index
         #[arg(long)]
         c1: usize,
+        /// Bottom-right 0-based row index (inclusive)
         #[arg(long)]
         r2: usize,
+        /// Bottom-right 0-based column index (inclusive)
         #[arg(long)]
         c2: usize,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Split a horizontally/vertically merged cell back into individual cells
     Split {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// 0-based row index of the merged cell
         #[arg(long)]
         row: usize,
+        /// 0-based column index of the merged cell
         #[arg(long)]
         col: usize,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Set custom column widths (twips or percentages) syncing w:tblGrid and w:tcW
     Widths {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Comma-separated column widths (twips, or percentages when `--percent` is set)
         #[arg(long)]
         widths: String,
+        /// Interpret `--widths` as percentages of table width instead of twips
         #[arg(long)]
         percent: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Set row/cell/table properties (tblHeader, cantSplit, shading, vAlign, hAlign, preset, tblCellMar)
     Props {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Target 0-based row indices or ranges (e.g. `0`, `0,2`, `1-3`)
         #[arg(long)]
         rows: Option<String>,
+        /// Target 0-based column indices or ranges (e.g. `0`, `0,2`, `1-3`)
         #[arg(long)]
         cols: Option<String>,
+        /// Repeat targeted row(s) as header across page breaks (`true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         tbl_header: Option<bool>,
+        /// Prevent targeted row(s) from splitting across pages (`true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         cant_split: Option<bool>,
+        /// Cell background fill hex color (`RRGGBB` e.g. `F2F2F2`, or `clear`/`auto`)
         #[arg(long)]
         shading: Option<String>,
+        /// Cell vertical alignment (`top`, `center`, or `bottom`)
         #[arg(long)]
         v_align: Option<String>,
+        /// Horizontal alignment (`left`, `center`, or `right`; table-level when `--rows`/`--cols` omitted, cell-level otherwise)
         #[arg(long)]
         h_align: Option<String>,
+        /// Border preset (`three-line`, `apa`, `ieee`, or `grid`)
         #[arg(long)]
         preset: Option<String>,
+        /// Uniform cell padding in twips for all four sides (`<w:tblCellMar>`)
         #[arg(long)]
         margin: Option<u32>,
+        /// Top cell padding in twips (overrides `--margin`)
         #[arg(long)]
         margin_top: Option<u32>,
+        /// Bottom cell padding in twips (overrides `--margin`)
         #[arg(long)]
         margin_bottom: Option<u32>,
+        /// Left cell padding in twips (overrides `--margin`)
         #[arg(long)]
         margin_left: Option<u32>,
+        /// Right cell padding in twips (overrides `--margin`)
         #[arg(long)]
         margin_right: Option<u32>,
         /// Enable or disable cell Fit Text (<w:tcFitText/>) on targeted cells
         #[arg(long, action = clap::ArgAction::Set)]
         fit_text: Option<bool>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Insert and evaluate a Word formula field (=SUM/AVERAGE/COUNT/MIN/MAX(...)) in a table cell
     SetFormula {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// 0-based target row index
         #[arg(long)]
         row: usize,
+        /// 0-based target column index
         #[arg(long)]
         col: usize,
+        /// Word table formula expression (e.g. `=SUM(ABOVE)`, `=AVERAGE(B2:B5)`)
         #[arg(long)]
         expr: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Export a table to RFC-4180 CSV, TSV, Markdown, or JSON (normalizing gridSpan/vMerge)
     Export {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Output format (`csv`, `tsv`, `md`, or `json`; inferred from `--output` if omitted)
         #[arg(long)]
         format: Option<String>,
+        /// Write exported table to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Create and insert a styled <w:tbl> from an RFC-4180 CSV or TSV file
     FromCsv {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Path to source RFC-4180 CSV or TSV file
         #[arg(long)]
         csv: PathBuf,
+        /// Insert table after this paragraph selector or anchor (appends to body end if omitted)
         #[arg(long)]
         after: Option<String>,
+        /// Table border preset (`three-line`, `apa`, `ieee`, or `grid`)
         #[arg(long)]
         preset: Option<String>,
+        /// Mark the first CSV row as a repeating `<w:tblHeader/>` row
         #[arg(long)]
         has_header: bool,
+        /// Single-character field delimiter (defaults to tab for `.tsv`, comma otherwise)
         #[arg(long)]
         delimiter: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Convert a table to body paragraphs in reading order
     ConvertToText {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based table index to convert to body paragraphs
         #[arg(long, default_value_t = 0)]
         table: usize,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1375,7 +1735,9 @@ enum TableCmd {
 enum ReviewCmd {
     /// Summarize Track Changes and comments
     Stats {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1394,126 +1756,181 @@ enum ReviewCmd {
     },
     /// Selectively accept revisions by --id or --author
     Accept {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Track Changes revision `w:id` values to accept (comma-separated or repeated)
         #[arg(long = "id", value_delimiter = ',')]
         ids: Vec<String>,
+        /// Accept all Track Changes revisions by this `w:author`
         #[arg(long)]
         author: Option<String>,
+        /// Target OOXML part (`body`, `all`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Selectively reject revisions by --id or --author (or --all)
     Reject {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Track Changes revision `w:id` values to reject (comma-separated or repeated)
         #[arg(long = "id", value_delimiter = ',')]
         ids: Vec<String>,
+        /// Reject all Track Changes revisions by this `w:author`
         #[arg(long)]
         author: Option<String>,
+        /// Reject all Track Changes revisions in the target scope
         #[arg(long)]
         all: bool,
+        /// Target OOXML part (`body`, `all`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Accept all revisions (or simulate with --dry-run to catch orphan math and spacing bugs)
     AcceptAll {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Also strip all reviewer comments while accepting revisions
         #[arg(long)]
         strip_comments: bool,
+        /// Target OOXML part (`body`, `all`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Reject all Track Changes revisions (restores deletions/snapshots, removes insertions/moves)
     RejectAll {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Target OOXML part (`body`, `all`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Summarize Track Changes revisions per author (counts, word deltas, paragraph hotspots)
     Summary {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Filter revision summary to a specific `w:author`
         #[arg(long)]
         author: Option<String>,
+        /// Summary output format (`md` or `json`)
         #[arg(long)]
         format: Option<String>,
+        /// Target OOXML part (`body`, `all`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// 3-way merge non-conflicting co-author Track Changes and comments
     MergeFeedback {
+        /// Common ancestor `.docx` file
         #[arg(long)]
         base: PathBuf,
+        /// Target `.docx` receiving non-conflicting co-author edits
         #[arg(long)]
         into: PathBuf,
+        /// Co-author `.docx` whose Track Changes and comments are merged
         #[arg(long)]
         from: PathBuf,
+        /// Output path for the merged `.docx`
         #[arg(short, long)]
         output: PathBuf,
+        /// Merge reviewer comments only without importing Track Changes
         #[arg(long)]
         comments_only: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Export a clean submission-ready .docx from a tracked manuscript without modifying the source
     ExportClean {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Output path for the clean submission-ready `.docx`
         #[arg(short, long)]
         output: PathBuf,
+        /// Remove hidden `<w:vanish/>` text runs (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         strip_hidden: bool,
+        /// Remove all reviewer comments and comment anchors (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         strip_comments: bool,
+        /// Normalize temporary review highlight/font colors to standard auto black
         #[arg(long)]
         normalize_review_colors: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1523,101 +1940,145 @@ enum ReviewCmd {
 enum CommentsCmd {
     /// List comments from word/comments.xml (with paragraph index, anchored text, resolved & parentId)
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Show only unresolved comments (`done="0"`)
         #[arg(long)]
         unresolved_only: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Add a comment (or reply) anchored to a paragraph, multi-paragraph range, or target substring
     Add {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Optional end paragraph selector for a multi-paragraph comment span
         #[arg(long)]
         end_para: Option<String>,
+        /// Target paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Exact substring within the paragraph to anchor the comment range around
         #[arg(long)]
         target_text: Option<String>,
+        /// Comment body text
         #[arg(long)]
         text: String,
+        /// Comment author name (`w:author`; defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Comment author initials (`w:initials`)
         #[arg(long)]
         initials: Option<String>,
+        /// Parent comment `w:id` when adding a threaded reply
         #[arg(long)]
         reply_to: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Mark a comment resolved (or --reopen to mark unresolved) in commentsExtended.xml
     Resolve {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target comment `w:id`
         #[arg(long)]
         id: String,
+        /// Mark the comment unresolved instead of resolved
         #[arg(long)]
         reopen: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Selectively delete a comment by ID (optionally cascading to descendant replies)
     Delete {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target comment `w:id` to delete
         #[arg(long)]
         id: String,
+        /// Also delete all descendant reply comments in the thread
         #[arg(long)]
         cascade: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Strip all comment anchors, references, and comments.xml parts cleanly
     Strip {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
     },
     /// Export threaded reviewer comments as Markdown, CSV, or JSON for Response-to-Reviewers workflows
     Export {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Export format (`md`, `csv`, or `json`; inferred from `--output` if omitted)
         #[arg(long)]
         format: Option<String>,
+        /// Include resolved comments in the export (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         include_resolved: bool,
+        /// Filter exported threads to comments by this author
         #[arg(long)]
         author: Option<String>,
+        /// Write exported comment threads to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1627,36 +2088,50 @@ enum CommentsCmd {
 enum CiteCmd {
     /// List detected citation fields in a .docx file, or filtered Zotero/bib library entries
     List {
+        /// Path to `.docx` file (omit when browsing `--db` or `--bib` library entries)
         file: Option<PathBuf>,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// External `.bib`, `.ris`, or CSL-JSON file to list entries from
         #[arg(long)]
         bib: Option<PathBuf>,
+        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
+        /// List available Zotero libraries and exit
         #[arg(long)]
         list_libraries: bool,
+        /// Filter Zotero items by collection name or key
         #[arg(long)]
         collection: Option<String>,
+        /// Include items from child subcollections under `--collection`
         #[arg(long)]
         recursive: bool,
+        /// Filter items by Zotero tag(s) (comma-separated or repeated)
         #[arg(long = "tag", value_delimiter = ',')]
         tags: Vec<String>,
+        /// Filter items by CSL/Zotero item type(s) (comma-separated or repeated, e.g. `journalArticle`)
         #[arg(long = "type", value_delimiter = ',')]
         item_types: Vec<String>,
+        /// Maximum number of library entries to return (default `50`)
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Validate every citation payload (Zotero JSON escapes, EndNote XML, field balance)
     Validate {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Deep cross-part citation audit (duplicates, orphan fldChars, Track Changes, prefs, missing/stale/uncited, language & bibliography cross-check)
     Audit {
+        /// Path to `.docx` file
         file: PathBuf,
         /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
@@ -1673,83 +2148,116 @@ enum CiteCmd {
         /// Check live Zotero DB URIs against embedded itemData for language/original-*/author drift (`ZOTERO_DB_URI_DRIFT`)
         #[arg(long)]
         check_db_uri_drift: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Surgically repair broken Zotero RTF escapes, duplicate citationIDs, empty/desynced display runs, Track Changes hazards, and ZOTERO_PREF_* chunks
     Repair {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Unwrap Track Changes wrappers (`<w:ins>`/`<w:del>`) corrupting citation field boundaries
         #[arg(long)]
         unwrap_track_hazards: bool,
+        /// Harden `Bibliography` / `ZoteroBibliography` styles during repair
         #[arg(long)]
         harden_bib_style: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Convert dynamic citation/bibliography fields to static text for journal submission
     Unlink {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Output path for the unlinked `.docx`
         #[arg(short, long)]
         output: PathBuf,
+        /// Field kinds to unlink (`all`, `zotero`, `endnote`, or `bibliography`)
         #[arg(long, default_value = "all")]
         kinds: String,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Inspect discovered Zotero SQLite database path and item counts (read-only)
     DbInfo {
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Include per-library breakdown in the DB report
         #[arg(long)]
         list_libraries: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Search local Zotero SQLite, Better BibTeX JSON-RPC (--bbt), or external .bib/.ris/.json file (read-only)
     Search {
+        /// Search query matching title, author, DOI, year, or citation key (empty lists recent items)
         #[arg(default_value = "")]
         query: String,
+        /// Maximum number of matching references to return (default `10`)
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// External `.bib`, `.ris`, or CSL-JSON reference file to search
         #[arg(long)]
         bib: Option<PathBuf>,
+        /// Query a running Better BibTeX JSON-RPC endpoint instead of SQLite
         #[arg(long)]
         bbt: bool,
+        /// Custom Better BibTeX JSON-RPC URL (default `http://127.0.0.1:23119/better-bibtex/json-rpc`)
         #[arg(long)]
         bbt_url: Option<String>,
+        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
+        /// List available Zotero libraries and exit
         #[arg(long)]
         list_libraries: bool,
+        /// Filter search to a Zotero collection name or key
         #[arg(long)]
         collection: Option<String>,
+        /// Include items from child subcollections under `--collection`
         #[arg(long)]
         recursive: bool,
+        /// Filter search by Zotero tag(s) (comma-separated or repeated)
         #[arg(long = "tag", value_delimiter = ',')]
         tags: Vec<String>,
+        /// Filter search by CSL/Zotero item type(s) (comma-separated or repeated)
         #[arg(long = "type", value_delimiter = ',')]
         item_types: Vec<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Inject a live Zotero CSL field, yellow placeholder, or EndNote temporary citation
     Inject {
+        /// Path to `.docx` file
         file: PathBuf,
         /// Target OOXML part: body (default), footnotes, or endnotes
         #[arg(long)]
@@ -1766,76 +2274,111 @@ enum CiteCmd {
         /// Target column index (0-based) for table cell injection
         #[arg(long)]
         col: Option<usize>,
+        /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Target paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Insert citation immediately after this substring inside the paragraph
         #[arg(long)]
         after: Option<String>,
+        /// Zotero item key(s), Better BibTeX citekey(s), or BibTeX key(s) (comma-separated or repeated)
         #[arg(long, value_delimiter = ',')]
         keys: Vec<String>,
+        /// Legacy alias for `--display` (or locator label when `--locator` is set)
         #[arg(long)]
         label: Option<String>,
+        /// Initial visible citation display text (e.g. `[1]` or `(Smith, 2020)`)
         #[arg(long)]
         display: Option<String>,
+        /// Locator value (e.g. `42`, `12-18`, or `Fig. 2`)
         #[arg(long)]
         locator: Option<String>,
+        /// CSL locator label (`page`, `chapter`, `figure`, `section`, etc.)
         #[arg(long)]
         locator_label: Option<String>,
+        /// Text prefix placed before the cited item inside the citation
         #[arg(long)]
         prefix: Option<String>,
+        /// Text suffix placed after the cited item inside the citation
         #[arg(long)]
         suffix: Option<String>,
+        /// Suppress author name in the formatted citation
         #[arg(long)]
         suppress_author: bool,
+        /// JSON array of per-item `{ key, locator, label, prefix, suffix, suppress_author }` specs
         #[arg(long)]
         item_specs: Option<String>,
+        /// Citation insertion mode (`live`, `placeholder`, or `endnote`)
         #[arg(long)]
         mode: Option<String>,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// External `.bib` or `.ris` file to resolve `--keys` from
         #[arg(long)]
         bib: Option<PathBuf>,
+        /// Resolve `--keys` via running Better BibTeX JSON-RPC
         #[arg(long)]
         bbt: bool,
+        /// Custom Better BibTeX JSON-RPC URL
         #[arg(long)]
         bbt_url: Option<String>,
+        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
+        /// CSL style slug or URI stored in `ZOTERO_PREF_*` if initializing preferences
         #[arg(long)]
         style: Option<String>,
+        /// Format visible citation display run as superscript (`true` or `false`; default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         superscript: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Pre-insert an offline ADDIN ZOTERO_BIBL field and mark hasBibliography="1"
     BibInit {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Insert `ADDIN ZOTERO_BIBL` bibliography block after this paragraph selector or anchor
         #[arg(long)]
         after: Option<String>,
+        /// CSL style slug or URI to configure in `ZOTERO_PREF_*`
         #[arg(long)]
         style: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -1920,7 +2463,9 @@ enum CiteCmd {
     },
     /// Recompute offline Zotero display labels (nature, author-year, gbt7714-numeric, gbt7714-author-year, ieee, apa7)
     SyncPreview {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Built-in preview style (`nature`, `author-year`, `gbt7714-numeric`, `gbt7714-author-year`, `ieee`, or `apa7`)
         #[arg(long, default_value = "nature")]
         style_mode: String,
         /// Optional path to a .csl file or installed CSL style slug/alias to evaluate via CSL 1.0.2 engine
@@ -1929,26 +2474,34 @@ enum CiteCmd {
         /// Optional Zotero styles directory used to resolve CSL slugs or dependent style parents
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// Also regenerate the `ADDIN ZOTERO_BIBL` bibliography paragraphs
         #[arg(long)]
         with_bib: bool,
+        /// Emit bilingual parallel formatting cues where applicable
         #[arg(long)]
         bilingual: bool,
         /// Author surname casing in bibliography previews (`upper` or `title`)
         #[arg(long, default_value = "upper")]
         author_case: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Surgically sync embedded Zotero itemData fields from CSL-JSON and optionally detach stale live DB URIs
     SyncItemdata {
+        /// Path to `.docx` file
         file: PathBuf,
         /// Path to CSL-JSON file (top-level array `[...]` or `{"items": [...]}` object, BOM-aware)
         #[arg(long)]
@@ -1959,82 +2512,117 @@ enum CiteCmd {
         /// Specific item IDs, keys, or full URIs to detach (comma-separated or repeated)
         #[arg(long, value_delimiter = ',')]
         detach_uris: Vec<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Export embedded Zotero (itemData) and EndNote (`<record>`) references to .bib, .ris, or CSL-JSON
     ExportBib {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Write exported bibliography to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Export format (`bib`, `ris`, or `json` CSL-JSON; inferred from `--output` if omitted)
         #[arg(long)]
         format: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Convert temporary {Author, Year} or `[@key]` markers into live Zotero CSL fields
     UpgradeTemp {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// External `.bib` or `.ris` reference file
         #[arg(long)]
         bib: Option<PathBuf>,
+        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
+        /// Format upgraded citation display runs as superscript (`true` or `false`; default `false`)
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         superscript: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Conservatively relink unlinked plain-text citations ((Author, Year) or `[1]`) to live Zotero CSL fields
     Relink {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
         #[arg(long)]
         db: Option<PathBuf>,
+        /// External `.bib` or `.ris` reference file
         #[arg(long)]
         bib: Option<PathBuf>,
+        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
+        /// Citation preview style for relinked fields (`nature`, `author-year`, `gbt7714-numeric`, `gbt7714-author-year`, `ieee`, `apa7`)
         #[arg(long)]
         style: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Convert EndNote ADDIN EN.CITE fields into {Author, Year #RecNum} temporary markers
     UnformatEndnote {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2050,80 +2638,116 @@ enum CiteCmd {
     },
     /// Import .bib/.ris/CSL-JSON references into local Zotero Desktop via Connector API
     Import {
+        /// One or more `.bib`, `.ris`, or CSL-JSON files to import into Zotero Desktop
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Target Zotero collection name or key to add imported items into
         #[arg(long)]
         collection: Option<String>,
+        /// Tag(s) to attach to all imported items (comma-separated or repeated)
         #[arg(long = "tag", value_delimiter = ',')]
         tags: Vec<String>,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`) for duplicate detection
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Target Zotero library (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
+        /// Override Zotero Connector HTTP port (default `23119`)
         #[arg(long)]
         port: Option<u16>,
+        /// Skip items already present in the target Zotero library by DOI/title (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         skip_duplicates: bool,
+        /// Split unspaced CJK full author names into family/given name parts
         #[arg(long)]
         split_cjk_names: bool,
+        /// Auto-populate CSL `language` (`en` or `zh`) from title script
         #[arg(long)]
         auto_language: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// One-shot journal citation style switch (ZOTERO_PREF_* + CSL check + offline preview + optional bib sync)
     SwitchStyle {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target CSL style slug, journal alias, `.csl` path, or style URI
         #[arg(long)]
         style: String,
+        /// BCP-47 CSL locale override (e.g. `en-US`, `zh-CN`)
         #[arg(long)]
         locale: Option<String>,
+        /// Recompute offline citation previews after updating `ZOTERO_PREF_*` (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         sync_preview: bool,
+        /// Also regenerate `ADDIN ZOTERO_BIBL` bibliography paragraphs
         #[arg(long)]
         with_bib: bool,
+        /// Initialize `ADDIN ZOTERO_BIBL` after this paragraph selector/anchor if missing
         #[arg(long)]
         init_bib_after: Option<String>,
+        /// Explicit Zotero styles directory for local `.csl` lookup or install
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// Download missing `.csl` style automatically from remote repository
         #[arg(long)]
         auto_fetch: bool,
+        /// Remote CSL repository source (`zotero`, `csl-cn`, or custom config source)
         #[arg(long)]
         source: Option<String>,
+        /// Custom base URL for fetching missing `.csl` files
         #[arg(long)]
         repo_url: Option<String>,
+        /// Allow plain `http://` URLs when fetching remote `.csl` files (default requires HTTPS)
         #[arg(long)]
         allow_http: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Merge adjacent or explicitly selected Zotero CSL citation fields within the same paragraph
     Merge {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Specific Zotero citation indices (`0,1`) or `citationID`s to merge (comma-separated or repeated)
         #[arg(long = "fields", value_delimiter = ',')]
         fields: Vec<String>,
+        /// Automatically merge adjacent citation fields separated only by whitespace/punctuation
         #[arg(long)]
         adjacent: bool,
+        /// Citation preview style used to re-render merged citation labels
         #[arg(long)]
         style_mode: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2133,72 +2757,101 @@ enum CiteCmd {
 enum CiteStylesCmd {
     /// List installed local Zotero .csl styles (or built-in journal alias catalog with --builtin-only)
     List {
+        /// Filter by CSL `citation-format` (`numeric`, `author-date`, `note`, `label`, or `author`)
         #[arg(long)]
         format: Option<String>,
+        /// Explicit Zotero styles directory path
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// List built-in journal alias catalog instead of scanning installed `.csl` files
         #[arg(long)]
         builtin_only: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Search installed .csl styles and built-in journal aliases by keyword (or remote index with --remote)
     Search {
+        /// Keyword or journal name substring to match
         query: String,
+        /// Search remote CSL style index in addition to local styles
         #[arg(long)]
         remote: bool,
+        /// Remote CSL repository source (`zotero`, `csl-cn`, or custom config source)
         #[arg(long)]
         source: Option<String>,
+        /// Custom URL for the remote CSL style index JSON
         #[arg(long)]
         index_url: Option<String>,
+        /// Allow plain `http://` URLs for remote index requests
         #[arg(long)]
         allow_http: bool,
+        /// Explicit Zotero styles directory path
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Show metadata for a .csl file, installed style slug, Zotero URI, or journal alias
     Info {
+        /// Path to `.csl` file, installed style slug, Zotero style URI, or journal alias
         style: String,
+        /// Explicit Zotero styles directory path
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Validate a local .csl file header and atomically install it into Zotero styles directory
     Install {
+        /// Path to local `.csl` file to validate and install
         csl_file: PathBuf,
+        /// Destination Zotero styles directory (auto-detected if omitted)
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Fetch a remote .csl style from Zotero Style Repository, csl-cn, custom repo URL, or direct URL
     Fetch {
+        /// CSL style slug, journal alias, or direct `.csl` URL to fetch
         slug_or_url: String,
+        /// Remote CSL repository source (`zotero`, `csl-cn`, or custom config source)
         #[arg(long)]
         source: Option<String>,
+        /// Custom base repository URL for resolving style slugs
         #[arg(long)]
         repo_url: Option<String>,
+        /// Allow plain `http://` URLs when fetching remote `.csl` files
         #[arg(long)]
         allow_http: bool,
+        /// Destination Zotero styles directory (auto-detected if omitted)
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Safely remove an installed .csl style by slug from the local styles directory
     Remove {
+        /// Installed style slug (filename without `.csl`) to remove
         slug: String,
+        /// Zotero styles directory path (auto-detected if omitted)
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2208,37 +2861,53 @@ enum CiteStylesCmd {
 enum CitePrefsCmd {
     /// Read ZOTERO_PREF_* document preferences and customXml metadata
     Get {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Update ZOTERO_PREF_* style, locale, fieldType, noteType, and boolean flags
     Set {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// CSL style slug or URI stored in `ZOTERO_PREF_*`
         #[arg(long)]
         style: Option<String>,
+        /// BCP-47 CSL locale (e.g. `en-US`, `zh-CN`)
         #[arg(long)]
         locale: Option<String>,
+        /// Set `hasBibliography` flag (`true` or `false`)
         #[arg(long)]
         has_bibliography: Option<bool>,
+        /// Set `delayCitationUpdates` preference (`true` or `false`)
         #[arg(long)]
         delay_citation_updates: Option<bool>,
+        /// Set `automaticJournalAbbreviations` preference (`true` or `false`)
         #[arg(long)]
         automatic_journal_abbreviations: Option<bool>,
+        /// Embed reference `itemData` inside document (`storeReferences`: `true` or `false`)
         #[arg(long)]
         store_references: Option<bool>,
+        /// Zotero citation storage type (`Field` or `Bookmark`)
         #[arg(long)]
         field_type: Option<String>,
+        /// Zotero note placement (`0` for footnotes, `1` for endnotes)
         #[arg(long)]
         note_type: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2248,29 +2917,41 @@ enum CitePrefsCmd {
 enum FigureCmd {
     /// List DrawingML figures with paragraph index, rId, media target, and dimensions
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Replace an existing figure's image binary while preserving aspect ratio (supports PNG/JPEG)
     Replace {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based figure index from `wordx figure list`
         #[arg(long)]
         figure: usize,
+        /// Path to replacement image file (PNG or JPEG)
         #[arg(long)]
         image: PathBuf,
+        /// Override target display width in centimeters (preserves aspect ratio if height omitted)
         #[arg(long)]
         width_cm: Option<f64>,
+        /// Override target display height in centimeters (preserves aspect ratio if width omitted)
         #[arg(long)]
         height_cm: Option<f64>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2355,169 +3036,247 @@ enum FigureCmd {
     },
     /// Collision-free simultaneous renumbering of Figure/Fig. citations in prose and captions
     Renumber {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// First figure number to shift (inclusive)
         #[arg(long)]
         from: Option<usize>,
+        /// Signed integer offset applied to figure numbers >= `--from` (e.g. `1` or `-1`)
         #[arg(long, allow_hyphen_values = true)]
         delta: Option<isize>,
+        /// Explicit old-to-new figure number mapping (e.g. `3->4,4->3` or `3:4,4:3`)
         #[arg(long)]
         map: Option<String>,
+        /// Sibling `.docx` files whose cross-references to these figures should also be updated
         #[arg(long = "cross-docs", num_args = 1..)]
         cross_docs: Vec<PathBuf>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Auto-sync figure numbers (supports Fig. 1, fig1, Fig. S1, 图1-2, bilingual captions, ranges & lists)
     Sync {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
         #[arg(long, default_value = "main")]
         scope: String,
+        /// Numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Explicit chapter prefix for chapter-style numbering
         #[arg(long)]
         chapter: Option<String>,
+        /// Custom figure caption label prefix(es) (comma-separated, e.g. `Fig.,图`)
         #[arg(long)]
         label: Option<String>,
+        /// Sibling `.docx` files whose figure cross-references should also be synced
         #[arg(long = "cross-docs", num_args = 1..)]
         cross_docs: Vec<PathBuf>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Physically delete/reorder figure+caption blocks (e.g. --delete 1-2 or --delete 4) and auto-sync all cross-references
     Reorder {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
         #[arg(long, default_value = "main")]
         scope: String,
+        /// New 1-based figure sequence permutation (comma-separated, e.g. `2,1,3`)
         #[arg(long)]
         order: Option<String>,
+        /// 1-based figure number(s) or range to delete (e.g. `4` or `1-2`)
         #[arg(long)]
         delete: Option<String>,
+        /// Numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Explicit chapter prefix for chapter-style numbering
         #[arg(long)]
         chapter: Option<String>,
+        /// Custom figure caption label prefix(es) (comma-separated)
         #[arg(long)]
         label: Option<String>,
+        /// Sibling `.docx` files whose cross-references should be updated alongside reorder/delete
         #[arg(long = "cross-docs", num_args = 1..)]
         cross_docs: Vec<PathBuf>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Upgrade plain-text figure captions & prose mentions into Word native bookmarks + SEQ/REF fields
     Link {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
         #[arg(long, default_value = "main")]
         scope: String,
+        /// Numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Custom figure caption label prefix(es) (comma-separated)
         #[arg(long)]
         label: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Edit DrawingML figure properties (alt-text, title, width/height/scale, wrap, alignment)
     Props {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based figure index from `wordx figure list` (alias `--figure`)
         #[arg(long, alias = "figure")]
         index: Option<usize>,
+        /// Target figure relationship ID (e.g. `rId7`) as an alternative to `--index`
         #[arg(long)]
         rid: Option<String>,
+        /// Insert or replace caption text associated with the figure
         #[arg(long)]
         caption: Option<String>,
+        /// Set `<wp:docPr descr="...">` alt-text description
         #[arg(long)]
         descr: Option<String>,
+        /// Set `<wp:docPr title="...">` figure title
         #[arg(long)]
         title: Option<String>,
+        /// Target width in centimeters
         #[arg(long)]
         width_cm: Option<f64>,
+        /// Target width in points
         #[arg(long)]
         width_pt: Option<f64>,
+        /// Target width in inches
         #[arg(long)]
         width_in: Option<f64>,
+        /// Target height in centimeters
         #[arg(long)]
         height_cm: Option<f64>,
+        /// Uniform scale multiplier relative to current dimensions (e.g. `0.8`)
         #[arg(long)]
         scale: Option<f64>,
+        /// Allow figure dimensions wider than the page printable text width
         #[arg(long)]
         allow_overflow: bool,
+        /// Drawing wrap mode (`inline`, `top-bottom`, `square`, `tight`, `through`, `behind`, `in-front`)
         #[arg(long)]
         wrap: Option<String>,
+        /// Horizontal alignment (`left`, `center`, or `right`; alias `--h-align`)
         #[arg(long, alias = "h-align")]
         align: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Audit embedded figures for DPI, PNG alpha transparency, aspect distortion, missing alt-text, margin overflow, and --source-dir SHA-256 staleness
     Audit {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Directory of source figure assets to verify SHA-256 freshness against embedded media
         #[arg(long)]
         source_dir: Option<PathBuf>,
+        /// Minimum acceptable effective DPI threshold (default `300.0`)
         #[arg(long, default_value_t = 300.0)]
         min_dpi: f64,
+        /// Flag PNG figures containing non-opaque alpha transparency channels
         #[arg(long)]
         require_opaque: bool,
+        /// Proportionally shrink figures exceeding printable page width to fit within margins
         #[arg(long)]
         fix_overflow: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2527,23 +3286,32 @@ enum FigureCmd {
 enum XrefCmd {
     /// List native Word SEQ and REF cross-reference fields
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Recompute native Word SEQ/REF/PAGEREF and TOC/TOF/LOT display text (quiet-open by default)
     Sync {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Set `<w:updateFields w:val="true"/>` in `word/settings.xml`
         #[arg(long)]
         update_fields_on_open: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2553,37 +3321,53 @@ enum XrefCmd {
 enum EqCmd {
     /// Auto-sync equation numbers 1..N (or chapter-numbered e.g. #(1-2) / 式(1-2)) across <m:eqArr> and prose mentions
     Sync {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Equation numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Link equation blocks and prose Eq. (N) / 式(1-2) mentions into bookmarks + SEQ/REF fields
     Link {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Equation numbering mode (`auto`, `flat`, or `chapter`)
         #[arg(long)]
         numbering: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2593,97 +3377,140 @@ enum EqCmd {
 enum FootnoteCmd {
     /// List footnotes (or --endnote for endnotes) with paragraph reference index
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// List endnotes (`word/endnotes.xml`) instead of footnotes
         #[arg(long)]
         endnote: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Add a footnote (or --endnote) anchored to a paragraph or after --after text
     Add {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Anchor paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Anchor paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Insert note reference immediately after this substring in the anchor paragraph
         #[arg(long)]
         after: Option<String>,
+        /// Text content of the new footnote or endnote
         #[arg(long)]
         text: String,
+        /// Insert an endnote instead of a footnote
         #[arg(long)]
         endnote: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Delete a footnote (or --endnote) by numeric ID
     Delete {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Numeric `w:id` of the footnote or endnote to delete
         #[arg(long)]
         id: u64,
+        /// Target `word/endnotes.xml` instead of `word/footnotes.xml`
         #[arg(long)]
         endnote: bool,
+        /// Allow deleting a note that contains live Zotero/EndNote citation fields
         #[arg(long)]
         allow_citation_delete: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Migrate footnotes <-> endnotes with collision-free IDs (preserving citations & formatting)
     Convert {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Single numeric note `w:id` to convert
         #[arg(long)]
         id: Option<u64>,
+        /// Convert all notes of the source kind
         #[arg(long)]
         all: bool,
+        /// Destination note kind (`endnotes` or `footnotes`)
         #[arg(long)]
         to: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Configure <w:footnotePr> / <w:endnotePr> numbering restart, format, and start on a section or settings.xml
     Props {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Note kind to configure (`footnote` or `endnote`)
         #[arg(long, default_value = "footnote")]
         kind: String,
+        /// 0-based section index (applies to document-level `word/settings.xml` if omitted)
         #[arg(long)]
         section: Option<usize>,
+        /// Numbering restart rule (`continuous`, `each-sect`, or `each-page`)
         #[arg(long)]
         restart: Option<String>,
+        /// Numbering format (`decimal`, `lowerRoman`, `upperRoman`, `lowerLetter`, `upperLetter`, or `chicago`)
         #[arg(long)]
         num_fmt: Option<String>,
+        /// Starting note number (`<w:numStart>`)
         #[arg(long)]
         num_start: Option<u32>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2693,67 +3520,96 @@ enum FootnoteCmd {
 enum LinkCmd {
     /// List all hyperlinks and resolved URLs/anchors
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Wrap target text in a paragraph as an external hyperlink
     Add {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Target paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Exact substring within the paragraph to wrap in a hyperlink (alias `--text`)
         #[arg(long, alias = "text")]
         target_text: String,
+        /// External hyperlink target URI (e.g. `https://doi.org/...`)
         #[arg(long)]
         url: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Atomically update an external hyperlink target URL in part .rels and optional display text
     Update {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Replacement external target URL written to `.rels`
         #[arg(long)]
         new_url: String,
+        /// Match hyperlink(s) whose current target equals this URL
         #[arg(long)]
         old_url: Option<String>,
+        /// Match hyperlink by explicit relationship ID (e.g. `rId9`)
         #[arg(long)]
         r_id: Option<String>,
+        /// Also update the visible hyperlink text when it matches `--old-url`
         #[arg(long)]
         update_text: bool,
+        /// Explicit replacement display text for the updated hyperlink
         #[arg(long)]
         new_text: Option<String>,
+        /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Disable creating/updating the single rolling `*.backup_session.docx` backup for this write
         #[arg(long)]
         no_backup: bool,
     },
     /// Validate all hyperlinks against part .rels
     Check {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target OOXML part (`body`, `all`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2763,37 +3619,52 @@ enum LinkCmd {
 enum ExportCmd {
     /// Export .docx to PDF via Word or headless LibreOffice
     Pdf {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Destination PDF file path
         #[arg(short, long)]
         output: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Render .docx or .pdf pages to PNG images at --dpi
     Pages {
+        /// Path to source `.docx` or `.pdf` file
         file: PathBuf,
+        /// Output directory for rendered page PNG files
         #[arg(long)]
         out_dir: PathBuf,
+        /// Rasterization resolution in dots per inch (default `150`)
         #[arg(long, default_value_t = 150)]
         dpi: u32,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Export .docx to clean GFM Markdown (headings, lists, tables, OMML math, footnotes, comments, media)
     Md {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Write exported Markdown to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Extract embedded images into this directory and rewrite Markdown image links
         #[arg(long)]
         extract_media: Option<PathBuf>,
+        /// Revision view for Track Changes (`final`, `original`, or `markup`)
         #[arg(long, default_value = "final")]
         view: String,
+        /// Prepend YAML frontmatter from document metadata (`core.xml`/`app.xml`)
         #[arg(long)]
         frontmatter: bool,
+        /// Render reviewer comments inline as Markdown annotations
         #[arg(long)]
         include_comments: bool,
+        /// Export only the section whose heading matches this substring
         #[arg(long)]
         section: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -2814,27 +3685,39 @@ enum MathCmd {
     },
     /// Insert a section-aware numbered display equation (tab stops or borderless 3-column table)
     InsertNumbered {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Insert equation paragraph after this paragraph selector or anchor
         #[arg(long)]
         after: Option<String>,
+        /// Insert equation paragraph before this paragraph selector or anchor
         #[arg(long)]
         before: Option<String>,
+        /// LaTeX math expression to compile into `<m:oMath>`
         #[arg(long)]
         latex: String,
+        /// Custom equation number or bookmark label (e.g. `1` or `1-2`)
         #[arg(long)]
         label: Option<String>,
+        /// Equation numbering layout (`tabs` for right-aligned tab stop, or `table` for 3-column borderless table)
         #[arg(long, default_value = "tabs")]
         layout: String,
+        /// Use a native Word `SEQ Equation` field instead of a plain-text number
         #[arg(long)]
         seq: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3071,184 +3954,267 @@ enum FormatCmd {
     },
     /// Update paper size (a4|letter), orientation, margins, line numbering, and CJK docGrid
     Page {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Page paper size (`a4` or `letter`)
         #[arg(long)]
         paper: Option<String>,
+        /// Page orientation (`portrait` or `landscape`)
         #[arg(long)]
         orientation: Option<String>,
+        /// Uniform page margin for all four sides (e.g. `1in`, `2.54cm`, `72pt`, `1440tw`)
         #[arg(long)]
         margin: Option<String>,
+        /// Top page margin (e.g. `1in`, `2.54cm`, `72pt`, `1440tw`)
         #[arg(long)]
         margin_top: Option<String>,
+        /// Bottom page margin (e.g. `1in`, `2.54cm`, `72pt`, `1440tw`)
         #[arg(long)]
         margin_bottom: Option<String>,
+        /// Left page margin (e.g. `1in`, `2.54cm`, `72pt`, `1440tw`)
         #[arg(long)]
         margin_left: Option<String>,
+        /// Right page margin (e.g. `1in`, `2.54cm`, `72pt`, `1440tw`)
         #[arg(long)]
         margin_right: Option<String>,
+        /// Margin line numbering mode (`continuous`, `page`, `section`, or `none`)
         #[arg(long)]
         line_numbers: Option<String>,
+        /// Font family for the `LineNumber` style (e.g. `Times New Roman`)
         #[arg(long)]
         line_number_font: Option<String>,
+        /// Font size for the `LineNumber` style (e.g. `9pt` or `小五`)
         #[arg(long)]
         line_number_size: Option<String>,
+        /// Hex RGB color for the `LineNumber` style (e.g. `666666`)
         #[arg(long)]
         line_number_color: Option<String>,
+        /// CJK document grid mode (`default`, `lines`, `lines-and-chars`, or `snap-to-chars`)
         #[arg(long)]
         doc_grid: Option<String>,
+        /// Target lines per page for `<w:docGrid>`
         #[arg(long)]
         lines_per_page: Option<u32>,
+        /// Target characters per line for `<w:docGrid>`
         #[arg(long)]
         chars_per_line: Option<u32>,
+        /// Number of text columns (`<w:cols w:num="...">`)
         #[arg(long)]
         columns: Option<u32>,
+        /// Space between columns (e.g. `0.5in`, `21pt`, `420tw`)
         #[arg(long)]
         col_space: Option<String>,
+        /// Draw vertical separator lines between columns (`--col-sep` or `--col-sep=false`)
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         col_sep: Option<bool>,
+        /// 0-based section index to update (updates all sections if omitted)
         #[arg(long)]
         section: Option<usize>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Apply a built-in typography preset (nature-manuscript | nature-cover-letter | cn-thesis)
     Preset {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Built-in typography preset (`nature-manuscript`, `nature-cover-letter`, or `cn-thesis`)
         preset: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// List document sections (<w:sectPr>) with orientation, size, margins, and page numbering
     Sections {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Insert a page break paragraph after target paragraph
     PageBreak {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Insert `<w:br w:type="page"/>` paragraph immediately after this paragraph selector or anchor
         #[arg(long)]
         after: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Insert a page, column, or typed section break (continuous|column|even|odd|page|next-page) after target paragraph
     Break {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Insert break immediately after this paragraph selector or anchor
         #[arg(long)]
         after: String,
+        /// Break type (`continuous`, `column`, `even`, `odd`, `page`, or `next-page`)
         #[arg(long)]
         kind: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Wrap a paragraph range pA..pB inside its own Landscape section
     Landscape {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Inclusive paragraph range to wrap in a landscape section (`pA..pB` or `pA-pB`)
         #[arg(long)]
         range: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Configure page numbering format, restart value, and titlePg on a section
     PageNum {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based section index (default `0`)
         #[arg(long, default_value_t = 0)]
         section: usize,
+        /// Page number format (`decimal`, `lowerRoman`, `upperRoman`, `lowerLetter`, or `upperLetter`)
         #[arg(long)]
         format: Option<String>,
+        /// Restart page numbering at this integer (`w:start`)
         #[arg(long)]
         restart: Option<u32>,
+        /// Enable/disable different first-page header/footer (`<w:titlePg/>`: `true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         title_pg: Option<bool>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// List styles defined in word/styles.xml
     Styles {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Create/update a named style (supports CN/EN aliases) and optionally apply to --range
     StyleSet {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Style ID or CN/EN alias to create or update (e.g. `Heading1`, `Normal`, `正文`)
         #[arg(long)]
         style_id: String,
+        /// Optional paragraph range (`p0..p10`) to apply the style to
         #[arg(long)]
         range: Option<String>,
+        /// Latin/ASCII font family (e.g. `Times New Roman`)
         #[arg(long)]
         font: Option<String>,
+        /// East Asia font family (e.g. `宋体`, `黑体`)
         #[arg(long)]
         east_asia: Option<String>,
+        /// Font size in points (`12pt`, `10.5`) or Chinese sizes (`小四`, `五号`)
         #[arg(long)]
         size: Option<String>,
+        /// Set bold (`true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         bold: Option<bool>,
+        /// Set italic (`true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         italic: Option<bool>,
+        /// Hex RGB text color (`RRGGBB`, `#RRGGBB`, or `auto`)
         #[arg(long)]
         color: Option<String>,
+        /// Paragraph alignment (`left`, `center`, `right`, `justify`, or `distribute`)
         #[arg(long)]
         align: Option<String>,
+        /// Synchronize font changes onto associated `word/numbering.xml` heading levels
         #[arg(long)]
         sync_numbering: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3275,71 +4241,103 @@ enum FormatCmd {
     },
     /// Insert a TOC, Table of Figures (TOF), or List of Tables (LOT) field (quiet-open, pure-Rust cached population by default)
     Toc {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Field kind (`toc`, `tof` Table of Figures, or `lot` List of Tables)
         #[arg(long, default_value = "toc")]
         kind: String,
+        /// Insert TOC/TOF/LOT block after this paragraph selector or anchor
         #[arg(long)]
         after: Option<String>,
+        /// Heading text inserted above the TOC/TOF/LOT field
         #[arg(long)]
         title: Option<String>,
+        /// Heading outline level range (e.g. `1-3`)
         #[arg(long)]
         levels: Option<String>,
+        /// Caption SEQ label for `tof`/`lot` (e.g. `Figure` or `Table`)
         #[arg(long)]
         label: Option<String>,
+        /// Pre-populate cached TOC entries in pure Rust (`--populate` or `--populate=false`)
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         populate: Option<bool>,
+        /// Skip pure-Rust cached entry population (insert empty field result)
         #[arg(long)]
         no_populate: bool,
+        /// Wrap the TOC field in a Word `<w:sdt>` gallery Content Control
         #[arg(long)]
         wrap_sdt: bool,
+        /// Harden `TOC1`–`TOC3` / `TableofFigures` styles with Latin+CJK fonts and dot-leader tabs
         #[arg(long)]
         harden_styles: bool,
+        /// Set `<w:updateFields w:val="true"/>` in `word/settings.xml`
         #[arg(long)]
         update_fields_on_open: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Harden TOC1-TOC3 & TableofFigures styles with Latin+CJK fonts and right-aligned dot-leader tab stops
     TocStyles {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Latin/ASCII font family for TOC styles (e.g. `Times New Roman`)
         #[arg(long)]
         latin_font: Option<String>,
+        /// East Asia font family for TOC styles (e.g. `宋体`)
         #[arg(long)]
         cjk_font: Option<String>,
+        /// TOC level range to harden (e.g. `1-3`)
         #[arg(long)]
         levels: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Harden Bibliography and Zotero Bibliography styles (Latin/CJK fonts, `snapToGrid=0`, hanging indent), clear stale paragraph-level `w:firstLine` / `w:firstLineChars`, and normalize `<w:pPr><w:rPr>`
     BibStyle {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Latin/ASCII font family for bibliography styles (e.g. `Times New Roman`)
         #[arg(long)]
         latin_font: Option<String>,
+        /// East Asia font family for bibliography styles (e.g. `宋体`)
         #[arg(long)]
         cjk_font: Option<String>,
+        /// Hanging indent as integer twips or length string (e.g. `420`, `21pt`, `2ch`)
         #[arg(long)]
         hanging_indent: Option<String>,
+        /// Space before bibliography paragraphs in twips
         #[arg(long)]
         space_before_twips: Option<u32>,
+        /// Space after bibliography paragraphs in twips
         #[arg(long)]
         space_after_twips: Option<u32>,
+        /// Line spacing (`1.5`, `20pt`, `exact:20pt`, or `atleast:20pt`)
         #[arg(long)]
         line_spacing: Option<String>,
         /// Target bibliography font size (e.g. `7.5pt`, `六号`, `10.5pt`) synchronized onto styles and bibliography runs
@@ -3348,30 +4346,42 @@ enum FormatCmd {
         /// Insert <w:keepNext/> on numbered CJK bibliography entries followed by unnumbered parallel English entries
         #[arg(long)]
         keep_next_bilingual: bool,
+        /// Create `ZoteroBibliography` style in `word/styles.xml` if absent
         #[arg(long)]
         create_zotero_bib: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Remove stray inline <w:outlineLvl> from non-heading paragraphs while preserving real headings
     CleanOutline {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3423,74 +4433,106 @@ enum FormatCmd {
     },
     /// Set, update, or clear a VML header watermark (PowerPlusWaterMarkObject1)
     Watermark {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Watermark text (required unless `--clear` is set)
         #[arg(long)]
         text: Option<String>,
+        /// Watermark hex RGB fill color (e.g. `C0C0C0`)
         #[arg(long, default_value = "C0C0C0")]
         color: String,
+        /// Rotation angle in degrees (default `-45`)
         #[arg(long, default_value_t = -45, allow_hyphen_values = true)]
         angle: i32,
+        /// Watermark font family (default `Times New Roman`)
         #[arg(long, default_value = "Times New Roman")]
         font: String,
+        /// Watermark font size in points (`0` for auto-fit; default `0`)
         #[arg(long, default_value_t = 0)]
         size: u16,
+        /// Remove existing watermark shapes from section headers
         #[arg(long)]
         clear: bool,
+        /// 0-based section index to target (all sections if omitted)
         #[arg(long)]
         section: Option<usize>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Set or clear <w:pgBorders> page borders on document sections
     PageBorder {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Page border line style (`single`, `double`, `thick`, `dotted`, `dashed`, or `triple`)
         #[arg(long, default_value = "single")]
         style: String,
+        /// Border hex RGB color (`RRGGBB` e.g. `000000`)
         #[arg(long, default_value = "000000")]
         color: String,
+        /// Border line width in eighth-points (`1..=96`, default `12` = 1.5pt)
         #[arg(long, default_value_t = 12)]
         sz: u32,
+        /// Border offset spacing in points (`0..=31`, default `24`)
         #[arg(long, default_value_t = 24)]
         space: u32,
+        /// Border reference edge (`page` or `text`)
         #[arg(long)]
         offset_from: Option<String>,
+        /// Remove `<w:pgBorders>` from targeted sections
         #[arg(long)]
         clear: bool,
+        /// 0-based section index to target (all sections if omitted)
         #[arg(long)]
         section: Option<usize>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Inspect word/fontTable.xml declarations, embedded font targets, and unembedded non-standard fonts (or clean unused entries)
     Fonts {
+        /// Path to `.docx` file
         file: PathBuf,
         /// Remove unused <w:font> entries from word/fontTable.xml and orphaned font embeds from fontTable.xml.rels
         #[arg(long)]
         clean_unused: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3500,53 +4542,76 @@ enum FormatCmd {
 enum ListCmd {
     /// List native numbering.xml bulleted/numbered/outline paragraphs
     Ls {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Insert native Word numbering.xml list items (supports level:text items, --num-id continuation, and --restart)
     Add {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// List style kind (`bullet`, `decimal`, or `outline`)
         #[arg(long, default_value = "bullet")]
         kind: String,
+        /// Insert list items after this paragraph selector or anchor
         #[arg(long)]
         after: Option<String>,
+        /// List item entries (repeatable, or delimited by `--delimiter`; prefix `level:text` for nested levels)
         #[arg(long = "items", alias = "item")]
         items: Vec<String>,
+        /// Delimiter splitting `--items` strings (default `|`)
         #[arg(long, default_value = "|")]
         delimiter: String,
+        /// Existing `<w:numId>` to continue numbering from
         #[arg(long)]
         num_id: Option<u64>,
+        /// Restart numbering on a fresh `<w:num>` instance
         #[arg(long)]
         restart: bool,
+        /// Starting number when creating or restarting a numbered list
         #[arg(long)]
         start: Option<u64>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Rebind a range of numbered paragraphs onto a fresh <w:num> with <w:startOverride>
     Restart {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Paragraph range (`p0..p10` or `p0-p10`) of numbered items to restart
         #[arg(long)]
         range: String,
+        /// New starting number for `<w:startOverride>` (default `1`)
         #[arg(long, default_value_t = 1)]
         start: u64,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3556,55 +4621,79 @@ enum ListCmd {
 enum HeaderFooterCmd {
     /// List per-section header/footer bindings, sharing status, titlePg, and evenAndOddHeaders
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Create or update a section header/footer (supports {{PAGE}}, {{NUMPAGES}}, {{STYLEREF:...}})
     Set {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based section index (default `0`)
         #[arg(long, default_value_t = 0)]
         section: usize,
+        /// Header/footer slot (`default`, `first`, or `even`)
         #[arg(long, default_value = "default")]
         kind: String,
+        /// Header/footer text (supports `{{PAGE}}`, `{{NUMPAGES}}`, `{{STYLEREF:...}}`)
         #[arg(long)]
         text: Option<String>,
+        /// Paragraph alignment (`left`, `center`, `right`, `justify`, or `distribute`)
         #[arg(long)]
         align: Option<String>,
+        /// Append a native Word `PAGE` field
         #[arg(long)]
         page_num: bool,
+        /// Append a native Word `NUMPAGES` field
         #[arg(long)]
         num_pages: bool,
+        /// Insert a `STYLEREF` field referencing this style name (e.g. `Heading 1`)
         #[arg(long)]
         style_ref: Option<String>,
+        /// Enable/disable different first-page header/footer (`<w:titlePg/>`: `true` or `false`)
         #[arg(long)]
         title_pg: Option<bool>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Unlink a section header/footer from earlier sections by cloning into a fresh part
     Unlink {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based section index to unlink from previous sections (default `0`)
         #[arg(long, default_value_t = 0)]
         section: usize,
+        /// Header/footer slot (`default`, `first`, or `even`)
         #[arg(long, default_value = "default")]
         kind: String,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3614,47 +4703,67 @@ enum HeaderFooterCmd {
 enum SdtCmd {
     /// List all <w:sdt> Content Controls with index, id, tag, alias, kind, lock status, and text preview
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Inspect full text and metadata of a single <w:sdt> Content Control
     Get {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based Content Control index from `wordx sdt list`
         #[arg(long)]
         idx: Option<usize>,
+        /// Content Control `<w:id>` attribute value
         #[arg(long)]
         id: Option<String>,
+        /// Content Control `<w:tag>` value
         #[arg(long)]
         tag: Option<String>,
+        /// Content Control `<w:alias>` display title
         #[arg(long)]
         alias: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Update text inside a <w:sdt> Content Control (preserving <w:sdtPr>, dataBinding, tag, and rPr)
     Set {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based Content Control index from `wordx sdt list`
         #[arg(long)]
         idx: Option<usize>,
+        /// Content Control `<w:id>` attribute value
         #[arg(long)]
         id: Option<String>,
+        /// Content Control `<w:tag>` value
         #[arg(long)]
         tag: Option<String>,
+        /// Content Control `<w:alias>` display title
         #[arg(long)]
         alias: Option<String>,
+        /// Replacement plain text for the Content Control
         #[arg(long)]
         text: String,
+        /// Allow updating even if the Content Control has a `<w:lock>` attribute
         #[arg(long)]
         force: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3664,61 +4773,88 @@ enum SdtCmd {
 enum TextboxCmd {
     /// List textboxes (<wps:txbx> / <v:textbox>) with Choice/Fallback sync status and text preview
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target OOXML part (`body`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Read paragraphs and full text of a single textbox
     Read {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target OOXML part (`body`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// 0-based textbox index from `wordx textbox list`
         #[arg(long)]
         idx: Option<usize>,
+        /// Drawing `<wp:docPr id="...">` or VML shape ID
         #[arg(long)]
         id: Option<String>,
+        /// Drawing `<wp:docPr name="...">` or shape name
         #[arg(long)]
         name: Option<String>,
+        /// Match textbox whose text contains this substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Replace text inside a textbox while keeping <mc:Choice> and <mc:Fallback> synchronized
     ReplaceText {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target OOXML part (`body`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        /// 0-based textbox index from `wordx textbox list`
         #[arg(long)]
         idx: Option<usize>,
+        /// Drawing `<wp:docPr id="...">` or VML shape ID
         #[arg(long)]
         id: Option<String>,
+        /// Drawing `<wp:docPr name="...">` or shape name
         #[arg(long)]
         name: Option<String>,
+        /// Match textbox whose text contains this substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Substring inside the textbox to replace (replaces full textbox text if omitted)
         #[arg(long)]
         old: Option<String>,
+        /// Replacement text
         #[arg(long)]
         new: String,
+        /// Replace all matching occurrences inside the textbox
         #[arg(long)]
         all: bool,
+        /// Treat `--new` as literal plain text without inline Markdown parsing
         #[arg(long)]
         plain: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3728,49 +4864,70 @@ enum TextboxCmd {
 enum BookmarkCmd {
     /// List bookmarks in word/document.xml (excludes internal _GoBack/_Ref* unless --all)
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Include internal Word bookmarks (`_GoBack`, `_Ref*`, etc.)
         #[arg(long)]
         all: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Add a <w:bookmarkStart>/<w:bookmarkEnd> pair wrapping target text or a whole paragraph
     Add {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
         #[arg(long)]
         para: Option<String>,
+        /// Target paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
+        /// Bookmark name (`w:name`)
         #[arg(long)]
         name: String,
+        /// Exact substring within the paragraph to wrap (wraps entire paragraph if omitted)
         #[arg(long)]
         text: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Delete a bookmark by --name or --id
     Delete {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Bookmark name (`w:name`) to remove
         #[arg(long)]
         name: Option<String>,
+        /// Bookmark numeric `w:id` to remove
         #[arg(long)]
         id: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3780,35 +4937,50 @@ enum BookmarkCmd {
 enum TemplateCmd {
     /// Scan body, tables, headers, footers, and notes for {{key}} placeholders and syntax warnings
     Inspect {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Include `<w:sdt>` Content Controls when scanning placeholders
         #[arg(long)]
         include_sdt: bool,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Substitute {{key}} scalar and {{#array}}...{{/array}} table-row placeholders from a JSON file
     Fill {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Path to JSON data file supplying `{{key}}` and `{{#array}}` values
         #[arg(long)]
         data: PathBuf,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Fail if any placeholder in the document is missing from `--data`
         #[arg(long)]
         strict: bool,
+        /// Parse inline Markdown/`$math$` inside substituted placeholder values
         #[arg(long)]
         rich: bool,
+        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
         track: bool,
+        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
+        /// Also substitute placeholders inside `<w:sdt>` Content Controls
         #[arg(long)]
         include_sdt: bool,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3818,41 +4990,59 @@ enum TemplateCmd {
 enum MetaCmd {
     /// Read core.xml, app.xml, and non-Zotero custom.xml properties
     Get {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Update core.xml, app.xml, and non-Zotero custom.xml properties (preserving ZOTERO_PREF_*)
     Set {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Document title (`dc:title` in `docProps/core.xml`)
         #[arg(long)]
         title: Option<String>,
+        /// Primary author/creator (`dc:creator` in `docProps/core.xml`)
         #[arg(long)]
         creator: Option<String>,
+        /// Document subject (`dc:subject` in `docProps/core.xml`)
         #[arg(long)]
         subject: Option<String>,
+        /// Document description/abstract (`dc:description` in `docProps/core.xml`)
         #[arg(long)]
         description: Option<String>,
+        /// Comma-separated keywords (`cp:keywords` in `docProps/core.xml`)
         #[arg(long)]
         keywords: Option<String>,
+        /// Document category (`cp:category` in `docProps/core.xml`)
         #[arg(long)]
         category: Option<String>,
+        /// Last modified by (`cp:lastModifiedBy` in `docProps/core.xml`)
         #[arg(long = "last-modified-by")]
         last_modified_by: Option<String>,
+        /// Company/organization (`Company` in `docProps/app.xml`)
         #[arg(long)]
         company: Option<String>,
+        /// Manager name (`Manager` in `docProps/app.xml`)
         #[arg(long)]
         manager: Option<String>,
+        /// Custom property `KEY=VALUE` in `docProps/custom.xml` (repeatable; preserves `ZOTERO_PREF_*`)
         #[arg(long = "custom")]
         custom: Vec<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3862,23 +5052,33 @@ enum MetaCmd {
 enum StyleCmd {
     /// Import styles (plus transitive basedOn/link/next dependencies) and optional theme from a reference .docx
     Import {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Reference `.docx` file to import style definitions from
         #[arg(long)]
         from: PathBuf,
+        /// Style IDs or names to import (comma-separated or repeated; imports all if omitted)
         #[arg(long, value_delimiter = ',')]
         styles: Vec<String>,
+        /// Also copy `word/theme/theme1.xml` from `--from`
         #[arg(long)]
         include_theme: bool,
+        /// Overwrite existing style definitions in the target document
         #[arg(long)]
         overwrite: bool,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -3888,41 +5088,58 @@ enum StyleCmd {
 enum ChartCmd {
     /// List native DrawingML charts in a .docx package
     List {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Inspect chart type, title, axes, series data, formulas, and embedded .xlsx link
     Inspect {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based chart index or part path (e.g. `0` or `word/charts/chart1.xml`)
         #[arg(long, default_value = "0")]
         index: String,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
     /// Surgically update chart title, series name, cached categories/values, and embedded .xlsx cells
     UpdateData {
+        /// Path to `.docx` file
         file: PathBuf,
+        /// 0-based chart index or part path (e.g. `0` or `word/charts/chart1.xml`)
         #[arg(long, default_value = "0")]
         index: String,
+        /// New chart title text
         #[arg(long)]
         title: Option<String>,
+        /// 0-based series index to update (defaults to `0` when updating series fields)
         #[arg(long)]
         series: Option<usize>,
+        /// New display name for the targeted series
         #[arg(long)]
         series_name: Option<String>,
+        /// Comma-separated numeric values for the series (updates XML cache and linked `.xlsx`)
         #[arg(long)]
         values: Option<String>,
+        /// Comma-separated category labels (updates XML cache and linked `.xlsx`)
         #[arg(long)]
         categories: Option<String>,
+        /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
+        /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
