@@ -1,5 +1,5 @@
 /* ==========================================================================
-   WordX v0.1.6 Docs — Theme Switcher, Bilingual EN/中文,
+   WordX v0.1.7 Docs — Theme Switcher, Bilingual EN/中文,
    4-Preset Interactive Split Live Stage, Marquee, Code Explorer &
    Interactive Right-Hand Vertical Scroll Ruler
    MIT OR Apache-2.0
@@ -26,7 +26,7 @@
       'nav.benchmarks': 'BENCHMARKS',
       'nav.quickstart': 'QUICKSTART',
       'eye.wordx': '01 / WORDX',
-      'eye.wordxMeta': 'PURE RUST · OOXML BYTE-SPAN · V0.1.6',
+      'eye.wordxMeta': 'PURE RUST · OOXML BYTE-SPAN · V0.1.7',
       'hero.title': 'Edit Word at <em class="accent">byte</em> precision.',
       'hero.sub': 'Surgical UTF-8 byte-span patching for .docx manuscripts—preserving native Cambria Math OMML, Track Changes, and offline Zotero fields intact.',
       'hero.ctaInstall': 'NPM INSTALL -G WORDX',
@@ -65,7 +65,7 @@
       'eye.reference': '04 / REFERENCE',
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · FORMAT FIX',
       'ref.title': 'Four workflows, <span class="accent">one binary.</span>',
-      'ref.lead': 'Copy-ready v0.1.6 commands across surgical paragraph slicing, MCP sandboxing, bilingual Zotero sync, and font/redline hygiene.',
+      'ref.lead': 'Copy-ready v0.1.7 commands across surgical paragraph slicing, MCP sandboxing, bilingual Zotero sync, and font/redline hygiene.',
       'tab.cli': 'CLI &amp; --para Read',
       'tab.mcp': 'MCP Sandbox',
       'tab.zotero': 'Zotero &amp; CJK Bilingual',
@@ -114,7 +114,7 @@
       'qs.repoBtn': 'GITHUB REPO ↗',
       'qs.archBtn': 'ARCHITECTURE ↗',
       'qs.skillBtn': 'AGENT SKILL ↗',
-      'foot.copy': 'WORDX V0.1.6 · MIT OR APACHE-2.0 · PURE-RUST OOXML',
+      'foot.copy': 'WORDX V0.1.7 · MIT OR APACHE-2.0 · PURE-RUST OOXML',
       'foot.docs': 'DOCS',
       'foot.arch': 'ARCHITECTURE',
       'foot.skill': 'SKILL',
@@ -129,7 +129,7 @@
       'nav.benchmarks': '性能基准',
       'nav.quickstart': '快速开始',
       'eye.wordx': '01 / WORDX',
-      'eye.wordxMeta': '纯 RUST 内核 · OOXML 字节切片 · V0.1.6',
+      'eye.wordxMeta': '纯 RUST 内核 · OOXML 字节切片 · V0.1.7',
       'hero.title': '以<em class="accent">字节级</em>精度，手术式编辑 Word。',
       'hero.sub': '基于 UTF-8 字节跨度切片原地修订 .docx 手稿——原生 Cambria Math OMML 公式、Track Changes 修订与离线 Zotero 域分毫不损。',
       'hero.ctaInstall': 'NPM INSTALL -G WORDX',
@@ -168,7 +168,7 @@
       'eye.reference': '04 / 参考命令',
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · 格式修复',
       'ref.title': '四套工作流，<span class="accent">单一二进制。</span>',
-      'ref.lead': '覆盖 v0.1.6 段落精读、MCP 沙箱、双语 Zotero 同步与乱码字体/红线修复的可直接复制命令。',
+      'ref.lead': '覆盖 v0.1.7 段落精读、MCP 沙箱、双语 Zotero 同步与乱码字体/红线修复的可直接复制命令。',
       'tab.cli': 'CLI 与段落精读',
       'tab.mcp': 'MCP 沙箱',
       'tab.zotero': 'Zotero 与中英双语',
@@ -217,7 +217,7 @@
       'qs.repoBtn': 'GITHUB 仓库 ↗',
       'qs.archBtn': '架构说明 ↗',
       'qs.skillBtn': 'AGENT 技能 ↗',
-      'foot.copy': 'WORDX V0.1.6 · MIT OR APACHE-2.0 · 纯 RUST 外科手术级 OOXML',
+      'foot.copy': 'WORDX V0.1.7 · MIT OR APACHE-2.0 · 纯 RUST 外科手术级 OOXML',
       'foot.docs': '在线文档',
       'foot.arch': '架构说明',
       'foot.skill': 'SKILL',
@@ -587,7 +587,7 @@
 
     split.innerHTML =
       '<div class="stage-pane stage-pane--term stage-animate">' +
-        '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.1.6</span></div>' +
+        '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.1.7</span></div>' +
         '<pre class="stage-cmd"><code>' + highlightCli(data.cmd) + '</code></pre>' +
         '<pre class="stage-out"><code>' + escapeHtml(data.out) + '</code></pre>' +
       '</div>' +
