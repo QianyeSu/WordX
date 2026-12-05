@@ -3,6 +3,23 @@ use quick_xml::events::Event;
 
 use crate::{ByteSpan, SpanError};
 
+/// Classification of a protected non-editable barrier inside a paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarrierKind {
+    Math,
+    Field,
+    Other,
+}
+
+/// A contiguous protected barrier span inside a paragraph (`para_span`) that
+/// never overlaps any editable run from [`extract_editable_clusters_with_opts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedBarrier {
+    pub span: ByteSpan,
+    pub kind: BarrierKind,
+    pub visible_text: String,
+}
+
 /// Metadata about an enclosing `<w:ins ...>...</w:ins>` wrapper around editable runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsWrapperInfo {
@@ -522,6 +539,846 @@ pub fn extract_editable_clusters_with_opts(
     Ok(clusters)
 }
 
+/// Extracts all protected non-editable barriers inside `para_span` in strictly ascending
+/// byte order, capturing exact outer `ByteSpan`s (guaranteed never to overlap any
+/// [`EditableRun`] from [`extract_editable_clusters_with_opts`]) and visible display text
+/// for math and field barriers.
+pub fn extract_protected_barriers_with_opts(
+    doc_xml: &str,
+    para_span: ByteSpan,
+    include_sdt: bool,
+) -> Result<Vec<ProtectedBarrier>, SpanError> {
+    if para_span.end > doc_xml.len() || para_span.start > para_span.end {
+        return Err(SpanError::InvalidSpan {
+            start: para_span.start,
+            end: para_span.end,
+            len: doc_xml.len(),
+        });
+    }
+
+    let base = para_span.start;
+    let para_xml = para_span.slice(doc_xml);
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut barriers: Vec<ProtectedBarrier> = Vec::new();
+
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut embedded_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut fld_simple_depth = 0usize;
+    let mut sdt_depth = 0usize;
+    let mut sdt_pr_depth = 0usize;
+
+    struct SdtFrame {
+        abs_start: usize,
+        is_citation: bool,
+        saved_barriers_len: usize,
+        content_started: bool,
+        content_end_start: Option<usize>,
+        display_text: String,
+    }
+    let mut sdt_stack: Vec<SdtFrame> = Vec::new();
+
+    #[derive(Debug)]
+    enum OuterBarrier {
+        Del { start: usize },
+        Math { start: usize, text: String },
+        FldSimple { start: usize, text: String },
+        Embedded { start: usize },
+        CommentRange { start: usize },
+    }
+    let mut outer: Option<OuterBarrier> = None;
+
+    // Outermost complex field (begin..end) state when not inside another outer barrier.
+    let mut cf_start: Option<usize> = None;
+    let mut cf_sep_stack: Vec<bool> = Vec::new();
+    let mut cf_display = String::new();
+
+    struct ActiveRun {
+        abs_start: usize,
+        text: String,
+        has_wt: bool,
+        wt_count: usize,
+        has_barrier: bool,
+        fld_begin: bool,
+        fld_separate: bool,
+        fld_end: bool,
+    }
+    let mut active_run: Option<ActiveRun> = None;
+
+    let mut in_wt = false;
+    let mut in_mt = false;
+    let mut in_instr = false;
+
+    let sdt_blocks_edit = |sdt_stack: &[SdtFrame]| -> bool {
+        !sdt_stack.is_empty() && (!include_sdt || sdt_stack.iter().any(|s| s.is_citation))
+    };
+
+    let push_display_char = |ch: char,
+                             outer: &mut Option<OuterBarrier>,
+                             cf_sep_stack: &[bool],
+                             cf_display: &mut String,
+                             sdt_stack: &mut [SdtFrame],
+                             active_run: &mut Option<ActiveRun>,
+                             del_depth: usize,
+                             in_instr: bool| {
+        if del_depth > 0 || in_instr {
+            return;
+        }
+        if let Some(OuterBarrier::FldSimple { text, .. }) = outer.as_mut() {
+            text.push(ch);
+            return;
+        }
+        if !sdt_stack.is_empty() && sdt_blocks_edit(sdt_stack) {
+            if let Some(top) = sdt_stack.first_mut() {
+                top.display_text.push(ch);
+            }
+            return;
+        }
+        if cf_sep_stack.first() == Some(&true) {
+            if let Some(r) = active_run.as_mut() {
+                r.text.push(ch);
+            } else {
+                cf_display.push(ch);
+            }
+        }
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: base + ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:proofErr" | "w:noProof" => {}
+                    "w:p" => {
+                        p_depth += 1;
+                    }
+                    "w:pPr" if p_depth == 1 && embedded_depth == 0 => {
+                        ppr_depth += 1;
+                    }
+                    "w:del" | "w:moveFrom"
+                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                    {
+                        del_depth += 1;
+                        if outer.is_none()
+                            && cf_sep_stack.is_empty()
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            outer = Some(OuterBarrier::Del {
+                                start: base + ev_start,
+                            });
+                        }
+                    }
+                    "m:oMath" | "m:oMathPara"
+                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                    {
+                        math_depth += 1;
+                        if outer.is_none()
+                            && del_depth == 0
+                            && cf_sep_stack.is_empty()
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            outer = Some(OuterBarrier::Math {
+                                start: base + ev_start,
+                                text: String::new(),
+                            });
+                        }
+                    }
+                    "m:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        in_mt = true;
+                    }
+                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        fld_simple_depth += 1;
+                        if outer.is_none()
+                            && del_depth == 0
+                            && math_depth == 0
+                            && cf_sep_stack.is_empty()
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            outer = Some(OuterBarrier::FldSimple {
+                                start: base + ev_start,
+                                text: String::new(),
+                            });
+                        }
+                    }
+                    "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        sdt_depth += 1;
+                        if outer.is_none() && cf_sep_stack.is_empty() {
+                            sdt_stack.push(SdtFrame {
+                                abs_start: base + ev_start,
+                                is_citation: false,
+                                saved_barriers_len: barriers.len(),
+                                content_started: false,
+                                content_end_start: None,
+                                display_text: String::new(),
+                            });
+                        }
+                    }
+                    "w:sdtPr" | "w:sdtEndPr"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_depth > 0
+                            && embedded_depth == 0 =>
+                    {
+                        sdt_pr_depth += 1;
+                    }
+                    "w:sdtContent"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_depth > 0
+                            && embedded_depth == 0 =>
+                    {
+                        let allow_edit = include_sdt && !sdt_blocks_edit(&sdt_stack);
+                        if let Some(frame) = sdt_stack.last_mut() {
+                            if allow_edit
+                                && !frame.content_started
+                                && outer.is_none()
+                                && cf_sep_stack.is_empty()
+                            {
+                                frame.content_started = true;
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start: frame.abs_start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Other,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    "w:tag" if sdt_pr_depth > 0 && embedded_depth == 0 => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == "w:val" {
+                                let v = attr.value.to_ascii_uppercase();
+                                if v.contains("MENDELEY")
+                                    || v.contains("ZOTERO")
+                                    || v.contains("CITATION")
+                                {
+                                    if let Some(last) = sdt_stack.last_mut() {
+                                        last.is_citation = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "w:drawing" | "w:pict" | "w:object" if p_depth == 1 && ppr_depth == 0 => {
+                        embedded_depth += 1;
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else if outer.is_none()
+                            && cf_sep_stack.is_empty()
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            outer = Some(OuterBarrier::Embedded {
+                                start: base + ev_start,
+                            });
+                        }
+                    }
+                    "w:hyperlink" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        if outer.is_none()
+                            && cf_sep_stack.is_empty()
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            barriers.push(ProtectedBarrier {
+                                span: ByteSpan {
+                                    start: base + ev_start,
+                                    end: base + ev_end,
+                                },
+                                kind: BarrierKind::Other,
+                                visible_text: String::new(),
+                            });
+                        }
+                    }
+                    "w:commentRangeStart" | "w:commentRangeEnd"
+                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                    {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else if outer.is_none()
+                            && cf_sep_stack.is_empty()
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            outer = Some(OuterBarrier::CommentRange {
+                                start: base + ev_start,
+                            });
+                        }
+                    }
+                    "w:r"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && embedded_depth == 0
+                            && outer.is_none()
+                            && del_depth == 0
+                            && math_depth == 0
+                            && fld_simple_depth == 0
+                            && !sdt_blocks_edit(&sdt_stack) =>
+                    {
+                        active_run = Some(ActiveRun {
+                            abs_start: base + ev_start,
+                            text: String::new(),
+                            has_wt: false,
+                            wt_count: 0,
+                            has_barrier: false,
+                            fld_begin: false,
+                            fld_separate: false,
+                            fld_end: false,
+                        });
+                    }
+                    "w:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        in_wt = true;
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_wt = true;
+                            r.wt_count += 1;
+                        }
+                    }
+                    "w:instrText" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        in_instr = true;
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        }
+                    }
+                    "w:fldChar" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == "w:fldCharType" {
+                                    match a.value.as_ref() {
+                                        "begin" => r.fld_begin = true,
+                                        "separate" => r.fld_separate = true,
+                                        "end" => r.fld_end = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "w:tab"
+                    | "w:br"
+                    | "w:cr"
+                    | "w:noBreakHyphen"
+                    | "w:softHyphen"
+                    | "w:sym"
+                    | "w:commentReference"
+                    | "w:footnoteReference"
+                    | "w:endnoteReference"
+                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                    {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        }
+                        if qname == "w:noBreakHyphen" {
+                            push_display_char(
+                                '\u{2011}',
+                                &mut outer,
+                                &cf_sep_stack,
+                                &mut cf_display,
+                                &mut sdt_stack,
+                                &mut active_run,
+                                del_depth,
+                                in_instr,
+                            );
+                        } else if qname == "w:sym" {
+                            if let Some(ch) = crate::index::decode_w_sym_elem(e) {
+                                push_display_char(
+                                    ch,
+                                    &mut outer,
+                                    &cf_sep_stack,
+                                    &mut cf_display,
+                                    &mut sdt_stack,
+                                    &mut active_run,
+                                    del_depth,
+                                    in_instr,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if p_depth == 1 && ppr_depth == 0 {
+                    match qname {
+                        "w:drawing" | "w:pict" | "w:object" => {
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_barrier = true;
+                            } else if embedded_depth == 0
+                                && outer.is_none()
+                                && cf_sep_stack.is_empty()
+                                && !sdt_blocks_edit(&sdt_stack)
+                            {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start: base + ev_start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Other,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                        "w:tag" if sdt_pr_depth > 0 && embedded_depth == 0 => {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == "w:val" {
+                                    let v = attr.value.to_ascii_uppercase();
+                                    if v.contains("MENDELEY")
+                                        || v.contains("ZOTERO")
+                                        || v.contains("CITATION")
+                                    {
+                                        if let Some(last) = sdt_stack.last_mut() {
+                                            last.is_citation = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "w:proofErr" | "w:noProof" => {}
+                        "w:t" if embedded_depth == 0 => {
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_wt = true;
+                                r.wt_count += 1;
+                            }
+                        }
+                        "w:fldChar" if embedded_depth == 0 => {
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_barrier = true;
+                                for a in e.attributes().flatten() {
+                                    if a.key.as_ref() == "w:fldCharType" {
+                                        match a.value.as_ref() {
+                                            "begin" => r.fld_begin = true,
+                                            "separate" => r.fld_separate = true,
+                                            "end" => r.fld_end = true,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "w:tab"
+                        | "w:br"
+                        | "w:cr"
+                        | "w:noBreakHyphen"
+                        | "w:softHyphen"
+                        | "w:sym"
+                        | "w:commentReference"
+                        | "w:commentRangeStart"
+                        | "w:commentRangeEnd"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference"
+                            if embedded_depth == 0 =>
+                        {
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_barrier = true;
+                            } else if outer.is_none()
+                                && cf_sep_stack.is_empty()
+                                && !sdt_blocks_edit(&sdt_stack)
+                            {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start: base + ev_start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Other,
+                                    visible_text: String::new(),
+                                });
+                            }
+                            if qname == "w:noBreakHyphen" {
+                                push_display_char(
+                                    '\u{2011}',
+                                    &mut outer,
+                                    &cf_sep_stack,
+                                    &mut cf_display,
+                                    &mut sdt_stack,
+                                    &mut active_run,
+                                    del_depth,
+                                    in_instr,
+                                );
+                            } else if qname == "w:sym" {
+                                if let Some(ch) = crate::index::decode_w_sym_elem(e) {
+                                    push_display_char(
+                                        ch,
+                                        &mut outer,
+                                        &cf_sep_stack,
+                                        &mut cf_display,
+                                        &mut sdt_stack,
+                                        &mut active_run,
+                                        del_depth,
+                                        in_instr,
+                                    );
+                                }
+                            }
+                        }
+                        "m:oMath" | "m:oMathPara" if embedded_depth == 0 => {
+                            if outer.is_none()
+                                && del_depth == 0
+                                && math_depth == 0
+                                && cf_sep_stack.is_empty()
+                                && !sdt_blocks_edit(&sdt_stack)
+                            {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start: base + ev_start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Math,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                        "w:fldSimple" if embedded_depth == 0 => {
+                            if outer.is_none()
+                                && del_depth == 0
+                                && math_depth == 0
+                                && fld_simple_depth == 0
+                                && cf_sep_stack.is_empty()
+                                && !sdt_blocks_edit(&sdt_stack)
+                            {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start: base + ev_start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Field,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                        "w:del" | "w:moveFrom" | "w:hyperlink" | "w:sdt" if embedded_depth == 0 => {
+                            if outer.is_none()
+                                && cf_sep_stack.is_empty()
+                                && !sdt_blocks_edit(&sdt_stack)
+                            {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start: base + ev_start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Other,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Text(_) | Event::GeneralRef(_)
+                if fallback_depth == 0 && p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+            {
+                let decoded = match &ev {
+                    Event::Text(e) => e.xml10_content(),
+                    Event::GeneralRef(e) => {
+                        crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
+                            offset: base + ev_start,
+                            detail: err.to_string(),
+                        })?
+                    }
+                    _ => unreachable!(),
+                };
+                let txt = decoded.as_ref();
+                if in_mt {
+                    if let Some(OuterBarrier::Math { text, .. }) = outer.as_mut() {
+                        text.push_str(txt);
+                    }
+                } else if in_wt && del_depth == 0 && !in_instr {
+                    if let Some(OuterBarrier::FldSimple { text, .. }) = outer.as_mut() {
+                        text.push_str(txt);
+                    } else if !sdt_stack.is_empty() && sdt_blocks_edit(&sdt_stack) {
+                        if sdt_pr_depth == 0 {
+                            if let Some(top) = sdt_stack.first_mut() {
+                                top.display_text.push_str(txt);
+                            }
+                        }
+                    } else if let Some(r) = active_run.as_mut() {
+                        r.text.push_str(txt);
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:p" => {
+                        p_depth = p_depth.saturating_sub(1);
+                    }
+                    "w:pPr" if p_depth == 1 && embedded_depth == 0 => {
+                        ppr_depth = ppr_depth.saturating_sub(1);
+                    }
+                    "w:del" | "w:moveFrom"
+                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                    {
+                        del_depth = del_depth.saturating_sub(1);
+                        if del_depth == 0 {
+                            if let Some(OuterBarrier::Del { start }) = outer {
+                                outer = None;
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Other,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    "m:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        in_mt = false;
+                    }
+                    "m:oMath" | "m:oMathPara"
+                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                    {
+                        math_depth = math_depth.saturating_sub(1);
+                        if math_depth == 0 {
+                            if let Some(OuterBarrier::Math { start, text }) = outer.take() {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Math,
+                                    visible_text: text,
+                                });
+                            }
+                        }
+                    }
+                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        fld_simple_depth = fld_simple_depth.saturating_sub(1);
+                        if fld_simple_depth == 0 {
+                            if let Some(OuterBarrier::FldSimple { start, text }) = outer.take() {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Field,
+                                    visible_text: text,
+                                });
+                            }
+                        }
+                    }
+                    "w:sdtPr" | "w:sdtEndPr"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_depth > 0
+                            && embedded_depth == 0 =>
+                    {
+                        sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
+                    }
+                    "w:sdtContent"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_depth > 0
+                            && embedded_depth == 0 =>
+                    {
+                        let allow_edit = include_sdt && !sdt_blocks_edit(&sdt_stack);
+                        if let Some(frame) = sdt_stack.last_mut() {
+                            if allow_edit
+                                && frame.content_started
+                                && outer.is_none()
+                                && cf_sep_stack.is_empty()
+                                && frame.content_end_start.is_none()
+                            {
+                                frame.content_end_start = Some(base + ev_start);
+                            }
+                        }
+                    }
+                    "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        sdt_depth = sdt_depth.saturating_sub(1);
+                        if outer.is_none() && cf_sep_stack.is_empty() {
+                            if let Some(frame) = sdt_stack.pop() {
+                                if !include_sdt || frame.is_citation {
+                                    barriers.truncate(frame.saved_barriers_len);
+                                    barriers.push(ProtectedBarrier {
+                                        span: ByteSpan {
+                                            start: frame.abs_start,
+                                            end: base + ev_end,
+                                        },
+                                        kind: if frame.is_citation {
+                                            BarrierKind::Field
+                                        } else {
+                                            BarrierKind::Other
+                                        },
+                                        visible_text: if frame.is_citation {
+                                            frame.display_text
+                                        } else {
+                                            String::new()
+                                        },
+                                    });
+                                } else {
+                                    let close_start = if frame.content_started {
+                                        frame.content_end_start.unwrap_or(base + ev_start)
+                                    } else {
+                                        barriers.truncate(frame.saved_barriers_len);
+                                        frame.abs_start
+                                    };
+                                    barriers.push(ProtectedBarrier {
+                                        span: ByteSpan {
+                                            start: close_start,
+                                            end: base + ev_end,
+                                        },
+                                        kind: BarrierKind::Other,
+                                        visible_text: String::new(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    "w:drawing" | "w:pict" | "w:object" if p_depth == 1 && ppr_depth == 0 => {
+                        embedded_depth = embedded_depth.saturating_sub(1);
+                        if embedded_depth == 0 {
+                            if let Some(OuterBarrier::Embedded { start }) = outer {
+                                outer = None;
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start,
+                                        end: base + ev_end,
+                                    },
+                                    kind: BarrierKind::Other,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    "w:hyperlink" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        if outer.is_none()
+                            && cf_sep_stack.is_empty()
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            barriers.push(ProtectedBarrier {
+                                span: ByteSpan {
+                                    start: base + ev_start,
+                                    end: base + ev_end,
+                                },
+                                kind: BarrierKind::Other,
+                                visible_text: String::new(),
+                            });
+                        }
+                    }
+                    "w:commentRangeStart" | "w:commentRangeEnd"
+                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                    {
+                        if let Some(OuterBarrier::CommentRange { start }) = outer.take() {
+                            barriers.push(ProtectedBarrier {
+                                span: ByteSpan {
+                                    start,
+                                    end: base + ev_end,
+                                },
+                                kind: BarrierKind::Other,
+                                visible_text: String::new(),
+                            });
+                        }
+                    }
+                    "w:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        in_wt = false;
+                    }
+                    "w:instrText" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        in_instr = false;
+                    }
+                    "w:r" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        if let Some(r) = active_run.take() {
+                            let run_end = base + ev_end;
+                            if r.fld_begin {
+                                if cf_sep_stack.is_empty() {
+                                    cf_start = Some(r.abs_start);
+                                    cf_display.clear();
+                                }
+                                cf_sep_stack.push(false);
+                            } else if r.fld_separate {
+                                if let Some(top) = cf_sep_stack.last_mut() {
+                                    *top = true;
+                                } else {
+                                    barriers.push(ProtectedBarrier {
+                                        span: ByteSpan {
+                                            start: r.abs_start,
+                                            end: run_end,
+                                        },
+                                        kind: BarrierKind::Other,
+                                        visible_text: String::new(),
+                                    });
+                                }
+                            } else if r.fld_end {
+                                if cf_sep_stack.pop().is_some() {
+                                    if cf_sep_stack.is_empty() {
+                                        if let Some(start) = cf_start.take() {
+                                            barriers.push(ProtectedBarrier {
+                                                span: ByteSpan {
+                                                    start,
+                                                    end: run_end,
+                                                },
+                                                kind: BarrierKind::Field,
+                                                visible_text: std::mem::take(&mut cf_display),
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    barriers.push(ProtectedBarrier {
+                                        span: ByteSpan {
+                                            start: r.abs_start,
+                                            end: run_end,
+                                        },
+                                        kind: BarrierKind::Other,
+                                        visible_text: String::new(),
+                                    });
+                                }
+                            } else if !cf_sep_stack.is_empty() {
+                                if cf_sep_stack.first() == Some(&true) {
+                                    cf_display.push_str(&r.text);
+                                }
+                            } else if r.has_barrier || !r.has_wt || r.wt_count != 1 {
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start: r.abs_start,
+                                        end: run_end,
+                                    },
+                                    kind: BarrierKind::Other,
+                                    visible_text: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(barriers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,5 +1543,91 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["VmlText"]
         );
+    }
+
+    #[test]
+    fn extract_protected_barriers_covers_math_fields_sdt_and_never_overlaps_clusters() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">Value </w:t></w:r>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"><m:oMath><m:r><m:t>x</m:t></m:r><m:r><m:t>+1</m:t></m:r></m:oMath></mc:Choice><mc:Fallback><m:oMath><m:r><m:t>BAD</m:t></m:r></m:oMath></mc:Fallback></mc:AlternateContent>"#,
+            r#"<w:r><w:t xml:space="preserve"> per </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"a":1} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2020)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> and </w:t></w:r>"#,
+            r#"<w:fldSimple w:instr=" REF _Ref1 "><w:r><w:t>Fig. 1</w:t></w:r></w:fldSimple>"#,
+            r#"<w:r><w:tab/></w:r>"#,
+            r#"<w:del w:id="1" w:author="A"><w:r><w:delText>gone</w:delText></w:r></w:del>"#,
+            r#"<w:sdt><w:sdtPr><w:tag w:val="AuthorName"/></w:sdtPr><w:sdtContent><w:r><w:t>Jane</w:t></w:r></w:sdtContent></w:sdt>"#,
+            r#"<w:sdt><w:sdtPr><w:tag w:val="ZOTERO_CITATION"/></w:sdtPr><w:sdtContent><w:r><w:t>(Doe, 2021)</w:t></w:r></w:sdtContent></w:sdt>"#,
+            r#"<w:hyperlink><w:r><w:t>link</w:t></w:r></w:hyperlink>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let p_span = idx.paragraphs[0].span;
+
+        for include_sdt in [false, true] {
+            let clusters = extract_editable_clusters_with_opts(doc, p_span, include_sdt).unwrap();
+            let barriers = extract_protected_barriers_with_opts(doc, p_span, include_sdt).unwrap();
+
+            // Strictly ordered and non-overlapping among barriers.
+            for pair in barriers.windows(2) {
+                assert!(
+                    pair[0].span.end <= pair[1].span.start,
+                    "barriers overlap: {pair:?}"
+                );
+            }
+            // Never overlaps any editable run.
+            for c in &clusters {
+                for r in &c.runs {
+                    for b in &barriers {
+                        assert!(
+                            r.run_span.end <= b.span.start || b.span.end <= r.run_span.start,
+                            "run {:?} overlaps barrier {:?}",
+                            r.run_span,
+                            b.span
+                        );
+                    }
+                }
+            }
+
+            assert_eq!(barriers[0].kind, BarrierKind::Math);
+            assert_eq!(barriers[0].visible_text, "x+1");
+            assert!(barriers[0].span.slice(doc).starts_with("<m:oMath>"));
+            assert!(barriers[0].span.slice(doc).ends_with("</m:oMath>"));
+
+            assert_eq!(barriers[1].kind, BarrierKind::Field);
+            assert_eq!(barriers[1].visible_text, "(Smith, 2020)");
+            assert!(barriers[1].span.slice(doc).contains("ADDIN ZOTERO_ITEM"));
+
+            assert_eq!(barriers[2].kind, BarrierKind::Field);
+            assert_eq!(barriers[2].visible_text, "Fig. 1");
+
+            assert_eq!(barriers[3].kind, BarrierKind::Other); // <w:tab/>
+            assert_eq!(barriers[3].visible_text, "");
+
+            assert_eq!(barriers[4].kind, BarrierKind::Other); // <w:del>
+            assert_eq!(barriers[4].visible_text, "");
+
+            if !include_sdt {
+                assert_eq!(barriers[5].kind, BarrierKind::Other); // non-citation sdt
+                assert_eq!(barriers[5].visible_text, "");
+                assert_eq!(barriers[6].kind, BarrierKind::Field); // citation sdt
+                assert_eq!(barriers[6].visible_text, "(Doe, 2021)");
+                assert_eq!(barriers[7].kind, BarrierKind::Other); // <w:hyperlink>
+                assert_eq!(barriers[8].kind, BarrierKind::Other); // </w:hyperlink>
+                assert_eq!(barriers.len(), 9);
+            } else {
+                // Non-citation SDT splits into open and close Other markers around "Jane".
+                assert_eq!(barriers[5].kind, BarrierKind::Other);
+                assert_eq!(barriers[6].kind, BarrierKind::Other);
+                assert_eq!(barriers[7].kind, BarrierKind::Field); // citation sdt
+                assert_eq!(barriers[7].visible_text, "(Doe, 2021)");
+                assert_eq!(barriers[8].kind, BarrierKind::Other); // <w:hyperlink>
+                assert_eq!(barriers[9].kind, BarrierKind::Other); // </w:hyperlink>
+                assert_eq!(barriers.len(), 10);
+            }
+        }
     }
 }

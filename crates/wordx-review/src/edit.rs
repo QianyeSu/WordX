@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use wordx_cite::detect_citations;
 use wordx_span::{
-    ByteSpan, DocumentIndex, EditableCluster, EditableRun, ParagraphSpan, PatchSet, RunBuilder,
-    RunStyle, escape_xml_text, extract_editable_clusters, extract_editable_clusters_with_opts,
-    extract_para_style_template, inject_ppr_revision_marker, space_preserve_attr,
+    BarrierKind, ByteSpan, DocumentIndex, EditableCluster, EditableRun, InsWrapperInfo,
+    ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle, escape_xml_text,
+    extract_editable_clusters, extract_editable_clusters_with_opts, extract_para_style_template,
+    extract_protected_barriers_with_opts, inject_ppr_revision_marker, space_preserve_attr,
 };
 
 use crate::diff::{DiffSpan, diff_token_slices, token_offsets, tokenize_for_diff};
@@ -1412,7 +1415,9 @@ pub fn edit_replace_text_with_opts(
     }
 
     let updated = patches.apply(doc_xml)?;
-    let updated = if replacement_contains_math(new_text, opts.mode)? {
+    let needs_math_ns = updated.contains("<m:oMath")
+        || (!contains_barrier_token(old_text) && replacement_contains_math(new_text, opts.mode)?);
+    let updated = if needs_math_ns {
         wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
             .map_err(|e| ReviewError::Xml(e.to_string()))?
     } else {
@@ -1445,109 +1450,231 @@ pub(crate) fn replace_in_para_span(
     let clusters = extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?;
     let tpl = extract_para_style_template(para_span.slice(doc_xml));
     let mut count = 0usize;
+    let has_barrier_token = contains_barrier_token(old_text);
 
-    'cluster_loop: for cluster in &clusters {
-        let hay = &cluster.combined_text;
-        let mut search_from = 0usize;
+    if !has_barrier_token {
+        'cluster_loop: for cluster in &clusters {
+            let hay = &cluster.combined_text;
+            let mut search_from = 0usize;
 
-        // Collect all non-overlapping matches inside this cluster first,
-        // checking that multiple matches in one cluster don't overlap runs.
-        let mut match_ranges: Vec<(usize, usize)> = Vec::new();
-        while let Some(rel) = hay[search_from..].find(old_text) {
-            let m_start = search_from + rel;
-            let m_end = m_start + old_text.len();
-            match_ranges.push((m_start, m_end));
-            search_from = m_end;
-            if !replace_all {
-                break;
+            // Collect all non-overlapping matches inside this cluster first,
+            // checking that multiple matches in one cluster don't overlap runs.
+            let mut match_ranges: Vec<(usize, usize)> = Vec::new();
+            while let Some(rel) = hay[search_from..].find(old_text) {
+                let m_start = search_from + rel;
+                let m_end = m_start + old_text.len();
+                match_ranges.push((m_start, m_end));
+                search_from = m_end;
+                if !replace_all {
+                    break;
+                }
             }
-        }
 
-        if match_ranges.is_empty() {
-            continue;
-        }
+            if match_ranges.is_empty() {
+                continue;
+            }
 
-        // Map cluster run byte offsets in combined_text.
-        let mut run_offsets: Vec<(usize, usize)> = Vec::with_capacity(cluster.runs.len());
-        let mut acc = 0usize;
-        for r in &cluster.runs {
-            let next = acc + r.text.len();
-            run_offsets.push((acc, next));
-            acc = next;
-        }
-        let cluster_baseline_rpr = compute_baseline_rpr(cluster.runs.iter());
+            // Map cluster run byte offsets in combined_text.
+            let mut run_offsets: Vec<(usize, usize)> = Vec::with_capacity(cluster.runs.len());
+            let mut acc = 0usize;
+            for r in &cluster.runs {
+                let next = acc + r.text.len();
+                run_offsets.push((acc, next));
+                acc = next;
+            }
+            let cluster_baseline_rpr = compute_baseline_rpr(cluster.runs.iter());
 
-        // Group matches by run span; if two matches touch the same boundary run,
-        // rebuild the whole cluster cleanly via a single PatchOp on the cluster span.
-        if match_ranges.len() == 1 {
-            let (m_start, m_end) = match_ranges[0];
-            let (span, replacement) = build_single_cluster_replacement(
-                cluster,
-                &run_offsets,
-                cluster_baseline_rpr.as_deref(),
-                m_start,
-                m_end,
-                new_text,
-                &tpl.run_style,
-                mode,
-                word_diff,
-                tb.as_deref_mut(),
-            )?;
-            patches.replace(span, replacement);
-            count += 1;
-        } else {
-            // Multiple matches inside the same cluster: rebuild across the cluster's runs,
-            // preserving each run's individual <w:rPr>.
-            let first_run = &cluster.runs[0];
-            let last_run = cluster.runs.last().unwrap();
-            let mut rebuilt = String::new();
-            let mut cursor = 0usize;
+            // Group matches by run span; if two matches touch the same boundary run,
+            // rebuild the whole cluster cleanly via a single PatchOp on the cluster span.
+            if match_ranges.len() == 1 {
+                let (m_start, m_end) = match_ranges[0];
+                let (span, replacement) = build_single_cluster_replacement(
+                    cluster,
+                    &run_offsets,
+                    cluster_baseline_rpr.as_deref(),
+                    m_start,
+                    m_end,
+                    new_text,
+                    &tpl.run_style,
+                    mode,
+                    word_diff,
+                    tb.as_deref_mut(),
+                )?;
+                patches.replace(span, replacement);
+                count += 1;
+            } else {
+                // Multiple matches inside the same cluster: rebuild across the cluster's runs,
+                // preserving each run's individual <w:rPr>.
+                let first_run = &cluster.runs[0];
+                let last_run = cluster.runs.last().unwrap();
+                let mut rebuilt = String::new();
+                let mut cursor = 0usize;
 
-            if let Some(ins) = &cluster.ins_wrapper {
-                // Close outer <w:ins> only if we need tracked <w:del> or <m:oMath> splitting.
-                let needs_ins_split = tb.is_some() || replacement_contains_math(new_text, mode)?;
-                if needs_ins_split {
-                    let at_ins_start = match_ranges[0].0 == 0
-                        && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-                    let at_ins_end = match_ranges.last().unwrap().1 == hay.len()
-                        && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-                    let patch_start = if at_ins_start {
-                        ins.ins_span.start
-                    } else {
-                        first_run.run_span.start
-                    };
-                    let patch_end = if at_ins_end {
-                        ins.ins_span.end
-                    } else {
-                        last_run.run_span.end
-                    };
-                    let mut ins_open = !at_ins_start;
+                if let Some(ins) = &cluster.ins_wrapper {
+                    // Close outer <w:ins> only if we need tracked <w:del> or <m:oMath> splitting.
+                    let needs_ins_split =
+                        tb.is_some() || replacement_contains_math(new_text, mode)?;
+                    if needs_ins_split {
+                        let at_ins_start = match_ranges[0].0 == 0
+                            && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
+                        let at_ins_end = match_ranges.last().unwrap().1 == hay.len()
+                            && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+                        let patch_start = if at_ins_start {
+                            ins.ins_span.start
+                        } else {
+                            first_run.run_span.start
+                        };
+                        let patch_end = if at_ins_end {
+                            ins.ins_span.end
+                        } else {
+                            last_run.run_span.end
+                        };
+                        let mut ins_open = !at_ins_start;
 
-                    for (m_start, m_end) in &match_ranges {
-                        let seg_before =
-                            emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
-                        if !seg_before.is_empty() {
+                        for (m_start, m_end) in &match_ranges {
+                            let seg_before =
+                                emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
+                            if !seg_before.is_empty() {
+                                if !ins_open {
+                                    rebuilt.push_str(&ins.open_tag);
+                                    ins_open = true;
+                                }
+                                rebuilt.push_str(&seg_before);
+                            }
+                            if ins_open {
+                                rebuilt.push_str("</w:ins>");
+                                ins_open = false;
+                            }
+                            let match_rpr = resolve_match_base_rpr(
+                                cluster
+                                    .runs
+                                    .iter()
+                                    .zip(run_offsets.iter())
+                                    .map(|(r, &(rs, re))| (r, rs, re)),
+                                *m_start,
+                                *m_end,
+                                cluster_baseline_rpr.as_deref(),
+                            );
+                            if let Some(tb_ref) = tb.as_deref_mut() {
+                                let del_inner = emit_cluster_slice(
+                                    cluster,
+                                    &run_offsets,
+                                    *m_start,
+                                    *m_end,
+                                    true,
+                                );
+                                rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
+                                rebuilt.push_str(&compile_inline_with_rpr(
+                                    new_text,
+                                    match_rpr.as_deref(),
+                                    &tpl.run_style,
+                                    mode,
+                                    Some(tb_ref),
+                                )?);
+                            } else {
+                                rebuilt.push_str(&compile_inline_with_rpr(
+                                    new_text,
+                                    match_rpr.as_deref(),
+                                    &tpl.run_style,
+                                    mode,
+                                    None,
+                                )?);
+                            }
+                            cursor = *m_end;
+                        }
+                        let tail =
+                            emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
+                        if !tail.is_empty() {
                             if !ins_open {
                                 rebuilt.push_str(&ins.open_tag);
                                 ins_open = true;
                             }
-                            rebuilt.push_str(&seg_before);
+                            rebuilt.push_str(&tail);
                         }
-                        if ins_open {
+                        if !at_ins_end && !ins_open {
+                            rebuilt.push_str(&ins.open_tag);
+                        } else if at_ins_end && ins_open {
                             rebuilt.push_str("</w:ins>");
-                            ins_open = false;
                         }
-                        let match_rpr = resolve_match_base_rpr(
-                            cluster
-                                .runs
-                                .iter()
-                                .zip(run_offsets.iter())
-                                .map(|(r, &(rs, re))| (r, rs, re)),
-                            *m_start,
-                            *m_end,
-                            cluster_baseline_rpr.as_deref(),
+                        patches.replace(
+                            ByteSpan {
+                                start: patch_start,
+                                end: patch_end,
+                            },
+                            rebuilt,
                         );
-                        if let Some(tb_ref) = tb.as_deref_mut() {
+                        count += match_ranges.len();
+                        continue 'cluster_loop;
+                    }
+                }
+
+                for (m_start, m_end) in &match_ranges {
+                    let seg_before =
+                        emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
+                    if !seg_before.is_empty() {
+                        rebuilt.push_str(&seg_before);
+                    }
+                    let uniform_match_rpr = uniform_rpr_in_slice(
+                        cluster
+                            .runs
+                            .iter()
+                            .zip(run_offsets.iter())
+                            .map(|(r, &(rs, re))| (r, rs, re)),
+                        *m_start,
+                        *m_end,
+                    );
+                    let match_rpr = resolve_match_base_rpr(
+                        cluster
+                            .runs
+                            .iter()
+                            .zip(run_offsets.iter())
+                            .map(|(r, &(rs, re))| (r, rs, re)),
+                        *m_start,
+                        *m_end,
+                        cluster_baseline_rpr.as_deref(),
+                    );
+                    let left_outer_rpr = if *m_start > 0 {
+                        find_rpr_at_cluster_offset(cluster, &run_offsets, *m_start - 1).flatten()
+                    } else {
+                        None
+                    };
+                    let right_outer_rpr = if *m_end < hay.len() {
+                        find_rpr_at_cluster_offset(cluster, &run_offsets, *m_end).flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(tb_ref) = tb.as_deref_mut() {
+                        if word_diff {
+                            let old_slice = &hay[*m_start..*m_end];
+                            let tracked_diff = emit_word_diff_tracked_rich(
+                                old_slice,
+                                new_text,
+                                mode,
+                                &tpl.run_style,
+                                cluster_baseline_rpr.as_deref(),
+                                uniform_match_rpr,
+                                left_outer_rpr,
+                                right_outer_rpr,
+                                |os, oe, is_del| {
+                                    emit_cluster_slice(
+                                        cluster,
+                                        &run_offsets,
+                                        *m_start + os,
+                                        *m_start + oe,
+                                        is_del,
+                                    )
+                                },
+                                |local_off| {
+                                    find_rpr_at_cluster_offset(
+                                        cluster,
+                                        &run_offsets,
+                                        *m_start + local_off,
+                                    )
+                                },
+                                tb_ref,
+                            )?;
+                            rebuilt.push_str(&tracked_diff);
+                        } else {
                             let del_inner =
                                 emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                             rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
@@ -1558,152 +1685,41 @@ pub(crate) fn replace_in_para_span(
                                 mode,
                                 Some(tb_ref),
                             )?);
-                        } else {
-                            rebuilt.push_str(&compile_inline_with_rpr(
-                                new_text,
-                                match_rpr.as_deref(),
-                                &tpl.run_style,
-                                mode,
-                                None,
-                            )?);
                         }
-                        cursor = *m_end;
-                    }
-                    let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
-                    if !tail.is_empty() {
-                        if !ins_open {
-                            rebuilt.push_str(&ins.open_tag);
-                            ins_open = true;
-                        }
-                        rebuilt.push_str(&tail);
-                    }
-                    if !at_ins_end && !ins_open {
-                        rebuilt.push_str(&ins.open_tag);
-                    } else if at_ins_end && ins_open {
-                        rebuilt.push_str("</w:ins>");
-                    }
-                    patches.replace(
-                        ByteSpan {
-                            start: patch_start,
-                            end: patch_end,
-                        },
-                        rebuilt,
-                    );
-                    count += match_ranges.len();
-                    continue 'cluster_loop;
-                }
-            }
-
-            for (m_start, m_end) in &match_ranges {
-                let seg_before = emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
-                if !seg_before.is_empty() {
-                    rebuilt.push_str(&seg_before);
-                }
-                let uniform_match_rpr = uniform_rpr_in_slice(
-                    cluster
-                        .runs
-                        .iter()
-                        .zip(run_offsets.iter())
-                        .map(|(r, &(rs, re))| (r, rs, re)),
-                    *m_start,
-                    *m_end,
-                );
-                let match_rpr = resolve_match_base_rpr(
-                    cluster
-                        .runs
-                        .iter()
-                        .zip(run_offsets.iter())
-                        .map(|(r, &(rs, re))| (r, rs, re)),
-                    *m_start,
-                    *m_end,
-                    cluster_baseline_rpr.as_deref(),
-                );
-                let left_outer_rpr = if *m_start > 0 {
-                    find_rpr_at_cluster_offset(cluster, &run_offsets, *m_start - 1).flatten()
-                } else {
-                    None
-                };
-                let right_outer_rpr = if *m_end < hay.len() {
-                    find_rpr_at_cluster_offset(cluster, &run_offsets, *m_end).flatten()
-                } else {
-                    None
-                };
-                if let Some(tb_ref) = tb.as_deref_mut() {
-                    if word_diff {
-                        let old_slice = &hay[*m_start..*m_end];
-                        let tracked_diff = emit_word_diff_tracked_rich(
-                            old_slice,
-                            new_text,
-                            mode,
-                            &tpl.run_style,
-                            cluster_baseline_rpr.as_deref(),
-                            uniform_match_rpr,
-                            left_outer_rpr,
-                            right_outer_rpr,
-                            |os, oe, is_del| {
-                                emit_cluster_slice(
-                                    cluster,
-                                    &run_offsets,
-                                    *m_start + os,
-                                    *m_start + oe,
-                                    is_del,
-                                )
-                            },
-                            |local_off| {
-                                find_rpr_at_cluster_offset(
-                                    cluster,
-                                    &run_offsets,
-                                    *m_start + local_off,
-                                )
-                            },
-                            tb_ref,
-                        )?;
-                        rebuilt.push_str(&tracked_diff);
                     } else {
-                        let del_inner =
-                            emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
-                        rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                         rebuilt.push_str(&compile_inline_with_rpr(
                             new_text,
                             match_rpr.as_deref(),
                             &tpl.run_style,
                             mode,
-                            Some(tb_ref),
+                            None,
                         )?);
                     }
-                } else {
-                    rebuilt.push_str(&compile_inline_with_rpr(
-                        new_text,
-                        match_rpr.as_deref(),
-                        &tpl.run_style,
-                        mode,
-                        None,
-                    )?);
+                    cursor = *m_end;
                 }
-                cursor = *m_end;
+                let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
+                if !tail.is_empty() {
+                    rebuilt.push_str(&tail);
+                }
+                patches.replace(
+                    ByteSpan {
+                        start: first_run.run_span.start,
+                        end: last_run.run_span.end,
+                    },
+                    rebuilt,
+                );
+                count += match_ranges.len();
             }
-            let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
-            if !tail.is_empty() {
-                rebuilt.push_str(&tail);
-            }
-            patches.replace(
-                ByteSpan {
-                    start: first_run.run_span.start,
-                    end: last_run.run_span.end,
-                },
-                rebuilt,
-            );
-            count += match_ranges.len();
-        }
 
-        if !replace_all {
-            break;
+            if !replace_all {
+                break;
+            }
         }
     }
 
     // Cross-cluster fallback when a phrase spans across <w:ins> boundaries
     // without crossing any protected barrier (fields, math, deletions, drawings, tabs).
-    if count == 0 && clusters.len() > 1 {
+    if !has_barrier_token && count == 0 && clusters.len() > 1 {
         count = apply_cross_cluster_replace(
             doc_xml,
             &clusters,
@@ -1714,6 +1730,24 @@ pub(crate) fn replace_in_para_span(
             mode,
             word_diff,
             tb.as_deref_mut(),
+            patches,
+        )?;
+    }
+
+    // Barrier-aware replacement across protected <m:oMath> and citation/field barriers.
+    if count == 0 {
+        count = apply_barrier_aware_replace(
+            doc_xml,
+            para_span,
+            &clusters,
+            old_text,
+            new_text,
+            replace_all,
+            include_sdt,
+            &tpl.run_style,
+            mode,
+            word_diff,
+            tb,
             patches,
         )?;
     }
@@ -1945,20 +1979,22 @@ fn build_single_cluster_replacement(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_cross_cluster_replace(
+#[derive(Clone)]
+struct EditableSegment<'a> {
+    clusters: Vec<&'a EditableCluster>,
+    flat_runs: Vec<(&'a EditableRun, Option<&'a InsWrapperInfo>, usize, usize)>,
+    combined_text: String,
+    byte_span: ByteSpan,
+    baseline_rpr: Option<String>,
+}
+
+fn build_editable_segments<'a>(
     doc_xml: &str,
-    clusters: &[EditableCluster],
-    old_text: &str,
-    new_text: &str,
-    replace_all: bool,
-    default_style: &RunStyle,
-    mode: RichMode,
-    word_diff: bool,
-    mut track: Option<&mut TrackChangeBuilder>,
-    patches: &mut PatchSet,
-) -> Result<usize, ReviewError> {
-    // Partition clusters into contiguous groups whose intervening XML contains no protected barriers.
+    clusters: &'a [EditableCluster],
+) -> Vec<EditableSegment<'a>> {
+    if clusters.is_empty() {
+        return Vec::new();
+    }
     let mut groups: Vec<&[EditableCluster]> = Vec::new();
     let mut g_start = 0usize;
     for i in 1..clusters.len() {
@@ -1981,222 +2017,267 @@ fn apply_cross_cluster_replace(
     }
     groups.push(&clusters[g_start..]);
 
-    let mut total_count = 0usize;
-    for group in groups {
-        if group.len() < 2 {
-            continue;
-        }
-        // Flatten runs across the group while remembering each run's cluster ins_wrapper.
-        let mut combined = String::new();
-        let mut flat_runs: Vec<(
-            &EditableRun,
-            Option<&wordx_span::InsWrapperInfo>,
-            usize,
-            usize,
-        )> = Vec::new();
-        for c in group {
-            for r in &c.runs {
-                let s = combined.len();
-                combined.push_str(&r.text);
-                let e = combined.len();
-                flat_runs.push((r, c.ins_wrapper.as_ref(), s, e));
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let mut combined = String::new();
+            let mut flat_runs: Vec<(&EditableRun, Option<&InsWrapperInfo>, usize, usize)> =
+                Vec::new();
+            for c in group {
+                for r in &c.runs {
+                    let s = combined.len();
+                    combined.push_str(&r.text);
+                    let e = combined.len();
+                    flat_runs.push((r, c.ins_wrapper.as_ref(), s, e));
+                }
             }
-        }
-        let mut match_ranges = Vec::new();
-        let mut search_from = 0usize;
-        while let Some(rel) = combined[search_from..].find(old_text) {
-            let ms = search_from + rel;
-            let me = ms + old_text.len();
-            match_ranges.push((ms, me));
-            search_from = me;
-            if !replace_all {
-                break;
-            }
-        }
-        if match_ranges.is_empty() {
-            continue;
-        }
+            let first = flat_runs.first()?.0.run_span.start;
+            let last = flat_runs.last()?.0.run_span.end;
+            let baseline_rpr = compute_baseline_rpr(flat_runs.iter().map(|&(r, _, _, _)| r));
+            Some(EditableSegment {
+                clusters: group.iter().collect(),
+                flat_runs,
+                combined_text: combined,
+                byte_span: ByteSpan {
+                    start: first,
+                    end: last,
+                },
+                baseline_rpr,
+            })
+        })
+        .collect()
+}
 
-        // Group-wide single PatchSet replacement spanning from first affected run (or its ins start)
-        // to last affected run (or its ins end), preserving unaffected runs and <w:ins> boundaries.
-        let (first_ms, _) = match_ranges[0];
-        let (_, last_me) = *match_ranges.last().unwrap();
-        let first_idx = flat_runs
+#[allow(clippy::too_many_arguments)]
+fn apply_segment_replacements(
+    segment: &EditableSegment<'_>,
+    edits: &[(usize, usize, String)],
+    default_style: &RunStyle,
+    mode: RichMode,
+    word_diff: bool,
+    mut track: Option<&mut TrackChangeBuilder>,
+    patches: &mut PatchSet,
+) -> Result<(), ReviewError> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+
+    if segment.clusters.len() == 1 && edits.len() == 1 {
+        let cluster = segment.clusters[0];
+        let run_offsets: Vec<(usize, usize)> = segment
+            .flat_runs
             .iter()
-            .position(|(_, _, s, e)| *e > first_ms && *s < last_me)
-            .unwrap();
-        let last_idx = flat_runs
-            .iter()
-            .rposition(|(_, _, s, e)| *e > first_ms && *s < last_me)
-            .unwrap();
+            .map(|&(_, _, rs, re)| (rs, re))
+            .collect();
+        let (ms, me, ref rep_text) = edits[0];
+        let (span, replacement) = build_single_cluster_replacement(
+            cluster,
+            &run_offsets,
+            segment.baseline_rpr.as_deref(),
+            ms,
+            me,
+            rep_text,
+            default_style,
+            mode,
+            word_diff,
+            track,
+        )?;
+        patches.replace(span, replacement);
+        return Ok(());
+    }
 
-        let (first_run, first_ins, f_s, _) = flat_runs[first_idx];
-        let (last_run, last_ins, _, l_e) = flat_runs[last_idx];
-        let prefix_len = first_ms - f_s;
-        let suffix_len = l_e - last_me;
+    let flat_runs = &segment.flat_runs;
+    let combined = &segment.combined_text;
+    let first_ms = edits[0].0;
+    let last_me = edits.last().unwrap().1;
+    let first_idx = flat_runs
+        .iter()
+        .position(|(_, _, s, e)| *e > first_ms && *s < last_me)
+        .unwrap();
+    let last_idx = flat_runs
+        .iter()
+        .rposition(|(_, _, s, e)| *e > first_ms && *s < last_me)
+        .unwrap();
 
-        let patch_start = if let Some(ins) = first_ins {
-            if prefix_len == 0
-                && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len()
-            {
-                ins.ins_span.start
-            } else {
-                first_run.run_span.start
-            }
+    let (first_run, first_ins, f_s, _) = flat_runs[first_idx];
+    let (last_run, last_ins, _, l_e) = flat_runs[last_idx];
+    let prefix_len = first_ms - f_s;
+    let suffix_len = l_e - last_me;
+
+    let any_math = edits.iter().try_fold(false, |acc, (_, _, rep)| {
+        Ok::<bool, ReviewError>(acc || replacement_contains_math(rep, mode)?)
+    })?;
+    let keep_single_ins_intact = segment.clusters.len() == 1
+        && segment.clusters[0].ins_wrapper.is_some()
+        && track.is_none()
+        && !any_math;
+
+    let patch_start = if keep_single_ins_intact {
+        first_run.run_span.start
+    } else if let Some(ins) = first_ins {
+        if prefix_len == 0 && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len() {
+            ins.ins_span.start
         } else {
             first_run.run_span.start
-        };
-        let patch_end = if let Some(ins) = last_ins {
-            if suffix_len == 0 && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end {
-                ins.ins_span.end
-            } else {
-                last_run.run_span.end
-            }
+        }
+    } else {
+        first_run.run_span.start
+    };
+    let patch_end = if keep_single_ins_intact {
+        last_run.run_span.end
+    } else if let Some(ins) = last_ins {
+        if suffix_len == 0 && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end {
+            ins.ins_span.end
         } else {
             last_run.run_span.end
-        };
-
-        let mut out = String::new();
-        let mut cursor = f_s;
-        let mut open_ins: Option<&wordx_span::InsWrapperInfo> =
-            if patch_start < first_run.run_span.start {
-                None
-            } else {
-                first_ins
-            };
-        let group_baseline_rpr = compute_baseline_rpr(flat_runs.iter().map(|&(r, _, _, _)| r));
-
-        for (ms, me) in &match_ranges {
-            emit_flat_slice(
-                &flat_runs[first_idx..=last_idx],
-                &mut out,
-                &mut open_ins,
-                cursor,
-                *ms,
-            );
-            if open_ins.is_some() {
-                out.push_str("</w:ins>");
-                open_ins = None;
-            }
-            let slice_runs = &flat_runs[first_idx..=last_idx];
-            let uniform_match_rpr = uniform_rpr_in_slice(
-                slice_runs.iter().map(|&(r, _, rs, re)| (r, rs, re)),
-                *ms,
-                *me,
-            );
-            let match_rpr = resolve_match_base_rpr(
-                slice_runs.iter().map(|&(r, _, rs, re)| (r, rs, re)),
-                *ms,
-                *me,
-                group_baseline_rpr.as_deref(),
-            );
-            let left_outer_rpr = if *ms > 0 {
-                flat_runs
-                    .iter()
-                    .find(|(_, _, rs, re)| (*ms - 1) >= *rs && (*ms - 1) < *re)
-                    .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
-            } else {
-                None
-            };
-            let right_outer_rpr = if *me < combined.len() {
-                flat_runs
-                    .iter()
-                    .find(|(_, _, rs, re)| *me >= *rs && *me < *re)
-                    .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
-            } else {
-                None
-            };
-            if let Some(tb_ref) = track.as_deref_mut() {
-                let can_word_diff = word_diff
-                    && slice_runs
-                        .iter()
-                        .filter(|(_, _, rs, re)| *re > *ms && *rs < *me)
-                        .all(|(_, r_ins, _, _)| r_ins.is_none());
-                if can_word_diff {
-                    let old_slice = &combined[*ms..*me];
-                    let tracked_diff = emit_word_diff_tracked_rich(
-                        old_slice,
-                        new_text,
-                        mode,
-                        default_style,
-                        group_baseline_rpr.as_deref(),
-                        uniform_match_rpr,
-                        left_outer_rpr,
-                        right_outer_rpr,
-                        |os, oe, is_del| {
-                            let s = *ms + os;
-                            let e = *ms + oe;
-                            let mut buf = String::new();
-                            for &(r, _, rs, re) in slice_runs {
-                                if re <= s || rs >= e {
-                                    continue;
-                                }
-                                let ss = s.saturating_sub(rs);
-                                let se = e.min(re) - rs;
-                                if ss < se {
-                                    buf.push_str(&build_run_with_rpr(
-                                        r.rpr_xml.as_deref(),
-                                        &r.text[ss..se],
-                                        is_del,
-                                    ));
-                                }
-                            }
-                            buf
-                        },
-                        |local_off| {
-                            let target = *ms + local_off;
-                            slice_runs
-                                .iter()
-                                .find(|(_, _, rs, re)| target >= *rs && target < *re)
-                                .map(|(r, _, _, _)| r.rpr_xml.as_deref())
-                        },
-                        tb_ref,
-                    )?;
-                    out.push_str(&tracked_diff);
-                } else {
-                    let mut del_runs = String::new();
-                    for &(r, _, rs, re) in slice_runs {
-                        if re <= *ms || rs >= *me {
-                            continue;
-                        }
-                        let ss = ms.saturating_sub(rs);
-                        let se = (*me).min(re) - rs;
-                        if ss < se {
-                            del_runs.push_str(&build_run_with_rpr(
-                                r.rpr_xml.as_deref(),
-                                &r.text[ss..se],
-                                true,
-                            ));
-                        }
-                    }
-                    out.push_str(&tb_ref.wrap_deletion(&del_runs)?);
-                    out.push_str(&compile_inline_with_rpr(
-                        new_text,
-                        match_rpr.as_deref(),
-                        default_style,
-                        mode,
-                        Some(tb_ref),
-                    )?);
-                }
-            } else {
-                out.push_str(&compile_inline_with_rpr(
-                    new_text,
-                    match_rpr.as_deref(),
-                    default_style,
-                    mode,
-                    None,
-                )?);
-            }
-            cursor = *me;
         }
+    } else {
+        last_run.run_span.end
+    };
+
+    let mut out = String::new();
+    let mut cursor = f_s;
+    let mut open_ins: Option<&InsWrapperInfo> = if keep_single_ins_intact {
+        first_ins
+    } else if patch_start < first_run.run_span.start {
+        None
+    } else {
+        first_ins
+    };
+    let group_baseline_rpr = segment.baseline_rpr.as_deref();
+
+    for (ms, me, rep_text) in edits {
         emit_flat_slice(
             &flat_runs[first_idx..=last_idx],
             &mut out,
             &mut open_ins,
             cursor,
-            l_e,
+            *ms,
         );
+        if !keep_single_ins_intact && open_ins.is_some() {
+            out.push_str("</w:ins>");
+            open_ins = None;
+        }
+        let slice_runs = &flat_runs[first_idx..=last_idx];
+        let uniform_match_rpr = uniform_rpr_in_slice(
+            slice_runs.iter().map(|&(r, _, rs, re)| (r, rs, re)),
+            *ms,
+            *me,
+        );
+        let match_rpr = resolve_match_base_rpr(
+            slice_runs.iter().map(|&(r, _, rs, re)| (r, rs, re)),
+            *ms,
+            *me,
+            group_baseline_rpr,
+        );
+        let left_outer_rpr = if *ms > 0 {
+            flat_runs
+                .iter()
+                .find(|(_, _, rs, re)| (*ms - 1) >= *rs && (*ms - 1) < *re)
+                .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
+        } else {
+            None
+        };
+        let right_outer_rpr = if *me < combined.len() {
+            flat_runs
+                .iter()
+                .find(|(_, _, rs, re)| *me >= *rs && *me < *re)
+                .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
+        } else {
+            None
+        };
+        if let Some(tb_ref) = track.as_deref_mut() {
+            let can_word_diff = word_diff
+                && slice_runs
+                    .iter()
+                    .filter(|(_, _, rs, re)| *re > *ms && *rs < *me)
+                    .all(|(_, r_ins, _, _)| r_ins.is_none());
+            if can_word_diff {
+                let old_slice = &combined[*ms..*me];
+                let tracked_diff = emit_word_diff_tracked_rich(
+                    old_slice,
+                    rep_text,
+                    mode,
+                    default_style,
+                    group_baseline_rpr,
+                    uniform_match_rpr,
+                    left_outer_rpr,
+                    right_outer_rpr,
+                    |os, oe, is_del| {
+                        let s = *ms + os;
+                        let e = *ms + oe;
+                        let mut buf = String::new();
+                        for &(r, _, rs, re) in slice_runs {
+                            if re <= s || rs >= e {
+                                continue;
+                            }
+                            let ss = s.saturating_sub(rs);
+                            let se = e.min(re) - rs;
+                            if ss < se {
+                                buf.push_str(&build_run_with_rpr(
+                                    r.rpr_xml.as_deref(),
+                                    &r.text[ss..se],
+                                    is_del,
+                                ));
+                            }
+                        }
+                        buf
+                    },
+                    |local_off| {
+                        let target = *ms + local_off;
+                        slice_runs
+                            .iter()
+                            .find(|(_, _, rs, re)| target >= *rs && target < *re)
+                            .map(|(r, _, _, _)| r.rpr_xml.as_deref())
+                    },
+                    tb_ref,
+                )?;
+                out.push_str(&tracked_diff);
+            } else {
+                let mut del_runs = String::new();
+                for &(r, _, rs, re) in slice_runs {
+                    if re <= *ms || rs >= *me {
+                        continue;
+                    }
+                    let ss = ms.saturating_sub(rs);
+                    let se = (*me).min(re) - rs;
+                    if ss < se {
+                        del_runs.push_str(&build_run_with_rpr(
+                            r.rpr_xml.as_deref(),
+                            &r.text[ss..se],
+                            true,
+                        ));
+                    }
+                }
+                out.push_str(&tb_ref.wrap_deletion(&del_runs)?);
+                out.push_str(&compile_inline_with_rpr(
+                    rep_text,
+                    match_rpr.as_deref(),
+                    default_style,
+                    mode,
+                    Some(tb_ref),
+                )?);
+            }
+        } else {
+            out.push_str(&compile_inline_with_rpr(
+                rep_text,
+                match_rpr.as_deref(),
+                default_style,
+                mode,
+                None,
+            )?);
+        }
+        cursor = *me;
+    }
+    emit_flat_slice(
+        &flat_runs[first_idx..=last_idx],
+        &mut out,
+        &mut open_ins,
+        cursor,
+        l_e,
+    );
 
+    if !keep_single_ins_intact {
         // Re-open last_ins if the original </w:ins> remains after patch_end.
         if patch_end == last_run.run_span.end {
             if let Some(ins) = last_ins
@@ -2207,21 +2288,912 @@ fn apply_cross_cluster_replace(
         } else if open_ins.is_some() {
             out.push_str("</w:ins>");
         }
+    }
 
-        patches.replace(
-            ByteSpan {
-                start: patch_start,
-                end: patch_end,
-            },
-            out,
-        );
-        total_count += match_ranges.len();
+    patches.replace(
+        ByteSpan {
+            start: patch_start,
+            end: patch_end,
+        },
+        out,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cross_cluster_replace(
+    doc_xml: &str,
+    clusters: &[EditableCluster],
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    default_style: &RunStyle,
+    mode: RichMode,
+    word_diff: bool,
+    mut track: Option<&mut TrackChangeBuilder>,
+    patches: &mut PatchSet,
+) -> Result<usize, ReviewError> {
+    let segments = build_editable_segments(doc_xml, clusters);
+    let mut total_count = 0usize;
+    for seg in &segments {
+        if seg.clusters.len() < 2 {
+            continue;
+        }
+        let mut edits = Vec::new();
+        let mut search_from = 0usize;
+        while let Some(rel) = seg.combined_text[search_from..].find(old_text) {
+            let ms = search_from + rel;
+            let me = ms + old_text.len();
+            edits.push((ms, me, new_text.to_string()));
+            search_from = me;
+            if !replace_all {
+                break;
+            }
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        apply_segment_replacements(
+            seg,
+            &edits,
+            default_style,
+            mode,
+            word_diff,
+            track.as_deref_mut(),
+            patches,
+        )?;
+        total_count += edits.len();
         if !replace_all {
             break;
         }
     }
 
     Ok(total_count)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarrierToken {
+    Math,
+    Field,
+    Any,
+}
+
+impl BarrierToken {
+    fn label(self) -> &'static str {
+        match self {
+            BarrierToken::Math => "{{MATH}}",
+            BarrierToken::Field => "{{FIELD}}",
+            BarrierToken::Any => "{{BARRIER}}",
+        }
+    }
+
+    fn matches(self, kind: BarrierKind) -> bool {
+        match self {
+            BarrierToken::Math => kind == BarrierKind::Math,
+            BarrierToken::Field => kind == BarrierKind::Field,
+            BarrierToken::Any => true,
+        }
+    }
+}
+
+fn contains_barrier_token(s: &str) -> bool {
+    s.contains("{{MATH}}") || s.contains("{{FIELD}}") || s.contains("{{BARRIER}}")
+}
+
+struct BarrierPattern {
+    pieces: Vec<String>,
+    tokens: Vec<BarrierToken>,
+}
+
+fn parse_barrier_pattern(input: &str) -> BarrierPattern {
+    let mut pieces = Vec::new();
+    let mut tokens = Vec::new();
+    let mut rest = input;
+    loop {
+        let mut earliest: Option<(usize, usize, BarrierToken)> = None;
+        for (marker, tok) in [
+            ("{{MATH}}", BarrierToken::Math),
+            ("{{FIELD}}", BarrierToken::Field),
+            ("{{BARRIER}}", BarrierToken::Any),
+        ] {
+            if let Some(pos) = rest.find(marker) {
+                if earliest.is_none_or(|(best_pos, _, _)| pos < best_pos) {
+                    earliest = Some((pos, marker.len(), tok));
+                }
+            }
+        }
+        match earliest {
+            Some((pos, mlen, tok)) => {
+                pieces.push(rest[..pos].to_string());
+                tokens.push(tok);
+                rest = &rest[pos + mlen..];
+            }
+            None => {
+                pieces.push(rest.to_string());
+                break;
+            }
+        }
+    }
+    BarrierPattern { pieces, tokens }
+}
+
+enum ParaItem {
+    Segment(usize),
+    Barrier(usize),
+    OpaqueGap,
+}
+
+fn interleave_segments_and_barriers(
+    segments: &[EditableSegment<'_>],
+    barriers: &[ProtectedBarrier],
+) -> Vec<ParaItem> {
+    let mut items = Vec::new();
+    let mut si = 0usize;
+    let mut bi = 0usize;
+    let mut last_was_segment = false;
+
+    while si < segments.len() || bi < barriers.len() {
+        let pick_segment = match (segments.get(si), barriers.get(bi)) {
+            (Some(s), Some(b)) => s.byte_span.start <= b.span.start,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if pick_segment {
+            if last_was_segment {
+                items.push(ParaItem::OpaqueGap);
+            }
+            items.push(ParaItem::Segment(si));
+            si += 1;
+            last_was_segment = true;
+        } else {
+            items.push(ParaItem::Barrier(bi));
+            bi += 1;
+            last_was_segment = false;
+        }
+    }
+    items
+}
+
+fn find_enclosing_ins_at_offset(
+    doc_xml: &str,
+    para_span: ByteSpan,
+    abs_offset: usize,
+) -> Result<Option<String>, ReviewError> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let base = para_span.start;
+    if abs_offset <= base || abs_offset >= para_span.end {
+        return Ok(None);
+    }
+    let rel_target = abs_offset - base;
+    let para_xml = para_span.slice(doc_xml);
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+    let mut ins_stack: Vec<String> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        if ev_start >= rel_target {
+            return Ok(ins_stack.last().cloned());
+        }
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => return Ok(ins_stack.last().cloned()),
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                } else if fallback_depth == 0 && qn.as_ref() == "w:ins" {
+                    ins_stack.push(para_xml[ev_start..ev_end].to_string());
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                } else if fallback_depth == 0 && qn.as_ref() == "w:ins" {
+                    ins_stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn barrier_flank_score(old: &str, new: &str) -> usize {
+    if old == new {
+        return if old.is_empty() {
+            5_000
+        } else {
+            10_000 + old.chars().count()
+        };
+    }
+    let lcp = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rem: String = old.chars().skip(lcp).collect();
+    let new_rem: String = new.chars().skip(lcp).collect();
+    let lcs = old_rem
+        .chars()
+        .rev()
+        .zip(new_rem.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    lcp + lcs
+}
+
+fn find_all_occurrences(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut start = 0usize;
+    while start + needle.len() <= haystack.len() {
+        if haystack[start..].starts_with(needle) {
+            out.push((start, start + needle.len()));
+        }
+        let Some(ch) = haystack[start..].chars().next() else {
+            break;
+        };
+        start += ch.len_utf8();
+    }
+    out
+}
+
+fn align_barriers_in_new_text(
+    o_pieces: &[&str],
+    v_texts: &[(&str, BarrierKind)],
+    new_text: &str,
+) -> Result<Vec<(usize, usize)>, ReviewError> {
+    let k = v_texts.len();
+    debug_assert_eq!(o_pieces.len(), k + 1);
+
+    let mut all_occs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(k);
+    for &(v, kind) in v_texts {
+        let occs = find_all_occurrences(new_text, v);
+        if occs.is_empty() {
+            let kind_name = match kind {
+                BarrierKind::Math => "math",
+                BarrierKind::Field => "field",
+                BarrierKind::Other => "barrier",
+            };
+            let hint = match kind {
+                BarrierKind::Math => "{{MATH}}",
+                BarrierKind::Field => "{{FIELD}}",
+                BarrierKind::Other => "{{BARRIER}}",
+            };
+            return Err(ReviewError::Edit(format!(
+                "protected {kind_name} barrier '{v}' must remain intact in new_text (or use {hint} placeholders)"
+            )));
+        }
+        all_occs.push(occs);
+    }
+
+    // DP over monotonic barrier positions: (best_score, is_tied, prev_occ_idx).
+    let mut dp: Vec<Vec<(usize, bool, Option<usize>)>> = Vec::with_capacity(k);
+    let mut base_layer = Vec::with_capacity(all_occs[0].len());
+    for &(p, _) in &all_occs[0] {
+        let sc = barrier_flank_score(o_pieces[0], &new_text[..p]);
+        base_layer.push((sc, false, None));
+    }
+    dp.push(base_layer);
+
+    for j in 1..k {
+        let mut layer = Vec::with_capacity(all_occs[j].len());
+        for &(p_j, _) in &all_occs[j] {
+            let mut best: Option<(usize, bool, usize)> = None;
+            for (prev_idx, &(_, q_prev)) in all_occs[j - 1].iter().enumerate() {
+                if q_prev > p_j {
+                    continue;
+                }
+                let (prev_score, prev_tied, _) = dp[j - 1][prev_idx];
+                if prev_score == usize::MAX {
+                    continue;
+                }
+                let cand = prev_score + barrier_flank_score(o_pieces[j], &new_text[q_prev..p_j]);
+                match best {
+                    None => best = Some((cand, prev_tied, prev_idx)),
+                    Some((b_sc, _, _)) if cand > b_sc => best = Some((cand, prev_tied, prev_idx)),
+                    Some((b_sc, ref mut b_tie, _)) if cand == b_sc => {
+                        *b_tie = true;
+                    }
+                    _ => {}
+                }
+            }
+            match best {
+                Some((sc, tied, p_idx)) => layer.push((sc, tied, Some(p_idx))),
+                None => layer.push((usize::MAX, false, None)),
+            }
+        }
+        dp.push(layer);
+    }
+
+    let mut final_best: Option<(usize, bool, usize)> = None;
+    for (idx, &(_, q_last)) in all_occs[k - 1].iter().enumerate() {
+        let (sc, tied, _) = dp[k - 1][idx];
+        if sc == usize::MAX {
+            continue;
+        }
+        let total = sc + barrier_flank_score(o_pieces[k], &new_text[q_last..]);
+        match final_best {
+            None => final_best = Some((total, tied, idx)),
+            Some((b_sc, _, _)) if total > b_sc => final_best = Some((total, tied, idx)),
+            Some((b_sc, ref mut b_tie, _)) if total == b_sc => {
+                *b_tie = true;
+            }
+            _ => {}
+        }
+    }
+
+    let Some((_, tied, mut cur_idx)) = final_best else {
+        return Err(ReviewError::Edit(
+            "could not align protected math/field barriers monotonically in new_text; use {{MATH}}/{{FIELD}} placeholders"
+                .to_string(),
+        ));
+    };
+    if tied {
+        return Err(ReviewError::Edit(
+            "ambiguous alignment of protected math/field barriers in new_text; use {{MATH}}/{{FIELD}} placeholders to disambiguate"
+                .to_string(),
+        ));
+    }
+
+    let mut positions = vec![(0usize, 0usize); k];
+    for j in (0..k).rev() {
+        positions[j] = all_occs[j][cur_idx];
+        if j > 0 {
+            cur_idx = dp[j][cur_idx].2.unwrap();
+        }
+    }
+    Ok(positions)
+}
+
+#[derive(Default)]
+struct BarrierReplacePlan {
+    seg_edits: BTreeMap<usize, Vec<(usize, usize, String)>>,
+    boundary_inserts: BTreeMap<usize, Vec<(String, Option<String>)>>,
+    match_count: usize,
+}
+
+impl BarrierReplacePlan {
+    #[allow(clippy::too_many_arguments)]
+    fn record_match_pieces(
+        &mut self,
+        segments: &[EditableSegment<'_>],
+        barriers: &[ProtectedBarrier],
+        left_seg: Option<usize>,
+        left_start_in_seg: usize,
+        matched_barrier_indices: &[usize],
+        mid_segs: &[Option<usize>],
+        right_seg: Option<usize>,
+        right_end_in_seg: usize,
+        o_pieces: &[&str],
+        n_pieces: &[&str],
+    ) {
+        let k = matched_barrier_indices.len();
+        let fallback_rpr = left_seg
+            .and_then(|s| segments[s].baseline_rpr.clone())
+            .or_else(|| right_seg.and_then(|s| segments[s].baseline_rpr.clone()))
+            .or_else(|| {
+                mid_segs
+                    .iter()
+                    .flatten()
+                    .find_map(|&s| segments[s].baseline_rpr.clone())
+            })
+            .or_else(|| segments.iter().find_map(|s| s.baseline_rpr.clone()));
+
+        // Piece 0 (leading flank before B_0).
+        if o_pieces[0] != n_pieces[0] {
+            if !o_pieces[0].is_empty() {
+                let s_idx = left_seg.unwrap();
+                let s_len = segments[s_idx].combined_text.len();
+                self.seg_edits.entry(s_idx).or_default().push((
+                    left_start_in_seg,
+                    s_len,
+                    n_pieces[0].to_string(),
+                ));
+            } else if !n_pieces[0].is_empty() {
+                let offset = barriers[matched_barrier_indices[0]].span.start;
+                let rpr = left_seg
+                    .and_then(|s| segments[s].baseline_rpr.clone())
+                    .or_else(|| fallback_rpr.clone());
+                self.boundary_inserts
+                    .entry(offset)
+                    .or_default()
+                    .push((n_pieces[0].to_string(), rpr));
+            }
+        }
+
+        // Interior pieces 1..k.
+        for j in 1..k {
+            if o_pieces[j] != n_pieces[j] {
+                if !o_pieces[j].is_empty() {
+                    let s_idx = mid_segs[j - 1].unwrap();
+                    let s_len = segments[s_idx].combined_text.len();
+                    self.seg_edits.entry(s_idx).or_default().push((
+                        0,
+                        s_len,
+                        n_pieces[j].to_string(),
+                    ));
+                } else if !n_pieces[j].is_empty() {
+                    let offset = barriers[matched_barrier_indices[j - 1]].span.end;
+                    let rpr = mid_segs[j - 1]
+                        .and_then(|s| segments[s].baseline_rpr.clone())
+                        .or_else(|| fallback_rpr.clone());
+                    self.boundary_inserts
+                        .entry(offset)
+                        .or_default()
+                        .push((n_pieces[j].to_string(), rpr));
+                }
+            }
+        }
+
+        // Piece k (trailing flank after B_{k-1}).
+        if o_pieces[k] != n_pieces[k] {
+            if !o_pieces[k].is_empty() {
+                let s_idx = right_seg.unwrap();
+                self.seg_edits.entry(s_idx).or_default().push((
+                    0,
+                    right_end_in_seg,
+                    n_pieces[k].to_string(),
+                ));
+            } else if !n_pieces[k].is_empty() {
+                let offset = barriers[matched_barrier_indices[k - 1]].span.end;
+                let rpr = right_seg
+                    .and_then(|s| segments[s].baseline_rpr.clone())
+                    .or_else(|| fallback_rpr.clone());
+                self.boundary_inserts
+                    .entry(offset)
+                    .or_default()
+                    .push((n_pieces[k].to_string(), rpr));
+            }
+        }
+
+        self.match_count += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_barrier_aware_replace(
+    doc_xml: &str,
+    para_span: ByteSpan,
+    clusters: &[EditableCluster],
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    include_sdt: bool,
+    default_style: &RunStyle,
+    mode: RichMode,
+    word_diff: bool,
+    mut track: Option<&mut TrackChangeBuilder>,
+    patches: &mut PatchSet,
+) -> Result<usize, ReviewError> {
+    let barriers = extract_protected_barriers_with_opts(doc_xml, para_span, include_sdt)?;
+    if barriers.is_empty() {
+        return Ok(0);
+    }
+
+    let segments = build_editable_segments(doc_xml, clusters);
+    let items = interleave_segments_and_barriers(&segments, &barriers);
+    let mut plan = BarrierReplacePlan::default();
+
+    if contains_barrier_token(old_text) {
+        // Mode A: explicit {{MATH}} / {{FIELD}} / {{BARRIER}} tokens.
+        let old_pat = parse_barrier_pattern(old_text);
+        let new_pat = parse_barrier_pattern(new_text);
+        if old_pat.tokens != new_pat.tokens {
+            let old_seq: Vec<&str> = old_pat.tokens.iter().map(|t| t.label()).collect();
+            let new_seq: Vec<&str> = new_pat.tokens.iter().map(|t| t.label()).collect();
+            return Err(ReviewError::Edit(format!(
+                "barrier token sequence mismatch between old_text ({}) and new_text ({}); barriers cannot be dropped, added, or reordered",
+                old_seq.join(", "),
+                new_seq.join(", "),
+            )));
+        }
+
+        let k = old_pat.tokens.len();
+        let o_pieces: Vec<&str> = old_pat.pieces.iter().map(String::as_str).collect();
+        let n_pieces: Vec<&str> = new_pat.pieces.iter().map(String::as_str).collect();
+        let mut seg_cursors = vec![0usize; segments.len()];
+        let mut next_item = 0usize;
+
+        while next_item < items.len() {
+            let mut matched = false;
+            for start_item in next_item..items.len() {
+                let ParaItem::Barrier(b0_idx) = items[start_item] else {
+                    continue;
+                };
+                if !old_pat.tokens[0].matches(barriers[b0_idx].kind) {
+                    continue;
+                }
+
+                // Check leading flank O_0.
+                let (left_seg, left_start_in_seg) = if o_pieces[0].is_empty() {
+                    (None, 0usize)
+                } else {
+                    let Some(ParaItem::Segment(ls)) =
+                        start_item.checked_sub(1).and_then(|idx| items.get(idx))
+                    else {
+                        continue;
+                    };
+                    let seg_txt = &segments[*ls].combined_text;
+                    if !seg_txt.ends_with(o_pieces[0]) {
+                        continue;
+                    }
+                    let start_off = seg_txt.len() - o_pieces[0].len();
+                    if start_off < seg_cursors[*ls] {
+                        continue;
+                    }
+                    (Some(*ls), start_off)
+                };
+
+                // Walk interior barriers 1..k and interior segments O_1..O_{k-1}.
+                let mut cur_item = start_item;
+                let mut barrier_indices = Vec::with_capacity(k);
+                barrier_indices.push(b0_idx);
+                let mut mid_segs = Vec::with_capacity(k.saturating_sub(1));
+                let mut interior_ok = true;
+
+                for j in 1..k {
+                    let (mid_seg, next_b_item) = match items.get(cur_item + 1) {
+                        Some(ParaItem::Barrier(_)) => {
+                            if !o_pieces[j].is_empty() {
+                                interior_ok = false;
+                                break;
+                            }
+                            (None, cur_item + 1)
+                        }
+                        Some(ParaItem::Segment(ms_idx)) => {
+                            if seg_cursors[*ms_idx] > 0
+                                || segments[*ms_idx].combined_text != o_pieces[j]
+                            {
+                                interior_ok = false;
+                                break;
+                            }
+                            match items.get(cur_item + 2) {
+                                Some(ParaItem::Barrier(_)) => (Some(*ms_idx), cur_item + 2),
+                                _ => {
+                                    interior_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            interior_ok = false;
+                            break;
+                        }
+                    };
+                    let ParaItem::Barrier(bj_idx) = items[next_b_item] else {
+                        interior_ok = false;
+                        break;
+                    };
+                    if !old_pat.tokens[j].matches(barriers[bj_idx].kind) {
+                        interior_ok = false;
+                        break;
+                    }
+                    mid_segs.push(mid_seg);
+                    barrier_indices.push(bj_idx);
+                    cur_item = next_b_item;
+                }
+                if !interior_ok {
+                    continue;
+                }
+
+                // Check trailing flank O_k.
+                let (right_seg, right_end_in_seg) = if o_pieces[k].is_empty() {
+                    (None, 0usize)
+                } else {
+                    let Some(ParaItem::Segment(rs)) = items.get(cur_item + 1) else {
+                        continue;
+                    };
+                    let seg_txt = &segments[*rs].combined_text;
+                    if !seg_txt.starts_with(o_pieces[k]) {
+                        continue;
+                    }
+                    (Some(*rs), o_pieces[k].len())
+                };
+
+                plan.record_match_pieces(
+                    &segments,
+                    &barriers,
+                    left_seg,
+                    left_start_in_seg,
+                    &barrier_indices,
+                    &mid_segs,
+                    right_seg,
+                    right_end_in_seg,
+                    &o_pieces,
+                    &n_pieces,
+                );
+
+                if let Some(rs) = right_seg {
+                    seg_cursors[rs] = right_end_in_seg;
+                    next_item = cur_item + 2;
+                } else {
+                    next_item = cur_item + 1;
+                }
+                matched = true;
+                break;
+            }
+            if !matched || !replace_all {
+                break;
+            }
+        }
+    } else {
+        // Mode B: visible-text anchor matching across Math & non-empty Field barriers.
+        if contains_barrier_token(new_text) {
+            return Err(ReviewError::Edit(
+                "barrier placeholders ({{MATH}}/{{FIELD}}/{{BARRIER}}) in new_text require matching placeholders in old_text"
+                    .to_string(),
+            ));
+        }
+
+        // Partition items at OpaqueGap, BarrierKind::Other, or empty-display Math/Field barriers.
+        let mut groups: Vec<&[ParaItem]> = Vec::new();
+        let mut g_start = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            let splits = match item {
+                ParaItem::OpaqueGap => true,
+                ParaItem::Barrier(bi) => {
+                    barriers[*bi].kind == BarrierKind::Other
+                        || barriers[*bi].visible_text.is_empty()
+                }
+                ParaItem::Segment(_) => false,
+            };
+            if splits {
+                if g_start < idx {
+                    groups.push(&items[g_start..idx]);
+                }
+                g_start = idx + 1;
+            }
+        }
+        if g_start < items.len() {
+            groups.push(&items[g_start..]);
+        }
+
+        enum GroupSpan {
+            Segment {
+                seg_idx: usize,
+                flat_start: usize,
+                flat_end: usize,
+            },
+            Barrier {
+                barrier_idx: usize,
+                flat_start: usize,
+                flat_end: usize,
+            },
+        }
+
+        for group in groups {
+            let has_barrier = group.iter().any(|it| matches!(it, ParaItem::Barrier(_)));
+            if !has_barrier {
+                continue;
+            }
+
+            let mut flat_text = String::new();
+            let mut g_spans: Vec<GroupSpan> = Vec::with_capacity(group.len());
+            for item in group {
+                match *item {
+                    ParaItem::Segment(seg_idx) => {
+                        let s = flat_text.len();
+                        flat_text.push_str(&segments[seg_idx].combined_text);
+                        let e = flat_text.len();
+                        g_spans.push(GroupSpan::Segment {
+                            seg_idx,
+                            flat_start: s,
+                            flat_end: e,
+                        });
+                    }
+                    ParaItem::Barrier(barrier_idx) => {
+                        let s = flat_text.len();
+                        flat_text.push_str(&barriers[barrier_idx].visible_text);
+                        let e = flat_text.len();
+                        g_spans.push(GroupSpan::Barrier {
+                            barrier_idx,
+                            flat_start: s,
+                            flat_end: e,
+                        });
+                    }
+                    ParaItem::OpaqueGap => unreachable!(),
+                }
+            }
+
+            let mut search_from = 0usize;
+            while let Some(rel) = flat_text[search_from..].find(old_text) {
+                let m_start = search_from + rel;
+                let m_end = m_start + old_text.len();
+
+                let mut touched_barriers: Vec<(usize, usize, usize, usize)> = Vec::new(); // (g_span_pos, barrier_idx, bs, be)
+                for (g_pos, sp) in g_spans.iter().enumerate() {
+                    if let GroupSpan::Barrier {
+                        barrier_idx,
+                        flat_start,
+                        flat_end,
+                    } = *sp
+                    {
+                        if flat_end > m_start && flat_start < m_end {
+                            if m_start > flat_start || m_end < flat_end {
+                                let kind_name = match barriers[barrier_idx].kind {
+                                    BarrierKind::Math => "math",
+                                    BarrierKind::Field => "field",
+                                    BarrierKind::Other => "barrier",
+                                };
+                                return Err(ReviewError::Edit(format!(
+                                    "cannot partially slice protected {kind_name} barrier '{}' when replacing '{old_text}'; include the full barrier or use {{{{MATH}}}}/{{{{FIELD}}}} placeholders",
+                                    barriers[barrier_idx].visible_text,
+                                )));
+                            }
+                            touched_barriers.push((g_pos, barrier_idx, flat_start, flat_end));
+                        }
+                    }
+                }
+
+                if touched_barriers.is_empty() {
+                    // Wholly inside one segment (defensive fallback).
+                    if let Some(GroupSpan::Segment {
+                        seg_idx,
+                        flat_start,
+                        ..
+                    }) = g_spans.iter().find(|sp| match sp {
+                        GroupSpan::Segment {
+                            flat_start,
+                            flat_end,
+                            ..
+                        } => *flat_end > m_start && *flat_start < m_end,
+                        _ => false,
+                    }) {
+                        plan.seg_edits.entry(*seg_idx).or_default().push((
+                            m_start - *flat_start,
+                            m_end - *flat_start,
+                            new_text.to_string(),
+                        ));
+                        plan.match_count += 1;
+                    }
+                } else {
+                    let k = touched_barriers.len();
+                    let mut o_pieces: Vec<&str> = Vec::with_capacity(k + 1);
+                    let mut v_texts: Vec<(&str, BarrierKind)> = Vec::with_capacity(k);
+
+                    o_pieces.push(&flat_text[m_start..touched_barriers[0].2]);
+                    for j in 0..k {
+                        let (_, b_idx, bs, be) = touched_barriers[j];
+                        v_texts.push((&flat_text[bs..be], barriers[b_idx].kind));
+                        if j + 1 < k {
+                            o_pieces.push(&flat_text[be..touched_barriers[j + 1].2]);
+                        }
+                    }
+                    o_pieces.push(&flat_text[touched_barriers[k - 1].3..m_end]);
+
+                    let aligned = align_barriers_in_new_text(&o_pieces, &v_texts, new_text)?;
+                    let mut n_pieces: Vec<&str> = Vec::with_capacity(k + 1);
+                    n_pieces.push(&new_text[..aligned[0].0]);
+                    for j in 1..k {
+                        n_pieces.push(&new_text[aligned[j - 1].1..aligned[j].0]);
+                    }
+                    n_pieces.push(&new_text[aligned[k - 1].1..]);
+
+                    let first_g_pos = touched_barriers[0].0;
+                    let (left_seg, left_start_in_seg) = if o_pieces[0].is_empty() {
+                        (None, 0usize)
+                    } else {
+                        let GroupSpan::Segment {
+                            seg_idx,
+                            flat_start,
+                            ..
+                        } = g_spans[first_g_pos - 1]
+                        else {
+                            unreachable!();
+                        };
+                        (Some(seg_idx), m_start - flat_start)
+                    };
+
+                    let mut mid_segs = Vec::with_capacity(k.saturating_sub(1));
+                    for j in 1..k {
+                        if o_pieces[j].is_empty() {
+                            mid_segs.push(None);
+                        } else {
+                            let GroupSpan::Segment { seg_idx, .. } =
+                                g_spans[touched_barriers[j - 1].0 + 1]
+                            else {
+                                unreachable!();
+                            };
+                            mid_segs.push(Some(seg_idx));
+                        }
+                    }
+
+                    let last_g_pos = touched_barriers[k - 1].0;
+                    let (right_seg, right_end_in_seg) = if o_pieces[k].is_empty() {
+                        (None, 0usize)
+                    } else {
+                        let GroupSpan::Segment {
+                            seg_idx,
+                            flat_start,
+                            ..
+                        } = g_spans[last_g_pos + 1]
+                        else {
+                            unreachable!();
+                        };
+                        (Some(seg_idx), m_end - flat_start)
+                    };
+
+                    let b_indices: Vec<usize> = touched_barriers.iter().map(|t| t.1).collect();
+                    plan.record_match_pieces(
+                        &segments,
+                        &barriers,
+                        left_seg,
+                        left_start_in_seg,
+                        &b_indices,
+                        &mid_segs,
+                        right_seg,
+                        right_end_in_seg,
+                        &o_pieces,
+                        &n_pieces,
+                    );
+                }
+
+                search_from = m_end;
+                if !replace_all {
+                    break;
+                }
+            }
+            if !replace_all && plan.match_count > 0 {
+                break;
+            }
+        }
+    }
+
+    if plan.match_count == 0 {
+        return Ok(0);
+    }
+
+    // Emit merged non-overlapping segment edits.
+    for (seg_idx, mut edits) in plan.seg_edits {
+        edits.sort_by_key(|(s, e, _)| (*s, *e));
+        apply_segment_replacements(
+            &segments[seg_idx],
+            &edits,
+            default_style,
+            mode,
+            word_diff,
+            track.as_deref_mut(),
+            patches,
+        )?;
+    }
+
+    // Emit merged boundary insertions (at most one PatchOp per unique byte offset).
+    for (offset, insertions) in plan.boundary_inserts {
+        let mut compiled = String::new();
+        for (txt, rpr) in insertions {
+            compiled.push_str(&compile_inline_with_rpr(
+                &txt,
+                rpr.as_deref(),
+                default_style,
+                mode,
+                track.as_deref_mut(),
+            )?);
+        }
+        if !compiled.is_empty() {
+            let final_xml = if let Some(outer_ins_open) =
+                find_enclosing_ins_at_offset(doc_xml, para_span, offset)?
+                && (compiled.contains("<w:ins") || compiled.contains("<m:oMath"))
+            {
+                format!("</w:ins>{compiled}{outer_ins_open}")
+            } else {
+                compiled
+            };
+            patches.insert_at(offset, final_xml);
+        }
+    }
+
+    Ok(plan.match_count)
 }
 
 fn emit_flat_slice<'a>(
@@ -4082,5 +5054,377 @@ mod tests {
         assert!(u_ins.contains(&format!(r#"xmlns:m="{}""#, wordx_span::OMML_NS_URI)));
         wordx_span::verify_well_formed_xml(&u_ins).unwrap();
         assert_eq!(DocumentIndex::parse(&u_ins).unwrap().math_spans.len(), 1);
+    }
+
+    #[test]
+    fn issue_333_barrier_aware_replace_across_omath_and_zotero_field_plain_tracked_and_word_diff() {
+        let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
+        let math_xml =
+            r#"<m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>ψ</m:t></m:r></m:oMath>"#;
+        let zot_xml = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":1}]} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>(Smith, 2020)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><w:r>{rpr}<w:t xml:space="preserve">The parameter </w:t></w:r>{math_xml}<w:r>{rpr}<w:t xml:space="preserve"> controls prior work </w:t></w:r>{zot_xml}<w:r>{rpr}<w:t xml:space="preserve"> cleanly.</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            rpr = rpr,
+            math_xml = math_xml,
+            zot_xml = zot_xml,
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+
+        // 1. Mode B (visible-text anchor matching) across <m:oMath> with track=false.
+        let opts_plain = EditOptions {
+            track_changes: false,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-05T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+        let (u_plain, rep_p) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "The parameter ψ controls",
+            "The dimensionless parameter ψ governs",
+            false,
+            &opts_plain,
+        )
+        .unwrap();
+        assert_eq!(rep_p.replacements, 1);
+        assert!(u_plain.contains(math_xml));
+        assert!(u_plain.contains(zot_xml));
+        let idx_p = DocumentIndex::parse(&u_plain).unwrap();
+        assert_eq!(
+            idx_p.paragraphs[0].final_text,
+            "The dimensionless parameter  governs prior work (Smith, 2020) cleanly."
+        );
+        assert!(
+            crate::lint::lint_document(&u_plain, &idx_p, crate::lint::LintProfile::Academic)
+                .iter()
+                .all(|i| i.code != "W007")
+        );
+
+        // 2. Mode B across both <m:oMath> AND complex Zotero citation field with track=true, word_diff=true.
+        let opts_tracked_wd = EditOptions {
+            track_changes: true,
+            word_diff: true,
+            mode: RichMode::Markup,
+            ..opts_plain.clone()
+        };
+        let (u_wd, rep_wd) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "The parameter ψ controls prior work (Smith, 2020) cleanly.",
+            "The **key** parameter ψ governs earlier studies (Smith, 2020) accurately.",
+            false,
+            &opts_tracked_wd,
+        )
+        .unwrap();
+        assert_eq!(rep_wd.replacements, 1);
+        assert!(u_wd.contains(math_xml));
+        assert!(u_wd.contains(zot_xml));
+        let idx_wd = DocumentIndex::parse(&u_wd).unwrap();
+        assert_eq!(idx_wd.math_spans.len(), 1);
+        assert!(!idx_wd.math_spans[0].wrapped_in_revision);
+        assert_eq!(idx_wd.fields.len(), 1);
+        assert!(!idx_wd.fields[0].in_revision);
+        assert!(u_wd.contains("<w:b/><w:bCs/>"));
+        assert!(
+            crate::lint::lint_document(&u_wd, &idx_wd, crate::lint::LintProfile::Academic)
+                .iter()
+                .all(|i| i.code != "W007")
+        );
+
+        let (accepted, _) = crate::accept::accept_all_revisions(&u_wd, &idx_wd).unwrap();
+        assert_eq!(
+            DocumentIndex::parse(&accepted).unwrap().paragraphs[0].final_text,
+            "The key parameter  governs earlier studies (Smith, 2020) accurately."
+        );
+        let (rejected, _) = crate::accept::reject_all_revisions(&u_wd, &idx_wd).unwrap();
+        assert_eq!(
+            DocumentIndex::parse(&rejected).unwrap().paragraphs[0].final_text,
+            "The parameter  controls prior work (Smith, 2020) cleanly."
+        );
+
+        // 3. Mode B with track=true, word_diff=false.
+        let opts_tracked_whole = EditOptions {
+            track_changes: true,
+            word_diff: false,
+            ..opts_plain
+        };
+        let (u_whole, rep_w) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "prior work (Smith, 2020) cleanly.",
+            "recent studies (Smith, 2020) robustly.",
+            false,
+            &opts_tracked_whole,
+        )
+        .unwrap();
+        assert_eq!(rep_w.replacements, 1);
+        assert!(u_whole.contains(zot_xml));
+        let idx_w = DocumentIndex::parse(&u_whole).unwrap();
+        assert!(!idx_w.fields[0].in_revision);
+        assert!(
+            crate::lint::lint_document(&u_whole, &idx_w, crate::lint::LintProfile::Academic)
+                .iter()
+                .all(|i| i.code != "W007")
+        );
+    }
+
+    #[test]
+    fn issue_333_explicit_placeholders_empty_flanks_replace_all_and_safety_guards() {
+        let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
+        let math_a = r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#;
+        let math_b = r#"<m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>"#;
+        let sdt_cite = r#"<w:sdt><w:sdtPr><w:tag w:val="ZOTERO_CITATION"/></w:sdtPr><w:sdtContent><w:r><w:t>(Doe, 2022)</w:t></w:r></w:sdtContent></w:sdt>"#;
+
+        // 1. Empty-prefix insertion before leading <m:oMath> and multi-barrier {{MATH}} + {{FIELD}}.
+        let doc_lead = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p>{math_a}<w:r>{rpr}<w:t xml:space="preserve"> is positive per </w:t></w:r>{sdt_cite}<w:r>{rpr}<w:t>.</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            rpr = rpr,
+            math_a = math_a,
+            sdt_cite = sdt_cite,
+        );
+        let idx_lead = DocumentIndex::parse(&doc_lead).unwrap();
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            author: "Editor".to_string(),
+            date_iso: Some("2026-12-05T00:00:00Z".to_string()),
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        let (u_lead, rep_l) = edit_replace_text(
+            &doc_lead,
+            &idx_lead,
+            &ParaSelector::Index(0),
+            "{{MATH}} is positive per {{FIELD}}.",
+            "The variable {{MATH}} remains positive according to {{FIELD}}!",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_l.replacements, 1);
+        assert!(u_lead.contains(math_a));
+        assert!(u_lead.contains(sdt_cite));
+        let idx_l2 = DocumentIndex::parse(&u_lead).unwrap();
+        assert!(!idx_l2.math_spans[0].wrapped_in_revision);
+        assert_eq!(
+            crate::accept::accept_all_revisions(&u_lead, &idx_l2)
+                .map(|(s, _)| DocumentIndex::parse(&s).unwrap().paragraphs[0]
+                    .final_text
+                    .clone())
+                .unwrap(),
+            "The variable  remains positive according to (Doe, 2022)!"
+        );
+        assert!(
+            crate::lint::lint_document(&u_lead, &idx_l2, crate::lint::LintProfile::Academic)
+                .iter()
+                .all(|i| i.code != "W007")
+        );
+
+        // 2. replace_all: true across multiple barriers sharing a single-run interior segment without PatchSet overlap.
+        let doc_multi = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><w:r>{rpr}<w:t xml:space="preserve">case </w:t></w:r>{math_a}<w:r>{rpr}<w:t xml:space="preserve"> end and case </w:t></w:r>{math_a}<w:r>{rpr}<w:t xml:space="preserve"> end</w:t></w:r></w:p>"#,
+                r#"<w:p>{math_a}{math_b}</w:p>"#,
+                r#"<w:p><w:r><w:t>Before</w:t></w:r><w:del w:id="9" w:author="A"><w:r><w:delText>old</w:delText></w:r></w:del><w:r><w:t>After</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Left</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>Right</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">ab</w:t></w:r><m:oMath><m:r><m:t>cd</m:t></m:r></m:oMath><w:r><w:t>ef</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            rpr = rpr,
+            math_a = math_a,
+            math_b = math_b,
+        );
+        let idx_m = DocumentIndex::parse(&doc_multi).unwrap();
+
+        let (u_all, rep_all) = edit_replace_text(
+            &doc_multi,
+            &idx_m,
+            &ParaSelector::Index(0),
+            "case x end",
+            "item x done",
+            true,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_all.replacements, 2);
+        let idx_all = DocumentIndex::parse(&u_all).unwrap();
+        let p0_maths: Vec<_> = idx_all
+            .math_spans
+            .iter()
+            .filter(|m| m.para_idx == Some(0))
+            .collect();
+        assert_eq!(p0_maths.len(), 2);
+        assert!(p0_maths.iter().all(|m| !m.wrapped_in_revision));
+        assert_eq!(
+            crate::accept::accept_all_revisions(&u_all, &idx_all)
+                .map(|(s, _)| DocumentIndex::parse(&s).unwrap().paragraphs[0]
+                    .final_text
+                    .clone())
+                .unwrap(),
+            "item  done and item  done"
+        );
+        assert!(
+            crate::lint::lint_document(&u_all, &idx_all, crate::lint::LintProfile::Academic)
+                .iter()
+                .all(|i| i.code != "W007")
+        );
+
+        // Adjacent barriers with replace_all and empty-flank insertions at shared offset B0.end == B1.start.
+        let (u_adj, rep_adj) = edit_replace_text(
+            &doc_multi,
+            &idx_m,
+            &ParaSelector::Index(1),
+            "{{MATH}}",
+            "[{{MATH}}]",
+            true,
+            &EditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_adj.replacements, 2);
+        let idx_adj = DocumentIndex::parse(&u_adj).unwrap();
+        assert_eq!(idx_adj.paragraphs[1].final_text, "[][]");
+        // Verify exact preserved math spans inside brackets:
+        assert!(u_adj.contains(&format!("<w:t>[</w:t></w:r>{math_a}<w:r><w:t>]</w:t></w:r><w:r><w:t>[</w:t></w:r>{math_b}<w:r><w:t>]</w:t>")));
+
+        // 3. Safety errors:
+        // 3a. Dropped/added/reordered barrier tokens in Mode A.
+        assert!(
+            edit_replace_text(
+                &doc_lead,
+                &idx_lead,
+                &ParaSelector::Index(0),
+                "{{MATH}} is positive per {{FIELD}}.",
+                "Dropped {{FIELD}}.",
+                false,
+                &opts_tracked,
+            )
+            .is_err()
+        );
+        assert!(
+            edit_replace_text(
+                &doc_lead,
+                &idx_lead,
+                &ParaSelector::Index(0),
+                "{{MATH}} is positive per {{FIELD}}.",
+                "{{FIELD}} then {{MATH}}.",
+                false,
+                &opts_tracked,
+            )
+            .is_err()
+        );
+
+        // 3b. Partial slicing inside barrier visible text in Mode B.
+        let err_slice = edit_replace_text(
+            &doc_multi,
+            &idx_m,
+            &ParaSelector::Index(4),
+            "bc",
+            "XY",
+            false,
+            &opts_tracked,
+        )
+        .unwrap_err();
+        assert!(
+            err_slice.to_string().contains("partially slice"),
+            "{err_slice}"
+        );
+
+        // 3c. Missing barrier in Mode B new_text.
+        let err_missing = edit_replace_text(
+            &doc_multi,
+            &idx_m,
+            &ParaSelector::Index(4),
+            "abcdef",
+            "abXYef",
+            false,
+            &opts_tracked,
+        )
+        .unwrap_err();
+        assert!(
+            err_missing.to_string().contains("{{MATH}}"),
+            "{err_missing}"
+        );
+
+        // 3d. Ambiguous alignment in Mode B new_text.
+        let err_ambig = edit_replace_text(
+            &doc_multi,
+            &idx_m,
+            &ParaSelector::Index(4),
+            "abcdef",
+            "xycdcdzw",
+            false,
+            &opts_tracked,
+        )
+        .unwrap_err();
+        assert!(err_ambig.to_string().contains("ambiguous"), "{err_ambig}");
+
+        // 3e. Mode B refuses to silently cross <w:del> or <w:tab/> (BarrierKind::Other).
+        assert!(
+            edit_replace_text(
+                &doc_multi,
+                &idx_m,
+                &ParaSelector::Index(2),
+                "BeforeAfter",
+                "Changed",
+                false,
+                &opts_tracked,
+            )
+            .is_err()
+        );
+        assert!(
+            edit_replace_text(
+                &doc_multi,
+                &idx_m,
+                &ParaSelector::Index(3),
+                "LeftRight",
+                "Merged",
+                false,
+                &opts_tracked,
+            )
+            .is_err()
+        );
+        // Whereas {{BARRIER}} explicitly bridges Other when requested!
+        let (u_tab, rep_tab) = edit_replace_text(
+            &doc_multi,
+            &idx_m,
+            &ParaSelector::Index(3),
+            "Left{{BARRIER}}Right",
+            "Start{{BARRIER}}Finish",
+            false,
+            &EditOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_tab.replacements, 1);
+        assert!(u_tab.contains("<w:tab/>"));
+        assert_eq!(
+            DocumentIndex::parse(&u_tab).unwrap().paragraphs[3].final_text,
+            "Start\tFinish"
+        );
     }
 }

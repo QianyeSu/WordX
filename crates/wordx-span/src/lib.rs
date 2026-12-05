@@ -19,8 +19,9 @@ pub use patch::{
 };
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
 pub use segments::{
-    EditableCluster, EditableRun, InsWrapperInfo, extract_editable_clusters,
-    extract_editable_clusters_with_opts,
+    BarrierKind, EditableCluster, EditableRun, InsWrapperInfo, ProtectedBarrier,
+    extract_editable_clusters, extract_editable_clusters_with_opts,
+    extract_protected_barriers_with_opts,
 };
 pub use settings::{
     ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields,

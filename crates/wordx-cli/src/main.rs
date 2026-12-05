@@ -766,7 +766,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum EditCmd {
-    /// Surgically replace text inside a paragraph (keeps Zotero fields & math untouched)
+    /// Surgically replace text inside a paragraph, including across `<m:oMath>` and citation field barriers via visible-text anchors or `{{MATH}}`/`{{FIELD}}`/`{{BARRIER}}` placeholders (keeps math & fields untouched)
     ReplaceText {
         file: PathBuf,
         #[arg(long)]
