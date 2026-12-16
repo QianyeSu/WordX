@@ -1039,79 +1039,24 @@ pub fn add_comment_with_range_and_extensible(
             ))
         })?;
 
-        let mut acc = 0usize;
-        let mut run_offsets = Vec::with_capacity(cluster.runs.len());
-        for r in &cluster.runs {
-            let next = acc + r.text.len();
-            run_offsets.push((acc, next));
-            acc = next;
-        }
-        let first_idx = run_offsets.iter().position(|(_, e)| *e > m_start).unwrap();
-        let last_idx = run_offsets.iter().rposition(|(s, _)| *s < m_end).unwrap();
-
-        let span = ByteSpan {
-            start: cluster.runs[first_idx].run_span.start,
-            end: cluster.runs[last_idx].run_span.end,
-        };
-        let rpr_start = cluster.runs[first_idx].rpr_xml.as_deref().unwrap_or("");
-        let rpr_mid = rpr_start;
-        let rpr_end = cluster.runs[last_idx].rpr_xml.as_deref().unwrap_or("");
-
-        let lead = &cluster.combined_text[run_offsets[first_idx].0..m_start];
+        let run_offsets = crate::track::cluster_run_offsets(cluster);
         let mid = &cluster.combined_text[m_start..m_end];
-        let tail = &cluster.combined_text[m_end..run_offsets[last_idx].1];
-
-        let mut next_rev_id = index.revision_stats.max_id + 1;
-        let mut rebuilt = String::new();
-        if !lead.is_empty() {
-            rebuilt.push_str(&format!(
-                "<w:r>{rpr_start}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(lead),
-                escape_xml_text(lead)
-            ));
-        }
-        if cluster.ins_wrapper.is_some() {
-            rebuilt.push_str("</w:ins>");
-        }
-        rebuilt.push_str(&format!(r#"<w:commentRangeStart w:id="{comment_id}"/>"#));
-        if let Some(ref ins) = cluster.ins_wrapper {
-            let reopen_mid = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
-            next_rev_id += 1;
-            rebuilt.push_str(&reopen_mid);
-        }
-        rebuilt.push_str(&format!(
-            "<w:r>{rpr_mid}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(mid),
-            escape_xml_text(mid)
-        ));
-        if cluster.ins_wrapper.is_some() {
-            rebuilt.push_str("</w:ins>");
-        }
-        if multi_end.is_none() {
-            rebuilt.push_str(&format!(
+        let start_marker = format!(r#"<w:commentRangeStart w:id="{comment_id}"/>"#);
+        let end_marker = if multi_end.is_none() {
+            format!(
                 r#"<w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
-            ));
-        }
-        let mut trailing_reopen: Option<String> = None;
-        if let Some(ref ins) = cluster.ins_wrapper {
-            let reopen_tail = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
-            rebuilt.push_str(&reopen_tail);
-            trailing_reopen = Some(reopen_tail);
-        }
-        if !tail.is_empty() {
-            rebuilt.push_str(&format!(
-                "<w:r>{rpr_end}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(tail),
-                escape_xml_text(tail)
-            ));
-            trailing_reopen = None;
-        }
-        let patch_span = crate::track::finalize_split_ins_patch(
-            cluster.ins_wrapper.as_ref(),
-            span.start,
-            span.end,
-            &mut rebuilt,
-            trailing_reopen.as_deref(),
+            )
+        } else {
+            String::new()
+        };
+        let (patch_span, rebuilt) = crate::track::build_wrapped_cluster_marker_patch(
+            cluster,
+            &run_offsets,
+            m_start,
+            m_end,
+            &start_marker,
+            &end_marker,
+            index.revision_stats.max_id + 1,
         );
         patches.replace(patch_span, rebuilt);
         if let Some(ep) = multi_end {
@@ -3002,5 +2947,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed_multi[0].anchored_text.as_deref(), Some("first run "));
+    }
+
+    #[test]
+    fn add_comment_preserves_multi_run_formatting() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">See </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> italic</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mono</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:p><w:ins w:id="3" w:author="Alice" w:date="2026-12-01T00:00:00Z">"#,
+            r#"<w:r><w:t xml:space="preserve">See </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r>"#,
+            r#"</w:ins></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let r0 = add_comment(
+            doc,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some("ee bold italic2 mo"),
+            "Check multi-run style",
+            "Reviewer",
+            None,
+            None,
+            Some("2026-12-02T00:00:00Z"),
+        )
+        .unwrap();
+        verify_well_formed_xml(&r0.updated_doc_xml).unwrap();
+        assert_eq!(r0.anchored_text, "ee bold italic2 mo");
+        assert!(
+            r0.updated_doc_xml
+                .contains(r#"<w:r><w:t>S</w:t></w:r><w:commentRangeStart"#)
+        );
+        assert!(
+            r0.updated_doc_xml
+                .contains(r#"<w:r><w:t xml:space="preserve">ee </w:t></w:r>"#)
+        );
+        assert!(
+            r0.updated_doc_xml
+                .contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#)
+        );
+        assert!(r0.updated_doc_xml.contains(
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> italic</w:t></w:r>"#
+        ));
+        assert!(r0.updated_doc_xml.contains(
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#
+        ));
+        assert!(r0.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mo</w:t></w:r><w:commentRangeEnd"#));
+        assert!(r0.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>no</w:t></w:r>"#));
+
+        let r1 = add_comment(
+            &r0.updated_doc_xml,
+            Some(&r0.updated_comments_xml),
+            r0.updated_comments_ext_xml.as_deref(),
+            r0.updated_comments_ids_xml.as_deref(),
+            &ParaSelector::Index(1),
+            Some("See bold*"),
+            "Check ins style",
+            "Reviewer",
+            None,
+            None,
+            Some("2026-12-02T00:00:00Z"),
+        )
+        .unwrap();
+        crate::track::assert_clean_ins_xml(&r1.updated_doc_xml, "comments_multi_ins");
+        let parsed =
+            parse_comments_with_anchors(&r1.updated_comments_xml, &r1.updated_doc_xml).unwrap();
+        assert_eq!(
+            parsed[0].anchored_text.as_deref(),
+            Some("ee bold italic2 mo")
+        );
+        assert_eq!(parsed[1].anchored_text.as_deref(), Some("See bold*"));
     }
 }

@@ -15,7 +15,10 @@ use wordx_span::{
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::figure::section_textwidth_emu;
 use crate::template::ensure_part_xmlns;
-use crate::track::{build_cluster_edit_replacement, cluster_base_rpr, cluster_byte_span};
+use crate::track::{
+    build_cluster_edit_replacement, build_run_with_rpr_xml, cluster_base_rpr, cluster_byte_span,
+    cluster_rpr_at, cluster_run_offsets, emit_cluster_slice,
+};
 use crate::{EditOptions, ReviewError, TrackChangeBuilder};
 
 enum CachedRegex {
@@ -3408,7 +3411,6 @@ pub fn link_equation_xrefs_with_opts(
                     if blk.seq_field_idx.is_some() {
                         continue;
                     }
-                    let style = extract_para_style_template(para.span.slice(doc_xml));
                     let clusters = extract_editable_clusters(doc_xml, para.span)?;
                     let bm_name = eq_to_bm[&blk_key.norm_key()].clone();
                     if let Some(first_cluster) = clusters.first() {
@@ -3437,7 +3439,6 @@ pub fn link_equation_xrefs_with_opts(
 
                                 let (patch_span, xml) = build_caption_seq_cluster_xml(
                                     first_cluster,
-                                    &cluster_base_rpr(first_cluster, &style.run_style),
                                     abs_start,
                                     abs_end,
                                     prefix_str,
@@ -3475,7 +3476,6 @@ pub fn link_equation_xrefs_with_opts(
 
                                 let (patch_span, xml) = build_caption_seq_cluster_xml(
                                     last_cluster,
-                                    &cluster_base_rpr(last_cluster, &style.run_style),
                                     trimmed_lead,
                                     trimmed_lead + trimmed.len(),
                                     &format!("{open_p}{chap_prefix}"),
@@ -3502,7 +3502,6 @@ pub fn link_equation_xrefs_with_opts(
         {
             continue;
         }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         for cluster in clusters {
@@ -3566,12 +3565,8 @@ pub fn link_equation_xrefs_with_opts(
                 continue;
             }
 
-            let (patch_span, xml) = build_linked_prose_cluster_xml(
-                &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
-                &local_matches,
-                &mut next_rev_id,
-            );
+            let (patch_span, xml) =
+                build_linked_prose_cluster_xml(&cluster, &local_matches, &mut next_rev_id);
             prose_refs_linked += local_matches.len();
             patches.replace(patch_span, xml);
         }
@@ -3602,17 +3597,27 @@ pub fn link_equation_xrefs(doc_xml: &str) -> Result<(String, LinkEquationXrefRep
 // Native SEQ / REF field inspection & syncing
 // ---------------------------------------------------------------------------
 
-fn build_complex_field(rpr_xml: &str, instr: &str, display: &str) -> String {
+fn build_complex_field_with_display_xml(
+    rpr_xml: &str,
+    instr: &str,
+    display_runs_xml: &str,
+) -> String {
     format!(
         "<w:r>{rpr}<w:fldChar w:fldCharType=\"begin\"/></w:r>\
          <w:r>{rpr}<w:instrText xml:space=\"preserve\">{instr}</w:instrText></w:r>\
          <w:r>{rpr}<w:fldChar w:fldCharType=\"separate\"/></w:r>\
-         <w:r>{rpr}<w:t{sp}>{disp}</w:t></w:r>\
+         {display_runs_xml}\
          <w:r>{rpr}<w:fldChar w:fldCharType=\"end\"/></w:r>",
         rpr = rpr_xml,
         instr = escape_xml_text(instr),
-        sp = space_preserve_attr(display),
-        disp = escape_xml_text(display),
+    )
+}
+
+fn build_complex_field(rpr_xml: &str, instr: &str, display: &str) -> String {
+    build_complex_field_with_display_xml(
+        rpr_xml,
+        instr,
+        &build_run_with_rpr_xml(Some(rpr_xml), display, false),
     )
 }
 
@@ -6179,7 +6184,6 @@ fn link_caption_xrefs_core(
                 if blk.seq_field_idx.is_some() {
                     continue;
                 }
-                let style = extract_para_style_template(para.span.slice(doc_xml));
                 let clusters = extract_editable_clusters(doc_xml, para.span)?;
                 if let Some(first_cluster) = clusters.first() {
                     if first_cluster.runs.is_empty() {
@@ -6212,7 +6216,6 @@ fn link_caption_xrefs_core(
 
                         let (patch_span, xml) = build_caption_seq_cluster_xml(
                             first_cluster,
-                            &cluster_base_rpr(first_cluster, &style.run_style),
                             abs_start,
                             abs_end,
                             prefix_before_num,
@@ -6237,7 +6240,6 @@ fn link_caption_xrefs_core(
         {
             continue;
         }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         for cluster in clusters {
@@ -6288,12 +6290,8 @@ fn link_caption_xrefs_core(
                 continue;
             }
 
-            let (patch_span, xml) = build_linked_prose_cluster_xml(
-                &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
-                &local_matches,
-                &mut next_rev_id,
-            );
+            let (patch_span, xml) =
+                build_linked_prose_cluster_xml(&cluster, &local_matches, &mut next_rev_id);
             prose_refs_linked += local_matches.len();
             patches.replace(patch_span, xml);
         }
@@ -6311,7 +6309,6 @@ fn link_caption_xrefs_core(
 #[allow(clippy::too_many_arguments)]
 fn build_caption_seq_cluster_xml(
     cluster: &EditableCluster,
-    base_rpr: &str,
     abs_start: usize,
     abs_end: usize,
     prefix_before_num: &str,
@@ -6324,19 +6321,29 @@ fn build_caption_seq_cluster_xml(
 ) -> (ByteSpan, String) {
     let span = cluster_byte_span(cluster);
     let hay = &cluster.combined_text;
-    let lead_txt = &hay[..abs_start];
-    let tail_txt = &hay[abs_end..];
-    let seq_field = build_complex_field(base_rpr, &format!(" SEQ {seq_id} \\* ARABIC "), num_str);
+    let run_offsets = cluster_run_offsets(cluster);
+    let lead_xml = emit_cluster_slice(cluster, &run_offsets, 0, abs_start, false);
+    let tail_xml = emit_cluster_slice(cluster, &run_offsets, abs_end, hay.len(), false);
+
+    let num_search_start = (abs_start + prefix_before_num.len()).min(abs_end);
+    let num_search_end = abs_end
+        .saturating_sub(suffix_after_num.len())
+        .max(num_search_start);
+    let num_off = hay[num_search_start..num_search_end]
+        .rfind(num_str)
+        .map(|p| num_search_start + p)
+        .unwrap_or_else(|| {
+            hay[abs_start..abs_end]
+                .rfind(num_str)
+                .map(|p| abs_start + p)
+                .unwrap_or(abs_start)
+        });
+    let seq_rpr = cluster_rpr_at(cluster, &run_offsets, num_off).unwrap_or("");
+    let seq_field = build_complex_field(seq_rpr, &format!(" SEQ {seq_id} \\* ARABIC "), num_str);
 
     let mut xml = String::new();
     let mut trailing_reopen: Option<String> = None;
-    if !lead_txt.is_empty() {
-        xml.push_str(&format!(
-            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(lead_txt),
-            escape_xml_text(lead_txt)
-        ));
-    }
+    xml.push_str(&lead_xml);
     if cluster.ins_wrapper.is_some() {
         xml.push_str("</w:ins>");
     }
@@ -6345,19 +6352,40 @@ fn build_caption_seq_cluster_xml(
         escape_xml_attr(bm_name)
     ));
     if !prefix_before_num.is_empty() {
-        xml.push_str(&format!(
-            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(prefix_before_num),
-            escape_xml_text(prefix_before_num)
-        ));
+        if hay[abs_start..abs_end].starts_with(prefix_before_num) {
+            xml.push_str(&emit_cluster_slice(
+                cluster,
+                &run_offsets,
+                abs_start,
+                abs_start + prefix_before_num.len(),
+                false,
+            ));
+        } else {
+            xml.push_str(&build_run_with_rpr_xml(
+                cluster_rpr_at(cluster, &run_offsets, abs_start),
+                prefix_before_num,
+                false,
+            ));
+        }
     }
     xml.push_str(&seq_field);
     if !suffix_after_num.is_empty() {
-        xml.push_str(&format!(
-            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(suffix_after_num),
-            escape_xml_text(suffix_after_num)
-        ));
+        let suf_start = abs_end.saturating_sub(suffix_after_num.len());
+        if hay[abs_start..abs_end].ends_with(suffix_after_num) {
+            xml.push_str(&emit_cluster_slice(
+                cluster,
+                &run_offsets,
+                suf_start,
+                abs_end,
+                false,
+            ));
+        } else {
+            xml.push_str(&build_run_with_rpr_xml(
+                cluster_rpr_at(cluster, &run_offsets, suf_start),
+                suffix_after_num,
+                false,
+            ));
+        }
     }
     xml.push_str(&format!(r#"<w:bookmarkEnd w:id="{bm_id}"/>"#));
     if let Some(ref ins) = cluster.ins_wrapper {
@@ -6366,12 +6394,8 @@ fn build_caption_seq_cluster_xml(
         xml.push_str(&reopen);
         trailing_reopen = Some(reopen);
     }
-    if !tail_txt.is_empty() {
-        xml.push_str(&format!(
-            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(tail_txt),
-            escape_xml_text(tail_txt)
-        ));
+    if !tail_xml.is_empty() {
+        xml.push_str(&tail_xml);
         trailing_reopen = None;
     }
     let patch_span = crate::track::finalize_split_ins_patch(
@@ -6386,28 +6410,39 @@ fn build_caption_seq_cluster_xml(
 
 fn build_linked_prose_cluster_xml(
     cluster: &EditableCluster,
-    base_rpr: &str,
     local_matches: &[(usize, usize, String, String)],
     next_rev_id: &mut u64,
 ) -> (ByteSpan, String) {
     let span = cluster_byte_span(cluster);
     let hay = &cluster.combined_text;
+    let run_offsets = cluster_run_offsets(cluster);
     let mut xml = String::new();
     let mut last_reopen: Option<String> = None;
     let mut cursor = 0usize;
     for (s, e, matched, bm) in local_matches {
         if *s > cursor {
-            let seg = &hay[cursor..*s];
-            xml.push_str(&format!(
-                "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(seg),
-                escape_xml_text(seg)
+            xml.push_str(&emit_cluster_slice(
+                cluster,
+                &run_offsets,
+                cursor,
+                *s,
+                false,
             ));
         }
         if cluster.ins_wrapper.is_some() {
             xml.push_str("</w:ins>");
         }
-        let ref_field = build_complex_field(base_rpr, &format!(" REF {bm} \\h "), matched);
+        let field_rpr = cluster_rpr_at(cluster, &run_offsets, *s).unwrap_or("");
+        let display_runs_xml = if hay.get(*s..*e) == Some(matched.as_str()) {
+            emit_cluster_slice(cluster, &run_offsets, *s, *e, false)
+        } else {
+            build_run_with_rpr_xml(Some(field_rpr), matched, false)
+        };
+        let ref_field = build_complex_field_with_display_xml(
+            field_rpr,
+            &format!(" REF {bm} \\h "),
+            &display_runs_xml,
+        );
         xml.push_str(&ref_field);
         if let Some(ref ins) = cluster.ins_wrapper {
             let reopen = crate::track::reopen_ins_tag_with_id(&ins.open_tag, *next_rev_id);
@@ -6418,11 +6453,12 @@ fn build_linked_prose_cluster_xml(
         cursor = *e;
     }
     if cursor < hay.len() {
-        let tail = &hay[cursor..];
-        xml.push_str(&format!(
-            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(tail),
-            escape_xml_text(tail)
+        xml.push_str(&emit_cluster_slice(
+            cluster,
+            &run_offsets,
+            cursor,
+            hay.len(),
+            false,
         ));
         last_reopen = None;
     }
@@ -9330,5 +9366,65 @@ mod tests {
         assert!(orphans[0].snippet.contains("a+b=c#(3)"));
         assert_eq!(orphans[1].snippet, "(4)");
         assert!(orphans[2].snippet.contains("#(5)"));
+    }
+
+    #[test]
+    fn link_xrefs_preserves_multi_run_formatting_in_captions_and_prose() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Lead </w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve">see Fig. 1 </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>italic</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mono</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:p><w:ins w:id="9" w:author="Alice" w:date="2026-12-01T00:00:00Z">"#,
+            r#"<w:r><w:t xml:space="preserve">Also Eq. (1) with </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>p</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r>"#,
+            r#"</w:ins></w:p>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>Fig. 1</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> | Mean </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>p</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> ref</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>Eq. (1)</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> | Balance </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>eq</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let (linked_fig, fig_rep) = link_figure_xrefs(doc, FigureScope::Main).unwrap();
+        assert_eq!(fig_rep.captions_linked, 1);
+        assert_eq!(fig_rep.prose_refs_linked, 1);
+        let (linked_all, eq_rep) = link_equation_xrefs(&linked_fig).unwrap();
+        assert_eq!(eq_rep.equations_linked, 1);
+        assert_eq!(eq_rep.prose_refs_linked, 1);
+
+        let idx = crate::track::assert_clean_ins_xml(&linked_all, "xref_multi_run_styles");
+        assert!(idx.fields.iter().all(|f| f.balanced));
+
+        // Prose trailing runs keep plain/italic/vertAlign/font rather than flattening to Lead's <w:b/>.
+        assert!(linked_all.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Lead </w:t></w:r><w:r><w:t xml:space="preserve">see </w:t></w:r>"#));
+        assert!(linked_all.contains(r#"<w:r><w:t>Fig. 1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>italic</w:t></w:r>"#));
+        assert!(linked_all.contains(
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#
+        ));
+        assert!(linked_all.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mono</w:t></w:r>"#));
+
+        // Caption trailing runs keep plain/italic/vertAlign/font rather than flattening to Fig. 1's <w:b/>.
+        assert!(linked_all.contains(r#"<w:r><w:t xml:space="preserve"> | Mean </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>p</w:t></w:r>"#));
+        assert!(linked_all.contains(
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r>"#
+        ));
+        assert!(linked_all.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> ref</w:t></w:r>"#));
+        assert!(linked_all.contains(r#"<w:r><w:t xml:space="preserve"> | Balance </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>eq</w:t></w:r>"#));
+        assert!(linked_all.contains(r#"<w:r><w:rPr><w:i/></w:rPr><w:t>p</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r>"#));
     }
 }
