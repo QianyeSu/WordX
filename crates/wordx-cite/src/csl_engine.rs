@@ -2781,7 +2781,11 @@ fn format_name_list(
     let mut truncated = false;
     let mut use_last = false;
     let show_count = if let Some(ov) = et_al_use_first_override {
-        if ov < persons.len() {
+        if let Some(min_n) = eff_min
+            && persons.len() < min_n
+        {
+            persons.len()
+        } else if ov < persons.len() {
             truncated = true;
             ov.max(1)
         } else {
@@ -2941,12 +2945,51 @@ impl ParsedCslDate {
         self.start.is_empty() && self.season.is_none() && self.literal.is_none()
     }
 
-    fn sort_tuple(&self) -> (i32, i32, i32, &str) {
-        let y = self.start.first().copied().unwrap_or(9999);
+    fn sort_tuple(&self) -> Option<(i32, i32, i32, &str)> {
+        let y = self.start.first().copied()?;
         let m = self.start.get(1).copied().unwrap_or(0);
         let d = self.start.get(2).copied().unwrap_or(0);
         let lit = self.literal.as_deref().unwrap_or("");
-        (y, m, d, lit)
+        Some((y, m, d, lit))
+    }
+}
+
+fn is_csl_date_variable(var: &str) -> bool {
+    matches!(
+        var,
+        "issued" | "accessed" | "original-date" | "event-date" | "submitted" | "container"
+    )
+}
+
+fn compare_csl_dates_for_sort(
+    da: &ParsedCslDate,
+    db: &ParsedCslDate,
+    descending: bool,
+) -> std::cmp::Ordering {
+    match (da.sort_tuple(), db.sort_tuple()) {
+        (Some(ta), Some(tb)) => {
+            if descending {
+                tb.cmp(&ta)
+            } else {
+                ta.cmp(&tb)
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => {
+            let la = da.literal.as_deref().unwrap_or("").trim();
+            let lb = db.literal.as_deref().unwrap_or("").trim();
+            match (la.is_empty(), lb.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => {
+                    let ca = la.to_ascii_lowercase();
+                    let cb = lb.to_ascii_lowercase();
+                    if descending { cb.cmp(&ca) } else { ca.cmp(&cb) }
+                }
+            }
+        }
     }
 }
 
@@ -3756,6 +3799,7 @@ struct EvalContext<'a> {
     is_subsequent: bool,
     position: &'a str,
     is_sort_key: bool,
+    sort_key: Option<&'a CslSortKey>,
     suppress_author_active: bool,
     substituted_vars: HashSet<String>,
     macro_stack: Vec<String>,
@@ -3845,10 +3889,7 @@ impl<'a> EvalContext<'a> {
             }
             return !parse_persons_from_item(&self.meta.item, var).is_empty();
         }
-        if matches!(
-            var,
-            "issued" | "accessed" | "original-date" | "event-date" | "submitted" | "container"
-        ) {
+        if is_csl_date_variable(var) {
             return !parse_csl_date(&self.meta.item, var).is_empty();
         }
         self.variable_raw(var).is_some()
@@ -4106,7 +4147,7 @@ impl<'a> EvalContext<'a> {
             self.style.inheritable.clone()
         };
 
-        let name_cfg = n
+        let mut name_cfg = n
             .children
             .iter()
             .find_map(|c| match c {
@@ -4114,6 +4155,17 @@ impl<'a> EvalContext<'a> {
                 _ => None,
             })
             .unwrap_or_default();
+        if let Some(sk) = self.sort_key {
+            if let Some(min_n) = sk.names_min {
+                name_cfg.inheritable.et_al_min = Some(min_n);
+            }
+            if let Some(first_n) = sk.names_use_first {
+                name_cfg.inheritable.et_al_use_first = Some(first_n);
+            }
+            if let Some(use_last) = sk.names_use_last {
+                name_cfg.inheritable.et_al_use_last = Some(use_last);
+            }
+        }
         let et_al_cfg = n.children.iter().find_map(|c| match c {
             CslNamesChild::EtAl(ea) => Some(ea),
             _ => None,
@@ -4596,15 +4648,17 @@ fn eval_sort_key_value(
     if key.variable.as_deref() == Some("citation-number") {
         return format!("{:09}", meta.citation_number);
     }
-    if key.variable.as_deref() == Some("issued") {
-        let d = parse_csl_date(&meta.item, "issued");
-        let (y, m, day, lit) = d.sort_tuple();
-        return format!("{y:05}-{m:02}-{day:02}-{lit}");
+    if let Some(var) = key.variable.as_deref()
+        && is_csl_date_variable(var)
+    {
+        let d = parse_csl_date(&meta.item, var);
+        return match d.sort_tuple() {
+            Some((y, m, day, lit)) => format!("{y:05}-{m:02}-{day:02}-{lit}"),
+            None => d.literal.unwrap_or_default().to_lowercase(),
+        };
     }
     let mut meta_for_sort = meta.clone();
-    if let Some(use_first) = key.names_use_first {
-        meta_for_sort.et_al_use_first_override = Some(use_first);
-    }
+    meta_for_sort.et_al_use_first_override = None;
     let mut ctx = EvalContext {
         style,
         locale,
@@ -4613,6 +4667,7 @@ fn eval_sort_key_value(
         is_subsequent: false,
         position: "first",
         is_sort_key: true,
+        sort_key: Some(key),
         suppress_author_active: false,
         substituted_vars: HashSet::new(),
         macro_stack: Vec::new(),
@@ -4660,12 +4715,33 @@ fn compare_sort_keys(
     warnings: &mut Vec<String>,
 ) -> std::cmp::Ordering {
     for k in keys {
-        let va = eval_sort_key_value(style, locale, a, k, warnings);
-        let vb = eval_sort_key_value(style, locale, b, k, warnings);
-        let ord = if k.descending {
-            vb.cmp(&va)
+        let ord = if k.variable.as_deref() == Some("citation-number") {
+            if k.descending {
+                b.citation_number.cmp(&a.citation_number)
+            } else {
+                a.citation_number.cmp(&b.citation_number)
+            }
+        } else if let Some(var) = k.variable.as_deref()
+            && is_csl_date_variable(var)
+        {
+            let da = parse_csl_date(&a.item, var);
+            let db = parse_csl_date(&b.item, var);
+            compare_csl_dates_for_sort(&da, &db, k.descending)
         } else {
-            va.cmp(&vb)
+            let va = eval_sort_key_value(style, locale, a, k, warnings);
+            let vb = eval_sort_key_value(style, locale, b, k, warnings);
+            match (va.is_empty(), vb.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => {
+                    if k.descending {
+                        vb.cmp(&va)
+                    } else {
+                        va.cmp(&vb)
+                    }
+                }
+            }
         };
         if ord != std::cmp::Ordering::Equal {
             return ord;
@@ -4814,6 +4890,7 @@ impl CompiledCslStyle {
                         is_subsequent,
                         position,
                         is_sort_key: false,
+                        sort_key: None,
                         suppress_author_active: suppress_author,
                         substituted_vars: HashSet::new(),
                         macro_stack: Vec::new(),
@@ -4971,6 +5048,7 @@ impl CompiledCslStyle {
                     is_subsequent: false,
                     position: "first",
                     is_sort_key: false,
+                    sort_key: None,
                     suppress_author_active: false,
                     substituted_vars: HashSet::new(),
                     macro_stack: Vec::new(),
@@ -5059,6 +5137,7 @@ impl CompiledCslStyle {
                 is_subsequent: false,
                 position: "first",
                 is_sort_key: false,
+                sort_key: None,
                 suppress_author_active: false,
                 substituted_vars: HashSet::new(),
                 macro_stack: Vec::new(),
@@ -5123,6 +5202,20 @@ impl CompiledCslStyle {
         if s.is_empty() { None } else { Some(s) }
     }
 
+    fn citation_name_options_for_item(&self, item: &Value) -> CslInheritableOptions {
+        let base_inh = self.citation.inheritable.merged_over(&self.inheritable);
+        if let Some(layout) = select_layout(&self.citation.layouts, item)
+            && let Some(names_node) = find_first_names_node(&layout.nodes, &self.macros, 0)
+            && let Some(name_inh) = names_node.children.iter().find_map(|c| match c {
+                CslNamesChild::Name(nc) => Some(&nc.inheritable),
+                _ => None,
+            })
+        {
+            return name_inh.merged_over(&base_inh);
+        }
+        base_inh
+    }
+
     fn compute_disambiguation(
         &self,
         unique_metas: &mut [ItemDerivedMeta],
@@ -5133,8 +5226,8 @@ impl CompiledCslStyle {
         if !self.citation.disambiguate_add_year_suffix && !self.citation.disambiguate_add_names {
             return;
         }
-        let inh = self.citation.inheritable.merged_over(&self.inheritable);
         let mut full_keys: Vec<Vec<String>> = Vec::with_capacity(unique_metas.len());
+        let mut name_opts: Vec<CslInheritableOptions> = Vec::with_capacity(unique_metas.len());
         let mut display_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
         let mut exact_groups: HashMap<(Vec<String>, String), Vec<usize>> = HashMap::new();
 
@@ -5172,11 +5265,11 @@ impl CompiledCslStyle {
                 .or_default()
                 .push(idx);
             full_keys.push(full_k);
+            name_opts.push(self.citation_name_options_for_item(&meta.item));
         }
 
         // Pass 1: disambiguate-add-names when distinct teams collide on abbreviated display label + year.
         if self.citation.disambiguate_add_names {
-            let et_al_min = inh.et_al_min.unwrap_or(usize::MAX);
             for bucket in display_groups.values() {
                 if bucket.len() < 2 {
                     continue;
@@ -5187,11 +5280,14 @@ impl CompiledCslStyle {
                 }
                 for &idx in bucket {
                     let fk = &full_keys[idx];
-                    if fk.len() < et_al_min {
+                    let et_al_min = name_opts[idx].et_al_min.unwrap_or(usize::MAX);
+                    let base_use_first = name_opts[idx].et_al_use_first.unwrap_or(1).max(1);
+                    if fk.len() < et_al_min || base_use_first >= fk.len() {
                         continue;
                     }
+                    let start_k = (base_use_first + 1).min(fk.len());
                     let mut chosen = fk.len();
-                    for k in 2..=fk.len() {
+                    for k in start_k..=fk.len() {
                         let collides = bucket.iter().any(|&other| {
                             let ofk = &full_keys[other];
                             ofk != fk
@@ -5879,5 +5975,313 @@ mod tests {
             key_fn,
         );
         assert_eq!(doc.bibliography[0], "Paper.");
+    }
+
+    #[test]
+    fn sort_key_honors_names_min_before_names_use_first() {
+        let macro_sort_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>Sort Names Min</title><id>http://www.zotero.org/styles/sort-names-min</id></info>
+  <macro name="author">
+    <names variable="author">
+      <name name-as-sort-order="all" sort-separator=", " delimiter=", " initialize-with=". "/>
+    </names>
+  </macro>
+  <citation><layout><text variable="title"/></layout></citation>
+  <bibliography>
+    <sort>
+      <key macro="author" names-min="3" names-use-first="1"/>
+      <key variable="title"/>
+    </sort>
+    <layout suffix=".">
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+
+        let style = CompiledCslStyle::parse_xml(macro_sort_csl).unwrap();
+        // Two 2-author papers (< names-min 3) must NOT truncate to 1 author, so second author
+        // decides order (Beta < Zebra) even when Zebra has an earlier title ("A-Zebra" < "Z-Beta").
+        // Two 3-author papers (>= names-min 3) DO truncate to 1 author ("Smith et al.", which sorts
+        // before "Smith, ..."), so they tie-break on title ("Alpha" < "Omega") despite Adams < Yarrow.
+        let two_auth_z = make_article(
+            "K1",
+            vec![("Smith", "Alice"), ("Zebra", "Carl")],
+            2020,
+            "A-Zebra Paper",
+            "J",
+            "1",
+            "1",
+            None,
+        );
+        let two_auth_b = make_article(
+            "K2",
+            vec![("Smith", "Alice"), ("Beta", "Bob")],
+            2020,
+            "Z-Beta Paper",
+            "J",
+            "1",
+            "2",
+            None,
+        );
+        let three_auth_omega = make_article(
+            "K3",
+            vec![("Smith", "Alice"), ("Adams", "Dan"), ("Lee", "Eva")],
+            2020,
+            "Omega Paper",
+            "J",
+            "1",
+            "3",
+            None,
+        );
+        let three_auth_alpha = make_article(
+            "K4",
+            vec![("Smith", "Alice"), ("Yarrow", "Fay"), ("Kim", "Gia")],
+            2020,
+            "Alpha Paper",
+            "J",
+            "1",
+            "4",
+            None,
+        );
+
+        let doc = style.render_document(
+            &[CslCitationInput {
+                items: vec![
+                    two_auth_z.clone(),
+                    three_auth_omega.clone(),
+                    two_auth_b.clone(),
+                    three_auth_alpha.clone(),
+                ],
+                note_index: 0,
+            }],
+            key_fn,
+        );
+        assert_eq!(
+            doc.bibliography,
+            vec![
+                "Alpha Paper.",
+                "Omega Paper.",
+                "Z-Beta Paper.",
+                "A-Zebra Paper.",
+            ]
+        );
+
+        let var_sort_csl = macro_sort_csl.replace(
+            r#"<key macro="author" names-min="3" names-use-first="1"/>"#,
+            r#"<key variable="author" names-min="3" names-use-first="1"/>"#,
+        );
+        let var_style = CompiledCslStyle::parse_xml(&var_sort_csl).unwrap();
+        let var_doc = var_style.render_document(
+            &[CslCitationInput {
+                items: vec![two_auth_z, three_auth_omega, two_auth_b, three_auth_alpha],
+                note_index: 0,
+            }],
+            key_fn,
+        );
+        assert_eq!(
+            var_doc.bibliography,
+            vec![
+                "Alpha Paper.",
+                "Omega Paper.",
+                "Z-Beta Paper.",
+                "A-Zebra Paper.",
+            ]
+        );
+    }
+
+    #[test]
+    fn disambiguation_honors_et_al_min_declared_on_name_element() {
+        let csl_min3 = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>Name Et-Al Disambig</title><id>http://www.zotero.org/styles/name-et-al-disambig</id></info>
+  <macro name="author-short">
+    <names variable="author">
+      <name form="short" and="symbol" delimiter=", " et-al-min="3" et-al-use-first="1"/>
+    </names>
+  </macro>
+  <citation disambiguate-add-names="true">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <text macro="author-short"/>
+        <date variable="issued"><date-part name="year"/></date>
+      </group>
+    </layout>
+  </citation>
+</style>"#;
+
+        let style = CompiledCslStyle::parse_xml(csl_min3).unwrap();
+        let a1 = make_article(
+            "A1",
+            vec![("Smith", "Alice"), ("Doe", "Bob"), ("Jones", "Carol")],
+            2024,
+            "First",
+            "J",
+            "1",
+            "1",
+            None,
+        );
+        let a2 = make_article(
+            "A2",
+            vec![("Smith", "Alice"), ("Doe", "Bob"), ("Brown", "Dan")],
+            2024,
+            "Second",
+            "J",
+            "1",
+            "2",
+            None,
+        );
+        let doc = style.render_document(
+            &[CslCitationInput {
+                items: vec![a1, a2],
+                note_index: 0,
+            }],
+            key_fn,
+        );
+        assert_eq!(
+            doc.citations[0].html,
+            "(Smith, Doe, & Jones, 2024; Smith, Doe, & Brown, 2024)"
+        );
+
+        let csl_min4_first2 = csl_min3.replace(
+            r#"et-al-min="3" et-al-use-first="1""#,
+            r#"et-al-min="4" et-al-use-first="2""#,
+        );
+        let style4 = CompiledCslStyle::parse_xml(&csl_min4_first2).unwrap();
+        let b1 = make_article(
+            "B1",
+            vec![
+                ("Smith", "Alice"),
+                ("Doe", "Bob"),
+                ("Jones", "Carol"),
+                ("Alpha", "Eve"),
+            ],
+            2024,
+            "Third",
+            "J",
+            "1",
+            "3",
+            None,
+        );
+        let b2 = make_article(
+            "B2",
+            vec![
+                ("Smith", "Alice"),
+                ("Doe", "Bob"),
+                ("Brown", "Dan"),
+                ("Beta", "Fay"),
+            ],
+            2024,
+            "Fourth",
+            "J",
+            "1",
+            "4",
+            None,
+        );
+        let doc4 = style4.render_document(
+            &[CslCitationInput {
+                items: vec![b1, b2],
+                note_index: 0,
+            }],
+            key_fn,
+        );
+        assert_eq!(
+            doc4.citations[0].html,
+            "(Smith, Doe, Jones, et al., 2024; Smith, Doe, Brown, et al., 2024)"
+        );
+    }
+
+    #[test]
+    fn missing_issued_dates_sort_after_dated_items_in_both_orders() {
+        let make_undated = |key: &str, title: &str| {
+            json!({
+                "id": key,
+                "uris": [format!("http://zotero.org/users/1/items/{key}")],
+                "itemData": {
+                    "id": key,
+                    "type": "article-journal",
+                    "title": title,
+                    "author": [{"family": "Smith", "given": "Alice"}],
+                }
+            })
+        };
+        let desc_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>Date Sort</title><id>http://www.zotero.org/styles/date-sort</id></info>
+  <citation><layout><text variable="title"/></layout></citation>
+  <bibliography>
+    <sort>
+      <key variable="issued" sort="descending"/>
+      <key variable="title"/>
+    </sort>
+    <layout suffix=".">
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+
+        let item_2020 = make_article(
+            "D1",
+            vec![("Smith", "Alice")],
+            2020,
+            "Year 2020",
+            "J",
+            "1",
+            "1",
+            None,
+        );
+        let item_2024 = make_article(
+            "D2",
+            vec![("Smith", "Alice")],
+            2024,
+            "Year 2024",
+            "J",
+            "1",
+            "2",
+            None,
+        );
+        let item_bce = make_article(
+            "D3",
+            vec![("Smith", "Alice")],
+            -500,
+            "Year BCE",
+            "J",
+            "1",
+            "3",
+            None,
+        );
+        let item_nd = make_undated("D4", "Undated");
+
+        let desc_style = CompiledCslStyle::parse_xml(desc_csl).unwrap();
+        let desc_doc = desc_style.render_document(
+            &[CslCitationInput {
+                items: vec![
+                    item_nd.clone(),
+                    item_2020.clone(),
+                    item_bce.clone(),
+                    item_2024.clone(),
+                ],
+                note_index: 0,
+            }],
+            key_fn,
+        );
+        assert_eq!(
+            desc_doc.bibliography,
+            vec!["Year 2024.", "Year 2020.", "Year BCE.", "Undated."]
+        );
+
+        let asc_csl = desc_csl.replace(r#"sort="descending""#, r#"sort="ascending""#);
+        let asc_style = CompiledCslStyle::parse_xml(&asc_csl).unwrap();
+        let asc_doc = asc_style.render_document(
+            &[CslCitationInput {
+                items: vec![item_nd, item_2024, item_2020, item_bce],
+                note_index: 0,
+            }],
+            key_fn,
+        );
+        assert_eq!(
+            asc_doc.bibliography,
+            vec!["Year BCE.", "Year 2020.", "Year 2024.", "Undated."]
+        );
     }
 }
