@@ -133,6 +133,7 @@ fn starts_with_command(s: &str, cmd: &str) -> bool {
 fn is_nary_stop_command(s: &str) -> bool {
     for cmd in [
         "right",
+        "middle",
         "end",
         "approx",
         "equiv",
@@ -2510,5 +2511,60 @@ mod tests {
         assert!(single_rm.contains("<m:t>(</m:t>"));
         assert!(!single_rm.contains("A("));
         assert!(lint_omml(&single_rm).is_empty());
+    }
+
+    #[test]
+    fn compiles_nary_inside_left_middle_right_delimiters() {
+        let sum_set =
+            compile_latex_to_omml(r"\left\{ \sum_{i=1}^n x_i \middle| x_i > 0 \right\}", false)
+                .unwrap();
+        assert!(sum_set.contains(r#"<m:begChr m:val="{"/>"#));
+        assert!(sum_set.contains(r#"<m:sepChr m:val="|"/>"#));
+        assert!(sum_set.contains(r#"<m:endChr m:val="}"/>"#));
+        assert!(sum_set.contains(r#"<m:chr m:val="∑"/>"#));
+        assert!(sum_set.contains("</m:nary></m:e><m:e>"));
+        assert!(lint_omml(&sum_set).is_empty());
+
+        let int_braket = compile_latex_to_omml(
+            r"\left\langle \int_0^1 f(x)\,dx \middle| g \right\rangle",
+            false,
+        )
+        .unwrap();
+        assert!(int_braket.contains(r#"<m:begChr m:val="⟨"/>"#));
+        assert!(int_braket.contains(r#"<m:sepChr m:val="|"/>"#));
+        assert!(int_braket.contains(r#"<m:endChr m:val="⟩"/>"#));
+        assert!(int_braket.contains(r#"<m:chr m:val="∫"/>"#));
+        assert!(int_braket.contains("</m:nary></m:e><m:e>"));
+        assert!(lint_omml(&int_braket).is_empty());
+
+        let paren_sum = compile_latex_to_omml(
+            r"\left\{ \sum_{i=1}^n (x_i + y_i) \middle| y_i > 0 \right\}",
+            false,
+        )
+        .unwrap();
+        assert!(paren_sum.contains(r#"<m:sepChr m:val="|"/>"#));
+        assert!(paren_sum.contains("</m:nary></m:e><m:e>"));
+        assert!(lint_omml(&paren_sum).is_empty());
+
+        let nested_delim = compile_latex_to_omml(
+            r"\left\{ \sum_{i=1}^n \left( x_i \middle| y_i \right) \middle| z > 0 \right\}",
+            false,
+        )
+        .unwrap();
+        assert_eq!(nested_delim.matches("<m:d>").count(), 2);
+        assert_eq!(nested_delim.matches(r#"<m:sepChr m:val="|"/>"#).count(), 2);
+        assert!(nested_delim.contains("</m:nary></m:e><m:e>"));
+        assert!(lint_omml(&nested_delim).is_empty());
+
+        let multi_mid_int = compile_latex_to_omml(
+            r"\left[ \int_a^b f(t)\,dt \middle\| f \middle\| g \right]",
+            true,
+        )
+        .unwrap();
+        assert!(multi_mid_int.contains(r#"<m:begChr m:val="["/>"#));
+        assert!(multi_mid_int.contains(r#"<m:sepChr m:val="‖"/>"#));
+        assert!(multi_mid_int.contains(r#"<m:endChr m:val="]"/>"#));
+        assert!(multi_mid_int.contains("</m:nary></m:e><m:e>"));
+        assert!(lint_omml(&multi_mid_int).is_empty());
     }
 }
