@@ -23,7 +23,7 @@ use wordx_review::{
     NumberedEqLayout, NumberedEqOptions, NumberedEqReport, ParaSelector, RestartListResult,
     ReviewError, SanitizeReport, ScopeQuery, SdtSelector, SdtSetReport, SecurityAuditReport,
     SetNotePropsResult, SplitByKind, SplitOptions, SplitPackageWrite, SplitReport,
-    StyleImportOptions, StyleImportReport, TocSyncReport, UpdateHyperlinkOptions,
+    SplitSliceOutput, StyleImportOptions, StyleImportReport, TocSyncReport, UpdateHyperlinkOptions,
     UpdateHyperlinkResult, XrefSyncReport, add_bookmark, add_hyperlink, add_list_items_with_opts,
     add_note, anonymize_authors_in_xml, apply_meta_set, audit_media_references,
     audit_package_security, convert_note, delete_bookmark, delete_math_span, delete_note_with_opts,
@@ -3004,8 +3004,64 @@ pub struct SplitCliReport {
     pub output_files: Vec<String>,
 }
 
+/// Staged, pre-validated split package outputs ready to be written atomically.
+pub struct PreparedSplit {
+    out_dir: PathBuf,
+    planned_paths: Vec<PathBuf>,
+    outputs: Vec<SplitSliceOutput<PkgStore<DocxPackage>>>,
+    pub report: SplitReport,
+    dry_run: bool,
+}
+
+impl PreparedSplit {
+    /// Returns the planned destination file paths for all split slices.
+    pub fn planned_paths(&self) -> &[PathBuf] {
+        &self.planned_paths
+    }
+
+    /// Writes the staged split packages to disk (or returns a dry-run report without disk I/O).
+    pub fn write(self) -> Result<SplitCliReport, String> {
+        if !self.dry_run {
+            fs::create_dir_all(&self.out_dir).map_err(|e| {
+                format!(
+                    "failed creating output directory '{}': {e}",
+                    self.out_dir.display()
+                )
+            })?;
+            for (out, dest) in self.outputs.into_iter().zip(&self.planned_paths) {
+                out.package
+                    .0
+                    .save_atomic(
+                        dest,
+                        SaveOptions {
+                            session_backup: false,
+                            strip_quarantine: true,
+                            expected_sha256: None,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        let output_files = self
+            .planned_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+
+        Ok(SplitCliReport {
+            report: self.report,
+            dry_run: self.dry_run,
+            out_dir: self.out_dir.display().to_string(),
+            output_files,
+        })
+    }
+}
+
+/// Validates `--if-match`, splits `pkg` in memory, runs pre-write gates on every slice,
+/// and stages outputs without writing to disk.
 #[allow(clippy::too_many_arguments)]
-pub fn apply_split_and_write(
+pub fn prepare_split(
     input: &Path,
     pkg: &DocxPackage,
     out_dir: &Path,
@@ -3015,12 +3071,13 @@ pub fn apply_split_and_write(
     force: bool,
     dry_run: bool,
     expected_sha256: Option<&str>,
-) -> Result<SplitCliReport, String> {
+) -> Result<PreparedSplit, String> {
     if let Some(expected) = expected_sha256 {
+        let expected_norm = expected.trim().to_ascii_lowercase();
         let actual = sha256_file_hex(input).map_err(|e| e.to_string())?;
-        if actual != expected {
+        if actual != expected_norm {
             return Err(format!(
-                "concurrent modification detected (CONFLICT_SHA256): expected SHA-256 '{expected}', got '{actual}'"
+                "concurrent modification detected (CONFLICT_SHA256): expected SHA-256 '{expected_norm}', got '{actual}'"
             ));
         }
     }
@@ -3083,39 +3140,39 @@ pub fn apply_split_and_write(
         planned_paths.push(dest);
     }
 
-    if !dry_run {
-        fs::create_dir_all(out_dir).map_err(|e| {
-            format!(
-                "failed creating output directory '{}': {e}",
-                out_dir.display()
-            )
-        })?;
-        for (out, dest) in outputs.into_iter().zip(&planned_paths) {
-            out.package
-                .0
-                .save_atomic(
-                    dest,
-                    SaveOptions {
-                        session_backup: false,
-                        strip_quarantine: true,
-                        expected_sha256: None,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-        }
-    }
-
-    let output_files = planned_paths
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
-
-    Ok(SplitCliReport {
+    Ok(PreparedSplit {
+        out_dir: out_dir.to_path_buf(),
+        planned_paths,
+        outputs,
         report,
         dry_run,
-        out_dir: out_dir.display().to_string(),
-        output_files,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_split_and_write(
+    input: &Path,
+    pkg: &DocxPackage,
+    out_dir: &Path,
+    by_raw: Option<&str>,
+    ranges: Option<&str>,
+    prefix_opt: Option<&str>,
+    force: bool,
+    dry_run: bool,
+    expected_sha256: Option<&str>,
+) -> Result<SplitCliReport, String> {
+    prepare_split(
+        input,
+        pkg,
+        out_dir,
+        by_raw,
+        ranges,
+        prefix_opt,
+        force,
+        dry_run,
+        expected_sha256,
+    )?
+    .write()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4784,6 +4841,42 @@ mod tests {
                 .unwrap()
                 .ok
         );
+
+        // Case-insensitive & whitespace-trimmed --if-match must succeed; wrong hash must fail cleanly.
+        let src_sha = sha256_file_hex(&src_path).unwrap();
+        let upper_padded = format!("  {}  ", src_sha.to_ascii_uppercase());
+        let out_if_match_ok = dir.join("out_if_match_ok");
+        let rep_ok = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &out_if_match_ok,
+            Some("section"),
+            None,
+            Some("ok"),
+            false,
+            false,
+            Some(&upper_padded),
+        )
+        .unwrap();
+        assert_eq!(rep_ok.report.chunks_created, 2);
+        assert!(out_if_match_ok.exists());
+
+        let out_if_match_bad = dir.join("out_if_match_bad");
+        let bad_sha = "0".repeat(64);
+        let err = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &out_if_match_bad,
+            Some("section"),
+            None,
+            Some("bad"),
+            false,
+            false,
+            Some(&bad_sha),
+        )
+        .unwrap_err();
+        assert!(err.contains("CONFLICT_SHA256"), "unexpected error: {err}");
+        assert!(!out_if_match_bad.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

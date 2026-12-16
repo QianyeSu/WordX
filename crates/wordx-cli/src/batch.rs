@@ -1,8 +1,9 @@
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wordx_pkg::DocxPackage;
+use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AlignKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
     LineSpacingSpec, MetaSetSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
@@ -23,9 +24,9 @@ use crate::commands::{
     strip_comments_from_package,
 };
 use crate::doc_cmds::{
-    apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add, apply_list_add,
-    apply_meta_set_pkg, apply_sanitize, apply_split_and_write, parse_custom_json_value,
-    parse_list_items_input,
+    PreparedSplit, apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add,
+    apply_list_add, apply_meta_set_pkg, apply_sanitize, parse_custom_json_value,
+    parse_list_items_input, prepare_split,
 };
 use crate::edit_cmds::{apply_comments_add, apply_edit_append_md};
 use crate::figure_cmds::{
@@ -835,10 +836,28 @@ pub fn execute_batch_script(
     let author = script.author.unwrap_or_else(|| cli_author.to_string());
     let dest = output.unwrap_or(input);
 
+    if let Some(ref expected) = commit.expected_sha256 {
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        let actual = if dest.exists() {
+            sha256_file_hex(dest).map_err(|e| e.to_string())?
+        } else {
+            "<missing>".to_string()
+        };
+        if actual != expected_norm {
+            return Err(wordx_pkg::PkgError::ConcurrentModification {
+                expected: expected_norm,
+                actual,
+            }
+            .to_string());
+        }
+    }
+
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut track_used = false;
     let mut details = Vec::with_capacity(script.ops.len());
     let mut cached_doc: Option<(String, DocumentIndex)> = None;
+    let mut pending_splits: Vec<(usize, PreparedSplit)> = Vec::new();
+    let mut planned_split_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
     for (step_idx, op) in script.ops.into_iter().enumerate() {
         match op {
@@ -1916,7 +1935,7 @@ pub fn execute_batch_script(
                 prefix,
                 force,
             } => {
-                let rep = apply_split_and_write(
+                let prepared = prepare_split(
                     input,
                     &pkg,
                     &out_dir,
@@ -1928,10 +1947,24 @@ pub fn execute_batch_script(
                     None,
                 )
                 .map_err(|e| format!("op[{step_idx}] split: {e}"))?;
+                if !commit.dry_run && !force {
+                    for planned in prepared.planned_paths() {
+                        if planned_split_paths.contains(planned) {
+                            return Err(format!(
+                                "op[{step_idx}] split: destination '{}' already exists (pass --force to overwrite)",
+                                planned.display()
+                            ));
+                        }
+                    }
+                }
+                planned_split_paths.extend(prepared.planned_paths().iter().cloned());
                 details.push(format!(
                     "split {} chunks ({}) -> {}",
-                    rep.report.chunks_created, rep.report.mode, rep.out_dir
+                    prepared.report.chunks_created,
+                    prepared.report.mode,
+                    out_dir.display()
                 ));
+                pending_splits.push((step_idx, prepared));
             }
             BatchOp::AppendMd {
                 md,
@@ -2031,6 +2064,11 @@ pub fn execute_batch_script(
 
     let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track_used, commit)?;
+    for (step_idx, prepared) in pending_splits {
+        prepared
+            .write()
+            .map_err(|e| format!("op[{step_idx}] split: {e}"))?;
+    }
     let hashes = crate::output::WriteHashes::from_commit(dest, dry_run, save_rep.as_ref());
     Ok(BatchSummary {
         ops_executed: details.len(),
@@ -2439,6 +2477,160 @@ mod tests {
         assert!(
             inserted_pre_xml.contains("outlineLvl"),
             "{inserted_pre_xml}"
+        );
+    }
+
+    #[test]
+    fn batch_split_rejects_if_match_and_defers_disk_writes_on_later_failure() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_split_atomic");
+        let dir = _dir_guard.path();
+        let src = dir.join("in.docx");
+        crate::commands::apply_new(
+            &src,
+            "blank",
+            "a4",
+            Some("SplitBatch"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Part One</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Alpha content</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Part Two</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Beta content</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        crate::commands::commit_package(&mut pkg, &src, &src, false, CommitOptions::default())
+            .unwrap();
+
+        // 1. Mismatched --if-match must reject before BatchOp::Split writes anything to disk.
+        let split_bad_sha_dir = dir.join("split_bad_sha");
+        let bad_sha_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "split",
+                    "out_dir": split_bad_sha_dir,
+                    "by": "heading1",
+                    "prefix": "sec"
+                }
+            ]
+        }))
+        .unwrap();
+        let err = execute_batch_script(
+            &src,
+            None,
+            bad_sha_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions {
+                expected_sha256: Some("0".repeat(64)),
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("concurrent modification detected") && err.contains("expected sha256"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !split_bad_sha_dir.exists(),
+            "split output directory must not be created on --if-match failure"
+        );
+
+        // 2. Later failing batch op must prevent earlier BatchOp::Split from writing partial slices.
+        let split_fail_later_dir = dir.join("split_fail_later");
+        let fail_later_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "split",
+                    "out_dir": split_fail_later_dir,
+                    "by": "heading1",
+                    "prefix": "sec"
+                },
+                {
+                    "op": "replace_text",
+                    "para": "p999",
+                    "old": "Missing",
+                    "new": "Never"
+                }
+            ]
+        }))
+        .unwrap();
+        let err2 = execute_batch_script(
+            &src,
+            None,
+            fail_later_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err2.contains("op[1]"), "unexpected error: {err2}");
+        assert!(
+            !split_fail_later_dir.exists(),
+            "split output directory must not be created when a later batch op fails"
+        );
+
+        // 3. Matching uppercase --if-match + valid later op writes both mutated main doc and staged split slices.
+        let sha = sha256_file_hex(&src).unwrap();
+        let split_ok_dir = dir.join("split_ok");
+        let ok_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "replace_text",
+                    "para": "p1",
+                    "old": "Alpha content",
+                    "new": "Updated alpha"
+                },
+                {
+                    "op": "split",
+                    "out_dir": split_ok_dir,
+                    "by": "heading1",
+                    "prefix": "sec"
+                }
+            ]
+        }))
+        .unwrap();
+        let rep = execute_batch_script(
+            &src,
+            None,
+            ok_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions {
+                expected_sha256: Some(format!("  {}  ", sha.to_ascii_uppercase())),
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 2);
+        assert!(split_ok_dir.exists());
+        let slices: Vec<_> = std::fs::read_dir(&split_ok_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(slices.len(), 2);
+        let first_slice_pkg = DocxPackage::open(slices[0].path()).unwrap();
+        let first_xml = first_slice_pkg
+            .read_part_string("word/document.xml")
+            .unwrap();
+        let second_slice_pkg = DocxPackage::open(slices[1].path()).unwrap();
+        let second_xml = second_slice_pkg
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(
+            first_xml.contains("Updated alpha") || second_xml.contains("Updated alpha"),
+            "split slices must reflect prior in-memory batch mutations"
         );
     }
 }

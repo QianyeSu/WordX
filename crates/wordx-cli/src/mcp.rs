@@ -267,16 +267,42 @@ impl McpSandbox {
         self.read_only
     }
 
+    fn is_in_allowed_roots(&self, canon: &Path) -> bool {
+        let cmp = strip_verbatim_drive_path(canon);
+        self.allowed_roots
+            .iter()
+            .any(|root| cmp.starts_with(strip_verbatim_drive_path(root)))
+    }
+
+    fn ancestor_is_in_allowed_roots(&self, path: &Path) -> bool {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            let Ok(cwd) = std::env::current_dir() else {
+                return false;
+            };
+            cwd.join(path)
+        };
+        let mut cur = abs.as_path();
+        loop {
+            if let Ok(canon) = fs::canonicalize(cur) {
+                return self.is_in_allowed_roots(&canon);
+            }
+            let Some(next) = cur.parent() else {
+                return false;
+            };
+            if next == cur {
+                return false;
+            }
+            cur = next;
+        }
+    }
+
     pub fn check_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
         validate_lexical_path(raw)?;
         let canon =
             fs::canonicalize(raw).map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
-        let canon_cmp = strip_verbatim_drive_path(&canon);
-        if self
-            .allowed_roots
-            .iter()
-            .any(|root| canon_cmp.starts_with(strip_verbatim_drive_path(root)))
-        {
+        if self.is_in_allowed_roots(&canon) {
             Ok(normalize_canonical_path(canon))
         } else {
             Err(format!(
@@ -286,16 +312,21 @@ impl McpSandbox {
         }
     }
 
-    pub fn check_write_path(&self, raw: &Path) -> Result<PathBuf, String> {
-        if self.read_only {
-            return Err(
-                "MCP server is running in --read-only mode; write tools are disabled".to_string(),
-            );
-        }
+    fn check_target_path_in_sandbox(&self, raw: &Path) -> Result<PathBuf, String> {
         validate_lexical_path(raw)?;
         match fs::symlink_metadata(raw) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
+                    let parent = raw
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    if !self.ancestor_is_in_allowed_roots(parent) {
+                        return Err(format!(
+                            "access denied: '{}' is outside allowed MCP sandbox directory",
+                            raw.display()
+                        ));
+                    }
                     return Err(format!(
                         "access denied: refusing to write through symbolic link '{}'",
                         raw.display()
@@ -321,15 +352,30 @@ impl McpSandbox {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let canon_parent = fs::canonicalize(parent).map_err(|e| {
-            format!(
-                "cannot resolve parent directory of '{}': {e}",
-                raw.display()
-            )
-        })?;
+        let canon_parent = match fs::canonicalize(parent) {
+            Ok(p) => p,
+            Err(e) => {
+                if !self.ancestor_is_in_allowed_roots(parent) {
+                    return Err(format!(
+                        "access denied: '{}' is outside allowed MCP sandbox directory",
+                        raw.display()
+                    ));
+                }
+                return Err(format!(
+                    "cannot resolve parent directory of '{}': {e}",
+                    raw.display()
+                ));
+            }
+        };
         let candidate = canon_parent.join(file_name);
         match fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => {
+                if !self.is_in_allowed_roots(&canon_parent) {
+                    return Err(format!(
+                        "access denied: '{}' is outside allowed MCP sandbox directory",
+                        raw.display()
+                    ));
+                }
                 return Err(format!(
                     "access denied: refusing to write through symbolic link '{}'",
                     raw.display()
@@ -343,12 +389,7 @@ impl McpSandbox {
                 return Err(format!("cannot inspect target '{}': {e}", raw.display()));
             }
         }
-        let cand_cmp = strip_verbatim_drive_path(&candidate);
-        if self
-            .allowed_roots
-            .iter()
-            .any(|root| cand_cmp.starts_with(strip_verbatim_drive_path(root)))
-        {
+        if self.is_in_allowed_roots(&candidate) {
             Ok(normalize_canonical_path(candidate))
         } else {
             Err(format!(
@@ -356,6 +397,21 @@ impl McpSandbox {
                 raw.display()
             ))
         }
+    }
+
+    /// Validates a planned `output` path against `--allow-dir` without rejecting
+    /// `--read-only` mode so `dry_run` previews cannot probe outside the sandbox.
+    pub fn check_dry_run_output_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        self.check_target_path_in_sandbox(raw)
+    }
+
+    pub fn check_write_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        if self.read_only {
+            return Err(
+                "MCP server is running in --read-only mode; write tools are disabled".to_string(),
+            );
+        }
+        self.check_target_path_in_sandbox(raw)
     }
 }
 
@@ -1796,7 +1852,8 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                             opt_str(&args, "output")
                                 .or_else(|| opt_str(&args, "file"))
                                 .map(Path::new)
-                                .map(|p| WriteHashes::from_commit(p, dry_run, None))
+                                .and_then(|p| sandbox.check_dry_run_output_path(p).ok())
+                                .map(|p| WriteHashes::from_commit(&p, dry_run, None))
                                 .unwrap_or(WriteHashes {
                                     sha256_before: None,
                                     sha256_after: None,
@@ -4759,7 +4816,7 @@ fn dispatch_tool_with_hashes(
                         "harden_bib_style" | "bib_style" | "clean_unused_fonts" | "compat"
                     ) || is_replace_font))
             {
-                dest_raw
+                sandbox.check_dry_run_output_path(&dest_raw)?
             } else {
                 sandbox.check_write_path(&dest_raw)?
             };
@@ -6781,7 +6838,7 @@ fn dispatch_tool_with_hashes(
             let dry_run = opt_bool(args, "dry_run", false);
             let action = opt_str(args, "action");
             let dest = if dry_run && matches!(action, Some("relink" | "repair")) {
-                dest_raw
+                sandbox.check_dry_run_output_path(&dest_raw)?
             } else {
                 sandbox.check_write_path(&dest_raw)?
             };
@@ -7288,7 +7345,7 @@ fn dispatch_tool_with_hashes(
                         .unwrap_or_else(|| input.clone());
                     let dry_run = opt_bool(args, "dry_run", false);
                     let dest = if dry_run {
-                        dest_raw
+                        sandbox.check_dry_run_output_path(&dest_raw)?
                     } else {
                         sandbox.check_write_path(&dest_raw)?
                     };
@@ -7407,7 +7464,7 @@ fn dispatch_tool_with_hashes(
                         .unwrap_or_else(|| input.clone());
                     let dry_run = opt_bool(args, "dry_run", false);
                     let dest = if dry_run {
-                        dest_raw
+                        sandbox.check_dry_run_output_path(&dest_raw)?
                     } else {
                         sandbox.check_write_path(&dest_raw)?
                     };
@@ -7459,7 +7516,7 @@ fn dispatch_tool_with_hashes(
                         .unwrap_or_else(|| input.clone());
                     let dry_run = opt_bool(args, "dry_run", false);
                     let dest = if dry_run {
-                        dest_raw
+                        sandbox.check_dry_run_output_path(&dest_raw)?
                     } else {
                         sandbox.check_write_path(&dest_raw)?
                     };
@@ -21393,5 +21450,214 @@ mod tests {
         assert!(!final_idx.math_spans[0].wrapped_in_revision);
         assert_eq!(final_idx.fields.len(), 1);
         assert!(!final_idx.fields[0].in_revision);
+    }
+
+    #[test]
+    fn mcp_dry_run_output_sandbox_blocks_oracle_and_unc_across_all_paths() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_dryrun_sandbox");
+        let dir = _dir_guard.path().to_path_buf();
+        let _outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_dryrun_outside");
+        let outside_dir = _outside_guard.path().to_path_buf();
+
+        let doc_path = dir.join("inside.docx");
+        crate::commands::apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Sandbox"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        let outside_existing = outside_dir.join("secret.docx");
+        fs::write(&outside_existing, b"outside secret payload").unwrap();
+        let outside_missing = outside_dir.join("missing.docx");
+        let outside_missing_dir = outside_dir.join("missing_sub").join("probe.docx");
+
+        let doc_s = doc_path.display().to_string();
+        let inside_new_s = dir.join("preview_new.docx").display().to_string();
+        let outside_existing_s = outside_existing.display().to_string();
+        let outside_missing_s = outside_missing.display().to_string();
+        let outside_missing_dir_s = outside_missing_dir.display().to_string();
+        let unc_s = r"\\server\share\probe.docx";
+        let dummy_sha = "0".repeat(64);
+
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let rw_sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // All 5 dry-run bypass paths + compat inspect must reject outside existing/missing/UNC paths
+        // and never leak sha256_before or CONFLICT_SHA256.
+        let blocked_calls = [
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": &doc_s,
+                        "target": "harden_bib_style",
+                        "dry_run": true,
+                        "output": &outside_existing_s,
+                        "if_match": &dummy_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": &doc_s,
+                        "target": "compat",
+                        "output": unc_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_edit",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "relink",
+                        "dry_run": true,
+                        "output": &outside_existing_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_edit",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "repair",
+                        "dry_run": true,
+                        "output": &outside_missing_dir_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "sync_itemdata",
+                        "detach_stale_uris": true,
+                        "dry_run": true,
+                        "output": &outside_missing_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "repair",
+                        "dry_run": true,
+                        "output": unc_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "relink",
+                        "dry_run": true,
+                        "output": &outside_existing_s,
+                        "if_match": &dummy_sha
+                    }
+                }
+            }),
+        ];
+
+        for sandbox in [&ro_sandbox, &rw_sandbox] {
+            let mut batch_req = String::new();
+            for c in &blocked_calls {
+                batch_req.push_str(&c.to_string());
+                batch_req.push('\n');
+            }
+            let mut out = Vec::new();
+            run_mcp_server(Cursor::new(batch_req.as_bytes()), &mut out, sandbox, &cfg).unwrap();
+            let resps: Vec<Value> = String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(resps.len(), blocked_calls.len());
+            for (idx, resp) in resps.iter().enumerate() {
+                assert_eq!(resp["result"]["isError"], true, "call {idx}: {resp}");
+                let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    !txt.contains("CONFLICT_SHA256"),
+                    "call {idx} leaked if_match oracle: {txt}"
+                );
+                assert!(
+                    txt.contains("outside allowed MCP sandbox")
+                        || txt.contains("Windows UNC or device path"),
+                    "call {idx} unexpected error: {txt}"
+                );
+            }
+        }
+
+        // Valid dry-run calls in --read-only mode (both omitted output and in-sandbox output) must succeed.
+        let allowed_calls = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": { "file": &doc_s, "target": "harden_bib_style", "dry_run": true }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": { "file": &doc_s, "target": "harden_bib_style", "dry_run": true, "output": &inside_new_s }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &doc_s, "action": "sync_itemdata", "detach_stale_uris": true, "dry_run": true, "output": &inside_new_s }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_edit",
+                    "arguments": { "file": &doc_s, "action": "repair", "dry_run": true, "output": &doc_s }
+                }
+            }),
+        );
+        let mut ok_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(allowed_calls.as_bytes()),
+            &mut ok_out,
+            &ro_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let ok_resps: Vec<Value> = String::from_utf8(ok_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ok_resps.len(), 4);
+        for (idx, resp) in ok_resps.iter().enumerate() {
+            assert_eq!(resp["result"]["isError"], false, "allowed {idx}: {resp}");
+        }
+        assert_eq!(tool_definitions().len(), 50);
+
+        let _ = fs::remove_file(&outside_existing);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
