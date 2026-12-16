@@ -50,7 +50,7 @@ use doc_cmds::{
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md, cmd_edit_delete,
-    cmd_edit_insert, cmd_edit_replace, cmd_edit_split_para, cmd_review_accept_all,
+    cmd_edit_insert, cmd_edit_replace_with_opts, cmd_edit_split_para, cmd_review_accept_all,
     cmd_review_accept_all_with_part, cmd_review_stats, cmd_search_with_scope, cmd_table_append_row,
     cmd_table_checkbox, cmd_table_list, cmd_table_read, cmd_table_set_cell,
 };
@@ -972,6 +972,9 @@ enum EditCmd {
         /// Include paragraphs inside `<w:sdt>` Content Controls when matching
         #[arg(long)]
         include_sdt: bool,
+        /// Preserve matching inline `<w:vertAlign>` superscript/subscript spans when replacing text (especially with `--plain`)
+        #[arg(long)]
+        preserve_vert_align: bool,
         /// Author name recorded on Track Changes elements (defaults to configured wordx author)
         #[arg(long)]
         author: Option<String>,
@@ -5395,12 +5398,13 @@ fn run_main() -> u8 {
                 track,
                 word_diff,
                 include_sdt,
+                preserve_vert_align,
                 author,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_edit_replace(
+            } => cmd_edit_replace_with_opts(
                 &file,
                 output.as_deref(),
                 part.as_deref(),
@@ -5413,6 +5417,7 @@ fn run_main() -> u8 {
                 track,
                 word_diff,
                 include_sdt,
+                preserve_vert_align,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
@@ -9353,6 +9358,75 @@ mod tests {
                         assert_eq!(caption_align.as_deref(), Some("center"));
                     }
                     _ => panic!("expected FigureCmd::Insert"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cli_parses_issue_346_preserve_vert_align_flag() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let default_cli = Cli::try_parse_from([
+                    "wordx",
+                    "edit",
+                    "replace-text",
+                    "paper.docx",
+                    "--para",
+                    "p0",
+                    "--old",
+                    "300 W m−2",
+                    "--new",
+                    "350 W m−2",
+                    "--plain",
+                ])
+                .unwrap();
+                match default_cli.command {
+                    Commands::Edit {
+                        action:
+                            EditCmd::ReplaceText {
+                                plain,
+                                preserve_vert_align,
+                                ..
+                            },
+                    } => {
+                        assert!(plain);
+                        assert!(!preserve_vert_align);
+                    }
+                    _ => panic!("expected EditCmd::ReplaceText"),
+                }
+
+                let pres_cli = Cli::try_parse_from([
+                    "wordx",
+                    "edit",
+                    "replace-text",
+                    "paper.docx",
+                    "--para",
+                    "p0",
+                    "--old",
+                    "300 W m−2",
+                    "--new",
+                    "350 W m−2",
+                    "--plain",
+                    "--preserve-vert-align",
+                ])
+                .unwrap();
+                match pres_cli.command {
+                    Commands::Edit {
+                        action:
+                            EditCmd::ReplaceText {
+                                plain,
+                                preserve_vert_align,
+                                ..
+                            },
+                    } => {
+                        assert!(plain);
+                        assert!(preserve_vert_align);
+                    }
+                    _ => panic!("expected EditCmd::ReplaceText"),
                 }
             })
             .unwrap()

@@ -2,16 +2,19 @@ use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
-use wordx_pkg::DocxPackage;
+use wordx_pkg::{DocxPackage, SaveReport};
 use wordx_review::comments::{
     add_comment_with_range_and_extensible, delete_comment_with_extensible,
+};
+use wordx_review::edit::{
+    ReplaceTextOptions, ReplaceTextReport, VertAlignWarning, edit_replace_text_detailed,
 };
 use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
     EditOptions, ParaSelector, ParsedFrontmatter, RichMode, ScopeQuery, SplitParaOptions,
-    append_markdown_to_pkg_ext, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, edit_split_paragraph, ensure_comments_in_content_types,
-    ensure_comments_in_rels, parse_comments, table_append_row, table_set_cell, toggle_checkbox,
+    append_markdown_to_pkg_ext, edit_delete_paragraph, edit_insert_paragraph, edit_split_paragraph,
+    ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
+    table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, TableRowSpan, parse_table_structure};
 
@@ -177,6 +180,7 @@ pub fn cmd_search_with_scope(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_edit_replace(
     input: &Path,
@@ -195,6 +199,51 @@ pub fn cmd_edit_replace(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_edit_replace_with_opts(
+        input,
+        output,
+        part,
+        para,
+        anchor,
+        old,
+        new,
+        all,
+        plain,
+        track,
+        word_diff,
+        include_sdt,
+        false,
+        author,
+        commit,
+        json_out,
+    )
+}
+
+pub(crate) fn format_vert_align_warning_lines(warnings: &[VertAlignWarning]) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|w| format!("[WARNING] [{}] {}", w.code, w.message))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_edit_replace(
+    input: &Path,
+    output: Option<&Path>,
+    part: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    old: &str,
+    new: &str,
+    all: bool,
+    plain: bool,
+    track: bool,
+    word_diff: bool,
+    include_sdt: bool,
+    preserve_vert_align: bool,
+    author: &str,
+    commit: CommitOptions,
+) -> Result<(ReplaceTextReport, Option<SaveReport>), String> {
     let dest = output.unwrap_or(input);
     let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
@@ -204,22 +253,26 @@ pub fn cmd_edit_replace(
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
-    let opts = EditOptions {
-        track_changes: track,
-        author: author.to_string(),
-        date_iso: None,
-        mode: if plain {
-            RichMode::Plain
-        } else {
-            RichMode::Markup
+    let opts = ReplaceTextOptions {
+        base: EditOptions {
+            track_changes: track,
+            author: author.to_string(),
+            date_iso: None,
+            mode: if plain {
+                RichMode::Plain
+            } else {
+                RichMode::Markup
+            },
+            allow_citation_delete: false,
+            word_diff,
+            preserve_heading_props: false,
         },
-        allow_citation_delete: false,
-        word_diff,
-        preserve_heading_props: false,
+        include_sdt,
+        preserve_vert_align,
     };
 
     let (updated, rep) =
-        edit_replace_text_with_opts(&doc_xml, &idx, &selector, old, new, all, include_sdt, &opts)
+        edit_replace_text_detailed(&doc_xml, &idx, &selector, old, new, all, &opts)
             .map_err(|e| e.to_string())?;
     if part_path != "word/document.xml" {
         let updated_idx = DocumentIndex::parse(&updated).map_err(|e| e.to_string())?;
@@ -232,22 +285,67 @@ pub fn cmd_edit_replace(
     }
     pkg.set_part_string(&part_path, &updated);
 
-    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    Ok((rep, save_rep))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_edit_replace_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    part: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    old: &str,
+    new: &str,
+    all: bool,
+    plain: bool,
+    track: bool,
+    word_diff: bool,
+    include_sdt: bool,
+    preserve_vert_align: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let (rep, save_rep) = execute_edit_replace(
+        input,
+        output,
+        part,
+        para,
+        anchor,
+        old,
+        new,
+        all,
+        plain,
+        track,
+        word_diff,
+        include_sdt,
+        preserve_vert_align,
+        author,
+        commit,
+    )?;
+
+    for line in format_vert_align_warning_lines(&rep.warnings) {
+        eprintln!("{line}");
+    }
+
     if json_out {
         emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Replaced {} occurrence(s) in p{} (track={}) -> {}",
-            rep.replacements,
-            rep.para_idx,
-            rep.track_changes,
+            rep.base.replacements,
+            rep.base.para_idx,
+            rep.base.track_changes,
             sr.destination.display()
         );
     } else {
         println!(
             "[DRY-RUN] Would replace {} occurrence(s) in p{} (track={}).",
-            rep.replacements, rep.para_idx, rep.track_changes
+            rep.base.replacements, rep.base.para_idx, rep.base.track_changes
         );
     }
     Ok(())
@@ -1815,5 +1913,91 @@ mod tests {
         .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].para_idx, 2);
+    }
+
+    #[test]
+    fn issue_346_cli_replace_text_dry_run_warning_json_stderr_and_preserve() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_346_cli");
+        let dir = _dir_guard.path();
+        let src = dir.join("units.docx");
+        let out_pres = dir.join("units_preserved.docx");
+        apply_new(&src, "blank", "a4", Some("Units"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Flux reaches 300 W m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src, &src, false, CommitOptions::default()).unwrap();
+
+        // Dry-run without preserve_vert_align emits structured warning and stderr lines, without modifying disk.
+        let dry_commit = CommitOptions {
+            dry_run: true,
+            ..CommitOptions::default()
+        };
+        let (dry_rep, dry_save) = execute_edit_replace(
+            &src,
+            None,
+            None,
+            Some("p0"),
+            None,
+            "Flux reaches 300 W m−2",
+            "Flux exceeds 300 W m−2",
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+            "Reviewer",
+            dry_commit,
+        )
+        .unwrap();
+        assert!(dry_save.is_none());
+        assert_eq!(dry_rep.warnings.len(), 1);
+        assert_eq!(dry_rep.warnings[0].code, "VERT_ALIGN_FLATTENED");
+        assert_eq!(dry_rep.warnings[0].old_vert_align_runs, 1);
+        assert_eq!(dry_rep.warnings[0].new_vert_align_runs, 0);
+        let stderr_lines = format_vert_align_warning_lines(&dry_rep.warnings);
+        assert!(stderr_lines[0].contains("[WARNING] [VERT_ALIGN_FLATTENED]"));
+
+        let hashes = WriteHashes::from_commit(&src, true, dry_save.as_ref());
+        let json_payload = crate::output::attach_write_hashes(&dry_rep, &hashes).unwrap();
+        assert_eq!(json_payload["replacements"], 1);
+        assert_eq!(
+            json_payload["warnings"][0]["code"].as_str(),
+            Some("VERT_ALIGN_FLATTENED")
+        );
+
+        // Live call with preserve_vert_align=true preserves superscript and emits no warnings.
+        cmd_edit_replace_with_opts(
+            &src,
+            Some(&out_pres),
+            None,
+            Some("p0"),
+            None,
+            "Flux reaches 300 W m−2",
+            "Flux exceeds 300 W m−2",
+            false,
+            true,
+            true,
+            true,
+            false,
+            true,
+            "Reviewer",
+            CommitOptions::default(),
+            true,
+        )
+        .unwrap();
+        let pkg_out = DocxPackage::open(&out_pres).unwrap();
+        let xml_out = pkg_out.read_part_string("word/document.xml").unwrap();
+        assert!(xml_out.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(!xml_out.contains("<w:delText>−2</w:delText>"));
+        assert!(xml_out.contains("<w:delText>reaches</w:delText>"));
+        assert!(xml_out.contains("<w:t>exceeds</w:t>"));
     }
 }
