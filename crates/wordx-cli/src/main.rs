@@ -981,6 +981,9 @@ enum EditCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Disable creating/updating the single rolling `*.backup_session.docx` backup for this write
+        #[arg(long)]
+        no_backup: bool,
         /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
@@ -4348,6 +4351,9 @@ enum FormatCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Disable creating/updating the single rolling `*.backup_session.docx` backup for this write
+        #[arg(long)]
+        no_backup: bool,
         /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
@@ -5158,6 +5164,22 @@ fn make_commit(
     }
 }
 
+fn make_commit_with_backup(
+    dry_run: bool,
+    word_sync: bool,
+    no_backup: bool,
+    cfg: &WordxConfig,
+    if_match: Option<String>,
+) -> CommitOptions {
+    CommitOptions {
+        dry_run,
+        word_sync,
+        session_backup: !no_backup && cfg.session_backup,
+        expected_sha256: if_match,
+        diff: CLI_DIFF_PREVIEW.load(Ordering::Relaxed),
+    }
+}
+
 fn make_commit_args(args: &CommitArgs, cfg: &WordxConfig) -> CommitOptions {
     CommitOptions {
         dry_run: args.dry_run,
@@ -5401,6 +5423,7 @@ fn run_main() -> u8 {
                 preserve_vert_align,
                 author,
                 dry_run,
+                no_backup,
                 word_sync,
                 if_match,
                 json,
@@ -5419,7 +5442,7 @@ fn run_main() -> u8 {
                 include_sdt,
                 preserve_vert_align,
                 author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                make_commit_with_backup(dry_run, word_sync, no_backup, &cfg, if_match),
                 json,
             ),
             EditCmd::InsertAfter { args } => args.execute(false, &cfg),
@@ -5874,6 +5897,7 @@ fn run_main() -> u8 {
                 create_zotero_bib,
                 output,
                 dry_run,
+                no_backup,
                 word_sync,
                 if_match,
                 json,
@@ -5893,7 +5917,7 @@ fn run_main() -> u8 {
                     create_zotero_bibliography: create_zotero_bib,
                     dry_run,
                 },
-                make_commit(dry_run, word_sync, &cfg, if_match),
+                make_commit_with_backup(dry_run, word_sync, no_backup, &cfg, if_match),
                 json,
             ),
             FormatCmd::CleanOutline {
@@ -9420,13 +9444,79 @@ mod tests {
                             EditCmd::ReplaceText {
                                 plain,
                                 preserve_vert_align,
+                                no_backup,
                                 ..
                             },
                     } => {
                         assert!(plain);
                         assert!(preserve_vert_align);
+                        assert!(!no_backup);
                     }
                     _ => panic!("expected EditCmd::ReplaceText"),
+                }
+
+                // #352: --no-backup on edit replace-text & format bib-style, and tw units on format para
+                let rep_nobak = Cli::try_parse_from([
+                    "wordx",
+                    "edit",
+                    "replace-text",
+                    "paper.docx",
+                    "--para",
+                    "p0",
+                    "--old",
+                    "a",
+                    "--new",
+                    "b",
+                    "--no-backup",
+                ])
+                .unwrap();
+                match rep_nobak.command {
+                    Commands::Edit {
+                        action: EditCmd::ReplaceText { no_backup, .. },
+                    } => assert!(no_backup),
+                    _ => panic!("expected EditCmd::ReplaceText"),
+                }
+
+                let bib_nobak = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "bib-style",
+                    "paper.docx",
+                    "--no-backup",
+                ])
+                .unwrap();
+                match bib_nobak.command {
+                    Commands::Format {
+                        action: FormatCmd::BibStyle { no_backup, .. },
+                    } => assert!(no_backup),
+                    _ => panic!("expected FormatCmd::BibStyle"),
+                }
+
+                let para_tw = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "para",
+                    "paper.docx",
+                    "--all",
+                    "--space-before",
+                    "160tw",
+                    "--space-after",
+                    "240tw",
+                ])
+                .unwrap();
+                match para_tw.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Para {
+                                space_before,
+                                space_after,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(space_before.as_deref(), Some("160tw"));
+                        assert_eq!(space_after.as_deref(), Some("240tw"));
+                    }
+                    _ => panic!("expected FormatCmd::Para"),
                 }
             })
             .unwrap()

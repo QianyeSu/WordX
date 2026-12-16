@@ -2000,4 +2000,92 @@ mod tests {
         assert!(xml_out.contains("<w:delText>reaches</w:delText>"));
         assert!(xml_out.contains("<w:t>exceeds</w:t>"));
     }
+
+    #[test]
+    fn issue_352_edit_replace_respects_session_backup_toggle() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_352_nobackup");
+        let dir = _dir_guard.path();
+        let src = dir.join("replace352.docx");
+        crate::commands::apply_new(&src, "blank", "a4", Some("Edit352"), Some("Tester"), false)
+            .unwrap();
+
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>alpha beta</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &src,
+            &src,
+            false,
+            CommitOptions {
+                session_backup: false,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+
+        let backup_path = wordx_pkg::session_backup_path(&src);
+        assert!(!backup_path.exists());
+
+        cmd_edit_replace_with_opts(
+            &src,
+            None,
+            None,
+            Some("p0"),
+            None,
+            "alpha",
+            "gamma",
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            "Tester",
+            CommitOptions {
+                session_backup: false,
+                ..CommitOptions::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(
+            !backup_path.exists(),
+            "session_backup=false must not create backup"
+        );
+
+        cmd_edit_replace_with_opts(
+            &src,
+            None,
+            None,
+            Some("p0"),
+            None,
+            "gamma",
+            "delta",
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            "Tester",
+            CommitOptions {
+                session_backup: true,
+                ..CommitOptions::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(
+            backup_path.is_file(),
+            "session_backup=true must create backup"
+        );
+    }
 }
