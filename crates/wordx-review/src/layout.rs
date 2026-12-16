@@ -496,6 +496,97 @@ pub fn list_sections(doc_xml: &str) -> Result<Vec<SectionInfo>, ReviewError> {
     Ok(out)
 }
 
+pub const DEFAULT_A4_WIDTH_TWIPS: u32 = 11_906;
+pub const DEFAULT_MARGIN_TWIPS: u32 = 1_440;
+pub const DEFAULT_USABLE_WIDTH_TWIPS: u32 = DEFAULT_A4_WIDTH_TWIPS - 2 * DEFAULT_MARGIN_TWIPS;
+
+/// Computes `(usable_width, page_width, margin_left, margin_right, gutter)` in twips
+/// from an optional [`SectionInfo`], falling back to A4 portrait (`11906`) with `1440`
+/// twip margins and `0` twip gutter when attributes or `<w:sectPr>` are absent.
+pub fn section_content_metrics(sect: Option<&SectionInfo>) -> (u32, u32, u32, u32, u32) {
+    let pg_w = sect
+        .and_then(|s| s.width_twips)
+        .unwrap_or(DEFAULT_A4_WIDTH_TWIPS);
+    let left = sect
+        .and_then(|s| s.margins.left)
+        .unwrap_or(DEFAULT_MARGIN_TWIPS);
+    let right = sect
+        .and_then(|s| s.margins.right)
+        .unwrap_or(DEFAULT_MARGIN_TWIPS);
+    let gutter = sect.and_then(|s| s.margins.gutter).unwrap_or(0);
+    let total_margins = left.saturating_add(right).saturating_add(gutter);
+    let usable = pg_w.saturating_sub(total_margins);
+    (usable, pg_w, left, right, gutter)
+}
+
+fn resolve_usable_width_from_section(sect: Option<&SectionInfo>) -> u32 {
+    let (usable, _, _, _, _) = section_content_metrics(sect);
+    if usable == 0 {
+        DEFAULT_USABLE_WIDTH_TWIPS
+    } else {
+        usable
+    }
+}
+
+/// Computes usable section content width (`page_w - margin_left - margin_right - gutter`)
+/// in twips for the section enclosing `target_para_idx` (or the trailing body section when `None`).
+pub fn section_usable_width_twips(doc_xml: &str, target_para_idx: Option<usize>) -> u32 {
+    let Ok(sections) = list_sections(doc_xml) else {
+        return DEFAULT_USABLE_WIDTH_TWIPS;
+    };
+    let sect = match target_para_idx {
+        Some(p_idx) => sections
+            .iter()
+            .find(|s| s.para_idx.is_none_or(|end_p| p_idx <= end_p))
+            .or_else(|| sections.last()),
+        None => sections
+            .iter()
+            .rev()
+            .find(|s| s.is_body_trailing)
+            .or_else(|| sections.last()),
+    };
+    resolve_usable_width_from_section(sect)
+}
+
+/// Computes usable section content width (`page_w - margin_left - margin_right - gutter`)
+/// in twips for the section enclosing `byte_offset` inside `word/document.xml`.
+pub fn section_usable_width_twips_at_offset(doc_xml: &str, byte_offset: usize) -> u32 {
+    let Ok(slots) = find_body_section_slots(doc_xml) else {
+        return DEFAULT_USABLE_WIDTH_TWIPS;
+    };
+    let chosen = slots
+        .iter()
+        .enumerate()
+        .find(|(_, s)| byte_offset <= s.span.end)
+        .or_else(|| {
+            slots
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, s)| s.is_body_trailing)
+        })
+        .or_else(|| slots.iter().enumerate().last());
+    let Some((idx, slot)) = chosen else {
+        return DEFAULT_USABLE_WIDTH_TWIPS;
+    };
+    let Ok(info) = parse_section_info(idx, slot, slot.span.slice(doc_xml)) else {
+        return DEFAULT_USABLE_WIDTH_TWIPS;
+    };
+    resolve_usable_width_from_section(Some(&info))
+}
+
+/// Computes usable section content width (`page_w - margin_left - margin_right - gutter`)
+/// in twips for the section containing `table_idx`.
+pub fn section_usable_width_twips_for_table(doc_xml: &str, table_idx: usize) -> u32 {
+    let Ok(index) = DocumentIndex::parse(doc_xml) else {
+        return DEFAULT_USABLE_WIDTH_TWIPS;
+    };
+    let Some(tbl) = index.tables.get(table_idx) else {
+        return DEFAULT_USABLE_WIDTH_TWIPS;
+    };
+    section_usable_width_twips_at_offset(doc_xml, tbl.span.start)
+}
+
 /// Break kind supported by `insert_section_break` and `wordx format break`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -4106,5 +4197,37 @@ mod tests {
         assert_eq!(issues[0].section_idx, 3);
         assert_eq!(issues[1].code, "PAG_SECTION_LINK");
         assert_eq!(issues[1].section_idx, 3);
+    }
+
+    #[test]
+    fn section_usable_width_subtracts_gutter_across_multi_section_and_tables() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Sec 0 intro</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>T0</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>Sec 1 body</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>T1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:gutter="400"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        // Sec 0: 11906 - 1304 - 1304 - 284 = 9014
+        assert_eq!(section_usable_width_twips(doc, Some(0)), 9014);
+        assert_eq!(section_usable_width_twips_for_table(doc, 0), 9014);
+        // Sec 1 (landscape + 400 gutter): 16838 - 1440 - 1440 - 400 = 13558
+        assert_eq!(section_usable_width_twips(doc, Some(3)), 13558);
+        assert_eq!(section_usable_width_twips(doc, None), 13558);
+        assert_eq!(section_usable_width_twips_for_table(doc, 1), 13558);
+
+        // Inserting right after the inline sectPr paragraph (p2.end) lands in Sec 1!
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(
+            section_usable_width_twips_at_offset(doc, idx.paragraphs[2].span.end),
+            13558
+        );
+        // Missing sectPr falls back to A4 default (9026).
+        let bare = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Plain</w:t></w:r></w:p></w:body></w:document>"#;
+        assert_eq!(section_usable_width_twips(bare, Some(0)), 9026);
     }
 }

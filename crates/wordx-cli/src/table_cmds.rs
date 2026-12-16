@@ -11,7 +11,7 @@ use wordx_review::{
     link_equation_xrefs_with_opts, link_table_xrefs_with_opts, reorder_tables_by_label,
     sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_convert_to_text,
     table_delete_row_tracked, table_export, table_from_csv, table_insert_row, table_merge_cells,
-    table_set_col_widths, table_set_formula, table_set_props, table_split_cell, table_style_preset,
+    table_set_formula, table_set_props, table_split_cell, table_style_preset,
 };
 use wordx_span::DocumentIndex;
 
@@ -855,8 +855,10 @@ pub fn apply_table_widths(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let updated = table_set_col_widths(&doc_xml, table_idx, widths, is_percent, 9026)
-        .map_err(|e| e.to_string())?;
+    let updated = wordx_review::table_edit::table_set_col_widths_in_section(
+        &doc_xml, table_idx, widths, is_percent,
+    )
+    .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(())
 }
@@ -1695,5 +1697,75 @@ mod tests {
         let pkg_after = DocxPackage::open(&path).unwrap();
         let xml = pkg_after.read_part_string("word/document.xml").unwrap();
         assert_eq!(xml.matches("<w:tcFitText/>").count(), 1);
+    }
+
+    #[test]
+    fn cli_table_from_csv_and_percent_widths_account_for_gutter_and_center_three_line() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_tbl_gutter");
+        let dir = _dir_guard.path();
+        let path = dir.join("gutter_tbl.docx");
+        let csv_path = dir.join("data.csv");
+
+        apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Intro</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        fs::write(&csv_path, "Metric,Value,Note\nAlpha,1.0,OK\n").unwrap();
+        cmd_table_from_csv(
+            &path,
+            None,
+            &csv_path,
+            Some("p0"),
+            Some("three-line"),
+            true,
+            None,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_csv = DocxPackage::open(&path).unwrap();
+        let doc_csv = pkg_csv.read_part_string("word/document.xml").unwrap();
+        assert!(doc_csv.contains(r#"<w:tblW w:w="9014" w:type="dxa"/><w:jc w:val="center"/>"#));
+        assert!(
+            doc_csv.contains(
+                r#"<w:gridCol w:w="3005"/><w:gridCol w:w="3005"/><w:gridCol w:w="3004"/>"#
+            )
+        );
+
+        cmd_table_widths(
+            &path,
+            None,
+            0,
+            "20,30,50",
+            true,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_w = DocxPackage::open(&path).unwrap();
+        let doc_w = pkg_w.read_part_string("word/document.xml").unwrap();
+        assert!(doc_w.contains(r#"<w:tblW w:w="9014" w:type="dxa"/><w:jc w:val="center"/>"#));
+        assert!(
+            doc_w.contains(
+                r#"<w:gridCol w:w="1802"/><w:gridCol w:w="2704"/><w:gridCol w:w="4508"/>"#
+            )
+        );
+
+        let val = build_validate_report(&path).unwrap();
+        assert!(val.ok, "validation failed: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

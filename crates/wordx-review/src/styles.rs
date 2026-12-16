@@ -1927,8 +1927,6 @@ pub fn sync_line_number_character_style(
     Ok(out)
 }
 
-const DEFAULT_A4_WIDTH_TWIPS: u32 = 11_906;
-const DEFAULT_MARGIN_TWIPS: u32 = 1_440;
 const DEFAULT_TOC_LATIN_FONT: &str = "Times New Roman";
 const DEFAULT_TOC_CJK_FONT: &str = "SimSun";
 
@@ -2234,27 +2232,19 @@ fn compute_toc_tab_stop_metrics(doc_xml: &str) -> Result<(u32, u32, u32, u32), R
         None => sections.first(),
     };
 
-    let pg_w = chosen
-        .and_then(|s| s.width_twips)
-        .unwrap_or(DEFAULT_A4_WIDTH_TWIPS);
-    let mar_left = chosen
-        .and_then(|s| s.margins.left)
-        .unwrap_or(DEFAULT_MARGIN_TWIPS);
-    let mar_right = chosen
-        .and_then(|s| s.margins.right)
-        .unwrap_or(DEFAULT_MARGIN_TWIPS);
-    let total_margins = mar_left.saturating_add(mar_right);
-    if pg_w <= total_margins {
+    let (tab_pos, pg_w, mar_left, mar_right, mar_gutter) =
+        crate::layout::section_content_metrics(chosen);
+    if tab_pos == 0 {
         return Err(ReviewError::Edit(format!(
-            "invalid page geometry for TOC tab stop: pgSz w={pg_w} <= left({mar_left}) + right({mar_right})"
+            "invalid page geometry for TOC tab stop: pgSz w={pg_w} <= left({mar_left}) + right({mar_right}) + gutter({mar_gutter})"
         )));
     }
-    Ok((pg_w - total_margins, pg_w, mar_left, mar_right))
+    Ok((tab_pos, pg_w, mar_left, mar_right))
 }
 
 /// Hardens `TOC1`–`TOC3` (and optionally `TableofFigures`) in `word/styles.xml` with
 /// explicit Latin + CJK `<w:rFonts>` and a right-aligned dot-leader `<w:tab>` at the
-/// active section's printable width (`pg_w - mar_left - mar_right` in twips).
+/// active section's printable width (`pg_w - mar_left - mar_right - gutter` in twips).
 pub fn harden_toc_styles(
     doc_xml: &str,
     styles_xml: &str,
@@ -5112,6 +5102,20 @@ mod tests {
         );
         assert!(loc_out.contains(r#"<w:basedOn w:val="a"/>"#));
         assert!(loc_out.contains(r#"<w:tab w:val="right" w:leader="dot" w:pos="9026"/>"#));
+
+        // Non-zero w:gutter (11906 - 1304 - 1304 - 284 = 9014) is subtracted from TOC tab stop.
+        let doc_gutter = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (gutter_out, gutter_rep) =
+            harden_toc_styles(doc_gutter, styles_in, &HardenTocStylesOptions::default()).unwrap();
+        verify_well_formed_xml(&gutter_out).unwrap();
+        assert_eq!(gutter_rep.tab_pos_twips, 9014);
+        assert!(gutter_out.contains(r#"<w:tab w:val="right" w:leader="dot" w:pos="9014"/>"#));
     }
 
     #[test]
