@@ -32,6 +32,31 @@ fn escape_applescript(s: &str) -> String {
     out
 }
 
+/// Formats a string as an AppleScript expression. Pure ASCII uses a quoted string
+/// literal; any non-ASCII text (such as CJK) is encoded as big-endian UTF-16 inside
+/// `(«data utxt...» as Unicode text)` so `osascript` always sends lossless `utxt`.
+pub(crate) fn applescript_string_expr(s: &str) -> String {
+    if s.is_ascii() {
+        return format!("\"{}\"", escape_applescript(s));
+    }
+    let mut hex = String::with_capacity(s.encode_utf16().count() * 4);
+    for ch in s.chars() {
+        if ch.is_control() && !matches!(ch, '\r' | '\n' | '\t') {
+            continue;
+        }
+        let mut buf = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buf) {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{unit:04X}");
+        }
+    }
+    if hex.is_empty() {
+        "\"\"".to_string()
+    } else {
+        format!("(«data utxt{hex}» as Unicode text)")
+    }
+}
+
 fn lock_file_path(doc_path: &Path) -> Option<PathBuf> {
     let parent = doc_path.parent()?;
     let name = doc_path.file_name()?.to_str()?;
@@ -75,14 +100,14 @@ fn launch_services_open(abs_path: &Path) -> Result<(), BridgeError> {
 /// Generates an AppleScript block that sets `targetDoc` by matching `full name`
 /// (POSIX path comparison) first, then folder+name, avoiding basename collisions.
 fn applescript_find_doc_block(abs_path: &Path, raw_abs: &Path, doc_name: &str) -> String {
-    let escaped_p1 = escape_applescript(&abs_path.display().to_string());
-    let escaped_p2 = escape_applescript(&raw_abs.display().to_string());
-    let escaped_name = escape_applescript(doc_name);
+    let expr_p1 = applescript_string_expr(&abs_path.display().to_string());
+    let expr_p2 = applescript_string_expr(&raw_abs.display().to_string());
+    let expr_name = applescript_string_expr(doc_name);
     format!(
         r#"        set targetDoc to missing value
-        set targetPosix1 to "{escaped_p1}"
-        set targetPosix2 to "{escaped_p2}"
-        set targetName to "{escaped_name}"
+        set targetPosix1 to {expr_p1}
+        set targetPosix2 to {expr_p2}
+        set targetName to {expr_name}
         set docCount to (count of documents)
         repeat with i from 1 to docCount
             set d to document i
@@ -381,6 +406,173 @@ pub(crate) fn format_apple_event_1708_error(detail: &str, phrase: &str) -> Strin
     )
 }
 
+fn applescript_reset_find_block(find_var: &str, needle_var: &str) -> String {
+    format!(
+        r#"clear formatting {find_var}
+                                set match wildcards of {find_var} to false
+                                set match case of {find_var} to false
+                                set match whole word of {find_var} to false
+                                set match sounds like of {find_var} to false
+                                set match all word forms of {find_var} to false
+                                try
+                                    set match byte of {find_var} to false
+                                end try
+                                try
+                                    set match fuzzy of {find_var} to false
+                                end try
+                                set format of {find_var} to false
+                                set forward of {find_var} to true
+                                set wrap of {find_var} to find stop
+                                set content of {find_var} to {needle_var}"#
+    )
+}
+
+fn applescript_locate_needle_block() -> String {
+    let reset_my_find = applescript_reset_find_block("myFind", "qNeedle");
+    let reset_sel_find = applescript_reset_find_block("selFind", "qNeedle");
+    format!(
+        r#"                            set locateFound to false
+                            set locatePage to 0
+                            set locateLine to 0
+                            set locateErr to ""
+                            set rStart to -1
+                            set rEnd to -1
+                            tell targetDoc
+                                set myRange to create range start 0 end 0
+                                set myFind to find object of myRange
+                                {reset_my_find}
+                                execute find myFind
+                                if (found of myFind) is true then
+                                    set locateFound to true
+                                    try
+                                        set rStart to (start of content of myRange) as integer
+                                        set rEnd to (end of content of myRange) as integer
+                                    end try
+                                    if rEnd > rStart then
+                                        try
+                                            set pStr to (get range information myRange information type active end adjusted page number) as string
+                                            set lStr to (get range information myRange information type first character line number) as string
+                                            set pInt to pStr as integer
+                                            set lInt to lStr as integer
+                                            if pInt >= 1 and lInt >= 1 then
+                                                if not (pInt is 1 and lInt is 1 and rStart > 0) then
+                                                    set locatePage to pInt
+                                                    set locateLine to lInt
+                                                end if
+                                            end if
+                                        end try
+                                    end if
+                                end if
+                            end tell
+                            if locateFound is true and (locatePage < 1 or locateLine < 1) then
+                                try
+                                    activate object targetDoc
+                                end try
+                                set docWin to missing value
+                                try
+                                    set docWin to active window of targetDoc
+                                on error
+                                    try
+                                        set docWin to window 1 of targetDoc
+                                    end try
+                                end try
+                                if docWin is not missing value then
+                                    try
+                                        activate object docWin
+                                    end try
+                                    set sel to selection of docWin
+                                else
+                                    set sel to selection
+                                end if
+                                if hasOrigBounds is false then
+                                    try
+                                        set origSel to sel
+                                        set origStart to (selection start of sel) as integer
+                                        set origEnd to (selection end of sel) as integer
+                                        set hasOrigBounds to true
+                                    end try
+                                end if
+                                if rEnd > rStart then
+                                    set anyMutatedSel to true
+                                    set selection end of sel to rEnd
+                                    set selection start of sel to rStart
+                                    set selection end of sel to rEnd
+                                    set pStr to (get selection information sel information type active end adjusted page number) as string
+                                    set lStr to (get selection information sel information type first character line number) as string
+                                    set pInt to 0
+                                    set lInt to 0
+                                    try
+                                        set pInt to pStr as integer
+                                        set lInt to lStr as integer
+                                    end try
+                                    if pInt >= 1 and lInt >= 1 then
+                                        set locatePage to pInt
+                                        set locateLine to lInt
+                                    else
+                                        set locateErr to "Word selection information returned invalid coordinates: " & pStr & "," & lStr
+                                    end if
+                                else
+                                    set anyMutatedSel to true
+                                    try
+                                        set selection start of sel to 0
+                                        set selection end of sel to 0
+                                    on error
+                                        home key sel move a story item
+                                    end try
+                                    set selFind to find object of sel
+                                    {reset_sel_find}
+                                    execute find selFind
+                                    if (found of selFind) is false then
+                                        set locateFound to false
+                                    else if (found of selFind) is true then
+                                        set hitStart to -1
+                                        set hitEnd to -1
+                                        try
+                                            set hitStart to (selection start of sel) as integer
+                                            set hitEnd to (selection end of sel) as integer
+                                        end try
+                                        if hitEnd > hitStart then
+                                            set pStr to (get selection information sel information type active end adjusted page number) as string
+                                            set lStr to (get selection information sel information type first character line number) as string
+                                            set pInt to 0
+                                            set lInt to 0
+                                            try
+                                                set pInt to pStr as integer
+                                                set lInt to lStr as integer
+                                            end try
+                                            if pInt >= 1 and lInt >= 1 then
+                                                set locatePage to pInt
+                                                set locateLine to lInt
+                                            else
+                                                set locateErr to "Word selection information returned invalid coordinates: " & pStr & "," & lStr
+                                            end if
+                                        else
+                                            set locateErr to "Word execute find reported match but selection remained collapsed at start " & (hitStart as string) & " end " & (hitEnd as string)
+                                        end if
+                                    else
+                                        set locateErr to "Word execute find returned unexpected found state on selection fallback"
+                                    end if
+                                end if
+                            end if"#
+    )
+}
+
+fn applescript_restore_selection_block(was_open_flag: &str) -> String {
+    format!(
+        r#"if {was_open_flag} and anyMutatedSel and hasOrigBounds then
+                try
+                    set restoreSel to origSel
+                    if restoreSel is missing value then
+                        set restoreSel to selection of (active window of targetDoc)
+                    end if
+                    set selection end of restoreSel to origEnd
+                    set selection start of restoreSel to origStart
+                    set selection end of restoreSel to origEnd
+                end try
+            end if"#
+    )
+}
+
 pub(crate) fn build_locate_phrase_script(
     target_abs: &Path,
     target_raw: &Path,
@@ -391,69 +583,55 @@ pub(crate) fn build_locate_phrase_script(
     let find_block = applescript_find_doc_block(target_abs, target_raw, target_name);
     let was_open_flag = if was_already_open { "true" } else { "false" };
     let sanitized = sanitize_locate_query(phrase);
-    let escaped_phrase = escape_applescript(&sanitized);
+    let needle_expr = applescript_string_expr(&sanitized);
+    let locate_block = applescript_locate_needle_block();
+    let restore_block = applescript_restore_selection_block(was_open_flag);
     format!(
         r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
     tell application "Microsoft Word"
+        set origSel to missing value
+        set origStart to -1
+        set origEnd to -1
+        set hasOrigBounds to false
+        set anyMutatedSel to false
         try
 {find_block}
             if targetDoc is missing value then
                 return "ERR:document not open in Microsoft Word"
             end if
-            set origRange to missing value
-            if {was_open_flag} then
-                try
-                    set origRange to text object of selection
-                end try
-            end if
-            set wasFound to false
-            tell targetDoc
-                set myRange to create range start 0 end 0
-                set myFind to find object of myRange
-                clear formatting myFind
-                set match wildcards of myFind to false
-                set match case of myFind to false
-                set match whole word of myFind to false
-                set match sounds like of myFind to false
-                set match all word forms of myFind to false
-                set format of myFind to false
-                set forward of myFind to true
-                set wrap of myFind to find stop
-                set content of myFind to "{escaped_phrase}"
-                execute find myFind
-                if (found of myFind) is false then
-                    set wasFound to false
-                else if (found of myFind) is true then
-                    set wasFound to true
-                    select myRange
-                end if
-            end tell
-            if wasFound is false then
+            set qNeedle to {needle_expr}
+            if qNeedle is "" then
                 set outVal to "NOT_FOUND"
             else
-                set sel to missing value
-                try
-                    set sel to selection of (active window of targetDoc)
-                on error
-                    set sel to selection
-                end try
-                if sel is missing value then
-                    set sel to selection
-                end if
-                set pageNum to (get selection information sel information type active end adjusted page number)
-                set lineNum to (get selection information sel information type first character line number)
-                set outVal to (pageNum as string) & "," & (lineNum as string)
-                if origRange is not missing value then
+                if {was_open_flag} then
                     try
-                        select origRange
+                        set origSel to selection of (active window of targetDoc)
+                        set origStart to (selection start of origSel) as integer
+                        set origEnd to (selection end of origSel) as integer
+                        set hasOrigBounds to true
                     end try
                 end if
+                try
+                    repaginate targetDoc
+                end try
+{locate_block}
+                if locateErr is not "" then
+                    set outVal to "ERR:" & locateErr
+                else if locateFound is false then
+                    set outVal to "NOT_FOUND"
+                else if locatePage >= 1 and locateLine >= 1 then
+                    set outVal to (locatePage as string) & "," & (locateLine as string)
+                else
+                    set outVal to "ERR:Word locate produced invalid page/line coordinates"
+                end if
             end if
+            {restore_block}
             if not {was_open_flag} then
                 close targetDoc saving no
             end if
             return outVal
         on error errMsg number errNum
+            {restore_block}
             if not {was_open_flag} then
                 try
                     close targetDoc saving no
@@ -493,9 +671,17 @@ pub(crate) fn parse_locate_phrase_output(
     }
     let parts: Vec<&str> = stdout.split(',').collect();
     if parts.len() == 2
-        && let (Ok(page), Ok(line)) = (parts[0].trim().parse(), parts[1].trim().parse())
+        && let (Ok(page), Ok(line)) = (
+            parts[0].trim().parse::<i32>(),
+            parts[1].trim().parse::<i32>(),
+        )
     {
-        return Ok(Some(PageLine { page, line }));
+        if page >= 1 && line >= 1 {
+            return Ok(Some(PageLine { page, line }));
+        }
+        return Err(BridgeError::Automation(format!(
+            "Word locate returned non-positive page/line coordinates: {stdout}"
+        )));
     }
     Err(BridgeError::Automation(format!(
         "unexpected osascript locate output: {stdout}"
@@ -514,39 +700,43 @@ pub(crate) fn build_locate_phrases_script(
     let timeout_secs = (OSASCRIPT_TIMEOUT_SECS + (phrases.len() as u64).saturating_mul(2)).min(120);
     let query_items: Vec<String> = phrases
         .iter()
-        .map(|p| {
-            let s = sanitize_locate_query(p);
-            format!("\"{}\"", escape_applescript(&s))
-        })
+        .map(|p| applescript_string_expr(&sanitize_locate_query(p)))
         .collect();
     let retry_items: Vec<String> = phrases
         .iter()
-        .map(|p| {
-            let s = sanitize_locate_query(p);
-            let r = shorten_for_1708_retry(&s);
-            format!("\"{}\"", escape_applescript(&r))
-        })
+        .map(|p| applescript_string_expr(&shorten_for_1708_retry(&sanitize_locate_query(p))))
         .collect();
     let queries_lit = query_items.join(", ");
     let retries_lit = retry_items.join(", ");
+    let locate_block = applescript_locate_needle_block();
+    let restore_block = applescript_restore_selection_block(was_open_flag);
 
     format!(
         r#"with timeout of {timeout_secs} seconds
     tell application "Microsoft Word"
+        set origSel to missing value
+        set origStart to -1
+        set origEnd to -1
+        set hasOrigBounds to false
+        set anyMutatedSel to false
         try
 {find_block}
             if targetDoc is missing value then
                 return "ERR:document not open in Microsoft Word"
             end if
-            set origRange to missing value
             if {was_open_flag} then
                 try
-                    set origRange to text object of selection
+                    set origSel to selection of (active window of targetDoc)
+                    set origStart to (selection start of origSel) as integer
+                    set origEnd to (selection end of origSel) as integer
+                    set hasOrigBounds to true
                 end try
             end if
+            try
+                repaginate targetDoc
+            end try
             set queryList to {{{queries_lit}}}
             set retryList to {{{retries_lit}}}
-            set anyHit to false
             set outLines to ""
             repeat with qIdx from 1 to (count of queryList)
                 set qText to item qIdx of queryList
@@ -559,44 +749,15 @@ pub(crate) fn build_locate_phrases_script(
                     set qNeedle to qText
                     repeat while qAttempt <= 2
                         try
-                            set wasFound to false
-                            tell targetDoc
-                                set myRange to create range start 0 end 0
-                                set myFind to find object of myRange
-                                clear formatting myFind
-                                set match wildcards of myFind to false
-                                set match case of myFind to false
-                                set match whole word of myFind to false
-                                set match sounds like of myFind to false
-                                set match all word forms of myFind to false
-                                set format of myFind to false
-                                set forward of myFind to true
-                                set wrap of myFind to find stop
-                                set content of myFind to qNeedle
-                                execute find myFind
-                                if (found of myFind) is false then
-                                    set wasFound to false
-                                else if (found of myFind) is true then
-                                    set wasFound to true
-                                    select myRange
-                                end if
-                            end tell
-                            if wasFound is false then
+{locate_block}
+                            if locateErr is not "" then
+                                set lineOut to (qIdx as string) & ":ERR:" & locateErr
+                            else if locateFound is false then
                                 set lineOut to (qIdx as string) & ":NOT_FOUND"
+                            else if locatePage >= 1 and locateLine >= 1 then
+                                set lineOut to (qIdx as string) & ":FOUND:" & (locatePage as string) & "," & (locateLine as string)
                             else
-                                set anyHit to true
-                                set sel to missing value
-                                try
-                                    set sel to selection of (active window of targetDoc)
-                                on error
-                                    set sel to selection
-                                end try
-                                if sel is missing value then
-                                    set sel to selection
-                                end if
-                                set pageNum to (get selection information sel information type active end adjusted page number)
-                                set lineNum to (get selection information sel information type first character line number)
-                                set lineOut to (qIdx as string) & ":FOUND:" & (pageNum as string) & "," & (lineNum as string)
+                                set lineOut to (qIdx as string) & ":ERR:Word locate produced invalid page/line coordinates"
                             end if
                             exit repeat
                         on error errMsg number errNum
@@ -617,16 +778,13 @@ pub(crate) fn build_locate_phrases_script(
                     set outLines to outLines & linefeed & lineOut
                 end if
             end repeat
-            if anyHit and origRange is not missing value then
-                try
-                    select origRange
-                end try
-            end if
+            {restore_block}
             if not {was_open_flag} then
                 close targetDoc saving no
             end if
             return outLines
         on error errMsg number errNum
+            {restore_block}
             if not {was_open_flag} then
                 try
                     close targetDoc saving no
@@ -698,13 +856,22 @@ pub(crate) fn parse_locate_phrases_output(
         } else if let Some(coords) = rest.strip_prefix("FOUND:") {
             let parts: Vec<&str> = coords.split(',').collect();
             if parts.len() == 2
-                && let (Ok(page), Ok(line_num)) = (parts[0].trim().parse(), parts[1].trim().parse())
+                && let (Ok(page), Ok(line_num)) = (
+                    parts[0].trim().parse::<i32>(),
+                    parts[1].trim().parse::<i32>(),
+                )
             {
-                out[idx] = Some(PageLine {
-                    page,
-                    line: line_num,
-                });
-                seen[idx] = true;
+                if page >= 1 && line_num >= 1 {
+                    out[idx] = Some(PageLine {
+                        page,
+                        line: line_num,
+                    });
+                    seen[idx] = true;
+                } else {
+                    return Err(BridgeError::Automation(format!(
+                        "Word locate_phrases returned non-positive page/line coordinates: {line}"
+                    )));
+                }
             } else {
                 return Err(BridgeError::Automation(format!(
                     "unexpected osascript locate_phrases coordinates: {line}"
@@ -945,7 +1112,7 @@ impl WordBridge for MacOsWordBridge {
 
                     for tmp_pdf in candidates {
                         let _guard = TempFileGuard(tmp_pdf.clone());
-                        let escaped_tmp = escape_applescript(&tmp_pdf.display().to_string());
+                        let tmp_pdf_expr = applescript_string_expr(&tmp_pdf.display().to_string());
                         let script = format!(
                             r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
     tell application "Microsoft Word"
@@ -954,7 +1121,7 @@ impl WordBridge for MacOsWordBridge {
             if targetDoc is missing value then
                 return "ERR:document could not be located in Microsoft Word"
             end if
-            save as targetDoc file name (POSIX file "{escaped_tmp}" as text) file format format PDF
+            save as targetDoc file name ((POSIX file {tmp_pdf_expr}) as text) file format format PDF
             if not {was_open_flag} then
                 close targetDoc saving no
             end if
@@ -1443,42 +1610,75 @@ mod tests {
     }
 
     #[test]
-    fn locate_phrase_script_uses_range_find_resets_state_and_caps_255_chars() {
+    fn applescript_string_expr_encodes_cjk_and_astral_via_utxt_and_keeps_ascii_quoted() {
+        assert_eq!(applescript_string_expr("plain ascii"), "\"plain ascii\"");
+        assert_eq!(applescript_string_expr(r#"a"b\c"#), r#""a\"b\\c""#);
+
+        let cjk = "气候变化";
+        assert_eq!(
+            applescript_string_expr(cjk),
+            "(«data utxt6C14501953D85316» as Unicode text)"
+        );
+
+        let mixed = "Fig. 1 气候变化，温度上升。";
+        let mixed_expr = applescript_string_expr(mixed);
+        assert!(mixed_expr.starts_with("(«data utxt"));
+        assert!(mixed_expr.ends_with("» as Unicode text)"));
+        assert!(!mixed_expr.contains("气候"));
+
+        // Astral emoji encodes cleanly as UTF-16 surrogate pair D83C DF0A.
+        assert_eq!(
+            applescript_string_expr("🌊"),
+            "(«data utxtD83CDF0A» as Unicode text)"
+        );
+    }
+
+    #[test]
+    fn locate_phrase_script_uses_range_find_with_selection_fallback_and_caps_255_chars() {
         let p = Path::new("/tmp/manuscript.docx");
         let script =
             build_locate_phrase_script(p, p, "manuscript.docx", "alpha\r\nbeta\tgamma", true);
 
         assert!(script.contains("create range start 0 end 0"));
         assert!(script.contains("find object of myRange"));
-        assert!(!script.contains("find object of sel"));
-        assert!(!script.contains("find object of selection"));
+        assert!(script.contains("get range information myRange"));
+        assert!(script.contains("start of content of myRange"));
+        assert!(script.contains("end of content of myRange"));
+        assert!(script.contains("repaginate targetDoc"));
         assert!(script.contains("clear formatting myFind"));
         assert!(script.contains("set match wildcards of myFind to false"));
+        assert!(script.contains("set match byte of myFind to false"));
+        assert!(script.contains("set match fuzzy of myFind to false"));
         assert!(script.contains("set forward of myFind to true"));
         assert!(script.contains("set wrap of myFind to find stop"));
-        assert!(script.contains("(found of myFind) is false"));
+        assert!(script.contains("(found of myFind) is true"));
         assert!(!script.contains("set found to execute find"));
+        assert!(!script.contains("select myRange"));
         assert!(script.contains("active end adjusted page number"));
         assert!(script.contains("first character line number"));
-        assert!(script.contains(r#"set content of myFind to "alpha beta gamma""#));
+        assert!(script.contains(r#"set qNeedle to "alpha beta gamma""#));
+        assert!(script.contains("set content of myFind to qNeedle"));
+        // Guards against stale (1, 1) on range offsets > 0 and stuck-at-0 selection fallback.
+        assert!(script.contains("not (pInt is 1 and lInt is 1 and rStart > 0)"));
+        assert!(script.contains("find object of sel"));
+        assert!(script.contains("selection start of sel"));
+        assert!(script.contains("selection end of sel"));
+        assert!(script.contains("if hitEnd > hitStart then"));
+        assert!(script.contains("selection remained collapsed at start"));
 
-        // Ensure `select myRange` is never executed before `execute find myFind` (prevents miss pollution).
-        let exec_idx = script.find("execute find myFind").unwrap();
-        let sel_idx = script.find("select myRange").unwrap();
-        assert!(sel_idx > exec_idx);
-
-        // Verify >255-char CJK and ASCII truncation in generated script.
+        // Verify >255-char CJK (encoded as UTF-16 utxt hex: 200 * 4 = 800 hex digits) and ASCII truncation.
         let cjk_long = "全球变暖导致环流减弱".repeat(30); // 300 CJK chars
         let cjk_script = build_locate_phrase_script(p, p, "manuscript.docx", &cjk_long, false);
-        let cjk_marker = "set content of myFind to \"";
+        let cjk_marker = "set qNeedle to («data utxt";
         let cjk_start = cjk_script.find(cjk_marker).unwrap() + cjk_marker.len();
-        let cjk_end = cjk_start + cjk_script[cjk_start..].find('"').unwrap();
-        let cjk_needle = &cjk_script[cjk_start..cjk_end];
-        assert_eq!(cjk_needle.chars().count(), 200);
+        let cjk_end = cjk_start + cjk_script[cjk_start..].find("» as Unicode text)").unwrap();
+        let cjk_hex = &cjk_script[cjk_start..cjk_end];
+        assert_eq!(cjk_hex.len(), 200 * 4);
 
         let ascii_long = "circulation ".repeat(30); // 360 chars
         let ascii_script = build_locate_phrase_script(p, p, "manuscript.docx", &ascii_long, false);
-        let ascii_start = ascii_script.find(cjk_marker).unwrap() + cjk_marker.len();
+        let ascii_marker = "set qNeedle to \"";
+        let ascii_start = ascii_script.find(ascii_marker).unwrap() + ascii_marker.len();
         let ascii_end = ascii_start + ascii_script[ascii_start..].find('"').unwrap();
         let ascii_needle = &ascii_script[ascii_start..ascii_end];
         assert!(ascii_needle.chars().count() <= 200);
@@ -1495,9 +1695,25 @@ mod tests {
             parse_locate_phrase_output(true, " 7 , 18 \n", "").unwrap(),
             Some(PageLine { page: 7, line: 18 })
         );
-        // Empty stdout on exit 0 must never silently resolve to Page 1, Line 1.
+        assert_eq!(
+            parse_locate_phrase_output(true, "1,1\n", "").unwrap(),
+            Some(PageLine { page: 1, line: 1 })
+        );
+        // Empty stdout or non-positive coordinates must never silently resolve to Page 1, Line 1.
         assert!(matches!(
             parse_locate_phrase_output(true, "", ""),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrase_output(true, "0,1\n", ""),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrase_output(true, "1,0\n", ""),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrase_output(true, "-1,1\n", ""),
             Err(BridgeError::Automation(_))
         ));
         assert!(matches!(
@@ -1526,7 +1742,7 @@ mod tests {
     }
 
     #[test]
-    fn locate_phrases_batch_script_and_parser_handle_multi_queries() {
+    fn locate_phrases_batch_script_and_parser_handle_cjk_and_multi_queries() {
         let p = Path::new("/tmp/manuscript.docx");
         let script = build_locate_phrases_script(
             p,
@@ -1539,10 +1755,26 @@ mod tests {
             script.contains("set queryList to {\"first clause\", \"second clause\", \"missing\"}")
         );
         assert!(script.contains("create range start 0 end 0"));
+        assert!(script.contains("repaginate targetDoc"));
         assert!(script.contains("clear formatting myFind"));
         assert!(script.contains("set match wildcards of myFind to false"));
-        assert!(script.contains("(found of myFind) is false"));
+        assert!(script.contains("(found of myFind) is true"));
         assert!(script.contains("repeat with qIdx from 1 to (count of queryList)"));
+        assert!(script.contains("if hitEnd > hitStart then"));
+
+        let cjk_queries = [
+            "第十段：气候变化对全球大气环流产生深远影响。",
+            "第十一段：热带对流层温度梯度变化显著。",
+            "不存在的段落文本",
+        ];
+        let cjk_script = build_locate_phrases_script(p, p, "manuscript.docx", &cjk_queries, true);
+        for q in &cjk_queries {
+            assert!(
+                cjk_script.contains(&applescript_string_expr(q)),
+                "missing utxt encoding for query {q}"
+            );
+        }
+        assert!(!cjk_script.contains("第十段"));
 
         let parsed = parse_locate_phrases_output(
             true,
@@ -1559,6 +1791,15 @@ mod tests {
                 Some(PageLine { page: 9, line: 4 }),
             ]
         );
+
+        let invalid_coords = parse_locate_phrases_output(
+            true,
+            "1:FOUND:0,1\n2:NOT_FOUND\n",
+            "",
+            &["first", "second"],
+        )
+        .unwrap_err();
+        assert!(matches!(invalid_coords, BridgeError::Automation(_)));
 
         let err_1708 = parse_locate_phrases_output(
             true,

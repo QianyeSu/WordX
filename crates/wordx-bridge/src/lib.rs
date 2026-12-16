@@ -1001,6 +1001,13 @@ mod tests {
         let emoji_long = "🌊".repeat(140); // 140 chars, 280 UTF-16 code units > 255
         let emoji_sanitized = sanitize_locate_query(&emoji_long);
         assert!(emoji_sanitized.encode_utf16().count() <= WORD_FIND_TRUNCATE_CHARS);
+
+        // Mixed CJK punctuation, full-width symbols, and newlines preserve CJK characters intact.
+        let cjk_mixed = "  第一段：全球变暖（2026年）\r\n对环流的影响；见图1。  ";
+        assert_eq!(
+            sanitize_locate_query(cjk_mixed),
+            "第一段：全球变暖（2026年） 对环流的影响；见图1。"
+        );
     }
 
     fn spawn_mock_zotero_once(response: Option<&'static [u8]>) -> (u16, thread::JoinHandle<()>) {
