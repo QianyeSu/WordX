@@ -83,6 +83,77 @@ fn is_root_part_tag(qname: &str) -> bool {
     )
 }
 
+#[inline]
+fn collect_root_part_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    namespaces: &mut Vec<String>,
+    mc_ignorable: &mut Vec<String>,
+) {
+    for attr in e.attributes().flatten() {
+        let k = attr.key.as_ref();
+        let v = attr.value.as_ref();
+        if let Some(prefix) = k.strip_prefix("xmlns:") {
+            namespaces.push(prefix.to_string());
+        } else if k == "xmlns" {
+            namespaces.push(String::new());
+        } else if k == "mc:Ignorable" {
+            mc_ignorable.extend(v.split_whitespace().map(str::to_string));
+        }
+    }
+}
+
+#[inline]
+fn record_common_stats_tag(
+    qname: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    stats: &mut DocumentStats,
+) {
+    match qname {
+        "w:p" => stats.paragraphs += 1,
+        "w:tbl" => stats.tables += 1,
+        "w:drawing" => stats.drawings += 1,
+        "w:fldSimple" => stats.simple_fields += 1,
+        "w:ins" => {
+            stats.ins_count += 1;
+            record_rev_attrs_bytes(e, stats);
+        }
+        "w:del" => {
+            stats.del_count += 1;
+            record_rev_attrs_bytes(e, stats);
+        }
+        "w:moveFrom" => {
+            stats.move_from_count += 1;
+            record_rev_attrs_bytes(e, stats);
+        }
+        "w:moveTo" => {
+            stats.move_to_count += 1;
+            record_rev_attrs_bytes(e, stats);
+        }
+        "w:tblGridChange" => {
+            stats.tbl_grid_change_count += 1;
+            record_rev_attrs_bytes(e, stats);
+        }
+        "w:moveFromRangeStart"
+        | "w:moveToRangeStart"
+        | "w:rPrChange"
+        | "w:pPrChange"
+        | "w:sectPrChange"
+        | "w:tblPrChange"
+        | "w:tcPrChange"
+        | "w:trPrChange" => {
+            record_rev_attrs_bytes(e, stats);
+        }
+        "w:fldChar" => {
+            for attr in e.attributes().flatten() {
+                if attr.key.as_ref() == "w:fldCharType" && attr.value.as_ref() == "begin" {
+                    stats.fields += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl DocumentStats {
     /// Streams raw OOXML bytes (`word/document.xml`, `word/comments.xml`, header/footer, etc.)
     /// in a single forward pass using a tiny reusable byte buffer without constructing `DocumentIndex`.
@@ -123,71 +194,18 @@ impl DocumentStats {
 
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
-                        for attr in e.attributes().flatten() {
-                            let k = attr.key.as_ref();
-                            let v = attr.value.as_ref();
-                            if let Some(prefix) = k.strip_prefix("xmlns:") {
-                                namespaces.push(prefix.to_string());
-                            } else if k == "xmlns" {
-                                namespaces.push(String::new());
-                            } else if k == "mc:Ignorable" {
-                                mc_ignorable.extend(v.split_whitespace().map(str::to_string));
-                            }
-                        }
+                        collect_root_part_attrs(e, &mut namespaces, &mut mc_ignorable);
                     }
 
                     match qname {
-                        "w:p" => stats.paragraphs += 1,
-                        "w:tbl" => stats.tables += 1,
-                        "w:drawing" => stats.drawings += 1,
                         "w:comment" => stats.comments_count += 1,
-                        "w:fldSimple" => stats.simple_fields += 1,
-                        "w:ins" => {
-                            stats.ins_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:del" => {
-                            stats.del_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:moveFrom" => {
-                            stats.move_from_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:moveTo" => {
-                            stats.move_to_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:tblGridChange" => {
-                            stats.tbl_grid_change_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:moveFromRangeStart"
-                        | "w:moveToRangeStart"
-                        | "w:rPrChange"
-                        | "w:pPrChange"
-                        | "w:sectPrChange"
-                        | "w:tblPrChange"
-                        | "w:tcPrChange"
-                        | "w:trPrChange" => {
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:fldChar" => {
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == "w:fldCharType"
-                                    && attr.value.as_ref() == "begin"
-                                {
-                                    stats.fields += 1;
-                                }
-                            }
-                        }
                         "m:oMathPara" => math_display_stack.push(true),
                         "m:oMath" => {
                             if !math_display_stack.last().is_some_and(|&d| d) {
                                 math_display_stack.push(false);
                             }
                         }
-                        _ => {}
+                        _ => record_common_stats_tag(qname, e, &mut stats),
                     }
                 }
                 Event::Empty(ref e) => {
@@ -198,65 +216,12 @@ impl DocumentStats {
                     let qname = qn.as_ref();
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
-                        for attr in e.attributes().flatten() {
-                            let k = attr.key.as_ref();
-                            let v = attr.value.as_ref();
-                            if let Some(prefix) = k.strip_prefix("xmlns:") {
-                                namespaces.push(prefix.to_string());
-                            } else if k == "xmlns" {
-                                namespaces.push(String::new());
-                            } else if k == "mc:Ignorable" {
-                                mc_ignorable.extend(v.split_whitespace().map(str::to_string));
-                            }
-                        }
+                        collect_root_part_attrs(e, &mut namespaces, &mut mc_ignorable);
                     }
 
                     match qname {
-                        "w:p" => stats.paragraphs += 1,
-                        "w:tbl" => stats.tables += 1,
-                        "w:drawing" => stats.drawings += 1,
                         "w:commentReference" => stats.comment_refs += 1,
-                        "w:fldSimple" => stats.simple_fields += 1,
-                        "w:ins" => {
-                            stats.ins_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:del" => {
-                            stats.del_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:moveFrom" => {
-                            stats.move_from_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:moveTo" => {
-                            stats.move_to_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:tblGridChange" => {
-                            stats.tbl_grid_change_count += 1;
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:moveFromRangeStart"
-                        | "w:moveToRangeStart"
-                        | "w:rPrChange"
-                        | "w:pPrChange"
-                        | "w:sectPrChange"
-                        | "w:tblPrChange"
-                        | "w:tcPrChange"
-                        | "w:trPrChange" => {
-                            record_rev_attrs_bytes(e, &mut stats);
-                        }
-                        "w:fldChar" => {
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == "w:fldCharType"
-                                    && attr.value.as_ref() == "begin"
-                                {
-                                    stats.fields += 1;
-                                }
-                            }
-                        }
-                        _ => {}
+                        _ => record_common_stats_tag(qname, e, &mut stats),
                     }
                 }
                 Event::End(ref e) => {

@@ -18,11 +18,11 @@ use wordx_review::{
     WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
     clean_stray_outline_levels, clean_unused_fonts_in_font_table, clear_direct_formatting,
     create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
-    ensure_styles_in_rels, format_math, format_math_in_scope, format_para_with_clear_tabs,
-    format_preset, format_text, harden_bibliography_paragraphs_with_opts,
-    harden_bibliography_styles, harden_toc_styles, insert_or_refresh_toc_field_with_opts,
-    insert_section_break, inspect_formatting, list_headers_footers, list_sections, list_styles,
-    normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value, parse_toc_level_range,
+    ensure_styles_in_rels, format_math_in_scope, format_para_with_clear_tabs, format_preset,
+    format_text, harden_bibliography_paragraphs_with_opts, harden_bibliography_styles,
+    harden_toc_styles, insert_or_refresh_toc_field_with_opts, insert_section_break,
+    inspect_formatting, list_headers_footers, list_sections, list_styles, normalize_color,
+    parse_font_size_pt, parse_length_twips, parse_pt_value, parse_toc_level_range,
     replace_font_in_font_table, replace_font_in_xml, resolve_style_id, set_header_footer,
     set_page_border, set_section_page_numbers, sync_line_number_character_style,
     unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
@@ -77,6 +77,7 @@ fn resolve_format_scope(
     }
 }
 
+#[cfg(test)]
 fn scope_query_from_para_style(para: Option<&str>, style: Option<&str>) -> ScopeQuery {
     ScopeQuery {
         paras: para.map(|p| vec![p.to_string()]).unwrap_or_default(),
@@ -145,11 +146,6 @@ pub fn build_para_scope(
         let sel = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
         Ok(ParaScope::Single(sel))
     }
-}
-
-#[allow(dead_code)]
-pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> Result<(), String> {
-    cmd_format_inspect_with_scope(path, range, &ScopeQuery::default(), json_out)
 }
 
 pub fn cmd_format_inspect_with_scope(
@@ -368,55 +364,8 @@ pub fn apply_replace_font(
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_format_text(
-    input: &Path,
-    output: Option<&Path>,
-    all: bool,
-    include_tables: bool,
-    range: Option<&str>,
-    para: Option<&str>,
-    anchor: Option<&str>,
-    style: Option<&str>,
-    font: Option<&str>,
-    east_asia: Option<&str>,
-    size: Option<&str>,
-    color: Option<&str>,
-    bold: Option<bool>,
-    italic: Option<bool>,
-    underline: Option<&str>,
-    highlight: Option<&str>,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_format_text_with_opts(
-        input,
-        output,
-        all,
-        include_tables,
-        range,
-        para,
-        anchor,
-        style,
-        font,
-        east_asia,
-        size,
-        color,
-        bold,
-        italic,
-        None,
-        underline,
-        highlight,
-        false,
-        false,
-        None,
-        commit,
-        json_out,
-    )
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_text_with_opts(
     input: &Path,
     output: Option<&Path>,
@@ -657,7 +606,8 @@ pub fn cmd_format_text_with_scope(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_format_para(
     input: &Path,
     output: Option<&Path>,
@@ -721,7 +671,8 @@ pub fn cmd_format_para(
     )
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_format_para_with_opts(
     input: &Path,
     output: Option<&Path>,
@@ -1796,28 +1747,6 @@ pub fn apply_format_style_set_with_opts(
     })
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_format_style_set(
-    input: &Path,
-    output: Option<&Path>,
-    style_id: &str,
-    range: Option<&str>,
-    font: Option<&str>,
-    east_asia: Option<&str>,
-    size_str: Option<&str>,
-    bold: Option<bool>,
-    italic: Option<bool>,
-    color: Option<&str>,
-    align: Option<&str>,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_format_style_set_with_opts(
-        input, output, style_id, range, font, east_asia, size_str, bold, italic, color, align,
-        false, commit, json_out,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_format_style_set_with_opts(
     input: &Path,
@@ -1889,27 +1818,6 @@ pub fn apply_format_clear(pkg: &mut DocxPackage, range: &str) -> Result<usize, S
     let updated = clear_direct_formatting(&doc_xml, s, e).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(e.saturating_sub(s))
-}
-
-#[allow(dead_code)]
-pub fn cmd_format_clear(
-    input: &Path,
-    output: Option<&Path>,
-    range: &str,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_format_clear_with_scope(
-        input,
-        output,
-        false,
-        false,
-        Some(range),
-        None,
-        &ScopeQuery::default(),
-        commit,
-        json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2140,28 +2048,6 @@ pub fn apply_format_toc_with_opts(
         toc_styles,
         warnings: toc_rep.warnings,
     })
-}
-
-#[allow(dead_code)]
-pub fn cmd_format_toc(
-    input: &Path,
-    output: Option<&Path>,
-    kind_raw: &str,
-    after: Option<&str>,
-    title: Option<&str>,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_format_toc_with_opts(
-        input,
-        output,
-        kind_raw,
-        after,
-        title,
-        &FormatTocOptions::default(),
-        commit,
-        json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2933,54 +2819,6 @@ pub fn cmd_header_footer_unlink(
         );
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-pub fn apply_format_math(
-    pkg: &mut DocxPackage,
-    font: &str,
-    fix_minus: bool,
-    normalize_sty: bool,
-) -> Result<MathFormatReport, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let opts = MathFormatOptions {
-        font: font.to_string(),
-        fix_minus,
-        normalize_sty,
-        ..Default::default()
-    };
-    let (updated, rep) = format_math(&doc_xml, &opts).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    Ok(rep)
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_format_math(
-    input: &Path,
-    output: Option<&Path>,
-    font: &str,
-    fix_minus: bool,
-    normalize_sty: bool,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_format_math_with_scope(
-        input,
-        output,
-        false,
-        false,
-        None,
-        None,
-        &ScopeQuery::default(),
-        font,
-        fix_minus,
-        normalize_sty,
-        &[],
-        commit,
-        json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

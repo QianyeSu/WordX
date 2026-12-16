@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_bridge::{WordBridge, select_bridge};
@@ -1202,7 +1202,7 @@ pub fn search_docx_parts(
 }
 
 /// Searches paragraphs in a single part or `--part all`, optionally scoped to `--section <HEADING>`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn search_docx_parts_with_section(
     pkg: &DocxPackage,
     cached_doc: Option<(&str, &DocumentIndex)>,
@@ -2323,7 +2323,8 @@ fn build_read_page_from_selected(
     Ok((page, start_p, end_p))
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_read_with_opts(
     path: &Path,
     slice_opts: &ReadSliceOptions<'_>,
@@ -2502,29 +2503,65 @@ pub fn parse_range(range: Option<&str>, total: usize) -> Result<(usize, usize), 
     }
 }
 
-#[inline]
-fn push_visible_compact_char(
-    ch: char,
+struct CompactParaCursor {
     view: ReadView,
-    del_depth: usize,
     ins_depth: usize,
+    del_depth: usize,
     field_depth: usize,
     field_after_sep: bool,
-    out: &mut String,
-    field_disp: &mut String,
-) {
-    let visible = match view {
-        ReadView::Final => del_depth == 0,
-        ReadView::Original => ins_depth == 0,
-        ReadView::Markup => true,
-    };
-    if !visible {
-        return;
+    run_fld_begin: bool,
+    run_fld_sep: bool,
+    run_fld_end: bool,
+    out: String,
+    field_disp: String,
+}
+
+impl CompactParaCursor {
+    fn is_visible(&self) -> bool {
+        match self.view {
+            ReadView::Final => self.del_depth == 0,
+            ReadView::Original => self.ins_depth == 0,
+            ReadView::Markup => true,
+        }
     }
-    if field_depth > 0 && field_after_sep {
-        field_disp.push(ch);
-    } else if field_depth == 0 {
-        out.push(ch);
+
+    #[inline]
+    fn push_visible_char(&mut self, ch: char) {
+        if !self.is_visible() {
+            return;
+        }
+        if self.field_depth > 0 && self.field_after_sep {
+            self.field_disp.push(ch);
+        } else if self.field_depth == 0 {
+            self.out.push(ch);
+        }
+    }
+
+    fn handle_inline_elem(&mut self, e: &BytesStart<'_>) {
+        match e.name().as_ref() {
+            "w:tab" => self.push_visible_char('\t'),
+            "w:br" | "w:cr" => self.push_visible_char(' '),
+            "w:noBreakHyphen" => self.push_visible_char('\u{2011}'),
+            "w:softHyphen" => {}
+            "w:sym" => {
+                if let Some(ch) = decode_w_sym_elem(e) {
+                    self.push_visible_char(ch);
+                }
+            }
+            "w:fldChar" => {
+                for a in e.attributes().flatten() {
+                    if a.key.as_ref() == "w:fldCharType" {
+                        match a.value.as_ref() {
+                            "begin" => self.run_fld_begin = true,
+                            "separate" => self.run_fld_sep = true,
+                            "end" => self.run_fld_end = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2532,9 +2569,18 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
 
-    let mut out = String::new();
-    let mut ins_depth = 0usize;
-    let mut del_depth = 0usize;
+    let mut cur = CompactParaCursor {
+        view,
+        ins_depth: 0,
+        del_depth: 0,
+        field_depth: 0,
+        field_after_sep: false,
+        run_fld_begin: false,
+        run_fld_sep: false,
+        run_fld_end: false,
+        out: String::new(),
+        field_disp: String::new(),
+    };
     let mut fallback_depth = 0usize;
     let mut txbx_depth = 0usize;
     let mut in_wt = false;
@@ -2545,14 +2591,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
     let mut math_depth = 0usize;
     let mut math_start = 0usize;
     let mut math_is_display = false;
-
-    let mut field_depth = 0usize;
     let mut field_instr = String::new();
-    let mut field_disp = String::new();
-    let mut field_after_sep = false;
-    let mut run_fld_begin = false;
-    let mut run_fld_sep = false;
-    let mut run_fld_end = false;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -2598,149 +2637,33 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     }
                     "w:drawing" => in_drawing = true,
                     "w:ins" => {
-                        ins_depth += 1;
-                        if view == ReadView::Markup {
-                            out.push_str("{+");
+                        cur.ins_depth += 1;
+                        if cur.view == ReadView::Markup {
+                            cur.out.push_str("{+");
                         }
                     }
                     "w:del" => {
-                        del_depth += 1;
-                        if view == ReadView::Markup {
-                            out.push_str("{-");
+                        cur.del_depth += 1;
+                        if cur.view == ReadView::Markup {
+                            cur.out.push_str("{-");
                         }
                     }
                     "w:r" => {
-                        run_fld_begin = false;
-                        run_fld_sep = false;
-                        run_fld_end = false;
+                        cur.run_fld_begin = false;
+                        cur.run_fld_sep = false;
+                        cur.run_fld_end = false;
                     }
                     "w:t" => in_wt = true,
                     "w:delText" => in_del_text = true,
                     "w:instrText" => in_instr = true,
-                    "w:tab" => push_visible_compact_char(
-                        '\t',
-                        view,
-                        del_depth,
-                        ins_depth,
-                        field_depth,
-                        field_after_sep,
-                        &mut out,
-                        &mut field_disp,
-                    ),
-                    "w:br" | "w:cr" => push_visible_compact_char(
-                        ' ',
-                        view,
-                        del_depth,
-                        ins_depth,
-                        field_depth,
-                        field_after_sep,
-                        &mut out,
-                        &mut field_disp,
-                    ),
-                    "w:noBreakHyphen" => push_visible_compact_char(
-                        '\u{2011}',
-                        view,
-                        del_depth,
-                        ins_depth,
-                        field_depth,
-                        field_after_sep,
-                        &mut out,
-                        &mut field_disp,
-                    ),
-                    "w:softHyphen" => {}
-                    "w:sym" => {
-                        if let Some(ch) = decode_w_sym_elem(e) {
-                            push_visible_compact_char(
-                                ch,
-                                view,
-                                del_depth,
-                                ins_depth,
-                                field_depth,
-                                field_after_sep,
-                                &mut out,
-                                &mut field_disp,
-                            );
-                        }
-                    }
-                    "w:fldChar" => {
-                        for a in e.attributes().flatten() {
-                            if a.key.as_ref() == "w:fldCharType" {
-                                match a.value.as_ref() {
-                                    "begin" => run_fld_begin = true,
-                                    "separate" => run_fld_sep = true,
-                                    "end" => run_fld_end = true,
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+                    _ => cur.handle_inline_elem(e),
                 }
             }
             Event::Empty(ref e) => {
                 if fallback_depth > 0 || txbx_depth > 0 || math_depth > 0 || in_drawing {
                     continue;
                 }
-                match e.name().as_ref() {
-                    "w:fldChar" => {
-                        for a in e.attributes().flatten() {
-                            if a.key.as_ref() == "w:fldCharType" {
-                                match a.value.as_ref() {
-                                    "begin" => run_fld_begin = true,
-                                    "separate" => run_fld_sep = true,
-                                    "end" => run_fld_end = true,
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    "w:tab" => push_visible_compact_char(
-                        '\t',
-                        view,
-                        del_depth,
-                        ins_depth,
-                        field_depth,
-                        field_after_sep,
-                        &mut out,
-                        &mut field_disp,
-                    ),
-                    "w:br" | "w:cr" => push_visible_compact_char(
-                        ' ',
-                        view,
-                        del_depth,
-                        ins_depth,
-                        field_depth,
-                        field_after_sep,
-                        &mut out,
-                        &mut field_disp,
-                    ),
-                    "w:noBreakHyphen" => push_visible_compact_char(
-                        '\u{2011}',
-                        view,
-                        del_depth,
-                        ins_depth,
-                        field_depth,
-                        field_after_sep,
-                        &mut out,
-                        &mut field_disp,
-                    ),
-                    "w:softHyphen" => {}
-                    "w:sym" => {
-                        if let Some(ch) = decode_w_sym_elem(e) {
-                            push_visible_compact_char(
-                                ch,
-                                view,
-                                del_depth,
-                                ins_depth,
-                                field_depth,
-                                field_after_sep,
-                                &mut out,
-                                &mut field_disp,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
+                cur.handle_inline_elem(e);
             }
             Event::Text(_) | Event::GeneralRef(_) => {
                 if fallback_depth > 0 || txbx_depth > 0 || math_depth > 0 || in_drawing {
@@ -2754,23 +2677,18 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     },
                     _ => unreachable!(),
                 };
-                if in_instr && field_depth > 0 {
+                if in_instr && cur.field_depth > 0 {
                     field_instr.push_str(&t);
                     continue;
                 }
-                let visible = match view {
-                    ReadView::Final => del_depth == 0,
-                    ReadView::Original => ins_depth == 0,
-                    ReadView::Markup => true,
-                };
-                if !visible {
+                if !cur.is_visible() {
                     continue;
                 }
-                if (in_wt && del_depth == 0) || (in_del_text && del_depth > 0) {
-                    if field_depth > 0 && field_after_sep {
-                        field_disp.push_str(&t);
-                    } else if field_depth == 0 {
-                        out.push_str(&t);
+                if (in_wt && cur.del_depth == 0) || (in_del_text && cur.del_depth > 0) {
+                    if cur.field_depth > 0 && cur.field_after_sep {
+                        cur.field_disp.push_str(&t);
+                    } else if cur.field_depth == 0 {
+                        cur.out.push_str(&t);
                     }
                 }
             }
@@ -2793,20 +2711,13 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                 if math_depth > 0 {
                     if matches!(qn.as_ref(), "m:oMath" | "m:oMathPara") {
                         math_depth -= 1;
-                        if math_depth == 0 {
-                            let visible = match view {
-                                ReadView::Final => del_depth == 0,
-                                ReadView::Original => ins_depth == 0,
-                                ReadView::Markup => true,
-                            };
-                            if visible {
-                                let frag = &para_xml[math_start..ev_end];
-                                let latex = extract_readable_math(frag);
-                                if math_is_display {
-                                    out.push_str(&format!("$${latex}$$"));
-                                } else {
-                                    out.push_str(&format!("${latex}$"));
-                                }
+                        if math_depth == 0 && cur.is_visible() {
+                            let frag = &para_xml[math_start..ev_end];
+                            let latex = extract_readable_math(frag);
+                            if math_is_display {
+                                cur.out.push_str(&format!("$${latex}$$"));
+                            } else {
+                                cur.out.push_str(&format!("${latex}$"));
                             }
                         }
                     }
@@ -2815,74 +2726,74 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                 match qn.as_ref() {
                     "w:drawing" => {
                         in_drawing = false;
-                        out.push_str("[Figure]");
+                        cur.out.push_str("[Figure]");
                     }
                     "w:t" => in_wt = false,
                     "w:delText" => in_del_text = false,
                     "w:instrText" => in_instr = false,
                     "w:r" => {
-                        if run_fld_begin {
-                            if field_depth == 0 {
+                        if cur.run_fld_begin {
+                            if cur.field_depth == 0 {
                                 field_instr.clear();
-                                field_disp.clear();
-                                field_after_sep = false;
+                                cur.field_disp.clear();
+                                cur.field_after_sep = false;
                             }
-                            field_depth += 1;
-                        } else if run_fld_sep && field_depth == 1 {
-                            field_after_sep = true;
-                        } else if run_fld_end && field_depth > 0 {
-                            field_depth -= 1;
-                            if field_depth == 0 {
+                            cur.field_depth += 1;
+                        } else if cur.run_fld_sep && cur.field_depth == 1 {
+                            cur.field_after_sep = true;
+                        } else if cur.run_fld_end && cur.field_depth > 0 {
+                            cur.field_depth -= 1;
+                            if cur.field_depth == 0 {
                                 let kind = classify_instr(&field_instr);
                                 let marker = match kind {
                                     CitationKind::ZoteroItem => {
                                         let (_, keys) = extract_zotero_metadata(&field_instr);
                                         if keys.is_empty() {
-                                            format!("[@zot|{}]", field_disp.trim())
+                                            format!("[@zot|{}]", cur.field_disp.trim())
                                         } else {
                                             format!(
                                                 "[@zot:{}|{}]",
                                                 keys.join(","),
-                                                field_disp.trim()
+                                                cur.field_disp.trim()
                                             )
                                         }
                                     }
                                     CitationKind::ZoteroBibl => "[@zot:BIBLIOGRAPHY]".to_string(),
                                     CitationKind::EndNoteCite => {
-                                        format!("[@en|{}]", field_disp.trim())
+                                        format!("[@en|{}]", cur.field_disp.trim())
                                     }
                                     CitationKind::EndNoteReflist => {
                                         "[@en:BIBLIOGRAPHY]".to_string()
                                     }
                                     CitationKind::MendeleyLegacy | CitationKind::MendeleySdt => {
-                                        format!("[@mendeley|{}]", field_disp.trim())
+                                        format!("[@mendeley|{}]", cur.field_disp.trim())
                                     }
                                     CitationKind::NoteExpressRef => {
-                                        format!("[@ne|{}]", field_disp.trim())
+                                        format!("[@ne|{}]", cur.field_disp.trim())
                                     }
                                     CitationKind::NoteExpressBib => {
                                         "[@ne:BIBLIOGRAPHY]".to_string()
                                     }
                                     CitationKind::WordBuiltIn => {
-                                        format!("[@cite|{}]", field_disp.trim())
+                                        format!("[@cite|{}]", cur.field_disp.trim())
                                     }
-                                    CitationKind::OtherField => field_disp.clone(),
+                                    CitationKind::OtherField => cur.field_disp.clone(),
                                 };
-                                out.push_str(&marker);
+                                cur.out.push_str(&marker);
                             }
                         }
                     }
                     "w:ins" => {
-                        if view == ReadView::Markup {
-                            out.push_str("+}");
+                        if cur.view == ReadView::Markup {
+                            cur.out.push_str("+}");
                         }
-                        ins_depth = ins_depth.saturating_sub(1);
+                        cur.ins_depth = cur.ins_depth.saturating_sub(1);
                     }
                     "w:del" => {
-                        if view == ReadView::Markup {
-                            out.push_str("-}");
+                        if cur.view == ReadView::Markup {
+                            cur.out.push_str("-}");
                         }
-                        del_depth = del_depth.saturating_sub(1);
+                        cur.del_depth = cur.del_depth.saturating_sub(1);
                     }
                     _ => {}
                 }
@@ -2891,7 +2802,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
         }
     }
 
-    out
+    cur.out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4493,24 +4404,6 @@ pub fn lint_exceeds_threshold(issues: &[LintIssue], fail_on: FailOn) -> bool {
     }
 }
 
-#[allow(dead_code)]
-pub fn cmd_lint(
-    path: &Path,
-    profile: LintProfile,
-    fail_on: FailOn,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_lint_with_scope(
-        path,
-        profile,
-        fail_on,
-        None,
-        &ScopeQuery::default(),
-        true,
-        json_out,
-    )
-}
-
 pub fn cmd_lint_with_scope(
     path: &Path,
     profile: LintProfile,
@@ -5121,16 +5014,6 @@ pub fn apply_cite_unlink(
     Ok(total)
 }
 
-#[allow(dead_code)]
-pub fn cmd_cite_unlink(
-    input: &Path,
-    output: &Path,
-    kinds_raw: &str,
-    commit: CommitOptions,
-) -> Result<(), String> {
-    cmd_cite_unlink_with_opts(input, output, kinds_raw, commit, false)
-}
-
 pub fn cmd_cite_unlink_with_opts(
     input: &Path,
     output: &Path,
@@ -5198,11 +5081,6 @@ pub fn cmd_cite_unlink_with_opts(
         );
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-pub fn cmd_math_render(latex: &str, display: bool) -> Result<(), String> {
-    cmd_math_render_with_mode(latex, if display { Some(true) } else { None })
 }
 
 pub fn cmd_math_render_with_mode(
@@ -5430,20 +5308,6 @@ pub fn extract_locate_needle(para_xml: &str) -> Option<String> {
         }
     }
     Some(truncated.trim_end().to_string())
-}
-
-#[allow(dead_code)]
-pub fn cmd_locate(
-    path: &Path,
-    query: Option<&str>,
-    para: Option<&str>,
-    json_out: bool,
-) -> Result<(), String> {
-    let scope = ScopeQuery {
-        paras: para.map(|p| vec![p.to_string()]).unwrap_or_default(),
-        ..Default::default()
-    };
-    cmd_locate_with_scope_and_bridge(path, query, None, &scope, json_out, None)
 }
 
 pub fn cmd_locate_with_scope_and_bridge(
@@ -5783,7 +5647,7 @@ pub fn apply_new_from_md(
 
     let mut pkg = DocxPackage::from_bytes(scaffold_bytes).map_err(|e| e.to_string())?;
     let md_rep = {
-        let mut store = PkgWriteStore(&mut pkg);
+        let mut store = PkgStore(&mut pkg);
         append_markdown_to_pkg_ext(
             &mut store,
             &md_content,
@@ -6072,61 +5936,39 @@ pub fn cmd_textbox_replace_text(
     Ok(())
 }
 
-pub(crate) struct PkgReadStore<'a>(pub(crate) &'a DocxPackage);
+pub(crate) struct PkgStore<T>(pub(crate) T);
 
-impl MergePackageRead for PkgReadStore<'_> {
+impl<T: std::borrow::Borrow<DocxPackage>> MergePackageRead for PkgStore<T> {
     fn has_part(&self, name: &str) -> bool {
-        self.0.has_part(name)
+        self.0.borrow().has_part(name)
     }
 
     fn part_names(&self) -> Vec<String> {
-        self.0.part_names()
+        self.0.borrow().part_names()
     }
 
     fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
         self.0
+            .borrow()
             .read_part_string(name)
             .map_err(|e| ReviewError::Edit(e.to_string()))
     }
 
     fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, ReviewError> {
         self.0
+            .borrow()
             .read_part_bytes(name)
             .map_err(|e| ReviewError::Edit(e.to_string()))
     }
 }
 
-pub(crate) struct PkgWriteStore<'a>(pub(crate) &'a mut DocxPackage);
-
-impl MergePackageRead for PkgWriteStore<'_> {
-    fn has_part(&self, name: &str) -> bool {
-        self.0.has_part(name)
-    }
-
-    fn part_names(&self) -> Vec<String> {
-        self.0.part_names()
-    }
-
-    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
-        self.0
-            .read_part_string(name)
-            .map_err(|e| ReviewError::Edit(e.to_string()))
-    }
-
-    fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, ReviewError> {
-        self.0
-            .read_part_bytes(name)
-            .map_err(|e| ReviewError::Edit(e.to_string()))
-    }
-}
-
-impl MergePackageWrite for PkgWriteStore<'_> {
+impl<T: std::borrow::BorrowMut<DocxPackage>> MergePackageWrite for PkgStore<T> {
     fn set_part_string(&mut self, name: &str, content: &str) {
-        self.0.set_part_string(name, content);
+        self.0.borrow_mut().set_part_string(name, content);
     }
 
     fn set_part_bytes(&mut self, name: &str, data: Vec<u8>) {
-        self.0.set_part_bytes(name, data);
+        self.0.borrow_mut().set_part_bytes(name, data);
     }
 }
 
@@ -6152,9 +5994,9 @@ pub fn apply_merge(
     for p in part_paths {
         opened_parts.push(DocxPackage::open(p).map_err(|e| e.to_string())?);
     }
-    let stores: Vec<PkgReadStore<'_>> = opened_parts.iter().map(PkgReadStore).collect();
-    let refs: Vec<&PkgReadStore<'_>> = stores.iter().collect();
-    let mut base_store = PkgWriteStore(base_pkg);
+    let stores: Vec<PkgStore<&DocxPackage>> = opened_parts.iter().map(PkgStore).collect();
+    let refs: Vec<&PkgStore<&DocxPackage>> = stores.iter().collect();
+    let mut base_store = PkgStore(base_pkg);
     merge_packages(
         &mut base_store,
         &refs,

@@ -64,6 +64,13 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn open_test_sqlite_db(path: &std::path::Path) -> rusqlite::Connection {
+    // Test fixture helper opening writable temporary SQLite databases.
+    rusqlite::Connection::open(path).unwrap()
+}
+
 use thiserror::Error;
 
 pub use audit::{

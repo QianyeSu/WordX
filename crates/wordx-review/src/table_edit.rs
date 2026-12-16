@@ -5,7 +5,7 @@ use wordx_span::{
     ByteSpan, DocumentIndex, OMML_NS_URI, PatchSet, RunBuilder, TableCellSpan, TableRowSpan,
     ensure_part_xmlns, escape_xml_attr, escape_xml_text, extract_editable_clusters,
     extract_para_style_template, inject_ppr_revision_marker, parse_table_structure,
-    space_preserve_attr, verify_well_formed_xml,
+    verify_well_formed_xml,
 };
 
 use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text, resolve_paragraph};
@@ -298,13 +298,6 @@ fn plan_tr_pr_marker_patch(
     Ok(Some((span, rendered)))
 }
 
-fn build_del_run_xml(rpr_xml: Option<&str>, text: &str) -> String {
-    let rpr = rpr_xml.unwrap_or("");
-    let space_attr = space_preserve_attr(text);
-    let escaped = escape_xml_text(text);
-    format!("<w:r>{rpr}<w:delText{space_attr}>{escaped}</w:delText></w:r>")
-}
-
 /// Replaces the text content of logical cell `(row_idx, col_idx)` in `table_idx`,
 /// resolving `col_idx` with `<w:gridSpan>` awareness while preserving `<w:tcPr>` borders/widths
 /// and the first paragraph's `<w:pPr>` + `<w:rPr>`. Multi-line values (`\n`) produce one styled
@@ -576,47 +569,7 @@ pub fn table_delete_row_tracked(
         for para_span in &cell.paragraph_spans {
             let clusters = extract_editable_clusters(doc_xml, *para_span)?;
             for cluster in &clusters {
-                if cluster.runs.is_empty() {
-                    continue;
-                }
-                let mut del_runs = String::new();
-                for r in &cluster.runs {
-                    del_runs.push_str(&build_del_run_xml(r.rpr_xml.as_deref(), &r.text));
-                }
-                let del_xml = tb.wrap_deletion(&del_runs)?;
-                let first = cluster.runs.first().unwrap();
-                let last = cluster.runs.last().unwrap();
-                if let Some(ins) = &cluster.ins_wrapper {
-                    let at_start = first.run_span.start == ins.ins_span.start + ins.open_tag.len();
-                    let at_end = last.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-                    let s = if at_start {
-                        ins.ins_span.start
-                    } else {
-                        first.run_span.start
-                    };
-                    let e = if at_end {
-                        ins.ins_span.end
-                    } else {
-                        last.run_span.end
-                    };
-                    let mut repl = String::new();
-                    if !at_start {
-                        repl.push_str("</w:ins>");
-                    }
-                    repl.push_str(&del_xml);
-                    if !at_end {
-                        repl.push_str(&ins.open_tag);
-                    }
-                    patches.replace(ByteSpan { start: s, end: e }, repl);
-                } else {
-                    patches.replace(
-                        ByteSpan {
-                            start: first.run_span.start,
-                            end: last.run_span.end,
-                        },
-                        del_xml,
-                    );
-                }
+                crate::track::patch_cluster_deletion(cluster, &mut patches, &mut tb)?;
             }
         }
     }
@@ -1918,42 +1871,6 @@ pub struct TablePropsSpec {
     pub fit_text: Option<bool>,
 }
 
-fn ppr_child_rank(name: &str) -> u8 {
-    match name {
-        "w:pStyle" => 1,
-        "w:keepNext" => 2,
-        "w:keepLines" => 3,
-        "w:pageBreakBefore" => 4,
-        "w:framePr" => 5,
-        "w:widowControl" => 6,
-        "w:numPr" => 9,
-        "w:suppressLineNumbers" => 10,
-        "w:pBdr" => 11,
-        "w:shd" => 12,
-        "w:tabs" => 13,
-        "w:suppressAutoHyphens" => 14,
-        "w:kinsoku" => 15,
-        "w:wordWrap" => 16,
-        "w:overflowPunct" => 17,
-        "w:autoSpaceDE" => 18,
-        "w:autoSpaceDN" => 19,
-        "w:bidi" => 20,
-        "w:adjustRightInd" => 22,
-        "w:snapToGrid" => 23,
-        "w:spacing" => 24,
-        "w:ind" => 25,
-        "w:contextualSpacing" => 26,
-        "w:jc" => 28,
-        "w:textDirection" => 29,
-        "w:textAlignment" => 30,
-        "w:outlineLvl" => 32,
-        "w:rPr" => 40,
-        "w:sectPr" => 45,
-        "w:pPrChange" => 48,
-        _ => 35,
-    }
-}
-
 fn patch_paragraph_h_align(
     doc_xml: &str,
     patches: &mut PatchSet,
@@ -2027,7 +1944,7 @@ fn patch_paragraph_h_align(
             &mut children,
             "w:jc",
             format!(r#"<w:jc w:val="{jc_val}"/>"#),
-            ppr_child_rank,
+            crate::format::ppr_rank,
         );
         patches.replace(sp, render_pr_container("w:pPr", &children));
     } else if let Some(open_end) = p_open_end {

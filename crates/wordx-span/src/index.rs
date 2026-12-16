@@ -349,6 +349,34 @@ struct ActiveFallbackTxbx {
     in_del_t: bool,
 }
 
+impl ActiveFallbackTxbx {
+    #[inline]
+    fn push_inline_char(&mut self, ch: char) {
+        if let Some(p) = self.p_stack.last_mut() {
+            if self.del_depth == 0 {
+                p.plain_text.push(ch);
+                p.final_text.push(ch);
+            }
+            if self.ins_depth == 0 {
+                p.original_text.push(ch);
+            }
+        }
+    }
+
+    #[inline]
+    fn handle_inline_char_tag(&mut self, qname: &str, e: &quick_xml::events::BytesStart<'_>) {
+        match qname {
+            "w:noBreakHyphen" => self.push_inline_char('\u{2011}'),
+            "w:sym" => {
+                if let Some(ch) = decode_w_sym_elem(e) {
+                    self.push_inline_char(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct FallbackTextboxTracker {
     vml_stack: Vec<ShapeMeta>,
@@ -397,30 +425,7 @@ impl FallbackTextboxTracker {
                 "w:del" | "w:moveFrom" => active.del_depth += 1,
                 "w:t" => active.in_t = true,
                 "w:delText" => active.in_del_t = true,
-                "w:noBreakHyphen" => {
-                    if let Some(p) = active.p_stack.last_mut() {
-                        if active.del_depth == 0 {
-                            p.plain_text.push('\u{2011}');
-                            p.final_text.push('\u{2011}');
-                        }
-                        if active.ins_depth == 0 {
-                            p.original_text.push('\u{2011}');
-                        }
-                    }
-                }
-                "w:sym" => {
-                    if let Some(ch) = decode_w_sym_elem(e) {
-                        if let Some(p) = active.p_stack.last_mut() {
-                            if active.del_depth == 0 {
-                                p.plain_text.push(ch);
-                                p.final_text.push(ch);
-                            }
-                            if active.ins_depth == 0 {
-                                p.original_text.push(ch);
-                            }
-                        }
-                    }
-                }
+                "w:noBreakHyphen" | "w:sym" => active.handle_inline_char_tag(qname, e),
                 _ => {}
             }
         }
@@ -491,41 +496,8 @@ impl FallbackTextboxTracker {
                         }
                     }
                 }
-                "w:tab" => {
-                    if let Some(p) = active.p_stack.last_mut() {
-                        if active.del_depth == 0 {
-                            p.plain_text.push('\t');
-                            p.final_text.push('\t');
-                        }
-                        if active.ins_depth == 0 {
-                            p.original_text.push('\t');
-                        }
-                    }
-                }
-                "w:noBreakHyphen" => {
-                    if let Some(p) = active.p_stack.last_mut() {
-                        if active.del_depth == 0 {
-                            p.plain_text.push('\u{2011}');
-                            p.final_text.push('\u{2011}');
-                        }
-                        if active.ins_depth == 0 {
-                            p.original_text.push('\u{2011}');
-                        }
-                    }
-                }
-                "w:sym" => {
-                    if let Some(ch) = decode_w_sym_elem(e) {
-                        if let Some(p) = active.p_stack.last_mut() {
-                            if active.del_depth == 0 {
-                                p.plain_text.push(ch);
-                                p.final_text.push(ch);
-                            }
-                            if active.ins_depth == 0 {
-                                p.original_text.push(ch);
-                            }
-                        }
-                    }
-                }
+                "w:tab" => active.push_inline_char('\t'),
+                "w:noBreakHyphen" | "w:sym" => active.handle_inline_char_tag(qname, e),
                 _ => {}
             }
         }
@@ -1032,6 +1004,284 @@ fn record_revision_attrs(
     rev_id
 }
 
+#[derive(Default)]
+struct RevisionTracker {
+    stats: RevisionStats,
+    seen_ids: std::collections::HashSet<String>,
+    open_move_from_ranges: std::collections::HashSet<String>,
+    open_move_to_ranges: std::collections::HashSet<String>,
+    ins_depth: usize,
+    del_depth: usize,
+    pr_change_depth: usize,
+}
+
+impl RevisionTracker {
+    #[inline]
+    fn in_revision(&self) -> bool {
+        self.ins_depth > 0 || self.del_depth > 0
+    }
+
+    #[inline]
+    fn handle_tag(
+        &mut self,
+        qname: &str,
+        e: &quick_xml::events::BytesStart<'_>,
+        is_start: bool,
+        rpr_depth: usize,
+        p_stack: &mut [ActivePara],
+    ) -> bool {
+        match qname {
+            "w:ins" => {
+                if is_start {
+                    self.ins_depth += 1;
+                }
+                self.stats.ins_count += 1;
+                record_revision_attrs(e, &mut self.seen_ids, &mut self.stats);
+                if let Some(p) = p_stack.last_mut() {
+                    p.has_revisions = true;
+                }
+                true
+            }
+            "w:del" => {
+                if is_start {
+                    self.del_depth += 1;
+                }
+                self.stats.del_count += 1;
+                record_revision_attrs(e, &mut self.seen_ids, &mut self.stats);
+                if let Some(p) = p_stack.last_mut() {
+                    p.has_revisions = true;
+                }
+                true
+            }
+            "w:moveFrom" => {
+                if is_start {
+                    self.del_depth += 1;
+                }
+                self.stats.move_from_count += 1;
+                record_revision_attrs(e, &mut self.seen_ids, &mut self.stats);
+                if let Some(p) = p_stack.last_mut() {
+                    p.has_revisions = true;
+                }
+                true
+            }
+            "w:moveTo" => {
+                if is_start {
+                    self.ins_depth += 1;
+                }
+                self.stats.move_to_count += 1;
+                record_revision_attrs(e, &mut self.seen_ids, &mut self.stats);
+                if let Some(p) = p_stack.last_mut() {
+                    p.has_revisions = true;
+                }
+                true
+            }
+            "w:moveFromRangeStart" => {
+                if let Some(id) = record_revision_attrs(e, &mut self.seen_ids, &mut self.stats) {
+                    self.open_move_from_ranges.insert(id);
+                }
+                if let Some(p) = p_stack.last_mut() {
+                    p.has_revisions = true;
+                }
+                true
+            }
+            "w:moveFromRangeEnd" => {
+                if let Some(id) = extract_w_id(e) {
+                    if !self.open_move_from_ranges.remove(&id) {
+                        self.stats
+                            .unpaired_move_markers
+                            .push(format!("moveFromRangeEnd:{id}"));
+                    }
+                }
+                true
+            }
+            "w:moveToRangeStart" => {
+                if let Some(id) = record_revision_attrs(e, &mut self.seen_ids, &mut self.stats) {
+                    self.open_move_to_ranges.insert(id);
+                }
+                if let Some(p) = p_stack.last_mut() {
+                    p.has_revisions = true;
+                }
+                true
+            }
+            "w:moveToRangeEnd" => {
+                if let Some(id) = extract_w_id(e) {
+                    if !self.open_move_to_ranges.remove(&id) {
+                        self.stats
+                            .unpaired_move_markers
+                            .push(format!("moveToRangeEnd:{id}"));
+                    }
+                }
+                true
+            }
+            "w:tblGridChange" => {
+                self.stats.tbl_grid_change_count += 1;
+                record_revision_attrs(e, &mut self.seen_ids, &mut self.stats);
+                true
+            }
+            "w:rPrChange" | "w:pPrChange" => {
+                if is_start {
+                    self.pr_change_depth += 1;
+                }
+                record_revision_attrs(e, &mut self.seen_ids, &mut self.stats);
+                true
+            }
+            "w:sectPrChange" | "w:tblPrChange" | "w:tcPrChange" | "w:trPrChange" => {
+                record_revision_attrs(e, &mut self.seen_ids, &mut self.stats);
+                true
+            }
+            "w:vanish" | "w:webHidden" => {
+                if rpr_depth > 0 && self.pr_change_depth == 0 && is_on_off_enabled(e) {
+                    if let Some(p) = p_stack.last_mut() {
+                        p.has_hidden_text = true;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finish(mut self) -> RevisionStats {
+        for id in self.open_move_from_ranges {
+            self.stats
+                .unpaired_move_markers
+                .push(format!("moveFromRangeStart:{id}"));
+        }
+        for id in self.open_move_to_ranges {
+            self.stats
+                .unpaired_move_markers
+                .push(format!("moveToRangeStart:{id}"));
+        }
+        self.stats.unpaired_move_markers.sort();
+        self.stats
+    }
+}
+
+#[inline]
+fn handle_bookmark_tag(
+    qname: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    ev_start: usize,
+    ev_end: usize,
+    p_stack: &[ActivePara],
+    bookmarks: &mut Vec<BookmarkSpan>,
+) -> bool {
+    match qname {
+        "w:bookmarkStart" => {
+            let mut bm_id = None;
+            let mut bm_name = None;
+            for attr in e.attributes().flatten() {
+                match attr.key.as_ref() {
+                    "w:id" => bm_id = Some(attr_str(&attr)),
+                    "w:name" => bm_name = Some(attr_str(&attr)),
+                    _ => {}
+                }
+            }
+            if let (Some(id), Some(name)) = (bm_id, bm_name) {
+                bookmarks.push(BookmarkSpan {
+                    id,
+                    name,
+                    para_idx: p_stack.last().map(|p| p.index),
+                    start_span: ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    },
+                    end_span: None,
+                });
+            }
+            true
+        }
+        "w:bookmarkEnd" => {
+            for attr in e.attributes().flatten() {
+                if attr.key.as_ref() == "w:id" {
+                    let id = attr_str(&attr);
+                    if let Some(bm) = bookmarks
+                        .iter_mut()
+                        .rev()
+                        .find(|b| b.id == id && b.end_span.is_none())
+                    {
+                        bm.end_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn push_doc_inline_char(
+    ch: char,
+    ins_depth: usize,
+    del_depth: usize,
+    p_stack: &mut [ActivePara],
+    field_stack: &mut [ActiveField],
+    simple_field_stack: &mut [ActiveSimpleField],
+) {
+    if let Some(p) = p_stack.last_mut() {
+        if del_depth == 0 {
+            p.plain_text.push(ch);
+            p.final_text.push(ch);
+        }
+        if ins_depth == 0 {
+            p.original_text.push(ch);
+        }
+    }
+    if del_depth == 0 {
+        if let Some(active_f) = field_stack.last_mut() {
+            if active_f.separate_run_span.is_some() {
+                active_f.display_text.push(ch);
+            }
+        }
+        if let Some(active_sf) = simple_field_stack.last_mut() {
+            active_sf.display_text.push(ch);
+        }
+    }
+}
+
+#[inline]
+fn handle_doc_inline_char_tag(
+    qname: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    ins_depth: usize,
+    del_depth: usize,
+    p_stack: &mut [ActivePara],
+    field_stack: &mut [ActiveField],
+    simple_field_stack: &mut [ActiveSimpleField],
+) -> bool {
+    match qname {
+        "w:noBreakHyphen" => {
+            push_doc_inline_char(
+                '\u{2011}',
+                ins_depth,
+                del_depth,
+                p_stack,
+                field_stack,
+                simple_field_stack,
+            );
+            true
+        }
+        "w:sym" => {
+            if let Some(ch) = decode_w_sym_elem(e) {
+                push_doc_inline_char(
+                    ch,
+                    ins_depth,
+                    del_depth,
+                    p_stack,
+                    field_stack,
+                    simple_field_stack,
+                );
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 impl DocumentIndex {
     /// Parses `word/document.xml` in a single zero-copy forward pass and records
     /// exact UTF-8 byte intervals without modifying or re-serializing anything.
@@ -1051,7 +1301,7 @@ impl DocumentIndex {
         let mut simple_fields_count = 0usize;
         let mut sdt_citation_spans = Vec::new();
         let mut math_spans = Vec::new();
-        let mut revision_stats = RevisionStats::default();
+        let mut rev_tracker = RevisionTracker::default();
         let mut comment_refs = Vec::new();
         let mut bookmarks: Vec<BookmarkSpan> = Vec::new();
         let mut drawing_count = 0usize;
@@ -1077,22 +1327,14 @@ impl DocumentIndex {
         let mut next_math_idx = 0usize;
 
         let mut current_run: Option<ActiveRun> = None;
-        let mut ins_depth = 0usize;
-        let mut del_depth = 0usize;
         let mut txbx_depth = 0usize;
         let mut fallback_depth = 0usize;
         let mut rpr_depth = 0usize;
-        let mut pr_change_depth = 0usize;
         let mut in_text = false;
         let mut in_del_text = false;
         let mut in_instr_text = false;
         let mut in_fld_data = false;
         let mut in_math_text = false;
-        let mut seen_rev_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut open_move_from_ranges: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut open_move_to_ranges: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
 
         loop {
             let ev_start = reader.buffer_position() as usize;
@@ -1324,96 +1566,8 @@ impl DocumentIndex {
                                 p.ppr_depth += 1;
                             }
                         }
-                        "w:ins" => {
-                            ins_depth += 1;
-                            revision_stats.ins_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:del" => {
-                            del_depth += 1;
-                            revision_stats.del_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveFrom" => {
-                            del_depth += 1;
-                            revision_stats.move_from_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveTo" => {
-                            ins_depth += 1;
-                            revision_stats.move_to_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveFromRangeStart" => {
-                            if let Some(id) =
-                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
-                            {
-                                open_move_from_ranges.insert(id);
-                            }
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveFromRangeEnd" => {
-                            if let Some(id) = extract_w_id(e) {
-                                if !open_move_from_ranges.remove(&id) {
-                                    revision_stats
-                                        .unpaired_move_markers
-                                        .push(format!("moveFromRangeEnd:{id}"));
-                                }
-                            }
-                        }
-                        "w:moveToRangeStart" => {
-                            if let Some(id) =
-                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
-                            {
-                                open_move_to_ranges.insert(id);
-                            }
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveToRangeEnd" => {
-                            if let Some(id) = extract_w_id(e) {
-                                if !open_move_to_ranges.remove(&id) {
-                                    revision_stats
-                                        .unpaired_move_markers
-                                        .push(format!("moveToRangeEnd:{id}"));
-                                }
-                            }
-                        }
-                        "w:tblGridChange" => {
-                            revision_stats.tbl_grid_change_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                        }
-                        "w:rPrChange" | "w:pPrChange" => {
-                            pr_change_depth += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                        }
-                        "w:sectPrChange" | "w:tblPrChange" | "w:tcPrChange" | "w:trPrChange" => {
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                        }
                         "w:rPr" => {
                             rpr_depth += 1;
-                        }
-                        "w:vanish" | "w:webHidden" => {
-                            if rpr_depth > 0 && pr_change_depth == 0 && is_on_off_enabled(e) {
-                                if let Some(p) = p_stack.last_mut() {
-                                    p.has_hidden_text = true;
-                                }
-                            }
                         }
                         "w:r" => {
                             current_run = Some(ActiveRun {
@@ -1470,7 +1624,7 @@ impl DocumentIndex {
                                 para_idx: p_stack.last().map(|p| p.index),
                                 instr_text: extract_fld_simple_instr(e),
                                 display_text: String::new(),
-                                in_revision: ins_depth > 0 || del_depth > 0,
+                                in_revision: rev_tracker.in_revision(),
                             });
                         }
                         "w:sdt" => {
@@ -1491,7 +1645,7 @@ impl DocumentIndex {
                                 start: ev_start,
                                 is_display: true,
                                 para_idx,
-                                wrapped_in_revision: ins_depth > 0 || del_depth > 0,
+                                wrapped_in_revision: rev_tracker.in_revision(),
                                 contains_slash_text: false,
                             });
                         }
@@ -1510,7 +1664,7 @@ impl DocumentIndex {
                                     start: ev_start,
                                     is_display: false,
                                     para_idx,
-                                    wrapped_in_revision: ins_depth > 0 || del_depth > 0,
+                                    wrapped_in_revision: rev_tracker.in_revision(),
                                     contains_slash_text: false,
                                 });
                             }
@@ -1525,92 +1679,29 @@ impl DocumentIndex {
                             }
                             drawing_meta_stack.push(ShapeMeta::default());
                         }
-                        "w:bookmarkStart" => {
-                            let mut bm_id = None;
-                            let mut bm_name = None;
-                            for attr in e.attributes().flatten() {
-                                match attr.key.as_ref() {
-                                    "w:id" => bm_id = Some(attr_str(&attr)),
-                                    "w:name" => bm_name = Some(attr_str(&attr)),
-                                    _ => {}
-                                }
-                            }
-                            if let (Some(id), Some(name)) = (bm_id, bm_name) {
-                                bookmarks.push(BookmarkSpan {
-                                    id,
-                                    name,
-                                    para_idx: p_stack.last().map(|p| p.index),
-                                    start_span: ByteSpan {
-                                        start: ev_start,
-                                        end: ev_end,
-                                    },
-                                    end_span: None,
-                                });
-                            }
-                        }
-                        "w:bookmarkEnd" => {
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == "w:id" {
-                                    let id = attr_str(&attr);
-                                    if let Some(bm) = bookmarks
-                                        .iter_mut()
-                                        .rev()
-                                        .find(|b| b.id == id && b.end_span.is_none())
-                                    {
-                                        bm.end_span = Some(ByteSpan {
-                                            start: ev_start,
-                                            end: ev_end,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        "w:noBreakHyphen" => {
-                            if let Some(p) = p_stack.last_mut() {
-                                if del_depth == 0 {
-                                    p.plain_text.push('\u{2011}');
-                                    p.final_text.push('\u{2011}');
-                                }
-                                if ins_depth == 0 {
-                                    p.original_text.push('\u{2011}');
-                                }
-                            }
-                            if del_depth == 0 {
-                                if let Some(active_f) = field_stack.last_mut() {
-                                    if active_f.separate_run_span.is_some() {
-                                        active_f.display_text.push('\u{2011}');
-                                    }
-                                }
-                                if let Some(active_sf) = simple_field_stack.last_mut() {
-                                    active_sf.display_text.push('\u{2011}');
-                                }
-                            }
-                        }
                         "w:softHyphen" => {}
-                        "w:sym" => {
-                            if let Some(ch) = decode_w_sym_elem(e) {
-                                if let Some(p) = p_stack.last_mut() {
-                                    if del_depth == 0 {
-                                        p.plain_text.push(ch);
-                                        p.final_text.push(ch);
-                                    }
-                                    if ins_depth == 0 {
-                                        p.original_text.push(ch);
-                                    }
-                                }
-                                if del_depth == 0 {
-                                    if let Some(active_f) = field_stack.last_mut() {
-                                        if active_f.separate_run_span.is_some() {
-                                            active_f.display_text.push(ch);
-                                        }
-                                    }
-                                    if let Some(active_sf) = simple_field_stack.last_mut() {
-                                        active_sf.display_text.push(ch);
-                                    }
-                                }
+                        _ => {
+                            if !rev_tracker.handle_tag(qname, e, true, rpr_depth, &mut p_stack)
+                                && !handle_bookmark_tag(
+                                    qname,
+                                    e,
+                                    ev_start,
+                                    ev_end,
+                                    &p_stack,
+                                    &mut bookmarks,
+                                )
+                            {
+                                handle_doc_inline_char_tag(
+                                    qname,
+                                    e,
+                                    rev_tracker.ins_depth,
+                                    rev_tracker.del_depth,
+                                    &mut p_stack,
+                                    &mut field_stack,
+                                    &mut simple_field_stack,
+                                );
                             }
                         }
-                        _ => {}
                     }
                 }
                 Event::Empty(ref e) => {
@@ -1839,196 +1930,31 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:ins" => {
-                            revision_stats.ins_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:del" => {
-                            revision_stats.del_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveFrom" => {
-                            revision_stats.move_from_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveTo" => {
-                            revision_stats.move_to_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveFromRangeStart" => {
-                            if let Some(id) =
-                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
-                            {
-                                open_move_from_ranges.insert(id);
-                            }
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveFromRangeEnd" => {
-                            if let Some(id) = extract_w_id(e) {
-                                if !open_move_from_ranges.remove(&id) {
-                                    revision_stats
-                                        .unpaired_move_markers
-                                        .push(format!("moveFromRangeEnd:{id}"));
-                                }
-                            }
-                        }
-                        "w:moveToRangeStart" => {
-                            if let Some(id) =
-                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
-                            {
-                                open_move_to_ranges.insert(id);
-                            }
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_revisions = true;
-                            }
-                        }
-                        "w:moveToRangeEnd" => {
-                            if let Some(id) = extract_w_id(e) {
-                                if !open_move_to_ranges.remove(&id) {
-                                    revision_stats
-                                        .unpaired_move_markers
-                                        .push(format!("moveToRangeEnd:{id}"));
-                                }
-                            }
-                        }
-                        "w:tblGridChange" => {
-                            revision_stats.tbl_grid_change_count += 1;
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                        }
-                        "w:rPrChange" | "w:pPrChange" | "w:sectPrChange" | "w:tblPrChange"
-                        | "w:tcPrChange" | "w:trPrChange" => {
-                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
-                        }
-                        "w:vanish" | "w:webHidden" => {
-                            if rpr_depth > 0 && pr_change_depth == 0 && is_on_off_enabled(e) {
-                                if let Some(p) = p_stack.last_mut() {
-                                    p.has_hidden_text = true;
-                                }
-                            }
-                        }
                         "w:br" | "w:cr" => {
-                            if in_del_text || del_depth > 0 {
+                            if in_del_text || rev_tracker.del_depth > 0 {
                                 if let Some(p) = p_stack.last_mut() {
                                     p.original_text.push('\n');
                                 }
                             } else if let Some(p) = p_stack.last_mut() {
                                 p.plain_text.push(' ');
                                 p.final_text.push(' ');
-                                if ins_depth == 0 {
+                                if rev_tracker.ins_depth == 0 {
                                     p.original_text.push(' ');
                                 }
                             }
                         }
                         "w:tab" => {
                             if let Some(p) = p_stack.last_mut() {
-                                if del_depth == 0 {
+                                if rev_tracker.del_depth == 0 {
                                     p.plain_text.push('\t');
                                     p.final_text.push('\t');
                                 }
-                                if ins_depth == 0 {
+                                if rev_tracker.ins_depth == 0 {
                                     p.original_text.push('\t');
                                 }
                             }
                         }
-                        "w:noBreakHyphen" => {
-                            if let Some(p) = p_stack.last_mut() {
-                                if del_depth == 0 {
-                                    p.plain_text.push('\u{2011}');
-                                    p.final_text.push('\u{2011}');
-                                }
-                                if ins_depth == 0 {
-                                    p.original_text.push('\u{2011}');
-                                }
-                            }
-                            if del_depth == 0 {
-                                if let Some(active_f) = field_stack.last_mut() {
-                                    if active_f.separate_run_span.is_some() {
-                                        active_f.display_text.push('\u{2011}');
-                                    }
-                                }
-                                if let Some(active_sf) = simple_field_stack.last_mut() {
-                                    active_sf.display_text.push('\u{2011}');
-                                }
-                            }
-                        }
                         "w:softHyphen" => {}
-                        "w:sym" => {
-                            if let Some(ch) = decode_w_sym_elem(e) {
-                                if let Some(p) = p_stack.last_mut() {
-                                    if del_depth == 0 {
-                                        p.plain_text.push(ch);
-                                        p.final_text.push(ch);
-                                    }
-                                    if ins_depth == 0 {
-                                        p.original_text.push(ch);
-                                    }
-                                }
-                                if del_depth == 0 {
-                                    if let Some(active_f) = field_stack.last_mut() {
-                                        if active_f.separate_run_span.is_some() {
-                                            active_f.display_text.push(ch);
-                                        }
-                                    }
-                                    if let Some(active_sf) = simple_field_stack.last_mut() {
-                                        active_sf.display_text.push(ch);
-                                    }
-                                }
-                            }
-                        }
-                        "w:bookmarkStart" => {
-                            let mut bm_id = None;
-                            let mut bm_name = None;
-                            for attr in e.attributes().flatten() {
-                                match attr.key.as_ref() {
-                                    "w:id" => bm_id = Some(attr_str(&attr)),
-                                    "w:name" => bm_name = Some(attr_str(&attr)),
-                                    _ => {}
-                                }
-                            }
-                            if let (Some(id), Some(name)) = (bm_id, bm_name) {
-                                bookmarks.push(BookmarkSpan {
-                                    id,
-                                    name,
-                                    para_idx: p_stack.last().map(|p| p.index),
-                                    start_span: ByteSpan {
-                                        start: ev_start,
-                                        end: ev_end,
-                                    },
-                                    end_span: None,
-                                });
-                            }
-                        }
-                        "w:bookmarkEnd" => {
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == "w:id" {
-                                    let id = attr_str(&attr);
-                                    if let Some(bm) = bookmarks
-                                        .iter_mut()
-                                        .rev()
-                                        .find(|b| b.id == id && b.end_span.is_none())
-                                    {
-                                        bm.end_span = Some(ByteSpan {
-                                            start: ev_start,
-                                            end: ev_end,
-                                        });
-                                    }
-                                }
-                            }
-                        }
                         "w:fldSimple" => {
                             simple_fields_count += 1;
                             if let Some(p) = p_stack.last_mut() {
@@ -2052,10 +1978,31 @@ impl DocumentIndex {
                                 display_text: String::new(),
                                 fld_data: None,
                                 balanced: true,
-                                in_revision: ins_depth > 0 || del_depth > 0,
+                                in_revision: rev_tracker.in_revision(),
                             });
                         }
-                        _ => {}
+                        _ => {
+                            if !rev_tracker.handle_tag(qname, e, false, rpr_depth, &mut p_stack)
+                                && !handle_bookmark_tag(
+                                    qname,
+                                    e,
+                                    ev_start,
+                                    ev_end,
+                                    &p_stack,
+                                    &mut bookmarks,
+                                )
+                            {
+                                handle_doc_inline_char_tag(
+                                    qname,
+                                    e,
+                                    rev_tracker.ins_depth,
+                                    rev_tracker.del_depth,
+                                    &mut p_stack,
+                                    &mut field_stack,
+                                    &mut simple_field_stack,
+                                );
+                            }
+                        }
                     }
                 }
                 Event::Text(_) | Event::GeneralRef(_) => {
@@ -2089,15 +2036,15 @@ impl DocumentIndex {
                         }
                     } else if in_text {
                         if let Some(p) = p_stack.last_mut() {
-                            if del_depth == 0 {
+                            if rev_tracker.del_depth == 0 {
                                 p.plain_text.push_str(txt);
                                 p.final_text.push_str(txt);
                             }
-                            if ins_depth == 0 {
+                            if rev_tracker.ins_depth == 0 {
                                 p.original_text.push_str(txt);
                             }
                         }
-                        if del_depth == 0 {
+                        if rev_tracker.del_depth == 0 {
                             if let Some(active_f) = field_stack.last_mut() {
                                 if active_f.separate_run_span.is_some() {
                                     active_f.display_text.push_str(txt);
@@ -2220,7 +2167,8 @@ impl DocumentIndex {
                             rpr_depth = rpr_depth.saturating_sub(1);
                         }
                         "w:rPrChange" | "w:pPrChange" => {
-                            pr_change_depth = pr_change_depth.saturating_sub(1);
+                            rev_tracker.pr_change_depth =
+                                rev_tracker.pr_change_depth.saturating_sub(1);
                         }
                         "w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
@@ -2253,7 +2201,7 @@ impl DocumentIndex {
                                             let trimmed = s.trim();
                                             (!trimmed.is_empty()).then(|| trimmed.to_string())
                                         }),
-                                        in_revision: ins_depth > 0 || del_depth > 0,
+                                        in_revision: rev_tracker.in_revision(),
                                     });
                                 } else if r.is_fld_char_separate {
                                     let para_idx = p_stack.last().map(|p| p.index);
@@ -2333,10 +2281,10 @@ impl DocumentIndex {
                             }
                         }
                         "w:ins" | "w:moveTo" => {
-                            ins_depth = ins_depth.saturating_sub(1);
+                            rev_tracker.ins_depth = rev_tracker.ins_depth.saturating_sub(1);
                         }
                         "w:del" | "w:moveFrom" => {
-                            del_depth = del_depth.saturating_sub(1);
+                            rev_tracker.del_depth = rev_tracker.del_depth.saturating_sub(1);
                         }
                         "w:sdt" => {
                             if let Some(sdt) = sdt_stack.pop() {
@@ -2481,17 +2429,7 @@ impl DocumentIndex {
             });
         }
 
-        for id in open_move_from_ranges {
-            revision_stats
-                .unpaired_move_markers
-                .push(format!("moveFromRangeStart:{id}"));
-        }
-        for id in open_move_to_ranges {
-            revision_stats
-                .unpaired_move_markers
-                .push(format!("moveToRangeStart:{id}"));
-        }
-        revision_stats.unpaired_move_markers.sort();
+        let revision_stats = rev_tracker.finish();
 
         paragraphs.sort_by_key(|p| p.index);
         tables.sort_by_key(|t| t.index);

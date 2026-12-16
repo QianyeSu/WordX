@@ -7,7 +7,9 @@ use wordx_span::{
     space_preserve_attr, verify_well_formed_xml,
 };
 
-use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::edit::{
+    ParaSelector, resolve_paragraph, strip_heading_layout_props, strip_xml_children_by,
+};
 use crate::{ReviewError, TrackChangeBuilder};
 
 /// Options controlling [`edit_split_paragraph`].
@@ -178,140 +180,12 @@ fn decode_w_sym_elem(e: &BytesStart<'_>) -> Option<char> {
     }
 }
 
-fn is_heading_style_id(val: &str) -> bool {
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.len() == 1 && matches!(trimmed.as_bytes()[0], b'1'..=b'9') {
-        return true;
-    }
-    crate::stats::infer_heading_level_from_name(trimmed).is_some()
-}
-
-fn should_strip_heading_ppr_child(e: &BytesStart<'_>) -> bool {
-    match e.name().as_ref() {
-        "w:keepNext" | "w:outlineLvl" => true,
-        "w:pStyle" => e
-            .attributes()
-            .flatten()
-            .any(|a| a.key.as_ref() == "w:val" && is_heading_style_id(a.value.as_ref())),
-        _ => false,
-    }
-}
-
-fn strip_ppr_children_by<F>(ppr_xml: &str, mut should_strip: F) -> String
-where
-    F: FnMut(&BytesStart<'_>) -> bool,
-{
-    if ppr_xml.trim().is_empty() {
-        return String::new();
-    }
-
-    let mut reader = Reader::from_str(ppr_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut patches = PatchSet::new();
-    let mut elem_depth: usize = 0;
-    let mut strip_depth: usize = 0;
-    let mut strip_start: usize = 0;
-    let mut has_remaining_child = false;
-    let mut saw_root_ppr = false;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Err(_) => return ppr_xml.to_string(),
-            Ok(ev) => ev,
-        };
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Start(ref e) => {
-                if elem_depth == 0 {
-                    if e.name().as_ref() == "w:pPr" {
-                        saw_root_ppr = true;
-                    }
-                    elem_depth = 1;
-                    continue;
-                }
-                if strip_depth > 0 {
-                    strip_depth += 1;
-                } else if saw_root_ppr && elem_depth == 1 && should_strip(e) {
-                    strip_start = ev_start;
-                    strip_depth = 1;
-                } else if elem_depth == 1 {
-                    has_remaining_child = true;
-                }
-                elem_depth += 1;
-            }
-            Event::Empty(ref e) => {
-                if elem_depth == 0 {
-                    if e.name().as_ref() == "w:pPr" {
-                        return String::new();
-                    }
-                    return ppr_xml.to_string();
-                }
-                if strip_depth > 0 {
-                    continue;
-                }
-                if saw_root_ppr && elem_depth == 1 && should_strip(e) {
-                    patches.delete(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                } else if elem_depth == 1 {
-                    has_remaining_child = true;
-                }
-            }
-            Event::End(_) => {
-                if elem_depth == 0 {
-                    continue;
-                }
-                elem_depth -= 1;
-                if strip_depth > 0 {
-                    strip_depth -= 1;
-                    if strip_depth == 0 {
-                        patches.delete(ByteSpan {
-                            start: strip_start,
-                            end: ev_end,
-                        });
-                    }
-                }
-            }
-            Event::Text(ref t) => {
-                if elem_depth == 1
-                    && strip_depth == 0
-                    && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
-                {
-                    has_remaining_child = true;
-                }
-            }
-            Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
-                has_remaining_child |= elem_depth == 1 && strip_depth == 0;
-            }
-            _ => {}
-        }
-    }
-
-    if saw_root_ppr && !has_remaining_child {
-        return String::new();
-    }
-    if patches.is_empty() {
-        return ppr_xml.to_string();
-    }
-    patches
-        .apply(ppr_xml)
-        .unwrap_or_else(|_| ppr_xml.to_string())
-}
-
-fn strip_heading_layout_props(ppr_xml: &str) -> String {
-    strip_ppr_children_by(ppr_xml, should_strip_heading_ppr_child)
+fn is_sect_pr_elem(e: &BytesStart<'_>) -> bool {
+    e.name().as_ref() == "w:sectPr"
 }
 
 fn strip_sect_pr_from_ppr(ppr_xml: &str) -> String {
-    strip_ppr_children_by(ppr_xml, |e| e.name().as_ref() == "w:sectPr")
+    strip_xml_children_by(ppr_xml, "w:pPr", is_sect_pr_elem, true).unwrap_or_default()
 }
 
 /// Strips `w14:paraId` and `w14:textId` attributes from a `<w:p ...>` open tag.

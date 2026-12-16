@@ -415,7 +415,11 @@ fn is_compat_mode_setting(e: &quick_xml::events::BytesStart<'_>) -> bool {
     })
 }
 
-fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
+#[inline]
+fn for_each_xml_attr<F>(tag: &str, mut f: F)
+where
+    F: FnMut(usize, &str, usize, usize, usize),
+{
     let bytes = tag.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -426,11 +430,8 @@ fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
         i += 1;
     }
 
-    let mut val_span: Option<(usize, usize)> = None;
-    let mut has_uri = false;
-    let mut uri_span: Option<(usize, usize, bool)> = None;
-
     while i < len {
+        let ws_start = i;
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -477,18 +478,31 @@ fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
         }
         let val_end = i;
         i += 1;
-        let local = attr_name
-            .rsplit_once(':')
-            .map(|(_, l)| l)
-            .unwrap_or(attr_name);
-        if local == "val" {
-            val_span = Some((val_start, val_end));
-        } else if local == "uri" {
-            has_uri = true;
-            let empty = tag[val_start..val_end].trim().is_empty();
-            uri_span = Some((val_start, val_end, empty));
-        }
+        f(ws_start, attr_name, val_start, val_end, i);
     }
+}
+
+fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
+    let mut val_span: Option<(usize, usize)> = None;
+    let mut has_uri = false;
+    let mut uri_span: Option<(usize, usize, bool)> = None;
+
+    for_each_xml_attr(
+        tag,
+        |_ws_start, attr_name, val_start, val_end, _attr_end| {
+            let local = attr_name
+                .rsplit_once(':')
+                .map(|(_, l)| l)
+                .unwrap_or(attr_name);
+            if local == "val" {
+                val_span = Some((val_start, val_end));
+            } else if local == "uri" {
+                has_uri = true;
+                let empty = tag[val_start..val_end].trim().is_empty();
+                uri_span = Some((val_start, val_end, empty));
+            }
+        },
+    );
 
     let mut patches = PatchSet::new();
     let mode_str = target_mode.to_string();
@@ -509,7 +523,10 @@ fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
         insert_extra.push_str(&format!(r#" w:val="{mode_str}""#));
     }
     if !insert_extra.is_empty() {
-        let close_pos = tag.rfind("/>").or_else(|| tag.rfind('>')).unwrap_or(len);
+        let close_pos = tag
+            .rfind("/>")
+            .or_else(|| tag.rfind('>'))
+            .unwrap_or(tag.len());
         patches.insert_at(close_pos, insert_extra);
     }
 
@@ -768,71 +785,15 @@ pub fn strip_dirty_field_attrs(xml: &str) -> Result<Option<String>, SpanError> {
 }
 
 fn collect_dirty_attr_deletes(tag: &str, base_offset: usize, patches: &mut PatchSet) {
-    let bytes = tag.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    if i < len && bytes[i] == b'<' {
-        i += 1;
-    }
-    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
-        i += 1;
-    }
-
-    while i < len {
-        let ws_start = i;
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
-            break;
-        }
-        let name_start = i;
-        while i < len
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let attr_name = &tag[name_start..i];
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let quote = bytes[i];
-        if quote != b'"' && quote != b'\'' {
-            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-        let val_start = i;
-        while i < len && bytes[i] != quote {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let val = tag[val_start..i].trim();
-        i += 1;
+    for_each_xml_attr(tag, |ws_start, attr_name, val_start, val_end, attr_end| {
+        let val = tag[val_start..val_end].trim();
         if attr_name == "w:dirty" && (val.eq_ignore_ascii_case("true") || val == "1") {
             patches.delete(ByteSpan {
                 start: base_offset + ws_start,
-                end: base_offset + i,
+                end: base_offset + attr_end,
             });
         }
-    }
+    });
 }
 
 #[cfg(test)]

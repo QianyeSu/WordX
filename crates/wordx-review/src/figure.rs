@@ -7,8 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, decode_attr_value, escape_xml_attr,
-    escape_xml_text, extract_editable_clusters, extract_para_style_template, space_preserve_attr,
-    verify_well_formed_xml,
+    extract_editable_clusters, extract_para_style_template, verify_well_formed_xml,
 };
 
 use crate::format::AlignKind;
@@ -3790,87 +3789,14 @@ pub fn renumber_figures(
                 modified_paras.insert(p_idx);
             }
 
-            let cluster_span = ByteSpan {
-                start: cluster.runs.first().unwrap().run_span.start,
-                end: cluster.runs.last().unwrap().run_span.end,
-            };
-            let base_rpr = cluster
-                .runs
-                .first()
-                .and_then(|r| r.rpr_xml.clone())
-                .unwrap_or_else(|| RunBuilder::from_style("", &style.run_style).build_rpr_xml());
-
-            let (patch_span, replacement_xml) = if opts.track_changes {
-                let mut xml = String::new();
-                let mut last_reopen: Option<String> = None;
-                let mut c = 0usize;
-                for (s, e, before, after) in &local_edits {
-                    if *s > c {
-                        let seg = &hay[c..*s];
-                        xml.push_str(&format!(
-                            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                            space_preserve_attr(seg),
-                            escape_xml_text(seg)
-                        ));
-                    }
-                    if cluster.ins_wrapper.is_some() {
-                        xml.push_str("</w:ins>");
-                    }
-                    let del_run = format!(
-                        "<w:r>{base_rpr}<w:delText{}>{}</w:delText></w:r>",
-                        space_preserve_attr(before),
-                        escape_xml_text(before)
-                    );
-                    xml.push_str(&tb.wrap_deletion(&del_run)?);
-                    let ins_run = format!(
-                        "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                        space_preserve_attr(after),
-                        escape_xml_text(after)
-                    );
-                    xml.push_str(&tb.wrap_insertion(&ins_run)?);
-                    if let Some(ref ins) = cluster.ins_wrapper {
-                        let reopen =
-                            crate::track::reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id());
-                        xml.push_str(&reopen);
-                        last_reopen = Some(reopen);
-                    }
-                    c = *e;
-                }
-                if c < hay.len() {
-                    let tail = &hay[c..];
-                    xml.push_str(&format!(
-                        "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                        space_preserve_attr(tail),
-                        escape_xml_text(tail)
-                    ));
-                    last_reopen = None;
-                }
-                let sp = crate::track::finalize_split_ins_patch(
-                    cluster.ins_wrapper.as_ref(),
-                    cluster_span.start,
-                    cluster_span.end,
-                    &mut xml,
-                    last_reopen.as_deref(),
-                );
-                (sp, xml)
-            } else {
-                let mut new_text = String::with_capacity(hay.len());
-                let mut cursor = 0usize;
-                for (s, e, _, after) in &local_edits {
-                    new_text.push_str(&hay[cursor..*s]);
-                    new_text.push_str(after);
-                    cursor = *e;
-                }
-                new_text.push_str(&hay[cursor..]);
-                (
-                    cluster_span,
-                    format!(
-                        "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                        space_preserve_attr(&new_text),
-                        escape_xml_text(&new_text)
-                    ),
-                )
-            };
+            let base_rpr = crate::track::cluster_base_rpr(&cluster, &style.run_style);
+            let (patch_span, replacement_xml) = crate::track::build_cluster_edit_replacement(
+                &cluster,
+                &base_rpr,
+                &local_edits,
+                opts.track_changes,
+                &mut tb,
+            )?;
 
             patches.replace(patch_span, replacement_xml);
         }

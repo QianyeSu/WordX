@@ -6,62 +6,10 @@ use serde_json::{Value, json};
 use wordx_pkg::{
     DocxPackage, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions, create_new_docx,
 };
+use wordx_span::escape_xml_text;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create_unique(tag: &str) -> Self {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_{tag}_{}_{}_{}",
-            std::process::id(),
-            nanos,
-            seq
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    #[allow(dead_code)]
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for TempDirGuard {
-    type Target = std::path::Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<std::path::Path> for TempDirGuard {
-    fn as_ref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_test_dir(tag: &str) -> TempDirGuard {
-    TempDirGuard::create_unique(tag)
-}
-
-fn escape_xml_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
+mod common;
+use common::TempDirGuard;
 
 fn zotero_field_xml(citation_id: &str, items: Vec<Value>, placeholder: &str) -> String {
     let payload = json!({
@@ -161,7 +109,7 @@ fn save_doc_with_paragraphs(path: &PathBuf, paragraphs_xml: &[String]) {
 
 #[test]
 fn cli_sync_preview_apa7_disambiguates_teams_and_collapses_same_author() {
-    let dir = temp_test_dir("cite_apa7_reg");
+    let dir = TempDirGuard::create_unique("cite_apa7_reg");
     let doc_path = dir.join("apa7.docx");
 
     let team_a = || {
@@ -279,7 +227,7 @@ fn cli_sync_preview_apa7_disambiguates_teams_and_collapses_same_author() {
 
 #[test]
 fn cli_sync_preview_numeric_preserves_prefix_label_locator_and_suffix() {
-    let dir = temp_test_dir("cite_num_reg");
+    let dir = TempDirGuard::create_unique("cite_num_reg");
     let src_path = dir.join("numeric_src.docx");
     let gbt_out = dir.join("numeric_gbt.docx");
     let ieee_out = dir.join("numeric_ieee.docx");
@@ -409,7 +357,7 @@ fn cli_sync_preview_numeric_preserves_prefix_label_locator_and_suffix() {
 
 #[test]
 fn zotero_free_e2e_bib_inject_bib_init_csl_sync_preview_validate_and_unlink() {
-    let dir = temp_test_dir("zotero_free_csl_e2e");
+    let dir = TempDirGuard::create_unique("zotero_free_csl_e2e");
     let docx_path = dir.join("manuscript.docx");
     let bib_path = dir.join("refs.bib");
     let csl_path = dir.join("nature-e2e.csl");

@@ -3001,7 +3001,7 @@ pub(crate) fn is_standalone_reference_entry(trimmed: &str, p_xml: &str) -> bool 
     false
 }
 
-fn is_caption_prose_starter(word: &str) -> bool {
+pub(crate) fn is_caption_prose_starter(word: &str) -> bool {
     matches!(
         word,
         "shows"
@@ -3788,6 +3788,116 @@ fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_scan_leaf_props(
+    e: &quick_xml::events::BytesStart<'_>,
+    ppr_depth: usize,
+    numpr_depth: usize,
+    in_run_rpr: bool,
+    rpr_change_depth: usize,
+    p_stack: &[usize],
+    para_scans: &mut HashMap<usize, ScannedParaFmt>,
+    cur_run: &mut Option<ScannedRunFmt>,
+) {
+    match e.name().as_ref() {
+        "w:snapToGrid" if ppr_depth > 0 => {
+            if let Some(&p_idx) = p_stack.last()
+                && let Some(info) = para_scans.get_mut(&p_idx)
+            {
+                info.inline_snap_to_grid = Some(parse_xml_on_off(e));
+            }
+        }
+        "w:outlineLvl" if ppr_depth > 0 => {
+            if let (Some(&p_idx), Some(lvl)) = (
+                p_stack.last(),
+                read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+            ) && let Some(info) = para_scans.get_mut(&p_idx)
+            {
+                info.inline_outline_lvl = Some(lvl);
+            }
+        }
+        "w:numId" if numpr_depth > 0 => {
+            if let (Some(&p_idx), Some(nid)) = (
+                p_stack.last(),
+                read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
+            ) && let Some(info) = para_scans.get_mut(&p_idx)
+            {
+                info.inline_num_id = Some(nid);
+            }
+        }
+        "w:ilvl" if numpr_depth > 0 => {
+            if let (Some(&p_idx), Some(ilvl)) = (
+                p_stack.last(),
+                read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+            ) && let Some(info) = para_scans.get_mut(&p_idx)
+            {
+                info.inline_ilvl = Some(ilvl);
+            }
+        }
+        "w:caps" if in_run_rpr => {
+            if let Some(r) = cur_run.as_mut() {
+                r.caps = Some(parse_xml_on_off(e));
+            }
+        }
+        "w:b" if in_run_rpr => {
+            if let Some(r) = cur_run.as_mut() {
+                r.bold = Some(parse_xml_on_off(e));
+            }
+        }
+        "w:rFonts" if in_run_rpr => {
+            if let Some(r) = cur_run.as_mut() {
+                if let Some(f) = read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
+                {
+                    let t = f.trim();
+                    if !t.is_empty() {
+                        r.font_ascii = Some(t.to_string());
+                    }
+                }
+                if let Some(ea) = read_xml_attr(e, "w:eastAsia") {
+                    let t = ea.trim();
+                    if !t.is_empty() {
+                        r.font_east_asia = Some(t.to_string());
+                    }
+                }
+            }
+        }
+        "w:sz" if in_run_rpr => {
+            if let Some(r) = cur_run.as_mut() {
+                r.size_half_pt =
+                    read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok());
+            }
+        }
+        "w:color" if in_run_rpr && rpr_change_depth == 0 => {
+            if let Some(r) = cur_run.as_mut()
+                && let Some(c) = read_xml_attr(e, "w:val")
+            {
+                let t = c.trim();
+                if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+                    r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                }
+            }
+        }
+        "w:spacing" if in_run_rpr && rpr_change_depth == 0 => {
+            if let Some(v) = read_xml_attr(e, "w:val")
+                && is_nonzero_char_spacing(&v)
+                && let Some(r) = cur_run.as_mut()
+            {
+                r.char_spacing = Some(v.trim().to_string());
+            }
+        }
+        "w:w" if in_run_rpr && rpr_change_depth == 0 => {
+            if let Some(v) = read_xml_attr(e, "w:val")
+                && is_non_100_width_scale(&v)
+                && let Some(r) = cur_run.as_mut()
+            {
+                r.width_scale = Some(v.trim().to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn check_format_numbering_and_layout_rules(
     xml: &str,
     styles_xml: Option<&str>,
@@ -4011,104 +4121,16 @@ fn check_format_numbering_and_layout_rules(
                         in_pos_offset = true;
                         pos_offset_buf.clear();
                     }
-                    "w:snapToGrid" if ppr_depth > 0 => {
-                        if let Some(p_idx) = p_stack.last().copied() {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_snap_to_grid = Some(parse_xml_on_off(e));
-                            }
-                        }
-                    }
-                    "w:outlineLvl" if ppr_depth > 0 => {
-                        if let (Some(&p_idx), Some(lvl)) = (
-                            p_stack.last(),
-                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
-                        ) {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_outline_lvl = Some(lvl);
-                            }
-                        }
-                    }
-                    "w:numId" if numpr_depth > 0 => {
-                        if let (Some(&p_idx), Some(nid)) = (
-                            p_stack.last(),
-                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
-                        ) {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_num_id = Some(nid);
-                            }
-                        }
-                    }
-                    "w:ilvl" if numpr_depth > 0 => {
-                        if let (Some(&p_idx), Some(ilvl)) = (
-                            p_stack.last(),
-                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
-                        ) {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_ilvl = Some(ilvl);
-                            }
-                        }
-                    }
-                    "w:caps" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            r.caps = Some(parse_xml_on_off(e));
-                        }
-                    }
-                    "w:b" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            r.bold = Some(parse_xml_on_off(e));
-                        }
-                    }
-                    "w:rFonts" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            if let Some(f) =
-                                read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
-                            {
-                                let t = f.trim();
-                                if !t.is_empty() {
-                                    r.font_ascii = Some(t.to_string());
-                                }
-                            }
-                            if let Some(ea) = read_xml_attr(e, "w:eastAsia") {
-                                let t = ea.trim();
-                                if !t.is_empty() {
-                                    r.font_east_asia = Some(t.to_string());
-                                }
-                            }
-                        }
-                    }
-                    "w:sz" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            r.size_half_pt = read_xml_attr(e, "w:val")
-                                .and_then(|v| v.trim().parse::<u32>().ok());
-                        }
-                    }
-                    "w:color" if in_run_rpr && rpr_change_depth == 0 => {
-                        if let Some(r) = cur_run.as_mut() {
-                            if let Some(c) = read_xml_attr(e, "w:val") {
-                                let t = c.trim();
-                                if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
-                                    r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
-                                }
-                            }
-                        }
-                    }
-                    "w:spacing" if in_run_rpr && rpr_change_depth == 0 => {
-                        if let Some(v) = read_xml_attr(e, "w:val")
-                            && is_nonzero_char_spacing(&v)
-                            && let Some(r) = cur_run.as_mut()
-                        {
-                            r.char_spacing = Some(v.trim().to_string());
-                        }
-                    }
-                    "w:w" if in_run_rpr && rpr_change_depth == 0 => {
-                        if let Some(v) = read_xml_attr(e, "w:val")
-                            && is_non_100_width_scale(&v)
-                            && let Some(r) = cur_run.as_mut()
-                        {
-                            r.width_scale = Some(v.trim().to_string());
-                        }
-                    }
-                    _ => {}
+                    _ => apply_scan_leaf_props(
+                        e,
+                        ppr_depth,
+                        numpr_depth,
+                        in_run_rpr,
+                        rpr_change_depth,
+                        &p_stack,
+                        &mut para_scans,
+                        &mut cur_run,
+                    ),
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -4204,104 +4226,16 @@ fn check_format_numbering_and_layout_rules(
                             tc.has_tc_fit_text = true;
                         }
                     }
-                    "w:snapToGrid" if ppr_depth > 0 => {
-                        if let Some(&p_idx) = p_stack.last() {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_snap_to_grid = Some(parse_xml_on_off(e));
-                            }
-                        }
-                    }
-                    "w:outlineLvl" if ppr_depth > 0 => {
-                        if let (Some(&p_idx), Some(lvl)) = (
-                            p_stack.last(),
-                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
-                        ) {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_outline_lvl = Some(lvl);
-                            }
-                        }
-                    }
-                    "w:numId" if numpr_depth > 0 => {
-                        if let (Some(&p_idx), Some(nid)) = (
-                            p_stack.last(),
-                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
-                        ) {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_num_id = Some(nid);
-                            }
-                        }
-                    }
-                    "w:ilvl" if numpr_depth > 0 => {
-                        if let (Some(&p_idx), Some(ilvl)) = (
-                            p_stack.last(),
-                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
-                        ) {
-                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                info.inline_ilvl = Some(ilvl);
-                            }
-                        }
-                    }
-                    "w:caps" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            r.caps = Some(parse_xml_on_off(e));
-                        }
-                    }
-                    "w:b" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            r.bold = Some(parse_xml_on_off(e));
-                        }
-                    }
-                    "w:rFonts" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            if let Some(f) =
-                                read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
-                            {
-                                let t = f.trim();
-                                if !t.is_empty() {
-                                    r.font_ascii = Some(t.to_string());
-                                }
-                            }
-                            if let Some(ea) = read_xml_attr(e, "w:eastAsia") {
-                                let t = ea.trim();
-                                if !t.is_empty() {
-                                    r.font_east_asia = Some(t.to_string());
-                                }
-                            }
-                        }
-                    }
-                    "w:sz" if in_run_rpr => {
-                        if let Some(r) = cur_run.as_mut() {
-                            r.size_half_pt = read_xml_attr(e, "w:val")
-                                .and_then(|v| v.trim().parse::<u32>().ok());
-                        }
-                    }
-                    "w:color" if in_run_rpr && rpr_change_depth == 0 => {
-                        if let Some(r) = cur_run.as_mut() {
-                            if let Some(c) = read_xml_attr(e, "w:val") {
-                                let t = c.trim();
-                                if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
-                                    r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
-                                }
-                            }
-                        }
-                    }
-                    "w:spacing" if in_run_rpr && rpr_change_depth == 0 => {
-                        if let Some(v) = read_xml_attr(e, "w:val")
-                            && is_nonzero_char_spacing(&v)
-                            && let Some(r) = cur_run.as_mut()
-                        {
-                            r.char_spacing = Some(v.trim().to_string());
-                        }
-                    }
-                    "w:w" if in_run_rpr && rpr_change_depth == 0 => {
-                        if let Some(v) = read_xml_attr(e, "w:val")
-                            && is_non_100_width_scale(&v)
-                            && let Some(r) = cur_run.as_mut()
-                        {
-                            r.width_scale = Some(v.trim().to_string());
-                        }
-                    }
-                    _ => {}
+                    _ => apply_scan_leaf_props(
+                        e,
+                        ppr_depth,
+                        numpr_depth,
+                        in_run_rpr,
+                        rpr_change_depth,
+                        &p_stack,
+                        &mut para_scans,
+                        &mut cur_run,
+                    ),
                 }
             }
             Ok(Event::Text(ref e)) if fallback_depth == 0 => {

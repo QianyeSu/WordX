@@ -9,6 +9,7 @@ use wordx_span::{
 };
 
 use crate::ReviewError;
+use crate::comments::insert_before_closing_or_expand;
 use crate::edit::{ParaSelector, resolve_paragraph};
 
 const FOOTNOTES_REL_TYPE: &str =
@@ -1325,37 +1326,6 @@ fn attr_matches(e: &quick_xml::events::BytesStart<'_>, key: &str, expected: &str
     e.attributes()
         .flatten()
         .any(|a| a.key.as_ref() == key && a.value.as_ref() == expected)
-}
-
-fn insert_before_closing_or_expand(
-    xml: &str,
-    close_tag: &str,
-    open_prefix: &str,
-    fragment: &str,
-    part_label: &str,
-) -> Result<String, ReviewError> {
-    let mut patches = PatchSet::new();
-    if let Some(close) = xml.rfind(close_tag) {
-        patches.insert_at(close, fragment);
-        return Ok(patches.apply(xml)?);
-    }
-    if let Some(open_pos) = xml.find(open_prefix) {
-        if let Some(rel_end) = xml[open_pos..].find("/>") {
-            let slash_pos = open_pos + rel_end;
-            let tag_name = close_tag.trim_start_matches("</").trim_end_matches('>');
-            patches.replace(
-                ByteSpan {
-                    start: slash_pos,
-                    end: slash_pos + 2,
-                },
-                format!(">{fragment}</{tag_name}>"),
-            );
-            return Ok(patches.apply(xml)?);
-        }
-    }
-    Err(ReviewError::Xml(format!(
-        "missing {close_tag} in {part_label}"
-    )))
 }
 
 #[cfg(test)]

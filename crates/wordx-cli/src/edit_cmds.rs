@@ -16,8 +16,8 @@ use wordx_review::{
 use wordx_span::{DocumentIndex, TableRowSpan, parse_table_structure};
 
 use crate::commands::{
-    CommitOptions, PaginatedResult, PkgWriteStore, ReadFormat, ReadView, SearchHitItem,
-    commit_package, resolve_part_path, search_docx_parts_with_scope, strip_comments_from_package,
+    CommitOptions, PaginatedResult, PkgStore, ReadFormat, ReadView, SearchHitItem, commit_package,
+    resolve_part_path, search_docx_parts_with_scope, strip_comments_from_package,
 };
 use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
 
@@ -39,7 +39,8 @@ pub fn cmd_search(
     )
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_search_with_section(
     path: &Path,
     pattern: &str,
@@ -367,7 +368,7 @@ pub fn apply_edit_append_md_ext(
             return Err("specify exactly one of --md or --md-file".to_string());
         }
     };
-    let mut store = PkgWriteStore(pkg);
+    let mut store = PkgStore(pkg);
     append_markdown_to_pkg_ext(
         &mut store,
         &md_content,

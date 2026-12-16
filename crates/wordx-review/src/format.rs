@@ -732,7 +732,7 @@ fn upsert_rpr_child(children: &mut Vec<XmlChildElem>, name: &str, attrs: Vec<(St
     }
 }
 
-fn ppr_rank(name: &str) -> u8 {
+pub(crate) fn ppr_rank(name: &str) -> u8 {
     match name {
         "w:pStyle" => 1,
         "w:keepNext" => 2,

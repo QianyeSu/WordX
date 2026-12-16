@@ -2913,7 +2913,7 @@ mod tests {
     }
 
     fn create_sample_zotero_db(path: &Path) {
-        let conn = Connection::open(path).unwrap();
+        let conn = crate::open_test_sqlite_db(path);
         conn.execute_batch(
             "
             CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
@@ -3065,7 +3065,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         let dir = make_temp_dir("perf_search");
         let db_file = dir.join("zotero.sqlite");
         {
-            let conn = Connection::open(&db_file).unwrap();
+            let conn = crate::open_test_sqlite_db(&db_file);
             conn.execute_batch(
                 "
                 CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
@@ -3220,7 +3220,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         create_sample_zotero_db(&db_file);
 
         {
-            let conn = Connection::open(&db_file).unwrap();
+            let conn = crate::open_test_sqlite_db(&db_file);
             conn.execute_batch(
                 "
                 CREATE TABLE collections (
@@ -3308,7 +3308,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         create_sample_zotero_db(&db_file);
 
         {
-            let conn = Connection::open(&db_file).unwrap();
+            let conn = crate::open_test_sqlite_db(&db_file);
             conn.execute_batch(
                 "
                 CREATE TABLE collections (
@@ -3499,7 +3499,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         let db_file = dir.join("zotero.sqlite");
 
         {
-            let conn = Connection::open(&db_file).unwrap();
+            let conn = crate::open_test_sqlite_db(&db_file);
             conn.execute_batch(
                 "
                 CREATE TABLE settings (setting TEXT, key TEXT, value ANY);
@@ -3692,7 +3692,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         let dir = make_temp_dir("cjk_creators");
         let db_file = dir.join("zotero.sqlite");
         {
-            let conn = Connection::open(&db_file).unwrap();
+            let conn = crate::open_test_sqlite_db(&db_file);
             conn.execute_batch(
                 "
                 CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
@@ -3807,7 +3807,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
     }
 
     fn create_group_libraries_zotero_db(path: &Path) {
-        let conn = Connection::open(path).unwrap();
+        let conn = crate::open_test_sqlite_db(path);
         conn.execute_batch(
             "
             CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
@@ -4070,7 +4070,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
     fn setup_exclusive_wal_with_uncheckpointed_item(db_file: &Path) -> Connection {
         create_sample_zotero_db(db_file);
 
-        let writer = Connection::open(db_file).unwrap();
+        let writer = crate::open_test_sqlite_db(db_file);
         writer
             .execute_batch(
                 "
@@ -4247,7 +4247,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         let dir = make_temp_dir("two_field_suffix");
         let db_file = dir.join("zotero.sqlite");
         create_sample_zotero_db(&db_file);
-        let conn = Connection::open(&db_file).unwrap();
+        let conn = crate::open_test_sqlite_db(&db_file);
         conn.execute_batch(
             "INSERT INTO items VALUES (30, 1, '2025-03-01', '2026-03-01', 'SFX00001');
              INSERT INTO itemDataValues VALUES (301, 'Suffix Study'), (302, '2024');

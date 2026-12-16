@@ -31,30 +31,6 @@ pub(crate) enum InlinePiece {
     DisplayMath(String),
 }
 
-/// Compiles inline text into WordprocessingML `<w:r>` + `<m:oMath>` nodes.
-/// When `track` is `Some`, non-math runs are wrapped in `<w:ins ...>` while
-/// `<m:oMath>` nodes are emitted outside `<w:ins>` as direct `<w:p>` siblings.
-#[allow(dead_code)]
-pub(crate) fn is_plain_text_for_mode(text: &str, mode: RichMode) -> bool {
-    if mode == RichMode::Plain {
-        return true;
-    }
-    match parse_inline_markup(text) {
-        Ok(pieces) if pieces.is_empty() => true,
-        Ok(pieces) if pieces.len() == 1 => matches!(
-            &pieces[0],
-            InlinePiece::Run {
-                text: parsed,
-                bold: false,
-                italic: false,
-                sup: false,
-                sub: false,
-            } if parsed == text
-        ),
-        _ => false,
-    }
-}
-
 pub(crate) fn compile_omml_piece(latex: &str, display: bool) -> Result<String, ReviewError> {
     let kind = if display { "display" } else { "inline" };
     let omml = compile_latex_to_omml(latex, display)
@@ -594,8 +570,6 @@ mod tests {
         assert!(xml.contains("<w:t>1.5-2.0</w:t>"));
         assert!(xml.contains("~~literal~~"));
         assert!(xml.contains("~tilde"));
-        assert!(!is_plain_text_for_mode("CO~2~", RichMode::Markup));
-        assert!(is_plain_text_for_mode("~~approx~~", RichMode::Markup));
     }
 
     #[test]

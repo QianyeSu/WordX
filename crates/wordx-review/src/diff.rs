@@ -1044,48 +1044,8 @@ fn mark_cluster_deleted(
     tb: &mut TrackChangeBuilder,
     report: &mut DiffReport,
 ) -> Result<(), ReviewError> {
-    if cluster.runs.is_empty() {
-        return Ok(());
-    }
-    let mut del_runs = String::new();
-    for r in &cluster.runs {
-        del_runs.push_str(&build_run_with_rpr(r.rpr_xml.as_deref(), &r.text, true));
-    }
-    let del_xml = tb.wrap_deletion(&del_runs)?;
-    report.deletions += 1;
-
-    let first = cluster.runs.first().unwrap();
-    let last = cluster.runs.last().unwrap();
-    if let Some(ins) = &cluster.ins_wrapper {
-        let at_start = first.run_span.start == ins.ins_span.start + ins.open_tag.len();
-        let at_end = last.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-        let s = if at_start {
-            ins.ins_span.start
-        } else {
-            first.run_span.start
-        };
-        let e = if at_end {
-            ins.ins_span.end
-        } else {
-            last.run_span.end
-        };
-        let mut repl = String::new();
-        if !at_start {
-            repl.push_str("</w:ins>");
-        }
-        repl.push_str(&del_xml);
-        if !at_end {
-            repl.push_str(&ins.open_tag);
-        }
-        patches.replace(ByteSpan { start: s, end: e }, repl);
-    } else {
-        patches.replace(
-            ByteSpan {
-                start: first.run_span.start,
-                end: last.run_span.end,
-            },
-            del_xml,
-        );
+    if crate::track::patch_cluster_deletion(cluster, patches, tb)? {
+        report.deletions += 1;
     }
     Ok(())
 }

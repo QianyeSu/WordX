@@ -616,6 +616,51 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         true
     }
 
+    #[inline]
+    fn apply_rpr_tag_props(
+        &self,
+        tag_name: &str,
+        e: &quick_xml::events::BytesStart<'_>,
+        del_depth: usize,
+        cur_rpr: &mut RunProps,
+    ) {
+        match tag_name {
+            "w:rStyle" => {
+                if let Some(rs) = read_attr_val(e, "w:val")
+                    && (self.style_roles.get(&rs) == Some(&StyleBlockRole::CodeChar)
+                        || self.style_roles.get(&rs) == Some(&StyleBlockRole::Code)
+                        || classify_style_role("character", &rs) == Some(StyleBlockRole::CodeChar))
+                {
+                    cur_rpr.code = true;
+                }
+            }
+            "w:b" => cur_rpr.bold = attr_is_truthy(e),
+            "w:i" => cur_rpr.italic = attr_is_truthy(e),
+            "w:strike" => {
+                if del_depth == 0 || self.opts.view != MarkdownView::Markup {
+                    cur_rpr.strike = attr_is_truthy(e);
+                }
+            }
+            "w:rFonts" => {
+                if let Some(f) = read_attr_val(e, "w:ascii").or_else(|| read_attr_val(e, "w:hAnsi"))
+                    && is_monospace_font(&f)
+                {
+                    cur_rpr.code = true;
+                }
+            }
+            "w:vertAlign" => {
+                if let Some(v) = read_attr_val(e, "w:val") {
+                    match v.as_str() {
+                        "superscript" => cur_rpr.sup = true,
+                        "subscript" => cur_rpr.sub = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn render_paragraph(&mut self, para_xml: &str) -> Result<Option<ExportBlock>, ReviewError> {
         let (blk, _) = self.render_paragraph_inner(para_xml, false)?;
         Ok(blk)
@@ -799,41 +844,10 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             run_fld_end = false;
                         }
                         "w:rPr" if in_run => in_rpr = true,
-                        "w:rStyle" if in_rpr => {
-                            if let Some(rs) = read_attr_val(e, "w:val") {
-                                if self.style_roles.get(&rs) == Some(&StyleBlockRole::CodeChar)
-                                    || self.style_roles.get(&rs) == Some(&StyleBlockRole::Code)
-                                    || classify_style_role("character", &rs)
-                                        == Some(StyleBlockRole::CodeChar)
-                                {
-                                    cur_rpr.code = true;
-                                }
-                            }
-                        }
-                        "w:b" if in_rpr => cur_rpr.bold = attr_is_truthy(e),
-                        "w:i" if in_rpr => cur_rpr.italic = attr_is_truthy(e),
-                        "w:strike" if in_rpr => {
-                            if del_depth == 0 || self.opts.view != MarkdownView::Markup {
-                                cur_rpr.strike = attr_is_truthy(e);
-                            }
-                        }
-                        "w:rFonts" if in_rpr => {
-                            if let Some(f) =
-                                read_attr_val(e, "w:ascii").or_else(|| read_attr_val(e, "w:hAnsi"))
-                            {
-                                if is_monospace_font(&f) {
-                                    cur_rpr.code = true;
-                                }
-                            }
-                        }
-                        "w:vertAlign" if in_rpr => {
-                            if let Some(v) = read_attr_val(e, "w:val") {
-                                match v.as_str() {
-                                    "superscript" => cur_rpr.sup = true,
-                                    "subscript" => cur_rpr.sub = true,
-                                    _ => {}
-                                }
-                            }
+                        "w:rStyle" | "w:b" | "w:i" | "w:strike" | "w:rFonts" | "w:vertAlign"
+                            if in_rpr =>
+                        {
+                            self.apply_rpr_tag_props(e.name().as_ref(), e, del_depth, &mut cur_rpr);
                         }
                         "w:drawing" | "w:pict" if in_run => {
                             drawing_depth += 1;
@@ -922,41 +936,10 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
                         }
-                        "w:rStyle" if in_rpr => {
-                            if let Some(rs) = read_attr_val(e, "w:val") {
-                                if self.style_roles.get(&rs) == Some(&StyleBlockRole::CodeChar)
-                                    || self.style_roles.get(&rs) == Some(&StyleBlockRole::Code)
-                                    || classify_style_role("character", &rs)
-                                        == Some(StyleBlockRole::CodeChar)
-                                {
-                                    cur_rpr.code = true;
-                                }
-                            }
-                        }
-                        "w:b" if in_rpr => cur_rpr.bold = attr_is_truthy(e),
-                        "w:i" if in_rpr => cur_rpr.italic = attr_is_truthy(e),
-                        "w:strike" if in_rpr => {
-                            if del_depth == 0 || self.opts.view != MarkdownView::Markup {
-                                cur_rpr.strike = attr_is_truthy(e);
-                            }
-                        }
-                        "w:rFonts" if in_rpr => {
-                            if let Some(f) =
-                                read_attr_val(e, "w:ascii").or_else(|| read_attr_val(e, "w:hAnsi"))
-                            {
-                                if is_monospace_font(&f) {
-                                    cur_rpr.code = true;
-                                }
-                            }
-                        }
-                        "w:vertAlign" if in_rpr => {
-                            if let Some(v) = read_attr_val(e, "w:val") {
-                                match v.as_str() {
-                                    "superscript" => cur_rpr.sup = true,
-                                    "subscript" => cur_rpr.sub = true,
-                                    _ => {}
-                                }
-                            }
+                        "w:rStyle" | "w:b" | "w:i" | "w:strike" | "w:rFonts" | "w:vertAlign"
+                            if in_rpr =>
+                        {
+                            self.apply_rpr_tag_props(e.name().as_ref(), e, del_depth, &mut cur_rpr);
                         }
                         "wp:docPr" if drawing_depth > 0 => {
                             pending_alt = read_attr_val(e, "descr")
@@ -1947,8 +1930,6 @@ enum MdBlock {
         latex: String,
     },
     CodeBlock {
-        #[allow(dead_code)]
-        lang: Option<String>,
         lines: Vec<String>,
     },
     ListItem {
@@ -2342,16 +2323,6 @@ fn parse_md_document(
         // Fenced code block ``` or ~~~
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             let fence_char = if trimmed.starts_with("~~~") { '~' } else { '`' };
-            let fence_len = trimmed
-                .bytes()
-                .take_while(|&b| b == fence_char as u8)
-                .count();
-            let lang_raw = trimmed[fence_len..].trim();
-            let lang = if lang_raw.is_empty() {
-                None
-            } else {
-                Some(lang_raw.to_string())
-            };
             let close_marker = if fence_char == '~' { "~~~" } else { "```" };
             let mut code_lines = Vec::new();
             i += 1;
@@ -2362,10 +2333,7 @@ fn parse_md_document(
             if i < lines.len() {
                 i += 1;
             }
-            blocks.push(MdBlock::CodeBlock {
-                lang,
-                lines: code_lines,
-            });
+            blocks.push(MdBlock::CodeBlock { lines: code_lines });
             continue;
         }
 
@@ -3591,7 +3559,7 @@ fn compile_markdown_blocks(
                 };
                 xml_out.push_str(&format!("<w:p>{ppr}{omml}</w:p>"));
             }
-            MdBlock::CodeBlock { lang: _, lines } => {
+            MdBlock::CodeBlock { lines } => {
                 let mut code_style = base_run_style.clone();
                 code_style.font = "Courier New".to_string();
                 code_style.east_asia_font = None;

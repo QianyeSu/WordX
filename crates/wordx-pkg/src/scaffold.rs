@@ -492,6 +492,8 @@ pub fn build_scaffold_bytes_with_core(
 
     let mut buf = Cursor::new(Vec::new());
     {
+        // Scaffold builder assembling a fresh .docx ZIP package in memory.
+        #[allow(clippy::disallowed_methods)]
         let mut writer = ZipWriter::new(&mut buf);
         let zopts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let entries: [(&str, &[u8]); 7] = [
