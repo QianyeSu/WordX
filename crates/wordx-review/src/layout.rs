@@ -3,9 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
+use wordx_span::settings::{
+    parse_even_and_odd_headers, parse_mirror_margins, set_even_and_odd_headers,
+};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, RunBuilder, ensure_even_and_odd_headers, escape_xml_attr,
-    escape_xml_text, verify_well_formed_xml,
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, escape_xml_attr, escape_xml_text,
+    verify_well_formed_xml,
 };
 
 use crate::ReviewError;
@@ -46,6 +49,12 @@ pub struct SectionInfo {
     pub col_space_twips: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub col_sep: Option<bool>,
+    /// Document-level `<w:mirrorMargins/>` flag from `word/settings.xml`, when inspected with settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_margins: Option<bool>,
+    /// Document-level `<w:evenAndOddHeaders/>` flag from `word/settings.xml`, when inspected with settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub even_and_odd_headers: Option<bool>,
 }
 
 /// Supported ECMA-376 `<w:pgNumType w:fmt="..."/>` numbering formats.
@@ -482,6 +491,8 @@ fn parse_section_info(
         columns,
         col_space_twips,
         col_sep,
+        mirror_margins: None,
+        even_and_odd_headers: None,
     })
 }
 
@@ -494,6 +505,22 @@ pub fn list_sections(doc_xml: &str) -> Result<Vec<SectionInfo>, ReviewError> {
         out.push(parse_section_info(idx, slot, slot.span.slice(doc_xml))?);
     }
     Ok(out)
+}
+
+/// Lists all body sections as [`list_sections`] and populates each section's
+/// `mirror_margins` and `even_and_odd_headers` flags from `word/settings.xml`.
+pub fn list_sections_with_settings(
+    doc_xml: &str,
+    settings_xml: Option<&str>,
+) -> Result<Vec<SectionInfo>, ReviewError> {
+    let mut sections = list_sections(doc_xml)?;
+    let mirror_margins = parse_mirror_margins(settings_xml);
+    let even_and_odd_headers = parse_even_and_odd_headers(settings_xml);
+    for sec in &mut sections {
+        sec.mirror_margins = Some(mirror_margins);
+        sec.even_and_odd_headers = Some(even_and_odd_headers);
+    }
+    Ok(sections)
 }
 
 pub const DEFAULT_A4_WIDTH_TWIPS: u32 = 11_906;
@@ -1111,6 +1138,10 @@ pub struct SetHeaderFooterSpec {
     pub num_pages: bool,
     pub style_ref: Option<String>,
     pub title_pg: Option<bool>,
+    /// Optional explicit toggle for `<w:evenAndOddHeaders/>` in `word/settings.xml`.
+    /// When `None`, `kind == HeaderFooterKind::Even` still enables `<w:evenAndOddHeaders/>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub even_and_odd: Option<bool>,
 }
 
 /// Result returned by `set_header_footer`.
@@ -1206,31 +1237,7 @@ fn resolve_word_part_path(target: &str) -> String {
 }
 
 fn settings_has_even_and_odd(settings_xml: Option<&str>) -> bool {
-    let Some(xml) = settings_xml else {
-        return false;
-    };
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == "evenAndOddHeaders" =>
-            {
-                let mut val_ok = true;
-                for attr in e.attributes().flatten() {
-                    if attr.key.local_name().as_ref() == "val"
-                        && crate::is_bytes_disabled_on_off(attr.value.as_bytes())
-                    {
-                        val_ok = false;
-                    }
-                }
-                return val_ok;
-            }
-            _ => {}
-        }
-    }
-    false
+    parse_even_and_odd_headers(settings_xml)
 }
 
 fn extract_hf_text_preview(part_xml: &str) -> Option<String> {
@@ -1838,14 +1845,14 @@ pub fn set_header_footer(
     doc_patches.replace(sect_slot.span, rebuilt_sect);
     let updated_doc_xml = doc_patches.apply(doc_xml)?;
 
-    let updated_settings_xml = if kind == HeaderFooterKind::Even {
-        if let Some(sxml) = settings_xml {
-            ensure_even_and_odd_headers(sxml)?
-        } else {
-            None
-        }
-    } else {
-        None
+    let want_even_and_odd = match spec.even_and_odd {
+        Some(eo) => Some(eo),
+        None if kind == HeaderFooterKind::Even => Some(true),
+        None => None,
+    };
+    let updated_settings_xml = match want_even_and_odd {
+        Some(eo) => set_even_and_odd_headers(settings_xml, eo)?,
+        None => None,
     };
     let even_and_odd_enabled =
         settings_has_even_and_odd(updated_settings_xml.as_deref().or(settings_xml));
@@ -1971,11 +1978,7 @@ pub fn unlink_header_footer(
     let updated_doc_xml = doc_patches.apply(doc_xml)?;
 
     let updated_settings_xml = if kind == HeaderFooterKind::Even {
-        if let Some(sxml) = settings_xml {
-            ensure_even_and_odd_headers(sxml)?
-        } else {
-            None
-        }
+        set_even_and_odd_headers(settings_xml, true)?
     } else {
         None
     };
@@ -3525,6 +3528,7 @@ mod tests {
                 num_pages: false,
                 style_ref: None,
                 title_pg: None,
+                even_and_odd: None,
             },
         )
         .unwrap();
@@ -4229,5 +4233,79 @@ mod tests {
         // Missing sectPr falls back to A4 default (9026).
         let bare = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Plain</w:t></w:r></w:p></w:body></w:document>"#;
         assert_eq!(section_usable_width_twips(bare, Some(0)), 9026);
+    }
+
+    #[test]
+    fn list_sections_with_settings_and_header_footer_even_odd_toggle() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000" w:gutter="0"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let settings_both = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:mirrorMargins/><w:evenAndOddHeaders/><w:compat/></w:settings>"#;
+        let secs = list_sections_with_settings(doc, Some(settings_both)).unwrap();
+        assert_eq!(secs.len(), 2);
+        assert_eq!(secs[0].margins.gutter, Some(284));
+        assert_eq!(secs[1].margins.gutter, Some(0));
+        assert_eq!(secs[0].mirror_margins, Some(true));
+        assert_eq!(secs[0].even_and_odd_headers, Some(true));
+        assert_eq!(secs[1].mirror_margins, Some(true));
+        assert_eq!(secs[1].even_and_odd_headers, Some(true));
+
+        let secs_none = list_sections_with_settings(doc, None).unwrap();
+        assert_eq!(secs_none[0].mirror_margins, Some(false));
+        assert_eq!(secs_none[0].even_and_odd_headers, Some(false));
+
+        // set_header_footer with explicit even_and_odd: Some(true) when settings.xml is None creates minimal settings.xml,
+        // and explicit even_and_odd: Some(false) removes <w:evenAndOddHeaders/>.
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let parts = BTreeMap::new();
+        let part_names = vec!["word/document.xml".to_string()];
+
+        let enabled = set_header_footer(
+            doc,
+            rels,
+            ct,
+            None,
+            &part_names,
+            &parts,
+            0,
+            HeaderFooterSlot::Footer,
+            HeaderFooterKind::Default,
+            &SetHeaderFooterSpec {
+                page_num: true,
+                even_and_odd: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(enabled.even_and_odd_enabled);
+        let created_settings = enabled.updated_settings_xml.unwrap();
+        assert!(created_settings.contains("<w:evenAndOddHeaders/>"));
+
+        let disabled = set_header_footer(
+            &enabled.updated_doc_xml,
+            enabled.updated_rels_xml.as_deref().unwrap_or(rels),
+            enabled.updated_content_types_xml.as_deref().unwrap_or(ct),
+            Some(&created_settings),
+            &part_names,
+            &parts,
+            0,
+            HeaderFooterSlot::Footer,
+            HeaderFooterKind::Default,
+            &SetHeaderFooterSpec {
+                page_num: true,
+                even_and_odd: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled.even_and_odd_enabled);
+        let cleared_settings = disabled.updated_settings_xml.unwrap();
+        assert!(!cleared_settings.contains("evenAndOddHeaders"));
     }
 }

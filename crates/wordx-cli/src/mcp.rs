@@ -15,6 +15,8 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, lint_omml, strip_outer_math_delimiters};
 use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
 use wordx_review::edit::{ReplaceTextOptions, edit_replace_text_detailed};
+use wordx_review::format::inspect_formatting_with_settings;
+use wordx_review::layout::list_sections_with_settings;
 use wordx_review::rich::{delete_math_span, replace_math_span};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
@@ -27,14 +29,16 @@ use wordx_review::{
     TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
     clear_direct_formatting, edit_delete_paragraph, edit_insert_paragraph, edit_split_paragraph,
     format_math_in_scope, format_para_with_clear_tabs, format_preset,
-    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
-    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_sections,
-    list_styles, list_textboxes, list_xrefs, normalize_color, parse_comment_export_format,
-    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
-    parse_length_twips, parse_pt_value, read_textbox, sdt_get, sdt_list, table_append_row,
-    table_export, table_set_cell, toggle_checkbox,
+    format_revision_summary_markdown, format_text, list_bookmarks, list_figures, list_hyperlinks,
+    list_notes, list_numbered_paragraphs, list_styles, list_textboxes, list_xrefs, normalize_color,
+    parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
+    parse_font_size_pt, parse_length_twips, parse_pt_value, read_textbox, sdt_get, sdt_list,
+    table_append_row, table_export, table_set_cell, toggle_checkbox,
 };
-use wordx_span::settings::{parse_compatibility_mode, upgrade_compatibility_mode_in_settings};
+use wordx_span::settings::{
+    parse_compatibility_mode, parse_even_and_odd_headers, parse_mirror_margins,
+    upgrade_compatibility_mode_in_settings,
+};
 use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
@@ -91,11 +95,11 @@ use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
     apply_format_bib_style_full, apply_format_break, apply_format_clean_outline,
     apply_format_fonts, apply_format_landscape, apply_format_page_border, apply_format_page_break,
-    apply_format_page_num, apply_format_page_pkg, apply_format_style_set_with_opts,
-    apply_format_toc_styles, apply_format_toc_with_opts, apply_format_watermark,
-    apply_header_footer_list, apply_header_footer_set, apply_header_footer_unlink,
-    apply_replace_font, parse_outline_level_opt, parse_replace_font_spec, parse_tri_bool,
-    parse_twips_or_length,
+    apply_format_page_num_with_opts, apply_format_page_pkg_with_settings,
+    apply_format_style_set_with_opts, apply_format_toc_styles, apply_format_toc_with_opts,
+    apply_format_watermark, apply_header_footer_list, apply_header_footer_set_with_even_odd,
+    apply_header_footer_unlink, apply_replace_font, parse_outline_level_opt,
+    parse_replace_font_spec, parse_tri_bool, parse_twips_or_length,
 };
 use crate::output::WriteHashes;
 use crate::review_cmds::{
@@ -2085,6 +2089,21 @@ fn opt_bool(args: &Value, field: &str, default: bool) -> bool {
     args.get(field).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
+fn opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("invalid '{field}' (expected boolean)")),
+    }
+}
+
+fn opt_even_odd(args: &Value) -> Result<Option<bool>, String> {
+    if let Some(v) = opt_bool_strict(args, "even_odd")? {
+        return Ok(Some(v));
+    }
+    opt_bool_strict(args, "even_and_odd")
+}
+
 fn opt_usize(args: &Value, field: &str) -> Option<usize> {
     args.get(field).and_then(|v| v.as_u64()).map(|n| n as usize)
 }
@@ -3185,6 +3204,11 @@ fn dispatch_tool_with_hashes(
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let cached = doc_cache.get_or_load(&file)?;
             let action = opt_str(args, "action").unwrap_or("inspect");
+            let settings_xml = if cached.pkg.has_part("word/settings.xml") {
+                cached.pkg.read_part_string("word/settings.xml").ok()
+            } else {
+                None
+            };
             match action {
                 "inspect" => {
                     let scope = parse_mcp_scope_query(args)?;
@@ -3199,9 +3223,13 @@ fn dispatch_tool_with_hashes(
                         Some(r) => Some(parse_range(Some(r), cached.doc_index.paragraphs.len())?),
                         None => None,
                     };
-                    let mut rep =
-                        inspect_formatting(&cached.doc_xml, &cached.doc_index, range_tuple)
-                            .map_err(|e| e.to_string())?;
+                    let mut rep = inspect_formatting_with_settings(
+                        &cached.doc_xml,
+                        settings_xml.as_deref(),
+                        &cached.doc_index,
+                        range_tuple,
+                    )
+                    .map_err(|e| e.to_string())?;
                     if !scope.is_empty() {
                         let styles_xml = if cached.pkg.has_part("word/styles.xml") {
                             cached.pkg.read_part_string("word/styles.xml").ok()
@@ -3218,7 +3246,9 @@ fn dispatch_tool_with_hashes(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "sections" => {
-                    let sections = list_sections(&cached.doc_xml).map_err(|e| e.to_string())?;
+                    let sections =
+                        list_sections_with_settings(&cached.doc_xml, settings_xml.as_deref())
+                            .map_err(|e| e.to_string())?;
                     serde_json::to_value(sections).map_err(|e| e.to_string())
                 }
                 "styles" => {
@@ -5238,6 +5268,25 @@ fn dispatch_tool_with_hashes(
                             .map_err(|e| e.to_string())?,
                     };
                     let line_number_style = (!ln_spec.is_empty()).then_some(ln_spec);
+                    let margin_gutter = match args.get("gutter") {
+                        Some(Value::Number(n)) => Some(
+                            u32::try_from(n.as_u64().ok_or_else(|| {
+                                "invalid 'gutter' (expected non-negative integer twips or length string)"
+                                    .to_string()
+                            })?)
+                            .map_err(|_| "gutter overflow".to_string())?,
+                        ),
+                        Some(Value::String(s)) => Some(parse_twips_or_length(s)?),
+                        Some(Value::Null) | None => None,
+                        Some(_) => {
+                            return Err(
+                                "invalid 'gutter' (expected integer twips or length string)"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let mirror_margins = opt_bool_strict(args, "mirror_margins")?;
+                    let even_odd = opt_even_odd(args)?;
                     let spec = PageLayoutSpec {
                         paper: opt_str(args, "paper")
                             .map(PaperKind::parse)
@@ -5267,6 +5316,7 @@ fn dispatch_tool_with_hashes(
                             .transpose()
                             .map_err(|e| e.to_string())?
                             .or(m),
+                        margin_gutter,
                         line_numbers: opt_str(args, "line_numbers")
                             .map(LineNumberMode::parse)
                             .transpose()
@@ -5304,7 +5354,16 @@ fn dispatch_tool_with_hashes(
                         col_sep: args.get("col_sep").and_then(|v| v.as_bool()),
                     };
                     let section = opt_nonneg_usize_strict(args, "section", "page")?;
-                    let rep = apply_format_page_pkg(&mut pkg, section, &spec)?;
+                    let rep = apply_format_page_pkg_with_settings(
+                        &mut pkg,
+                        section,
+                        &spec,
+                        mirror_margins,
+                        even_odd,
+                    )?;
+                    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+                    let cur_mirror = parse_mirror_margins(settings_xml.as_deref());
+                    let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
                     let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -5315,6 +5374,8 @@ fn dispatch_tool_with_hashes(
                     )?;
                     return Ok(json!({
                         "report": rep,
+                        "mirror_margins": cur_mirror,
+                        "even_and_odd_headers": cur_even_odd,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }));
@@ -5389,8 +5450,13 @@ fn dispatch_tool_with_hashes(
                         .and_then(|v| v.as_u64())
                         .map(|n| u32::try_from(n).map_err(|_| "restart overflow".to_string()))
                         .transpose()?;
-                    let title_pg = args.get("title_pg").and_then(|v| v.as_bool());
-                    apply_format_page_num(&mut pkg, section, fmt, restart, title_pg)?;
+                    let title_pg = opt_bool_strict(args, "title_pg")?;
+                    let even_odd = opt_even_odd(args)?;
+                    apply_format_page_num_with_opts(
+                        &mut pkg, section, fmt, restart, title_pg, even_odd,
+                    )?;
+                    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+                    let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
                     let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -5402,6 +5468,7 @@ fn dispatch_tool_with_hashes(
                     return Ok(json!({
                         "action": "page_num",
                         "section": section,
+                        "even_and_odd_headers": cur_even_odd,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }));
@@ -7735,7 +7802,8 @@ fn dispatch_tool_with_hashes(
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let res = apply_header_footer_set(
+                    let even_odd = opt_even_odd(args)?;
+                    let res = apply_header_footer_set_with_even_odd(
                         &mut pkg,
                         section_idx,
                         slot,
@@ -7745,7 +7813,8 @@ fn dispatch_tool_with_hashes(
                         opt_bool(args, "page_num", false),
                         opt_bool(args, "num_pages", false),
                         opt_str(args, "style_ref"),
-                        args.get("title_pg").and_then(|v| v.as_bool()),
+                        opt_bool_strict(args, "title_pg")?,
+                        even_odd,
                     )?;
                     let sr = mcp_commit_package(
                         &mut pkg,
@@ -8472,7 +8541,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_inspect",
-            "Inspect page layout, fonts, sizes, colors, alignment (optionally scoped by para/range/section/style/contains), section breaks, style definitions, or word/fontTable.xml embedded fonts (action='fonts').",
+            "Inspect page layout (including gutter, mirror_margins, even_and_odd_headers, and per-section margins), fonts, sizes, colors, alignment (optionally scoped by para/range/section/style/contains), section breaks, style definitions, or word/fontTable.xml embedded fonts (action='fonts').",
             json!({
                 "file": { "type": "string" },
                 "action": { "type": "string", "enum": ["inspect", "sections", "styles", "fonts"] },
@@ -8888,7 +8957,10 @@ fn build_tool_definitions() -> Vec<Value> {
                     "margin_top": { "type": "string" },
                     "margin_bottom": { "type": "string" },
                     "margin_left": { "type": "string" },
-                    "margin_right": { "type": "string" }
+                    "margin_right": { "type": "string" },
+                    "gutter": { "type": ["integer", "string"], "description": "For target=page: binding gutter margin in twips or length string (e.g. '284', '0.2in', '0.5cm')" },
+                    "mirror_margins": { "type": "boolean", "description": "For target=page: enable/disable <w:mirrorMargins/> in word/settings.xml" },
+                    "even_odd": { "type": "boolean", "description": "For target=page or target=page_num: enable/disable <w:evenAndOddHeaders/> in word/settings.xml" }
                 }) {
                     m.extend(extra);
                 }
@@ -9402,6 +9474,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "num_pages": { "type": "boolean" },
                 "style_ref": { "type": "string" },
                 "title_pg": { "type": "boolean" },
+                "even_odd": { "type": "boolean", "description": "Enable/disable <w:evenAndOddHeaders/> in word/settings.xml" },
                 "output": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
@@ -11234,7 +11307,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:pPr><w:pStyle w:val="SubHead"/></w:pPr><w:r><w:t>1. Methods</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>Body text.</w:t></w:r></w:p>"#,
                 r#"<w:sectPr/></w:body></w:document>"#,
@@ -11455,7 +11528,7 @@ mod tests {
             &format!(
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p>{}</w:p>"#,
                     r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
                     r#"<w:sectPr/></w:body></w:document>"#
@@ -12318,7 +12391,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t>Intro alpha</w:t></w:r></w:p>"#,
                 r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Table needle</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
                 r#"<w:sectPr/></w:body></w:document>"#
@@ -12815,7 +12888,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:tbl><w:tr>"#,
                 r#"<w:tc><w:p><w:r><w:t>Outer Before</w:t></w:r></w:p>"#,
                 r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>InnerCell0</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>InnerCell1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
@@ -12960,7 +13033,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t>Main claim</w:t></w:r><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r></w:p>"#,
                 r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Row0</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Ref</w:t></w:r></w:p></w:tc></w:tr>"#,
                 r#"<w:tr><w:tc><w:p><w:r><w:t>Row1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cite here</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
@@ -14405,7 +14478,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _BmF1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> broken </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _MissingRef \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig. X</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
                 r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#,
                 r#"<w:p><w:bookmarkStart w:id="1" w:name="_BmF1"/><w:r><w:t>Figure 1. Caption on page 2.</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
@@ -14716,7 +14789,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t xml:space="preserve">Built-in </w:t></w:r>"#,
                 r#"<w:fldSimple w:instr=" CITATION Zephyr2020 \l 1033 "><w:r><w:t>(Zephyr, 2020)</w:t></w:r></w:fldSimple>"#,
                 r#"<w:r><w:t xml:space="preserve"> EndNote </w:t></w:r>"#,
@@ -16185,7 +16258,7 @@ mod tests {
                 "word/document.xml",
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p><w:r><w:t>Eq. </w:t></w:r><w:bookmarkStart w:id="1" w:name="_RefEq_1"/><w:fldSimple w:instr=" SEQ Equation \* ARABIC "><w:r><w:t>7</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="1"/></w:p>"#,
                     r#"<w:p><w:r><w:t>Recall </w:t></w:r><w:fldSimple w:instr=" REF _RefEq_1 \h "><w:r><w:t>7</w:t></w:r></w:fldSimple></w:p>"#,
                     r#"</w:body></w:document>"#,
@@ -16643,7 +16716,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t>Here we analyze weak trends</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>Here we analyze weak trends</w:t></w:r></w:p>"#,
                 r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#,
@@ -16751,7 +16824,7 @@ mod tests {
                 "word/document.xml",
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p><w:r><w:t>Alice Chen</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
                     r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>University of Tests</w:t></w:r></w:p>"#,
                     r#"<w:p><w:r><w:t xml:space="preserve">Wind 5 m s</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−1</w:t></w:r><w:r><w:t xml:space="preserve"> and studies show</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>40–42</w:t></w:r><w:r><w:t xml:space="preserve"> plus</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t xml:space="preserve"> this phrase leaked </w:t></w:r><w:r><w:t>end.</w:t></w:r></w:p>"#,
@@ -17292,7 +17365,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>New Shared Title</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>Alice Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Institute of Climate</w:t></w:r></w:p>"#,
@@ -17852,7 +17925,7 @@ mod tests {
                 "word/document.xml",
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p><w:r><w:t>Visible text. </w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden note</w:t></w:r></w:p>"#,
                     r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
                 ),
@@ -18878,7 +18951,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t>Token alpha in body</w:t></w:r></w:p>"#,
                 r#"<w:sectPr/></w:body></w:document>"#,
             ),
@@ -19014,7 +19087,7 @@ mod tests {
                 "word/document.xml",
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p><w:r><w:t>Front</w:t></w:r></w:p>"#,
                     r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Methods</w:t></w:r></w:p>"#,
                     r#"<w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>Body with stray outline</w:t></w:r></w:p>"#,
@@ -19215,7 +19288,7 @@ mod tests {
                 &format!(
                     concat!(
                         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                         r#"<w:p><w:r><w:t>Claim </w:t></w:r><w:ins w:id="1" w:author="Ed" w:date="2026-12-01T00:00:00Z">{z_field}</w:ins><w:r><w:t> and (Smith, 2022).</w:t></w:r></w:p>"#,
                         r#"<w:p><w:r><w:t>Target</w:t></w:r></w:p>"#,
                         r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
@@ -19667,7 +19740,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:rPr><w:spacing w:val="20"/><w:w w:val="80"/></w:rPr><w:t>P0</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:rPr><w:spacing w:val="15"/></w:rPr><w:t>P1</w:t></w:r></w:p>"#,
                 r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:t>C0</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
@@ -19794,7 +19867,7 @@ mod tests {
             &format!(
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="GarbledOldFont"/></w:rPr><w:t>Heading One</w:t></w:r></w:p>"#,
                     r#"<w:p><w:r><w:t>Claim </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
                     r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Placeholder</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
@@ -20776,6 +20849,12 @@ mod tests {
         assert!(fmt_props.get("upgrade").is_some());
         assert!(fmt_props.get("para").is_some());
         assert!(fmt_props.get("contains").is_some());
+        assert!(fmt_props.get("gutter").is_some());
+        assert!(fmt_props.get("mirror_margins").is_some());
+        assert!(fmt_props.get("even_odd").is_some());
+
+        let hf = find_tool("wordx_header_footer");
+        assert!(hf["inputSchema"]["properties"].get("even_odd").is_some());
 
         let sanitize = find_tool("wordx_sanitize");
         assert!(
@@ -21267,7 +21346,7 @@ mod tests {
             &format!(
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p><w:r><w:t>Test</w:t></w:r>{f1}<w:r><w:t>.</w:t></w:r></w:p>"#,
                     r#"<w:p>{bibl}</w:p>"#,
                     r#"<w:sectPr/></w:body></w:document>"#,
@@ -21681,7 +21760,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t xml:space="preserve">Flux reaches 300 W m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r></w:p>"#,
                 r#"<w:sectPr/></w:body></w:document>"#,
             ),
@@ -21835,6 +21914,132 @@ mod tests {
         let pkg4 = DocxPackage::open(&out_batch).unwrap();
         let xml4 = pkg4.read_part_string("word/document.xml").unwrap();
         assert!(xml4.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_353_mcp_even_odd_gutter_mirror_margins_and_inspect_roundtrip() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_353_test");
+        let dir = _dir_guard.path().to_path_buf();
+        let docx_path = dir.join("layout353.docx");
+        apply_new(&docx_path, "blank", "a4", Some("Layout353"), None, false).unwrap();
+
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                r#"<w:p><w:r><w:t>Sec 0 intro.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+                r#"<w:p><w:r><w:t>Sec 1 body.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:gutter="0"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p_s = docx_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "page", "section": 1, "gutter": "400tw", "mirror_margins": true, "even_odd": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_inspect", "arguments": { "file": &p_s, "action": "sections" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_format_inspect", "arguments": { "file": &p_s, "action": "inspect" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_header_footer", "arguments": { "file": &p_s, "action": "set", "slot": "footer", "section": 0, "kind": "default", "page_num": true, "even_odd": false } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "page_num", "section": 1, "format": "decimal", "even_odd": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "page", "mirror_margins": false } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p_s } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 7);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp}");
+        }
+
+        let parse_body = |idx: usize| -> Value {
+            serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let r1 = parse_body(0);
+        assert_eq!(r1["mirror_margins"], true);
+        assert_eq!(r1["even_and_odd_headers"], true);
+
+        let secs = parse_body(1);
+        let arr = secs.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["margins"]["gutter"], 284);
+        assert_eq!(arr[1]["margins"]["gutter"], 400);
+        assert_eq!(arr[0]["mirror_margins"], true);
+        assert_eq!(arr[0]["even_and_odd_headers"], true);
+
+        let insp = parse_body(2);
+        assert_eq!(insp["page_layout"]["margin_gutter_twips"], 400);
+        assert_eq!(insp["mirror_margins"], true);
+        assert_eq!(insp["even_and_odd_headers"], true);
+        assert_eq!(insp["sections"][0]["margins"]["gutter"], 284);
+        assert_eq!(insp["sections"][1]["margins"]["gutter"], 400);
+
+        let r4 = parse_body(3);
+        assert_eq!(r4["even_and_odd_enabled"], false);
+
+        let r5 = parse_body(4);
+        assert_eq!(r5["even_and_odd_headers"], true);
+
+        let r6 = parse_body(5);
+        assert_eq!(r6["mirror_margins"], false);
+        assert_eq!(r6["even_and_odd_headers"], true);
+
+        let val = parse_body(6);
+        assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }
