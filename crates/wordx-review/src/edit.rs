@@ -4042,6 +4042,18 @@ pub(crate) fn strip_heading_layout_props(ppr_xml: &str) -> String {
         .unwrap_or_default()
 }
 
+fn should_strip_inserted_ppr_child(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    e.name().as_ref() == "w:tabs" || should_strip_heading_ppr_child(e)
+}
+
+/// Strips heading layout flags, heading `<w:pStyle>` declarations, and equation/layout
+/// `<w:tabs>` stops from a cloned `<w:pPr>...</w:pPr>` fragment when inserting a sibling
+/// paragraph, collapsing an empty `<w:pPr></w:pPr>` or `<w:pPr/>` to an empty string.
+pub(crate) fn strip_inserted_para_layout_props(ppr_xml: &str) -> String {
+    strip_xml_children_by(ppr_xml, "w:pPr", should_strip_inserted_ppr_child, true)
+        .unwrap_or_default()
+}
+
 /// Inserts a new styled paragraph before or after the selected anchor paragraph.
 pub fn edit_insert_paragraph(
     doc_xml: &str,
@@ -4056,7 +4068,7 @@ pub fn edit_insert_paragraph(
     let base_ppr = if opts.preserve_heading_props {
         tpl.p_pr_xml
     } else {
-        strip_heading_layout_props(&tpl.p_pr_xml)
+        strip_inserted_para_layout_props(&tpl.p_pr_xml)
     };
     let date_iso = opts.resolved_date();
 
@@ -6622,5 +6634,111 @@ mod tests {
         assert!(p2_xml.contains(r#"<w:vertAlign w:val="superscript"/>"#));
         assert!(p2_xml.contains("<m:t>E</m:t>"));
         assert_eq!(idx2.paragraphs[2].final_text, "Energy  exceeds 300 W m−2");
+    }
+
+    #[test]
+    fn issue_351_insert_after_numbered_equation_strips_tabs_and_collapses_empty_ppr() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="4536"/><w:tab w:val="right" w:pos="9072"/></w:tabs></w:pPr><w:r><w:tab/></w:r><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath><w:r><w:tab/></w:r><w:r><w:t>(1)</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="BodyText"/><w:spacing w:after="120"/><w:tabs><w:tab w:val="center" w:pos="4536"/><w:tab w:val="right" w:pos="9072"/></w:tabs></w:pPr><w:r><w:tab/></w:r><m:oMath><m:r><m:t>F=ma</m:t></m:r></m:oMath><w:r><w:tab/></w:r><w:r><w:t>(2)</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        // 1. Default insert-after when <w:tabs> is the sole <w:pPr> child collapses <w:pPr>.
+        let (u_collapsed, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "where E is energy.",
+            &EditOptions::default(),
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_collapsed).unwrap();
+        let idx_collapsed = DocumentIndex::parse(&u_collapsed).unwrap();
+        assert_eq!(idx_collapsed.paragraphs.len(), 3);
+        let anchor0 = idx_collapsed.paragraphs[0].span.slice(&u_collapsed);
+        let inserted0 = idx_collapsed.paragraphs[1].span.slice(&u_collapsed);
+        assert!(anchor0.contains("<w:tabs>"));
+        assert!(!inserted0.contains("<w:tabs"));
+        assert!(!inserted0.contains("<w:pPr"));
+        assert!(inserted0.starts_with("<w:p><w:r>"));
+        assert_eq!(idx_collapsed.paragraphs[1].final_text, "where E is energy.");
+
+        // 2. Default insert-after when <w:pPr> also has BodyText/spacing preserves those and strips <w:tabs>.
+        let (u_mixed, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Index(1),
+            false,
+            "where F is force.",
+            &EditOptions::default(),
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_mixed).unwrap();
+        let idx_mixed = DocumentIndex::parse(&u_mixed).unwrap();
+        let inserted_mixed = idx_mixed.paragraphs[2].span.slice(&u_mixed);
+        assert!(!inserted_mixed.contains("<w:tabs"));
+        assert!(inserted_mixed.contains(r#"<w:pStyle w:val="BodyText"/>"#));
+        assert!(inserted_mixed.contains(r#"<w:spacing w:after="120"/>"#));
+        assert_eq!(idx_mixed.paragraphs[2].final_text, "where F is force.");
+
+        // 3. Tracked insert-after after equation collapses base <w:pPr> cleanly before <w:rPr><w:ins .../>.
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-03T00:00:00Z".to_string()),
+            ..EditOptions::default()
+        };
+        let (u_tracked, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Tracked prose.",
+            &opts_tracked,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_tracked).unwrap();
+        let idx_tracked = DocumentIndex::parse(&u_tracked).unwrap();
+        let inserted_tracked = idx_tracked.paragraphs[1].span.slice(&u_tracked);
+        assert!(!inserted_tracked.contains("<w:tabs"));
+        assert!(inserted_tracked.starts_with("<w:p><w:pPr><w:rPr><w:ins "));
+        assert_eq!(idx_tracked.paragraphs[1].final_text, "Tracked prose.");
+
+        // 4. Opt-in preserve_heading_props=true retains <w:tabs> when explicitly requested.
+        let opts_preserve = EditOptions {
+            preserve_heading_props: true,
+            ..EditOptions::default()
+        };
+        let (u_preserve, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Kept tabs.",
+            &opts_preserve,
+        )
+        .unwrap();
+        let idx_preserve = DocumentIndex::parse(&u_preserve).unwrap();
+        let inserted_preserve = idx_preserve.paragraphs[1].span.slice(&u_preserve);
+        assert!(inserted_preserve.contains("<w:tabs>"));
+
+        // 5. Direct edge-case checks on strip_inserted_para_layout_props.
+        assert_eq!(strip_inserted_para_layout_props(""), "");
+        assert_eq!(strip_inserted_para_layout_props("<w:pPr/>"), "");
+        assert_eq!(
+            strip_inserted_para_layout_props("<w:pPr><w:tabs/></w:pPr>"),
+            ""
+        );
+        assert_eq!(
+            strip_inserted_para_layout_props(
+                r#"<w:pPr> <w:tabs><w:tab w:val="center" w:pos="4536"/></w:tabs> </w:pPr>"#
+            ),
+            ""
+        );
     }
 }

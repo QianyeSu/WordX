@@ -2507,6 +2507,9 @@ struct CompactParaCursor {
     view: ReadView,
     ins_depth: usize,
     del_depth: usize,
+    ppr_depth: usize,
+    run_depth: usize,
+    rpr_depth: usize,
     field_depth: usize,
     field_after_sep: bool,
     run_fld_begin: bool,
@@ -2539,7 +2542,11 @@ impl CompactParaCursor {
 
     fn handle_inline_elem(&mut self, e: &BytesStart<'_>) {
         match e.name().as_ref() {
-            "w:tab" => self.push_visible_char('\t'),
+            "w:tab" => {
+                if self.ppr_depth == 0 && self.run_depth > 0 && self.rpr_depth == 0 {
+                    self.push_visible_char('\t');
+                }
+            }
             "w:br" | "w:cr" => self.push_visible_char(' '),
             "w:noBreakHyphen" => self.push_visible_char('\u{2011}'),
             "w:softHyphen" => {}
@@ -2573,6 +2580,9 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
         view,
         ins_depth: 0,
         del_depth: 0,
+        ppr_depth: 0,
+        run_depth: 0,
+        rpr_depth: 0,
         field_depth: 0,
         field_after_sep: false,
         run_fld_begin: false,
@@ -2636,6 +2646,8 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         math_is_display = false;
                     }
                     "w:drawing" => in_drawing = true,
+                    "w:pPr" => cur.ppr_depth += 1,
+                    "w:rPr" => cur.rpr_depth += 1,
                     "w:ins" => {
                         cur.ins_depth += 1;
                         if cur.view == ReadView::Markup {
@@ -2649,6 +2661,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         }
                     }
                     "w:r" => {
+                        cur.run_depth += 1;
                         cur.run_fld_begin = false;
                         cur.run_fld_sep = false;
                         cur.run_fld_end = false;
@@ -2731,7 +2744,10 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     "w:t" => in_wt = false,
                     "w:delText" => in_del_text = false,
                     "w:instrText" => in_instr = false,
+                    "w:pPr" => cur.ppr_depth = cur.ppr_depth.saturating_sub(1),
+                    "w:rPr" => cur.rpr_depth = cur.rpr_depth.saturating_sub(1),
                     "w:r" => {
+                        cur.run_depth = cur.run_depth.saturating_sub(1);
                         if cur.run_fld_begin {
                             if cur.field_depth == 0 {
                                 field_instr.clear();
@@ -10007,6 +10023,155 @@ mod tests {
             true,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn issue_351_numbered_eq_tabs_insert_after_read_and_replace_text_regression() {
+        // 1. Unit check: render_paragraph_compact ignores <w:pPr><w:tabs><w:tab .../></w:tabs></w:pPr>
+        //    and emits '\t' only for real inline <w:r><w:tab/></w:r> elements.
+        let p_with_tabs_only = concat!(
+            r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:pPr><w:tabs><w:tab w:val="center" w:pos="4536"/><w:tab w:val="right" w:pos="9072"/></w:tabs></w:pPr>"#,
+            r#"<w:r><w:t>Where x is the variable.</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+        for view in [ReadView::Final, ReadView::Original, ReadView::Markup] {
+            assert_eq!(
+                render_paragraph_compact(p_with_tabs_only, view),
+                "Where x is the variable."
+            );
+        }
+        let p_with_real_tabs = concat!(
+            r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+            r#"<w:pPr><w:tabs><w:tab w:val="center" w:pos="4536"/><w:tab w:val="right" w:pos="9072"/></w:tabs></w:pPr>"#,
+            r#"<w:r><w:tab/></w:r><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath><w:r><w:tab></w:tab></w:r><w:r><w:t>(1)</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+        assert_eq!(
+            render_paragraph_compact(p_with_real_tabs, ReadView::Final),
+            "\t$E=mc^2$\t(1)"
+        );
+
+        // 2. End-to-end CLI regression: math insert-numbered --layout tabs -> edit insert-after -> read -> replace-text
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_351_tabs");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("eq_prose.docx");
+        apply_new(&doc_path, "blank", "a4", Some("EqProse"), None, false).unwrap();
+
+        let no_bak = CommitOptions {
+            dry_run: false,
+            session_backup: false,
+            expected_sha256: None,
+            ..CommitOptions::default()
+        };
+        crate::edit_cmds::cmd_edit_insert(
+            &doc_path,
+            None,
+            Some("p0"),
+            None,
+            false,
+            "Introductory sentence.",
+            true,
+            false,
+            false,
+            "Tester",
+            no_bak.clone(),
+            false,
+        )
+        .unwrap();
+
+        crate::doc_cmds::cmd_math_insert_numbered(
+            &doc_path,
+            None,
+            Some("p1"),
+            None,
+            "E = mc^2",
+            None,
+            Some("tabs"),
+            false,
+            no_bak.clone(),
+            false,
+        )
+        .unwrap();
+
+        // Insert prose paragraph right after the tabbed display equation (p2).
+        crate::edit_cmds::cmd_edit_insert(
+            &doc_path,
+            None,
+            Some("p2"),
+            None,
+            false,
+            "where E denotes total energy.",
+            true,
+            false,
+            false,
+            "Tester",
+            no_bak.clone(),
+            false,
+        )
+        .unwrap();
+
+        let pkg = DocxPackage::open(&doc_path).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let eq_xml = idx.paragraphs[2].span.slice(&doc_xml);
+        let prose_xml = idx.paragraphs[3].span.slice(&doc_xml);
+        assert!(eq_xml.contains("<w:tabs>"));
+        assert!(!prose_xml.contains("<w:tabs"));
+        assert!(!prose_xml.contains("<w:pPr"));
+        assert_eq!(
+            idx.paragraphs[3].final_text,
+            "where E denotes total energy."
+        );
+
+        let (page, _, _) = build_read_page_with_scope(
+            &pkg,
+            &doc_xml,
+            &idx,
+            ReadView::Final,
+            &ReadSliceOptions::default(),
+            &ScopeQuery::default(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let eq_read = page.items.iter().find(|it| it.index == 2).unwrap();
+        let prose_read = page.items.iter().find(|it| it.index == 3).unwrap();
+        assert!(eq_read.text.starts_with('\t'), "{:?}", eq_read.text);
+        assert!(eq_read.text.ends_with("\t(1)"), "{:?}", eq_read.text);
+        assert_eq!(eq_read.text.matches('\t').count(), 2, "{:?}", eq_read.text);
+        assert_eq!(prose_read.text, "where E denotes total energy.");
+        assert!(!prose_read.text.starts_with('\t'));
+
+        // Follow-up replace-text matches plain prose cleanly without needing --clear-tabs or '\t\t'.
+        crate::edit_cmds::cmd_edit_replace(
+            &doc_path,
+            None,
+            None,
+            Some("p3"),
+            None,
+            "total energy",
+            "relativistic energy",
+            false,
+            true,
+            false,
+            false,
+            false,
+            "Tester",
+            no_bak,
+            false,
+        )
+        .unwrap();
+
+        let pkg_after = DocxPackage::open(&doc_path).unwrap();
+        let doc_after = pkg_after.read_part_string("word/document.xml").unwrap();
+        let idx_after = DocumentIndex::parse(&doc_after).unwrap();
+        assert_eq!(
+            idx_after.paragraphs[3].final_text,
+            "where E denotes relativistic energy."
+        );
     }
 }
 
