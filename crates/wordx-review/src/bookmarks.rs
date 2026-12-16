@@ -3,10 +3,7 @@ use std::collections::HashSet;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, extract_editable_clusters,
-    space_preserve_attr,
-};
+use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, extract_editable_clusters};
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
@@ -236,43 +233,30 @@ pub fn add_bookmark(
         let mid = &cluster.combined_text[m_start..m_end];
         let tail = &cluster.combined_text[m_end..run_offsets[last_idx].1];
 
-        let mut rebuilt = String::new();
-        if !lead.is_empty() {
-            rebuilt.push_str(&format!(
-                "<w:r>{rpr_start}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(lead),
-                escape_xml_text(lead)
-            ));
-        }
-        if cluster.ins_wrapper.is_some() {
-            rebuilt.push_str("</w:ins>");
-        }
-        rebuilt.push_str(&format!(
-            r#"<w:bookmarkStart w:id="{id_str}" w:name="{esc_name}"/>"#
-        ));
-        if let Some(ref ins) = cluster.ins_wrapper {
-            rebuilt.push_str(&ins.open_tag);
-        }
-        rebuilt.push_str(&format!(
-            "<w:r>{rpr_start}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(mid),
-            escape_xml_text(mid)
-        ));
-        if cluster.ins_wrapper.is_some() {
-            rebuilt.push_str("</w:ins>");
-        }
-        rebuilt.push_str(&format!(r#"<w:bookmarkEnd w:id="{id_str}"/>"#));
-        if let Some(ref ins) = cluster.ins_wrapper {
-            rebuilt.push_str(&ins.open_tag);
-        }
-        if !tail.is_empty() {
-            rebuilt.push_str(&format!(
-                "<w:r>{rpr_end}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(tail),
-                escape_xml_text(tail)
-            ));
-        }
-        patches.replace(span, rebuilt);
+        let lead_xml = if lead.is_empty() {
+            String::new()
+        } else {
+            crate::track::build_run_with_rpr_xml(Some(rpr_start), lead, false)
+        };
+        let mid_xml = crate::track::build_run_with_rpr_xml(Some(rpr_start), mid, false);
+        let tail_xml = if tail.is_empty() {
+            String::new()
+        } else {
+            crate::track::build_run_with_rpr_xml(Some(rpr_end), tail, false)
+        };
+        let start_marker = format!(r#"<w:bookmarkStart w:id="{id_str}" w:name="{esc_name}"/>"#);
+        let end_marker = format!(r#"<w:bookmarkEnd w:id="{id_str}"/>"#);
+        let (patch_span, rebuilt) = crate::track::build_split_ins_marker_patch(
+            cluster.ins_wrapper.as_ref(),
+            span,
+            &lead_xml,
+            &start_marker,
+            &mid_xml,
+            &end_marker,
+            &tail_xml,
+            index.revision_stats.max_id + 1,
+        );
+        patches.replace(patch_span, rebuilt);
     } else {
         let p_xml = para.span.slice(doc_xml);
         if let Some(rel_close) = p_xml.rfind("</w:p>") {
@@ -763,5 +747,55 @@ mod tests {
         assert!(kinds.contains(&"duplicate_id"), "{issues:?}");
         assert!(kinds.contains(&"unpaired_start"), "{issues:?}");
         assert!(kinds.contains(&"unpaired_end"), "{issues:?}");
+    }
+
+    #[test]
+    fn add_bookmark_inside_ins_avoids_empty_shells_and_duplicate_rev_ids() {
+        let doc_full = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:ins w:id="4" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>hello</w:t></w:r></w:ins>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let res_full =
+            add_bookmark(doc_full, &ParaSelector::Index(0), "BmFull", Some("hello")).unwrap();
+        crate::track::assert_clean_ins_xml(&res_full.updated_doc_xml, "bookmarks_full");
+        assert!(validate_bookmarks(&res_full.updated_doc_xml).is_empty());
+
+        let doc_mid = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:ins w:id="4" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>alpha beta gamma</w:t></w:r></w:ins>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let res_mid =
+            add_bookmark(doc_mid, &ParaSelector::Index(0), "BmMid", Some("beta")).unwrap();
+        let idx_mid = crate::track::assert_clean_ins_xml(&res_mid.updated_doc_xml, "bookmarks_mid");
+        assert_eq!(idx_mid.revision_stats.ins_count, 3);
+        assert!(validate_bookmarks(&res_mid.updated_doc_xml).is_empty());
+
+        let doc_multi = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:ins w:id="4" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t xml:space="preserve">first </w:t></w:r><w:r><w:t>second</w:t></w:r></w:ins>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let res_first = add_bookmark(
+            doc_multi,
+            &ParaSelector::Index(0),
+            "BmFirst",
+            Some("first "),
+        )
+        .unwrap();
+        crate::track::assert_clean_ins_xml(&res_first.updated_doc_xml, "bookmarks_first");
+
+        let res_second = add_bookmark(
+            doc_multi,
+            &ParaSelector::Index(0),
+            "BmSecond",
+            Some("second"),
+        )
+        .unwrap();
+        crate::track::assert_clean_ins_xml(&res_second.updated_doc_xml, "bookmarks_second");
     }
 }

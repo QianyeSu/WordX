@@ -1141,7 +1141,9 @@ fn patch_cluster_diff(
                         // Starts cleanly inside the existing <w:ins> open tag if we replace runs only.
                         in_open_existing_ins = true;
                     } else if !in_open_existing_ins {
-                        rebuilt.push_str(&ins.open_tag);
+                        let reopened =
+                            crate::track::reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id());
+                        rebuilt.push_str(&reopened);
                         in_open_existing_ins = true;
                     }
                 }
@@ -1221,7 +1223,8 @@ fn patch_cluster_diff(
         if at_end && in_open_existing_ins {
             final_xml.push_str("</w:ins>");
         } else if !at_end && !in_open_existing_ins {
-            final_xml.push_str(&ins.open_tag);
+            let reopened = crate::track::reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id());
+            final_xml.push_str(&reopened);
         }
         patches.replace(
             ByteSpan {
@@ -2647,5 +2650,27 @@ mod tests {
         let acc_idx = DocumentIndex::parse(&accepted).unwrap();
         assert_eq!(acc_idx.paragraphs[1].final_text, "1. Introduction");
         assert_eq!(acc_idx.paragraphs[2].final_text, "See Example for details.");
+    }
+
+    #[test]
+    fn diff_splitting_existing_ins_allocates_unique_rev_ids_and_avoids_empty_shells() {
+        let old_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:ins w:id="5" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>alpha beta gamma delta</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p><w:ins w:id="6" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>one two</w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:r><w:t>three four</w:t></w:r></w:ins></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let new_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>alpha X gamma Y</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>one</w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:r><w:t>three Z</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (diffed, _) =
+            diff_documents(old_doc, new_doc, "Reviewer", Some("2026-12-01T00:00:00Z")).unwrap();
+        let diff_idx = crate::track::assert_clean_ins_xml(&diffed, "diff_split_ins");
+        assert_eq!(diff_idx.paragraphs[0].final_text, "alpha X gamma Y");
     }
 }

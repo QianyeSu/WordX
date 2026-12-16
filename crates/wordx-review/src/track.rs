@@ -1,6 +1,8 @@
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use wordx_span::{
-    ByteSpan, EditableCluster, InsWrapperInfo, PatchSet, RunBuilder, RunStyle, escape_xml_attr,
-    escape_xml_text, space_preserve_attr,
+    ByteSpan, DocumentStats, EditableCluster, InsWrapperInfo, PatchSet, RunBuilder, RunStyle,
+    escape_xml_attr, escape_xml_text, space_preserve_attr,
 };
 
 /// Rewrites `w:id="..."` in an existing `<w:ins ...>` opening tag to `new_id` so
@@ -119,6 +121,284 @@ pub(crate) fn build_run_with_rpr_xml(rpr_xml: Option<&str>, text: &str, is_del: 
     format!("<w:r>{rpr}<{tag}{space_attr}>{escaped}</{tag}></w:r>")
 }
 
+pub(crate) fn emit_cluster_slice(
+    cluster: &EditableCluster,
+    run_offsets: &[(usize, usize)],
+    from: usize,
+    to: usize,
+    is_del: bool,
+) -> String {
+    if from >= to {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, run) in cluster.runs.iter().enumerate() {
+        let (rs, re) = run_offsets[idx];
+        let ov_s = from.max(rs);
+        let ov_e = to.min(re);
+        if ov_s < ov_e {
+            let sub = &run.text[(ov_s - rs)..(ov_e - rs)];
+            if !sub.is_empty() {
+                out.push_str(&build_run_with_rpr_xml(run.rpr_xml.as_deref(), sub, is_del));
+            }
+        }
+    }
+    out
+}
+
+fn max_rev_id_in_fragment(xml: &str) -> u64 {
+    if xml.is_empty() {
+        return 0;
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut max_id = 0u64;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if matches!(
+                    e.name().as_ref(),
+                    "w:ins"
+                        | "w:del"
+                        | "w:moveFrom"
+                        | "w:moveTo"
+                        | "w:rPrChange"
+                        | "w:pPrChange"
+                        | "w:sectPrChange"
+                        | "w:tblPrChange"
+                        | "w:tcPrChange"
+                        | "w:trPrChange"
+                        | "w:tblGridChange"
+                        | "w:moveFromRangeStart"
+                        | "w:moveToRangeStart"
+                ) =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == "w:id" {
+                        if let Ok(n) = attr.value.parse::<u64>() {
+                            max_id = max_id.max(n);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    max_id
+}
+
+pub(crate) fn alloc_rev_id_or_seed(
+    tb: Option<&mut TrackChangeBuilder>,
+    fallback_next_id: &mut Option<u64>,
+    doc_xml: &str,
+    extra_xml: &str,
+) -> u64 {
+    if let Some(tb) = tb {
+        return tb.alloc_id();
+    }
+    let next = fallback_next_id.get_or_insert_with(|| {
+        let doc_max = DocumentStats::scan_streaming(doc_xml.as_bytes())
+            .map(|s| s.revision_max_id)
+            .unwrap_or(0);
+        doc_max.max(max_rev_id_in_fragment(extra_xml)) + 1
+    });
+    let id = *next;
+    *next += 1;
+    id
+}
+
+/// Replaces a run sub-range inside an existing `<w:ins>` wrapper with `middle_xml`
+/// (sitting outside `<w:ins>`), closing the original wrapper before `middle_xml`
+/// unless replacement begins at the start of `<w:ins>` and reopening with a fresh
+/// `w:id` after `middle_xml` unless replacement reaches the end of `<w:ins>`.
+pub(crate) fn wrap_split_ins_single_replacement(
+    ins: &InsWrapperInfo,
+    first_run_start: usize,
+    last_run_end: usize,
+    prefix_xml: &str,
+    middle_xml: &str,
+    suffix_xml: &str,
+    alloc_id: impl FnOnce() -> u64,
+) -> (ByteSpan, String) {
+    let at_ins_start =
+        prefix_xml.is_empty() && first_run_start == ins.ins_span.start + ins.open_tag.len();
+    let at_ins_end = suffix_xml.is_empty() && last_run_end + "</w:ins>".len() == ins.ins_span.end;
+    let patch_start = if at_ins_start {
+        ins.ins_span.start
+    } else {
+        first_run_start
+    };
+    let patch_end = if at_ins_end {
+        ins.ins_span.end
+    } else {
+        last_run_end
+    };
+    let mut out = String::new();
+    if !at_ins_start {
+        out.push_str(prefix_xml);
+        out.push_str("</w:ins>");
+    }
+    out.push_str(middle_xml);
+    if !at_ins_end {
+        out.push_str(&reopen_ins_tag_with_id(&ins.open_tag, alloc_id()));
+        out.push_str(suffix_xml);
+    }
+    (
+        ByteSpan {
+            start: patch_start,
+            end: patch_end,
+        },
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_multi_split_in_ins<F>(
+    cluster: &EditableCluster,
+    run_offsets: &[(usize, usize)],
+    ins: &InsWrapperInfo,
+    first_idx: usize,
+    last_idx: usize,
+    ranges: &[(usize, usize)],
+    mut tb: Option<&mut TrackChangeBuilder>,
+    fallback_next_id: &mut u64,
+    mut emit_replacement: F,
+    patches: &mut PatchSet,
+) -> Result<(), crate::ReviewError>
+where
+    F: FnMut(
+        usize,
+        (usize, usize),
+        Option<&mut TrackChangeBuilder>,
+    ) -> Result<String, crate::ReviewError>,
+{
+    let first_run = &cluster.runs[first_idx];
+    let last_run = &cluster.runs[last_idx];
+    let span_start_offset = run_offsets[first_idx].0;
+    let span_end_offset = run_offsets[last_idx].1.min(cluster.combined_text.len());
+    let first_m_start = ranges.first().unwrap().0;
+    let last_m_end = ranges.last().unwrap().1;
+
+    let at_ins_start = first_m_start == span_start_offset
+        && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
+    let at_ins_end = last_m_end == span_end_offset
+        && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+    let patch_start = if at_ins_start {
+        ins.ins_span.start
+    } else {
+        first_run.run_span.start
+    };
+    let patch_end = if at_ins_end {
+        ins.ins_span.end
+    } else {
+        last_run.run_span.end
+    };
+
+    let mut alloc_id = |tb_opt: Option<&mut TrackChangeBuilder>| -> u64 {
+        if let Some(t) = tb_opt {
+            t.alloc_id()
+        } else {
+            let id = *fallback_next_id;
+            *fallback_next_id += 1;
+            id
+        }
+    };
+
+    let mut rebuilt = String::new();
+    let mut cursor = span_start_offset;
+    let mut ins_open = !at_ins_start;
+
+    for (idx, &(m_start, m_end)) in ranges.iter().enumerate() {
+        let seg_before = emit_cluster_slice(cluster, run_offsets, cursor, m_start, false);
+        if !seg_before.is_empty() {
+            if !ins_open {
+                let id = alloc_id(tb.as_deref_mut());
+                rebuilt.push_str(&reopen_ins_tag_with_id(&ins.open_tag, id));
+                ins_open = true;
+            }
+            rebuilt.push_str(&seg_before);
+        }
+        if ins_open {
+            rebuilt.push_str("</w:ins>");
+            ins_open = false;
+        }
+        rebuilt.push_str(&emit_replacement(idx, (m_start, m_end), tb.as_deref_mut())?);
+        cursor = m_end;
+    }
+
+    let tail = emit_cluster_slice(cluster, run_offsets, cursor, span_end_offset, false);
+    if !tail.is_empty() {
+        if !ins_open {
+            let id = alloc_id(tb.as_deref_mut());
+            rebuilt.push_str(&reopen_ins_tag_with_id(&ins.open_tag, id));
+            ins_open = true;
+        }
+        rebuilt.push_str(&tail);
+    }
+    if !at_ins_end && !ins_open {
+        let id = alloc_id(tb.as_deref_mut());
+        rebuilt.push_str(&reopen_ins_tag_with_id(&ins.open_tag, id));
+    } else if at_ins_end && ins_open {
+        rebuilt.push_str("</w:ins>");
+    }
+
+    patches.replace(
+        ByteSpan {
+            start: patch_start,
+            end: patch_end,
+        },
+        rebuilt,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_split_ins_marker_patch(
+    ins: Option<&InsWrapperInfo>,
+    span: ByteSpan,
+    lead_run_xml: &str,
+    start_marker_xml: &str,
+    mid_run_xml: &str,
+    end_marker_xml: &str,
+    tail_run_xml: &str,
+    mut next_rev_id: u64,
+) -> (ByteSpan, String) {
+    let mut rebuilt = String::new();
+    rebuilt.push_str(lead_run_xml);
+    if ins.is_some() {
+        rebuilt.push_str("</w:ins>");
+    }
+    rebuilt.push_str(start_marker_xml);
+    if let Some(ins) = ins {
+        rebuilt.push_str(&reopen_ins_tag_with_id(&ins.open_tag, next_rev_id));
+        next_rev_id += 1;
+    }
+    rebuilt.push_str(mid_run_xml);
+    if ins.is_some() {
+        rebuilt.push_str("</w:ins>");
+    }
+    rebuilt.push_str(end_marker_xml);
+    let mut trailing_reopen: Option<String> = None;
+    if let Some(ins) = ins {
+        let reopen_tail = reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
+        rebuilt.push_str(&reopen_tail);
+        trailing_reopen = Some(reopen_tail);
+    }
+    if !tail_run_xml.is_empty() {
+        rebuilt.push_str(tail_run_xml);
+        trailing_reopen = None;
+    }
+    let patch_span = finalize_split_ins_patch(
+        ins,
+        span.start,
+        span.end,
+        &mut rebuilt,
+        trailing_reopen.as_deref(),
+    );
+    (patch_span, rebuilt)
+}
+
 #[inline]
 pub(crate) fn cluster_byte_span(cluster: &EditableCluster) -> ByteSpan {
     ByteSpan {
@@ -214,27 +494,16 @@ pub(crate) fn patch_cluster_deletion(
     let first = cluster.runs.first().unwrap();
     let last = cluster.runs.last().unwrap();
     if let Some(ins) = &cluster.ins_wrapper {
-        let at_start = first.run_span.start == ins.ins_span.start + ins.open_tag.len();
-        let at_end = last.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-        let s = if at_start {
-            ins.ins_span.start
-        } else {
-            first.run_span.start
-        };
-        let e = if at_end {
-            ins.ins_span.end
-        } else {
-            last.run_span.end
-        };
-        let mut repl = String::new();
-        if !at_start {
-            repl.push_str("</w:ins>");
-        }
-        repl.push_str(&del_xml);
-        if !at_end {
-            repl.push_str(&ins.open_tag);
-        }
-        patches.replace(ByteSpan { start: s, end: e }, repl);
+        let (span, repl) = wrap_split_ins_single_replacement(
+            ins,
+            first.run_span.start,
+            last.run_span.end,
+            "",
+            &del_xml,
+            "",
+            || tb.alloc_id(),
+        );
+        patches.replace(span, repl);
     } else {
         patches.replace(
             ByteSpan {
@@ -245,4 +514,81 @@ pub(crate) fn patch_cluster_deletion(
         );
     }
     Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) fn has_empty_ins_wrapper(xml: &str) -> bool {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut just_opened_ins = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Start(ref e)) => {
+                just_opened_ins = e.name().as_ref() == "w:ins";
+            }
+            Ok(Event::End(ref e)) => {
+                if just_opened_ins && e.name().as_ref() == "w:ins" {
+                    return true;
+                }
+                just_opened_ins = false;
+            }
+            Ok(Event::Text(ref t)) => {
+                if !t.as_ref().bytes().all(|b| b.is_ascii_whitespace()) {
+                    just_opened_ins = false;
+                }
+            }
+            Ok(_) => {
+                just_opened_ins = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_clean_ins_xml(xml: &str, label: &str) -> wordx_span::DocumentIndex {
+    wordx_span::verify_well_formed_xml(xml)
+        .unwrap_or_else(|e| panic!("{label} malformed XML: {e}\n{xml}"));
+    assert!(
+        !has_empty_ins_wrapper(xml),
+        "{label} emitted empty <w:ins></w:ins>: {xml}"
+    );
+    let idx = wordx_span::DocumentIndex::parse(xml).unwrap();
+    assert!(
+        idx.revision_stats.duplicate_rev_ids.is_empty(),
+        "{label} duplicate rev IDs: {:?}\n{xml}",
+        idx.revision_stats.duplicate_rev_ids
+    );
+    idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordx_span::{DocumentIndex, extract_editable_clusters};
+
+    #[test]
+    fn patch_cluster_deletion_inside_partial_ins_allocates_unique_rev_ids() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p>"#,
+            r#"<w:ins w:id="7" w:author="Alice" w:date="2026-12-01T00:00:00Z">"#,
+            r#"<w:r><w:t xml:space="preserve">head </w:t></w:r>"#,
+            r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:t>middle</w:t></w:r>"#,
+            r#"<m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:t xml:space="preserve"> tail</w:t></w:r>"#,
+            r#"</w:ins>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let clusters = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        assert_eq!(clusters.len(), 3);
+        let mut patches = PatchSet::new();
+        let mut tb =
+            TrackChangeBuilder::new("Bob", "2026-12-02T00:00:00Z", idx.revision_stats.max_id);
+        patch_cluster_deletion(&clusters[1], &mut patches, &mut tb).unwrap();
+        let updated = patches.apply(doc).unwrap();
+        assert_clean_ins_xml(&updated, "patch_cluster_deletion");
+    }
 }
