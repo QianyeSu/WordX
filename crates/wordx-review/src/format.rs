@@ -488,6 +488,8 @@ pub struct PageLayoutSpec {
     pub margin_bottom: Option<u32>,
     pub margin_left: Option<u32>,
     pub margin_right: Option<u32>,
+    /// Binding gutter margin in twips (`w:gutter` on `<w:pgMar>`).
+    pub margin_gutter: Option<u32>,
     pub line_numbers: Option<LineNumberMode>,
     pub line_number_style: Option<LineNumberStyleSpec>,
     pub doc_grid: Option<DocGridKind>,
@@ -496,6 +498,26 @@ pub struct PageLayoutSpec {
     pub columns: Option<u32>,
     pub col_space_twips: Option<u32>,
     pub col_sep: Option<bool>,
+}
+
+impl PageLayoutSpec {
+    /// Returns `true` when no section-level `<w:sectPr>` fields are specified.
+    pub fn is_sect_empty(&self) -> bool {
+        self.paper.is_none()
+            && self.orientation.is_none()
+            && self.margin_top.is_none()
+            && self.margin_bottom.is_none()
+            && self.margin_left.is_none()
+            && self.margin_right.is_none()
+            && self.margin_gutter.is_none()
+            && self.line_numbers.is_none()
+            && self.doc_grid.is_none()
+            && self.lines_per_page.is_none()
+            && self.chars_per_line.is_none()
+            && self.columns.is_none()
+            && self.col_space_twips.is_none()
+            && self.col_sep.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +550,8 @@ pub struct PageLayoutSummary {
     pub margin_bottom_twips: Option<u32>,
     pub margin_left_twips: Option<u32>,
     pub margin_right_twips: Option<u32>,
+    /// Binding gutter margin in twips (`w:gutter` on `<w:pgMar>`).
+    pub margin_gutter_twips: Option<u32>,
     pub line_numbers: Option<String>,
     pub doc_grid_type: Option<String>,
     pub doc_grid_line_pitch: Option<u32>,
@@ -566,6 +590,15 @@ pub struct ParaFormatSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormatInspectReport {
     pub page_layout: Option<PageLayoutSummary>,
+    /// Per-section geometry and margin summaries across all body sections.
+    #[serde(default)]
+    pub sections: Vec<crate::layout::SectionInfo>,
+    /// Document-level `<w:mirrorMargins/>` status from `word/settings.xml`, when inspected with settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_margins: Option<bool>,
+    /// Document-level `<w:evenAndOddHeaders/>` status from `word/settings.xml`, when inspected with settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub even_and_odd_headers: Option<bool>,
     pub font_counts: BTreeMap<String, usize>,
     pub size_pt_counts: BTreeMap<String, usize>,
     pub color_counts: BTreeMap<String, usize>,
@@ -856,6 +889,28 @@ pub fn inspect_formatting(
     index: &DocumentIndex,
     range: Option<(usize, usize)>,
 ) -> Result<FormatInspectReport, ReviewError> {
+    inspect_formatting_impl(doc_xml, None, false, index, range)
+}
+
+/// Inspects page layout, per-section margins, `word/settings.xml` flags
+/// (`mirror_margins` and `even_and_odd_headers`), font/size/color distribution,
+/// and per-paragraph typography.
+pub fn inspect_formatting_with_settings(
+    doc_xml: &str,
+    settings_xml: Option<&str>,
+    index: &DocumentIndex,
+    range: Option<(usize, usize)>,
+) -> Result<FormatInspectReport, ReviewError> {
+    inspect_formatting_impl(doc_xml, settings_xml, true, index, range)
+}
+
+fn inspect_formatting_impl(
+    doc_xml: &str,
+    settings_xml: Option<&str>,
+    include_settings: bool,
+    index: &DocumentIndex,
+    range: Option<(usize, usize)>,
+) -> Result<FormatInspectReport, ReviewError> {
     let mut font_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut size_pt_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut color_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -898,8 +953,22 @@ pub fn inspect_formatting(
     }
 
     let page_layout = extract_last_sect_summary(doc_xml)?;
+    let (sections, mirror_margins, even_and_odd_headers) = if include_settings {
+        (
+            crate::layout::list_sections_with_settings(doc_xml, settings_xml)?,
+            Some(wordx_span::settings::parse_mirror_margins(settings_xml)),
+            Some(wordx_span::settings::parse_even_and_odd_headers(
+                settings_xml,
+            )),
+        )
+    } else {
+        (crate::layout::list_sections(doc_xml)?, None, None)
+    };
     Ok(FormatInspectReport {
         page_layout,
+        sections,
+        mirror_margins,
+        even_and_odd_headers,
         font_counts,
         size_pt_counts,
         color_counts,
@@ -1170,6 +1239,7 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
         margin_bottom_twips: None,
         margin_left_twips: None,
         margin_right_twips: None,
+        margin_gutter_twips: None,
         line_numbers: None,
         doc_grid_type: None,
         doc_grid_line_pitch: None,
@@ -1198,6 +1268,7 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
                         "w:bottom" => summary.margin_bottom_twips = v.parse().ok(),
                         "w:left" => summary.margin_left_twips = v.parse().ok(),
                         "w:right" => summary.margin_right_twips = v.parse().ok(),
+                        "w:gutter" => summary.margin_gutter_twips = v.parse().ok(),
                         _ => {}
                     }
                 }
@@ -2177,6 +2248,7 @@ pub(crate) fn patch_sect_pr_xml(
         || spec.margin_bottom.is_some()
         || spec.margin_left.is_some()
         || spec.margin_right.is_some()
+        || spec.margin_gutter.is_some()
     {
         let mut attrs = children
             .iter()
@@ -2194,6 +2266,9 @@ pub(crate) fn patch_sect_pr_xml(
         }
         if let Some(r) = spec.margin_right {
             upsert_attr(&mut attrs, "w:right", &r.to_string());
+        }
+        if let Some(g) = spec.margin_gutter {
+            upsert_attr(&mut attrs, "w:gutter", &g.to_string());
         }
         upsert_sect_child(&mut children, "w:pgMar", attrs);
     }
@@ -2277,6 +2352,7 @@ pub(crate) fn patch_sect_pr_xml(
         let mut mar_bottom = 1440u32;
         let mut mar_left = 1440u32;
         let mut mar_right = 1440u32;
+        let mut mar_gutter = 0u32;
         if let Some(pg_mar) = children.iter().find(|c| c.name == "w:pgMar") {
             for (k, v) in &pg_mar.attrs {
                 match k.as_str() {
@@ -2298,6 +2374,11 @@ pub(crate) fn patch_sect_pr_xml(
                     "w:right" => {
                         if let Ok(parsed) = v.parse::<u32>() {
                             mar_right = parsed;
+                        }
+                    }
+                    "w:gutter" => {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            mar_gutter = parsed;
                         }
                     }
                     _ => {}
@@ -2329,7 +2410,11 @@ pub(crate) fn patch_sect_pr_xml(
                     "chars_per_line must be greater than zero".to_string(),
                 ));
             }
-            let usable_w = pg_w.saturating_sub(mar_left.saturating_add(mar_right));
+            let usable_w = pg_w.saturating_sub(
+                mar_left
+                    .saturating_add(mar_right)
+                    .saturating_add(mar_gutter),
+            );
             if usable_w == 0 {
                 return Err(ReviewError::Edit(
                     "usable page width is zero; check page size and left/right margins".to_string(),
@@ -4492,5 +4577,42 @@ mod tests {
         assert_eq!(rep.items_updated, 1);
         assert!(updated.contains(r#"w:before="160""#), "{updated}");
         assert!(updated.contains(r#"w:after="240""#), "{updated}");
+    }
+
+    #[test]
+    fn issue_353_gutter_and_multi_section_inspect_with_settings() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Front matter</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>Main body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:gutter="0"/><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let (updated, rep) = crate::layout::update_section_layout(
+            doc,
+            Some(1),
+            &PageLayoutSpec {
+                margin_gutter: Some(567),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+        assert!(updated.contains(r#"w:gutter="567""#), "{updated}");
+
+        let settings = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:mirrorMargins/><w:evenAndOddHeaders/></w:settings>"#;
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        let insp = inspect_formatting_with_settings(&updated, Some(settings), &idx, None).unwrap();
+        assert_eq!(insp.mirror_margins, Some(true));
+        assert_eq!(insp.even_and_odd_headers, Some(true));
+        let pg = insp.page_layout.unwrap();
+        assert_eq!(pg.margin_gutter_twips, Some(567));
+        assert_eq!(insp.sections.len(), 2);
+        assert_eq!(insp.sections[0].margins.gutter, Some(284));
+        assert_eq!(insp.sections[1].margins.gutter, Some(567));
+        assert_eq!(insp.sections[0].mirror_margins, Some(true));
+        assert_eq!(insp.sections[1].even_and_odd_headers, Some(true));
     }
 }

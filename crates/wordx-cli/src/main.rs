@@ -3973,6 +3973,9 @@ enum FormatCmd {
         /// Right page margin (e.g. `1in`, `2.54cm`, `72pt`, `1440tw`)
         #[arg(long)]
         margin_right: Option<String>,
+        /// Binding gutter margin added to inside/left edge (e.g. `0.2in`, `0.5cm`, `14pt`, `284tw`)
+        #[arg(long)]
+        gutter: Option<String>,
         /// Margin line numbering mode (`continuous`, `page`, `section`, or `none`)
         #[arg(long)]
         line_numbers: Option<String>,
@@ -4003,6 +4006,12 @@ enum FormatCmd {
         /// Draw vertical separator lines between columns (`--col-sep` or `--col-sep=false`)
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         col_sep: Option<bool>,
+        /// Enable/disable mirror margins for facing pages (`<w:mirrorMargins/>` in `word/settings.xml`: `true` or `false`)
+        #[arg(long, action = clap::ArgAction::Set)]
+        mirror_margins: Option<bool>,
+        /// Enable/disable different odd & even page headers/footers (`<w:evenAndOddHeaders/>` in `word/settings.xml`: `true` or `false`)
+        #[arg(long, action = clap::ArgAction::Set)]
+        even_odd: Option<bool>,
         /// 0-based section index to update (updates all sections if omitted)
         #[arg(long)]
         section: Option<usize>,
@@ -4140,6 +4149,9 @@ enum FormatCmd {
         /// Enable/disable different first-page header/footer (`<w:titlePg/>`: `true` or `false`)
         #[arg(long, action = clap::ArgAction::Set)]
         title_pg: Option<bool>,
+        /// Enable/disable different odd & even page headers/footers (`<w:evenAndOddHeaders/>` in `word/settings.xml`: `true` or `false`)
+        #[arg(long, action = clap::ArgAction::Set)]
+        even_odd: Option<bool>,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -4657,6 +4669,9 @@ enum HeaderFooterCmd {
         /// Enable/disable different first-page header/footer (`<w:titlePg/>`: `true` or `false`)
         #[arg(long)]
         title_pg: Option<bool>,
+        /// Enable/disable different odd & even page headers/footers (`<w:evenAndOddHeaders/>` in `word/settings.xml`: `true` or `false`)
+        #[arg(long, action = clap::ArgAction::Set)]
+        even_odd: Option<bool>,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -5650,6 +5665,7 @@ fn run_main() -> u8 {
                 margin_bottom,
                 margin_left,
                 margin_right,
+                gutter,
                 line_numbers,
                 line_number_font,
                 line_number_size,
@@ -5660,6 +5676,8 @@ fn run_main() -> u8 {
                 columns,
                 col_space,
                 col_sep,
+                mirror_margins,
+                even_odd,
                 section,
                 output,
                 dry_run,
@@ -5676,6 +5694,7 @@ fn run_main() -> u8 {
                 margin_bottom.as_deref(),
                 margin_left.as_deref(),
                 margin_right.as_deref(),
+                gutter.as_deref(),
                 line_numbers.as_deref(),
                 line_number_font.as_deref(),
                 line_number_size.as_deref(),
@@ -5686,6 +5705,8 @@ fn run_main() -> u8 {
                 columns,
                 col_space.as_deref(),
                 col_sep,
+                mirror_margins,
+                even_odd,
                 section,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
@@ -5759,6 +5780,7 @@ fn run_main() -> u8 {
                 format,
                 restart,
                 title_pg,
+                even_odd,
                 output,
                 dry_run,
                 word_sync,
@@ -5771,6 +5793,7 @@ fn run_main() -> u8 {
                 format.as_deref(),
                 restart,
                 title_pg,
+                even_odd,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -8440,6 +8463,7 @@ fn dispatch_header_footer(
             num_pages,
             style_ref,
             title_pg,
+            even_odd,
             output,
             dry_run,
             word_sync,
@@ -8457,6 +8481,7 @@ fn dispatch_header_footer(
             num_pages,
             style_ref.as_deref(),
             title_pg,
+            even_odd,
             make_commit(dry_run, word_sync, cfg, if_match),
             json,
         ),
@@ -9517,6 +9542,88 @@ mod tests {
                         assert_eq!(space_after.as_deref(), Some("240tw"));
                     }
                     _ => panic!("expected FormatCmd::Para"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn issue_353_cli_parses_even_odd_gutter_and_mirror_margins_flags() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let page_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "page",
+                    "paper.docx",
+                    "--gutter",
+                    "284tw",
+                    "--mirror-margins",
+                    "true",
+                    "--even-odd",
+                    "false",
+                ])
+                .unwrap();
+                match page_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Page {
+                                gutter,
+                                mirror_margins,
+                                even_odd,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(gutter.as_deref(), Some("284tw"));
+                        assert_eq!(mirror_margins, Some(true));
+                        assert_eq!(even_odd, Some(false));
+                    }
+                    _ => panic!("expected FormatCmd::Page"),
+                }
+
+                let pnum_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "page-num",
+                    "paper.docx",
+                    "--section",
+                    "1",
+                    "--even-odd",
+                    "true",
+                ])
+                .unwrap();
+                match pnum_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::PageNum {
+                                section, even_odd, ..
+                            },
+                    } => {
+                        assert_eq!(section, 1);
+                        assert_eq!(even_odd, Some(true));
+                    }
+                    _ => panic!("expected FormatCmd::PageNum"),
+                }
+
+                let ftr_cli = Cli::try_parse_from([
+                    "wordx",
+                    "footer",
+                    "set",
+                    "paper.docx",
+                    "--kind",
+                    "default",
+                    "--even-odd",
+                    "false",
+                ])
+                .unwrap();
+                match ftr_cli.command {
+                    Commands::Footer {
+                        action: HeaderFooterCmd::Set { even_odd, .. },
+                    } => assert_eq!(even_odd, Some(false)),
+                    _ => panic!("expected Commands::Footer"),
                 }
             })
             .unwrap()

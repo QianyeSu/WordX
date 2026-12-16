@@ -3,6 +3,89 @@ use quick_xml::events::Event;
 
 use crate::{ByteSpan, PatchSet, SpanError};
 
+const POST_MIRROR_MARGINS: &[&str] = &[
+    "alignBordersAndEdges",
+    "bordersDoNotSurroundHeader",
+    "bordersDoNotSurroundFooter",
+    "gutterAtTop",
+    "hideSpellingErrors",
+    "hideGrammaticalErrors",
+    "activeWritingStyle",
+    "proofState",
+    "formsDesign",
+    "attachedTemplate",
+    "linkStyles",
+    "stylePaneFormatFilter",
+    "stylePaneSortMethod",
+    "documentType",
+    "mailMerge",
+    "revisionView",
+    "trackRevisions",
+    "doNotTrackMoves",
+    "doNotTrackFormatting",
+    "documentProtection",
+    "autoFormatOverride",
+    "styleLockTheme",
+    "styleLockQFSet",
+    "defaultTabStop",
+    "autoHyphenation",
+    "consecutiveHyphenLimit",
+    "hyphenationZone",
+    "doNotHyphenateCaps",
+    "showEnvelope",
+    "summaryLength",
+    "clickAndTypeStyle",
+    "defaultTableStyle",
+    "evenAndOddHeaders",
+    "bookFoldRevPrinting",
+    "bookFoldPrinting",
+    "bookFoldPrintingSheets",
+    "drawingGridHorizontalSpacing",
+    "drawingGridVerticalSpacing",
+    "displayHorizontalDrawingGridEvery",
+    "displayVerticalDrawingGridEvery",
+    "doNotUseMarginsForDrawingGridOrigin",
+    "drawingGridHorizontalOrigin",
+    "drawingGridVerticalOrigin",
+    "doNotShadeFormData",
+    "noPunctuationKerning",
+    "characterSpacingControl",
+    "printTwoOnOne",
+    "strictFirstAndLastChars",
+    "noLineBreaksAfter",
+    "noLineBreaksBefore",
+    "savePreviewPicture",
+    "doNotValidateAgainstSchema",
+    "saveInvalidXml",
+    "ignoreMixedContent",
+    "alwaysShowPlaceholderText",
+    "doNotDemarcateInvalidXml",
+    "saveXmlDataOnly",
+    "useXSLTWhenSaving",
+    "saveThroughXslt",
+    "showXMLTags",
+    "alwaysMergeEmptyNamespace",
+    "updateFields",
+    "hdrShapeDefaults",
+    "footnotePr",
+    "endnotePr",
+    "compat",
+    "docVars",
+    "rsids",
+    "mathPr",
+    "uiCompat97To2003",
+    "attachedSchema",
+    "themeFontLang",
+    "clrSchemeMapping",
+    "doNotIncludeSubdocsInStats",
+    "doNotAutoCompressPictures",
+    "compatSetting",
+    "decimalSymbol",
+    "listSeparator",
+    "docId",
+    "chartTrackingRefBased",
+];
+
 const POST_TRACK_REVISIONS: &[&str] = &[
     "doNotTrackMoves",
     "doNotTrackFormatting",
@@ -589,6 +672,241 @@ pub fn ensure_even_and_odd_headers(settings_xml: &str) -> Result<Option<String>,
     )
 }
 
+/// Surgically ensures `<w:mirrorMargins/>` is present inside `word/settings.xml`
+/// in ECMA-376 `CT_Settings` sequence order.
+/// Returns `Ok(None)` if already enabled, or `Ok(Some(updated_xml))` if inserted.
+pub fn ensure_mirror_margins(settings_xml: &str) -> Result<Option<String>, SpanError> {
+    ensure_setting_element(
+        settings_xml,
+        "mirrorMargins",
+        "<w:mirrorMargins/>",
+        POST_MIRROR_MARGINS,
+    )
+}
+
+/// Returns `true` if `<w:evenAndOddHeaders/>` is enabled in `word/settings.xml`,
+/// ignoring XML comments and `<mc:Fallback>` blocks.
+pub fn parse_even_and_odd_headers(settings_xml: Option<&str>) -> bool {
+    parse_ct_on_off_setting(settings_xml, "evenAndOddHeaders")
+}
+
+/// Returns `true` if `<w:mirrorMargins/>` is enabled in `word/settings.xml`,
+/// ignoring XML comments and `<mc:Fallback>` blocks.
+pub fn parse_mirror_margins(settings_xml: Option<&str>) -> bool {
+    parse_ct_on_off_setting(settings_xml, "mirrorMargins")
+}
+
+/// Enables (`enabled = true`) or disables (`enabled = false`) `<w:evenAndOddHeaders/>`
+/// in `word/settings.xml`, respecting ECMA-376 `CT_Settings` element ordering.
+///
+/// When `settings_xml` is `None` and `enabled` is `true`, a minimal valid `word/settings.xml`
+/// document containing `<w:evenAndOddHeaders/>` is created and returned.
+/// Returns `Ok(None)` when no modification is needed.
+pub fn set_even_and_odd_headers(
+    settings_xml: Option<&str>,
+    enabled: bool,
+) -> Result<Option<String>, SpanError> {
+    set_ct_on_off_setting(
+        settings_xml,
+        "evenAndOddHeaders",
+        "<w:evenAndOddHeaders/>",
+        POST_EVEN_AND_ODD_HEADERS,
+        enabled,
+    )
+}
+
+/// Enables (`enabled = true`) or disables (`enabled = false`) `<w:mirrorMargins/>`
+/// in `word/settings.xml`, respecting ECMA-376 `CT_Settings` element ordering.
+///
+/// When `settings_xml` is `None` and `enabled` is `true`, a minimal valid `word/settings.xml`
+/// document containing `<w:mirrorMargins/>` is created and returned.
+/// Returns `Ok(None)` when no modification is needed.
+pub fn set_mirror_margins(
+    settings_xml: Option<&str>,
+    enabled: bool,
+) -> Result<Option<String>, SpanError> {
+    set_ct_on_off_setting(
+        settings_xml,
+        "mirrorMargins",
+        "<w:mirrorMargins/>",
+        POST_MIRROR_MARGINS,
+        enabled,
+    )
+}
+
+fn parse_ct_on_off_setting(settings_xml: Option<&str>, local_name: &str) -> bool {
+    let Some(xml) = settings_xml else {
+        return false;
+    };
+    if !xml.contains(local_name) {
+        return false;
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut in_settings = false;
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    in_settings = true;
+                    depth = 0;
+                } else if in_settings {
+                    if depth == 0 && e.local_name().as_ref() == local_name {
+                        return is_ct_on_off_truthy(e);
+                    }
+                    depth += 1;
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if in_settings && depth == 0 && e.local_name().as_ref() == local_name {
+                    return is_ct_on_off_truthy(e);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 || !in_settings {
+                    continue;
+                }
+                if depth == 0 && e.local_name().as_ref() == "settings" {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn set_ct_on_off_setting(
+    settings_xml: Option<&str>,
+    local_name: &str,
+    element_xml: &str,
+    post_elements: &[&str],
+    enabled: bool,
+) -> Result<Option<String>, SpanError> {
+    match (settings_xml, enabled) {
+        (Some(xml), true) => ensure_setting_element(xml, local_name, element_xml, post_elements),
+        (None, true) => {
+            let created = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{element_xml}</w:settings>"#
+            );
+            Ok(Some(created))
+        }
+        (Some(xml), false) => remove_setting_element(xml, local_name),
+        (None, false) => Ok(None),
+    }
+}
+
+fn remove_setting_element(
+    settings_xml: &str,
+    local_name: &str,
+) -> Result<Option<String>, SpanError> {
+    if !settings_xml.contains(local_name) {
+        return Ok(None);
+    }
+
+    let mut reader = Reader::from_str(settings_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut in_settings = false;
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut target_start: Option<(usize, usize)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    in_settings = true;
+                    depth = 0;
+                } else if in_settings {
+                    if depth == 0 && e.local_name().as_ref() == local_name && target_start.is_none()
+                    {
+                        target_start = Some((ev_start, depth));
+                    }
+                    depth += 1;
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if in_settings && depth == 0 && e.local_name().as_ref() == local_name {
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            Event::End(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 || !in_settings {
+                    continue;
+                }
+                if depth == 0 && e.local_name().as_ref() == "settings" {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+                if let Some((start, open_depth)) = target_start
+                    && depth == open_depth
+                    && e.local_name().as_ref() == local_name
+                {
+                    target_start = None;
+                    patches.delete(ByteSpan { start, end: ev_end });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((start, _)) = target_start {
+        return Err(SpanError::XmlParse {
+            offset: start,
+            detail: format!("unclosed <w:{local_name}> element"),
+        });
+    }
+
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    patches.apply(settings_xml).map(Some)
+}
+
 fn is_ct_on_off_truthy(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == "val" {
@@ -1111,5 +1429,99 @@ mod tests {
         let truthy_implicit = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:trackRevisions/><w:updateFields w:val="1"/></w:settings>"#;
         assert!(ensure_track_revisions(truthy_implicit).unwrap().is_none());
         assert!(ensure_update_fields(truthy_implicit).unwrap().is_none());
+    }
+
+    #[test]
+    fn toggles_mirror_margins_and_even_and_odd_headers_in_ct_settings_order() {
+        // 1. Create minimal settings.xml from None when enabling, no-op when disabling.
+        assert!(set_mirror_margins(None, false).unwrap().is_none());
+        assert!(set_even_and_odd_headers(None, false).unwrap().is_none());
+
+        let created_mm = set_mirror_margins(None, true).unwrap().unwrap();
+        verify_well_formed_xml(&created_mm).unwrap();
+        assert!(parse_mirror_margins(Some(&created_mm)));
+        assert!(!parse_even_and_odd_headers(Some(&created_mm)));
+
+        let created_eo = set_even_and_odd_headers(None, true).unwrap().unwrap();
+        verify_well_formed_xml(&created_eo).unwrap();
+        assert!(parse_even_and_odd_headers(Some(&created_eo)));
+        assert!(!parse_mirror_margins(Some(&created_eo)));
+
+        // 2. Self-closing <w:settings/> expands cleanly.
+        let empty = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let with_mm = ensure_mirror_margins(empty).unwrap().unwrap();
+        verify_well_formed_xml(&with_mm).unwrap();
+        assert!(with_mm.contains("<w:mirrorMargins/>"));
+        assert!(ensure_mirror_margins(&with_mm).unwrap().is_none());
+
+        // 3. CT_Settings ordering: zoom < mirrorMargins < bordersDoNotSurroundHeader < trackRevisions < evenAndOddHeaders < compat.
+        let ordered = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/><w:bordersDoNotSurroundHeader/><w:trackRevisions/><w:compat/></w:settings>"#;
+        let step1 = set_mirror_margins(Some(ordered), true).unwrap().unwrap();
+        let step2 = set_even_and_odd_headers(Some(&step1), true)
+            .unwrap()
+            .unwrap();
+        verify_well_formed_xml(&step2).unwrap();
+        let p_zoom = step2.find("<w:zoom").unwrap();
+        let p_mm = step2.find("<w:mirrorMargins/>").unwrap();
+        let p_bd = step2.find("<w:bordersDoNotSurroundHeader/>").unwrap();
+        let p_tr = step2.find("<w:trackRevisions/>").unwrap();
+        let p_eo = step2.find("<w:evenAndOddHeaders/>").unwrap();
+        let p_compat = step2.find("<w:compat/>").unwrap();
+        assert!(
+            p_zoom < p_mm && p_mm < p_bd && p_bd < p_tr && p_tr < p_eo && p_eo < p_compat,
+            "{step2}"
+        );
+        assert!(parse_mirror_margins(Some(&step2)));
+        assert!(parse_even_and_odd_headers(Some(&step2)));
+
+        // 4. Disabling removes self-closing and paired tags cleanly and is idempotent.
+        let disabled_mm = set_mirror_margins(Some(&step2), false).unwrap().unwrap();
+        verify_well_formed_xml(&disabled_mm).unwrap();
+        assert!(!parse_mirror_margins(Some(&disabled_mm)));
+        assert!(parse_even_and_odd_headers(Some(&disabled_mm)));
+        assert!(
+            set_mirror_margins(Some(&disabled_mm), false)
+                .unwrap()
+                .is_none()
+        );
+
+        let disabled_both = set_even_and_odd_headers(Some(&disabled_mm), false)
+            .unwrap()
+            .unwrap();
+        verify_well_formed_xml(&disabled_both).unwrap();
+        assert!(!parse_even_and_odd_headers(Some(&disabled_both)));
+        assert!(
+            set_even_and_odd_headers(Some(&disabled_both), false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(disabled_both, ordered);
+
+        // 5. Ignores XML comments and mc:Fallback, and handles explicit val="0"/paired tags.
+        let commented_and_fallback = concat!(
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<!-- <w:mirrorMargins/><w:evenAndOddHeaders/> -->"#,
+            r#"<mc:AlternateContent><mc:Fallback><w:mirrorMargins/><w:evenAndOddHeaders/></mc:Fallback></mc:AlternateContent>"#,
+            r#"<w:mirrorMargins w:val="0"></w:mirrorMargins>"#,
+            r#"<w:evenAndOddHeaders w:val="false"/>"#,
+            r#"</w:settings>"#
+        );
+        assert!(!parse_mirror_margins(Some(commented_and_fallback)));
+        assert!(!parse_even_and_odd_headers(Some(commented_and_fallback)));
+
+        let stripped1 = set_mirror_margins(Some(commented_and_fallback), false)
+            .unwrap()
+            .unwrap();
+        let stripped2 = set_even_and_odd_headers(Some(&stripped1), false)
+            .unwrap()
+            .unwrap();
+        verify_well_formed_xml(&stripped2).unwrap();
+        assert!(stripped2.contains("<!-- <w:mirrorMargins/><w:evenAndOddHeaders/> -->"));
+        assert!(
+            stripped2
+                .contains("<mc:Fallback><w:mirrorMargins/><w:evenAndOddHeaders/></mc:Fallback>")
+        );
+        assert!(!stripped2.contains(r#"w:val="0""#));
+        assert!(!stripped2.contains(r#"w:val="false""#));
     }
 }

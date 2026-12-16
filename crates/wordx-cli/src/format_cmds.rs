@@ -3,7 +3,9 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
+use wordx_review::format::inspect_formatting_with_settings;
 use wordx_review::format::{parse_space_pt, resolve_scope};
+use wordx_review::layout::list_sections_with_settings;
 use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_review::{
     AlignKind, BibParaHardeningOptions, BibParaHardeningReport, CleanOutlineReport,
@@ -21,14 +23,17 @@ use wordx_review::{
     ensure_styles_in_rels, format_math_in_scope, format_para_with_clear_tabs, format_preset,
     format_text, harden_bibliography_paragraphs_with_opts, harden_bibliography_styles,
     harden_toc_styles, insert_or_refresh_toc_field_with_opts, insert_section_break,
-    inspect_formatting, list_headers_footers, list_sections, list_styles, normalize_color,
-    parse_font_size_pt, parse_length_twips, parse_toc_level_range, replace_font_in_font_table,
-    replace_font_in_xml, resolve_style_id, set_header_footer, set_page_border,
-    set_section_page_numbers, sync_line_number_character_style, unlink_header_footer,
-    update_section_layout, wrap_range_as_landscape_section,
+    list_headers_footers, list_sections, list_styles, normalize_color, parse_font_size_pt,
+    parse_length_twips, parse_toc_level_range, replace_font_in_font_table, replace_font_in_xml,
+    resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
+    sync_line_number_character_style, unlink_header_footer, update_section_layout,
+    wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
-use wordx_span::settings::{parse_compatibility_mode, upgrade_compatibility_mode_in_settings};
+use wordx_span::settings::{
+    parse_compatibility_mode, parse_even_and_odd_headers, parse_mirror_margins,
+    set_even_and_odd_headers, set_mirror_margins, upgrade_compatibility_mode_in_settings,
+};
 
 use crate::commands::{CommitOptions, commit_package, parse_range};
 use crate::doc_cmds::ensure_settings_part_registered;
@@ -165,6 +170,7 @@ pub fn cmd_format_inspect_with_scope(
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let styles_xml = pkg.read_part_string("word/styles.xml").ok();
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let range_tuple = if range.is_some() {
         Some(parse_range(range, idx.paragraphs.len())?)
@@ -172,7 +178,9 @@ pub fn cmd_format_inspect_with_scope(
         None
     };
 
-    let mut rep = inspect_formatting(&doc_xml, &idx, range_tuple).map_err(|e| e.to_string())?;
+    let mut rep =
+        inspect_formatting_with_settings(&doc_xml, settings_xml.as_deref(), &idx, range_tuple)
+            .map_err(|e| e.to_string())?;
     if !scope_query.is_empty() {
         let target_set: BTreeSet<usize> = scope_query
             .resolve(&doc_xml, styles_xml.as_deref(), &idx)
@@ -189,7 +197,7 @@ pub fn cmd_format_inspect_with_scope(
     } else {
         if let Some(pg) = &rep.page_layout {
             println!(
-                "Page: w={:?} h={:?} orient={} margins(T/B/L/R)={:?}/{:?}/{:?}/{:?} twips lineNums={:?} docGrid={:?} linePitch={:?} charSpace={:?}",
+                "Page: w={:?} h={:?} orient={} margins(T/B/L/R/gutter)={:?}/{:?}/{:?}/{:?}/{:?} twips mirrorMargins={} evenAndOddHeaders={} lineNums={:?} docGrid={:?} linePitch={:?} charSpace={:?}",
                 pg.width_twips,
                 pg.height_twips,
                 pg.orientation,
@@ -197,11 +205,39 @@ pub fn cmd_format_inspect_with_scope(
                 pg.margin_bottom_twips,
                 pg.margin_left_twips,
                 pg.margin_right_twips,
+                pg.margin_gutter_twips,
+                rep.mirror_margins.unwrap_or(false),
+                rep.even_and_odd_headers.unwrap_or(false),
                 pg.line_numbers,
                 pg.doc_grid_type,
                 pg.doc_grid_line_pitch,
                 pg.doc_grid_char_space
             );
+        }
+        if !rep.sections.is_empty() {
+            println!(
+                "Sections ({}): mirrorMargins={} evenAndOddHeaders={}",
+                rep.sections.len(),
+                rep.mirror_margins.unwrap_or(false),
+                rep.even_and_odd_headers.unwrap_or(false),
+            );
+            for s in &rep.sections {
+                println!(
+                    "  [section {} | {} | para={:?}] orient={} size={:?}x{:?} margins(T/B/L/R/gutter)={:?}/{:?}/{:?}/{:?}/{:?} twips titlePg={}",
+                    s.index,
+                    if s.is_body_trailing { "body" } else { "inline" },
+                    s.para_idx,
+                    s.orientation,
+                    s.width_twips,
+                    s.height_twips,
+                    s.margins.top,
+                    s.margins.bottom,
+                    s.margins.left,
+                    s.margins.right,
+                    s.margins.gutter,
+                    s.title_pg,
+                );
+            }
         }
         println!("Fonts: {:?}", rep.font_counts);
         println!("Sizes (pt): {:?}", rep.size_pt_counts);
@@ -902,6 +938,103 @@ pub fn apply_format_page_pkg(
     Ok(rep)
 }
 
+/// Applies document-level `word/settings.xml` layout flags (`<w:mirrorMargins/>` and
+/// `<w:evenAndOddHeaders/>`), creating and registering `word/settings.xml` when enabling
+/// a flag on a package that lacks it.
+pub fn apply_settings_page_flags(
+    pkg: &mut DocxPackage,
+    mirror_margins: Option<bool>,
+    even_odd: Option<bool>,
+) -> Result<bool, String> {
+    if mirror_margins.is_none() && even_odd.is_none() {
+        return Ok(false);
+    }
+    let settings_existed = pkg.has_part("word/settings.xml");
+    let mut settings_opt = if settings_existed {
+        Some(
+            pkg.read_part_string("word/settings.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let mut changed = false;
+
+    if let Some(mm) = mirror_margins {
+        if let Some(updated) =
+            set_mirror_margins(settings_opt.as_deref(), mm).map_err(|e| e.to_string())?
+        {
+            settings_opt = Some(updated);
+            changed = true;
+        }
+    }
+    if let Some(eo) = even_odd {
+        if let Some(updated) =
+            set_even_and_odd_headers(settings_opt.as_deref(), eo).map_err(|e| e.to_string())?
+        {
+            settings_opt = Some(updated);
+            changed = true;
+        }
+    }
+
+    if changed {
+        if let Some(ref updated) = settings_opt {
+            pkg.set_part_string("word/settings.xml", updated);
+            if !settings_existed {
+                ensure_settings_part_registered(pkg)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Applies section-level [`PageLayoutSpec`] updates and optional document-level
+/// `word/settings.xml` toggles (`mirror_margins`, `even_odd`) to a `.docx` package.
+pub fn apply_format_page_pkg_with_settings(
+    pkg: &mut DocxPackage,
+    section: Option<usize>,
+    spec: &PageLayoutSpec,
+    mirror_margins: Option<bool>,
+    even_odd: Option<bool>,
+) -> Result<FormatReport, String> {
+    let has_ln_style = spec
+        .line_number_style
+        .as_ref()
+        .is_some_and(|s| !s.is_empty());
+    let mut rep = if !spec.is_sect_empty()
+        || has_ln_style
+        || (mirror_margins.is_none() && even_odd.is_none())
+    {
+        apply_format_page_pkg(pkg, section, spec)?
+    } else {
+        if let Some(sec_idx) = section {
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let sections = list_sections(&doc_xml).map_err(|e| e.to_string())?;
+            if sec_idx >= sections.len() {
+                return Err(format!(
+                    "section index {sec_idx} out of range (0..{})",
+                    sections.len()
+                ));
+            }
+        }
+        FormatReport {
+            action: "format_page".to_string(),
+            items_updated: 0,
+        }
+    };
+
+    let settings_changed = apply_settings_page_flags(pkg, mirror_margins, even_odd)?;
+    if settings_changed && rep.items_updated == 0 {
+        rep.items_updated = 1;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Executes `wordx format page` on `input`, applying section geometry/margins/gutter
+/// and optional `word/settings.xml` toggles (`--mirror-margins`, `--even-odd`).
 pub fn cmd_format_page(
     input: &Path,
     output: Option<&Path>,
@@ -912,6 +1045,7 @@ pub fn cmd_format_page(
     margin_bottom: Option<&str>,
     margin_left: Option<&str>,
     margin_right: Option<&str>,
+    gutter: Option<&str>,
     line_numbers: Option<&str>,
     line_number_font: Option<&str>,
     line_number_size: Option<&str>,
@@ -922,6 +1056,8 @@ pub fn cmd_format_page(
     columns: Option<u32>,
     col_space: Option<&str>,
     col_sep: Option<bool>,
+    mirror_margins: Option<bool>,
+    even_odd: Option<bool>,
     section: Option<usize>,
     commit: CommitOptions,
     json_out: bool,
@@ -979,6 +1115,7 @@ pub fn cmd_format_page(
             .transpose()
             .map_err(|e| e.to_string())?
             .or(all_m),
+        margin_gutter: gutter.map(parse_twips_or_length).transpose()?,
         line_numbers: line_numbers
             .map(LineNumberMode::parse)
             .transpose()
@@ -996,21 +1133,42 @@ pub fn cmd_format_page(
     };
 
     let dry_run = commit.dry_run;
-    let rep = apply_format_page_pkg(&mut pkg, section, &spec)?;
+    let rep =
+        apply_format_page_pkg_with_settings(&mut pkg, section, &spec, mirror_margins, even_odd)?;
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let cur_mirror = parse_mirror_margins(settings_xml.as_deref());
+    let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
+    #[derive(Serialize)]
+    struct PageCliReport {
+        #[serde(flatten)]
+        report: FormatReport,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mirror_margins: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        even_and_odd_headers: Option<bool>,
+    }
+
     if json_out {
-        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
+        let out = PageCliReport {
+            report: rep,
+            mirror_margins: mirror_margins.map(|_| cur_mirror),
+            even_and_odd_headers: even_odd.map(|_| cur_even_odd),
+        };
+        emit_write_json(&out, dest, dry_run, save_rep.as_ref())?;
     } else if let Some(sr) = save_rep {
         println!(
-            "[OK] Updated {} section(s) page layout -> {}",
+            "[OK] Updated {} section(s) page layout (mirrorMargins={}, evenAndOddHeaders={}) -> {}",
             rep.items_updated,
+            cur_mirror,
+            cur_even_odd,
             sr.destination.display()
         );
     } else {
         println!(
-            "[DRY-RUN] Would update {} section(s) page layout.",
-            rep.items_updated
+            "[DRY-RUN] Would update {} section(s) page layout (mirrorMargins={}, evenAndOddHeaders={}).",
+            rep.items_updated, cur_mirror, cur_even_odd
         );
     }
     Ok(())
@@ -1057,23 +1215,37 @@ pub fn cmd_format_sections(path: &Path, json_out: bool) -> Result<(), String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let sections = list_sections(&doc_xml).map_err(|e| e.to_string())?;
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let sections = list_sections_with_settings(&doc_xml, settings_xml.as_deref())
+        .map_err(|e| e.to_string())?;
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&sections).map_err(|e| e.to_string())?
         );
     } else {
-        println!("Found {} section(s):", sections.len());
+        let mirror_margins = parse_mirror_margins(settings_xml.as_deref());
+        let even_and_odd_headers = parse_even_and_odd_headers(settings_xml.as_deref());
+        println!(
+            "Found {} section(s) (mirrorMargins={}, evenAndOddHeaders={}):",
+            sections.len(),
+            mirror_margins,
+            even_and_odd_headers
+        );
         for s in sections {
             println!(
-                "  [section {} | {} | para={:?}] orient={} size={:?}x{:?} titlePg={} numFmt={:?} start={:?}",
+                "  [section {} | {} | para={:?}] orient={} size={:?}x{:?} margins(T/B/L/R/gutter)={:?}/{:?}/{:?}/{:?}/{:?} titlePg={} numFmt={:?} start={:?}",
                 s.index,
                 if s.is_body_trailing { "body" } else { "inline" },
                 s.para_idx,
                 s.orientation,
                 s.width_twips,
                 s.height_twips,
+                s.margins.top,
+                s.margins.bottom,
+                s.margins.left,
+                s.margins.right,
+                s.margins.gutter,
                 s.title_pg,
                 s.page_num_format,
                 s.page_num_start
@@ -1283,7 +1455,37 @@ pub fn apply_format_page_num(
     Ok(())
 }
 
+/// Configures section page numbering, `<w:titlePg/>`, and optional `<w:evenAndOddHeaders/>`
+/// in `word/settings.xml`.
+pub fn apply_format_page_num_with_opts(
+    pkg: &mut DocxPackage,
+    section_idx: usize,
+    format: Option<&str>,
+    restart_at: Option<u32>,
+    title_pg: Option<bool>,
+    even_odd: Option<bool>,
+) -> Result<(), String> {
+    if format.is_some() || restart_at.is_some() || title_pg.is_some() || even_odd.is_none() {
+        apply_format_page_num(pkg, section_idx, format, restart_at, title_pg)?;
+    } else {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let sections = list_sections(&doc_xml).map_err(|e| e.to_string())?;
+        if section_idx >= sections.len() {
+            return Err(format!(
+                "section index {section_idx} out of range (0..{})",
+                sections.len()
+            ));
+        }
+    }
+    apply_settings_page_flags(pkg, None, even_odd)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
+/// Executes `wordx format page-num`, updating section numbering and optionally toggling
+/// `<w:evenAndOddHeaders/>` in `word/settings.xml`.
 pub fn cmd_format_page_num(
     input: &Path,
     output: Option<&Path>,
@@ -1291,13 +1493,23 @@ pub fn cmd_format_page_num(
     format: Option<&str>,
     restart_at: Option<u32>,
     title_pg: Option<bool>,
+    even_odd: Option<bool>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    apply_format_page_num(&mut pkg, section_idx, format, restart_at, title_pg)?;
+    apply_format_page_num_with_opts(
+        &mut pkg,
+        section_idx,
+        format,
+        restart_at,
+        title_pg,
+        even_odd,
+    )?;
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     #[derive(Serialize)]
@@ -1306,6 +1518,8 @@ pub fn cmd_format_page_num(
         format: Option<String>,
         restart: Option<u32>,
         title_pg: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        even_and_odd_headers: Option<bool>,
         dry_run: bool,
         destination: Option<String>,
     }
@@ -1315,6 +1529,7 @@ pub fn cmd_format_page_num(
         format: format.map(str::to_string),
         restart: restart_at,
         title_pg,
+        even_and_odd_headers: even_odd.map(|_| cur_even_odd),
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
@@ -2527,6 +2742,37 @@ pub fn apply_header_footer_set(
     style_ref: Option<&str>,
     title_pg: Option<bool>,
 ) -> Result<SetHeaderFooterResult, String> {
+    apply_header_footer_set_with_even_odd(
+        pkg,
+        section_idx,
+        slot,
+        kind_raw,
+        text,
+        align,
+        page_num,
+        num_pages,
+        style_ref,
+        title_pg,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Creates or updates a section header/footer and optionally toggles `<w:evenAndOddHeaders/>`
+/// in `word/settings.xml`, registering `word/settings.xml` if newly created.
+pub fn apply_header_footer_set_with_even_odd(
+    pkg: &mut DocxPackage,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+    text: Option<&str>,
+    align: Option<&str>,
+    page_num: bool,
+    num_pages: bool,
+    style_ref: Option<&str>,
+    title_pg: Option<bool>,
+    even_and_odd: Option<bool>,
+) -> Result<SetHeaderFooterResult, String> {
     let kind = HeaderFooterKind::parse(kind_raw).map_err(|e| e.to_string())?;
     let align_kind = align
         .map(AlignKind::parse)
@@ -2553,6 +2799,7 @@ pub fn apply_header_footer_set(
         num_pages,
         style_ref: style_ref.map(str::to_string),
         title_pg,
+        even_and_odd,
     };
 
     let res = set_header_footer(
@@ -2578,7 +2825,11 @@ pub fn apply_header_footer_set(
         pkg.set_part_string("word/_rels/document.xml.rels", rels);
     }
     if let Some(ref settings) = res.updated_settings_xml {
+        let settings_existed = pkg.has_part("word/settings.xml");
         pkg.set_part_string("word/settings.xml", settings);
+        if !settings_existed {
+            ensure_settings_part_registered(pkg)?;
+        }
     }
 
     Ok(res)
@@ -2683,6 +2934,7 @@ pub fn cmd_header_footer_list(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Executes `wordx header set` / `wordx footer set` with optional `--even-odd` toggle.
 pub fn cmd_header_footer_set(
     input: &Path,
     output: Option<&Path>,
@@ -2695,13 +2947,14 @@ pub fn cmd_header_footer_set(
     num_pages: bool,
     style_ref: Option<&str>,
     title_pg: Option<bool>,
+    even_odd: Option<bool>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let res = apply_header_footer_set(
+    let res = apply_header_footer_set_with_even_odd(
         &mut pkg,
         section_idx,
         slot,
@@ -2712,6 +2965,7 @@ pub fn cmd_header_footer_set(
         num_pages,
         style_ref,
         title_pg,
+        even_odd,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
@@ -3263,7 +3517,7 @@ mod tests {
                 "word/document.xml",
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                     r#"<w:p><w:r><w:t>Front</w:t></w:r></w:p>"#,
                     r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
                     r#"<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Stray outline prose</w:t></w:r></w:p>"#,
@@ -3450,7 +3704,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:rPr><w:spacing w:val="20"/><w:w w:val="80"/></w:rPr><w:t>First</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>Second</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:rPr><w:spacing w:val="15"/></w:rPr><w:t>Third</w:t></w:r></w:p>"#,
@@ -3558,7 +3812,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="OldFont" w:eastAsia="OldFont"/></w:rPr><w:t>Body</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>参考文献</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t>[1] 赵明, 王伟. 模拟研究[J]. 科学通报, 2024, 69(1): 1-10.</w:t></w:r></w:p>"#,
@@ -4006,7 +4260,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:pPr><w:ind w:firstLine="420" w:firstLineChars="200"/></w:pPr><w:r><w:t>Body text.</w:t></w:r></w:p>"#,
                 r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:firstLine="420" w:firstLineChars="200"/><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="等线"/><w:sz w:val="24"/></w:rPr></w:pPr><w:r><w:t>[1] Author A. Title. Journal, 2024.</w:t></w:r></w:p>"#,
                 r#"<w:sectPr/></w:body></w:document>"#,
@@ -4064,7 +4318,7 @@ mod tests {
             "word/document.xml",
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
                 r#"<w:p><w:r><w:t>Hello spacing.</w:t></w:r></w:p>"#,
                 r#"<w:sectPr/></w:body></w:document>"#,
             ),
@@ -4178,5 +4432,177 @@ mod tests {
             backup_path.is_file(),
             "session_backup=true must create backup"
         );
+    }
+
+    #[test]
+    fn cli_format_page_gutter_mirror_even_odd_and_sections_inspect_roundtrip() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_353_test");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("layout353.docx");
+        crate::commands::apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Layout353"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                r#"<w:p><w:r><w:t>Sec 0.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+                r#"<w:p><w:r><w:t>Sec 1.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:gutter="0"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                session_backup: false,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+
+        let no_backup = CommitOptions {
+            session_backup: false,
+            ..CommitOptions::default()
+        };
+
+        // 1. Set gutter on section 1 + enable mirror_margins + even_odd via cmd_format_page
+        cmd_format_page(
+            &doc_path,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("400tw"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            Some(true),
+            Some(1),
+            no_backup.clone(),
+            true,
+        )
+        .unwrap();
+
+        let pkg1 = DocxPackage::open(&doc_path).unwrap();
+        let doc1 = pkg1.read_part_string("word/document.xml").unwrap();
+        let settings1 = pkg1.read_part_string("word/settings.xml").unwrap();
+        let idx1 = DocumentIndex::parse(&doc1).unwrap();
+        let insp1 = inspect_formatting_with_settings(&doc1, Some(&settings1), &idx1, None).unwrap();
+        assert_eq!(insp1.mirror_margins, Some(true));
+        assert_eq!(insp1.even_and_odd_headers, Some(true));
+        assert_eq!(insp1.page_layout.unwrap().margin_gutter_twips, Some(400));
+        assert_eq!(insp1.sections[0].margins.gutter, Some(284));
+        assert_eq!(insp1.sections[1].margins.gutter, Some(400));
+
+        // Exercise human text output paths as well.
+        cmd_format_sections(&doc_path, false).unwrap();
+        cmd_format_sections(&doc_path, true).unwrap();
+        cmd_format_inspect_with_scope(&doc_path, None, &ScopeQuery::default(), false).unwrap();
+        cmd_format_inspect_with_scope(&doc_path, None, &ScopeQuery::default(), true).unwrap();
+
+        // 2. Toggle even_odd off via cmd_format_page_num, then back on via cmd_header_footer_set
+        cmd_format_page_num(
+            &doc_path,
+            None,
+            1,
+            Some("decimal"),
+            Some(1),
+            Some(true),
+            Some(false),
+            no_backup.clone(),
+            false,
+        )
+        .unwrap();
+        let settings2 = DocxPackage::open(&doc_path)
+            .unwrap()
+            .read_part_string("word/settings.xml")
+            .unwrap();
+        assert!(!parse_even_and_odd_headers(Some(&settings2)));
+        assert!(parse_mirror_margins(Some(&settings2)));
+
+        cmd_header_footer_set(
+            &doc_path,
+            None,
+            0,
+            HeaderFooterSlot::Footer,
+            "default",
+            Some("Page "),
+            Some("center"),
+            true,
+            false,
+            None,
+            None,
+            Some(true),
+            no_backup.clone(),
+            false,
+        )
+        .unwrap();
+        let settings3 = DocxPackage::open(&doc_path)
+            .unwrap()
+            .read_part_string("word/settings.xml")
+            .unwrap();
+        assert!(parse_even_and_odd_headers(Some(&settings3)));
+
+        // 3. Disable mirror_margins and even_odd via cmd_format_page
+        cmd_format_page(
+            &doc_path,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            Some(false),
+            None,
+            no_backup,
+            false,
+        )
+        .unwrap();
+        let settings4 = DocxPackage::open(&doc_path)
+            .unwrap()
+            .read_part_string("word/settings.xml")
+            .unwrap();
+        assert!(!parse_mirror_margins(Some(&settings4)));
+        assert!(!parse_even_and_odd_headers(Some(&settings4)));
     }
 }
