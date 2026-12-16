@@ -615,7 +615,7 @@ impl<'a> Parser<'a> {
                 let default_style = if mapped.is_ascii_digit()
                     || matches!(
                         mapped,
-                        '+' | '−' | '=' | ',' | '.' | '(' | ')' | '[' | ']' | '|'
+                        '+' | '−' | '=' | ',' | '.' | '(' | ')' | '[' | ']' | '|' | '′' | '…' | '∘'
                     ) {
                     MathRunStyle::Plain
                 } else {
@@ -939,9 +939,23 @@ impl<'a> Parser<'a> {
     fn parse_styled_group(&mut self, style: MathRunStyle) -> Result<Expr, OmmlError> {
         let prev = self.active_style;
         self.active_style = Some(style);
-        let res = self.parse_group();
+        let res = self.parse_group()?;
         self.active_style = prev;
-        res
+        // Keep single-token styled groups (e.g. `\mathrm{h}`) wrapped in `Expr::Seq`
+        // so `emit_seq_into` does not coalesce them into adjacent bare `Plain` runs
+        // such as digits, operators, or delimiters outside the group.
+        Ok(match res {
+            Expr::Seq(_) => res,
+            other => Expr::Seq(vec![other]),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_bmod_cmd(&self) -> Expr {
+        Expr::Seq(vec![Expr::Run {
+            text: " mod ".to_string(),
+            style: self.active_style.unwrap_or(MathRunStyle::Plain),
+        }])
     }
 
     #[inline(never)]
@@ -1096,6 +1110,7 @@ impl<'a> Parser<'a> {
             "overbrace" => self.parse_over_under_brace("⏞", "top"),
             "underbrace" => self.parse_over_under_brace("⏟", "bot"),
             "xrightarrow" | "xleftarrow" => self.parse_xarrow_cmd(cmd),
+            "bmod" => Ok(self.parse_bmod_cmd()),
             "sqrt" => self.parse_sqrt_cmd(),
             "left" => self.parse_left_cmd(),
             "begin" => self.parse_begin_cmd(),
@@ -1371,6 +1386,8 @@ fn map_symbol(cmd: &str) -> Option<(&'static str, bool)> {
         "partial" => ("∂", false),
         "nabla" => ("∇", true),
         "cdot" => ("·", true),
+        "circ" => ("∘", true),
+        "prime" => ("′", true),
         "times" => ("×", true),
         "div" => ("÷", true),
         "pm" => ("±", true),
@@ -1401,7 +1418,7 @@ fn map_symbol(cmd: &str) -> Option<(&'static str, bool)> {
         "cup" => ("∪", true),
         "cap" => ("∩", true),
         "emptyset" | "varnothing" => ("∅", true),
-        "ldots" => ("…", true),
+        "ldots" | "dots" => ("…", true),
         "cdots" => ("⋯", true),
         "vdots" => ("⋮", true),
         "ddots" => ("⋱", true),
@@ -2436,5 +2453,62 @@ mod tests {
         assert_eq!(disp, None);
         let xml = compile_latex_to_omml(stripped, false).unwrap();
         assert!(xml.contains("<m:t>$5</m:t>"));
+    }
+
+    #[test]
+    fn compiles_prime_dots_bmod_circ_and_keeps_mathrm_separate_from_digits_ops_and_delims() {
+        let prime = compile_latex_to_omml(r"\prime", false).unwrap();
+        assert!(prime.contains(r#"<m:sty m:val="p"/>"#));
+        assert!(prime.contains("<m:t>′</m:t>"));
+        assert!(lint_omml(&prime).is_empty());
+
+        let x_prime = compile_latex_to_omml(r"x^{\prime}", false).unwrap();
+        assert!(x_prime.contains("<m:sSup>"));
+        assert!(x_prime.contains("<m:t>′</m:t>"));
+        assert!(lint_omml(&x_prime).is_empty());
+
+        let uv_prime = compile_latex_to_omml(r"u^{\prime}v^{\prime}", false).unwrap();
+        assert_eq!(uv_prime.matches("<m:sSup>").count(), 2);
+        assert_eq!(uv_prime.matches("<m:t>′</m:t>").count(), 2);
+        assert!(lint_omml(&uv_prime).is_empty());
+
+        let dots = compile_latex_to_omml(r"a_1 + \dots + a_n", false).unwrap();
+        assert!(dots.contains("…"));
+        assert!(lint_omml(&dots).is_empty());
+
+        let bmod = compile_latex_to_omml(r"17 \bmod 5", false).unwrap();
+        assert!(bmod.contains(r#"<m:t xml:space="preserve"> mod </m:t>"#));
+        assert!(bmod.contains("<m:t>17</m:t>"));
+        assert!(bmod.contains("<m:t>5</m:t>"));
+        assert!(!bmod.contains("17 mod 5"));
+        assert!(lint_omml(&bmod).is_empty());
+
+        let circ = compile_latex_to_omml(r"(f \circ g)(x) + 90^{\circ}", false).unwrap();
+        assert_eq!(circ.matches("∘").count(), 2);
+        assert!(lint_omml(&circ).is_empty());
+
+        let hours = compile_latex_to_omml(r"s=1\text{–}12\ \mathrm{h}", false).unwrap();
+        assert!(hours.contains(r#"<m:t xml:space="preserve">12 </m:t>"#));
+        assert!(hours.contains("<m:t>h</m:t>"));
+        assert!(!hours.contains("12 h"));
+        assert!(lint_omml(&hours).is_empty());
+
+        let pressure = compile_latex_to_omml(r"p_0=1000\ \mathrm{hPa}", false).unwrap();
+        assert!(pressure.contains(r#"<m:t xml:space="preserve">=1000 </m:t>"#));
+        assert!(pressure.contains("<m:t>hPa</m:t>"));
+        assert!(!pressure.contains("=1000 hPa"));
+        assert!(lint_omml(&pressure).is_empty());
+
+        let foo = compile_latex_to_omml(r"\mathrm{FOO}(\phi)", false).unwrap();
+        assert!(foo.contains("<m:t>FOO</m:t>"));
+        assert!(foo.contains("<m:t>(</m:t>"));
+        assert!(!foo.contains("FOO("));
+        assert!(lint_omml(&foo).is_empty());
+
+        let single_rm = compile_latex_to_omml(r"\mathrm{A}(\phi)", false).unwrap();
+        assert!(single_rm.contains("<m:t>A</m:t>"));
+        assert!(single_rm.contains("<m:t>(</m:t>"));
+        assert!(!single_rm.contains("A("));
+        assert!(lint_omml(&single_rm).is_empty());
     }
 }
