@@ -13,7 +13,7 @@ use wordx_span::{
 };
 
 use crate::edit::{ParaSelector, resolve_paragraph};
-use crate::figure::section_textwidth_emu;
+use crate::layout::section_usable_width_twips_at_offset;
 use crate::template::ensure_part_xmlns;
 use crate::track::{
     build_cluster_edit_replacement, build_run_with_rpr_xml, cluster_base_rpr, cluster_byte_span,
@@ -6738,7 +6738,7 @@ pub fn insert_numbered_equation(
 
     let tpl = extract_para_style_template(para.span.slice(doc_xml));
     let base_rpr = RunBuilder::from_style("", &tpl.run_style).build_rpr_xml();
-    let w_dxa = ((section_textwidth_emu(doc_xml, Some(para.index)) / 635) as u32).max(1200);
+    let w_dxa = section_usable_width_twips_at_offset(doc_xml, insert_offset).max(1200);
     let omml = wordx_omml::compile_latex_to_omml(latex, false)
         .map_err(|e| ReviewError::Edit(e.to_string()))?;
 
@@ -6796,6 +6796,7 @@ pub fn insert_numbered_equation(
                     r#"<w:tbl>"#,
                     r#"<w:tblPr>"#,
                     r#"<w:tblW w:w="{w_dxa}" w:type="dxa"/>"#,
+                    r#"<w:jc w:val="center"/>"#,
                     r#"<w:tblBorders>"#,
                     r#"<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
                     r#"<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
@@ -8931,6 +8932,78 @@ mod tests {
         assert!(doc_tbl.contains("SEQ Equation \\* ARABIC"));
         let idx_final = DocumentIndex::parse(&doc_tbl).unwrap();
         assert!(idx_final.ignorable_ok);
+    }
+
+    #[test]
+    fn insert_numbered_equation_subtracts_gutter_and_centers_table_layout() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Section 0 intro.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>Section 1 landscape.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:gutter="500"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        // Sec 0: 11906 - 1304 - 1304 - 284 = 9014 -> tabs at 4507 / 9014
+        let (doc_tabs, rep_tabs) = insert_numbered_equation(
+            doc,
+            &ParaSelector::Index(0),
+            false,
+            r"a^2 + b^2 = c^2",
+            &NumberedEqOptions {
+                layout: NumberedEqLayout::Tabs,
+                label: Some("1".to_string()),
+                seq: false,
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc_tabs).unwrap();
+        assert_eq!(rep_tabs.printable_width_dxa, 9014);
+        assert!(doc_tabs.contains(r#"<w:tab w:val="center" w:pos="4507"/>"#));
+        assert!(doc_tabs.contains(r#"<w:tab w:val="right" w:pos="9014"/>"#));
+
+        // Sec 0 table layout: 9014 -> 1352 / 6310 / 1352 and centered in strict CT_TblPr order
+        let (doc_tbl0, rep_tbl0) = insert_numbered_equation(
+            &doc_tabs,
+            &ParaSelector::Index(0),
+            false,
+            r"y = mx + b",
+            &NumberedEqOptions {
+                layout: NumberedEqLayout::Table,
+                label: Some("2".to_string()),
+                seq: false,
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc_tbl0).unwrap();
+        assert_eq!(rep_tbl0.printable_width_dxa, 9014);
+        assert!(doc_tbl0.contains(
+            r#"<w:tblPr><w:tblW w:w="9014" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>"#
+        ));
+        assert!(
+            doc_tbl0.contains(
+                r#"<w:gridCol w:w="1352"/><w:gridCol w:w="6310"/><w:gridCol w:w="1352"/>"#
+            )
+        );
+
+        // Sec 1: 16838 - 1440 - 1440 - 500 = 13458
+        let (doc_tbl1, rep_tbl1) = insert_numbered_equation(
+            &doc_tbl0,
+            &ParaSelector::Anchor("Section 1 landscape".to_string()),
+            false,
+            r"F = ma",
+            &NumberedEqOptions {
+                layout: NumberedEqLayout::Table,
+                label: Some("3".to_string()),
+                seq: false,
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc_tbl1).unwrap();
+        assert_eq!(rep_tbl1.printable_width_dxa, 13458);
+        assert!(doc_tbl1.contains(r#"<w:tblW w:w="13458" w:type="dxa"/><w:jc w:val="center"/>"#));
     }
 
     #[test]

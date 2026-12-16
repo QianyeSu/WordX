@@ -6627,4 +6627,91 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cli_math_insert_numbered_respects_gutter_for_tabs_and_centered_table() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_math_gutter");
+        let dir = _dir_guard.path();
+        let path = dir.join("eq_gutter.docx");
+
+        crate::commands::apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>First section</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+                r#"<w:p><w:r><w:t>Second section</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:gutter="400"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        // Sec 0: 11906 - 1304 - 1304 - 284 = 9014 (table + tabs)
+        {
+            let mut pkg_edit = DocxPackage::open(&path).unwrap();
+            let rep_tbl = apply_math_insert_numbered(
+                &mut pkg_edit,
+                Some("p0"),
+                None,
+                "E = mc^2",
+                Some("1"),
+                Some("table"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(rep_tbl.printable_width_dxa, 9014);
+            let rep_tabs = apply_math_insert_numbered(
+                &mut pkg_edit,
+                Some("p0"),
+                None,
+                "a + b = c",
+                Some("2"),
+                Some("tabs"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(rep_tabs.printable_width_dxa, 9014);
+            commit_package(&mut pkg_edit, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        // Sec 1 (landscape + 400 gutter): 16838 - 1440 - 1440 - 400 = 13558
+        cmd_math_insert_numbered(
+            &path,
+            None,
+            Some("Second section"),
+            None,
+            r"\frac{x}{y}",
+            Some("3"),
+            Some("table"),
+            true,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_out = DocxPackage::open(&path).unwrap();
+        let doc_out = pkg_out.read_part_string("word/document.xml").unwrap();
+        assert!(doc_out.contains(r#"<w:tab w:val="center" w:pos="4507"/>"#));
+        assert!(doc_out.contains(r#"<w:tab w:val="right" w:pos="9014"/>"#));
+        assert!(doc_out.contains(
+            r#"<w:tblPr><w:tblW w:w="9014" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>"#
+        ));
+        assert!(
+            doc_out.contains(
+                r#"<w:gridCol w:w="1352"/><w:gridCol w:w="6310"/><w:gridCol w:w="1352"/>"#
+            )
+        );
+        assert!(doc_out.contains(
+            r#"<w:tblPr><w:tblW w:w="13558" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>"#
+        ));
+
+        let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

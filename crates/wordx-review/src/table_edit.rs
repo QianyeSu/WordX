@@ -10,7 +10,10 @@ use wordx_span::{
 
 use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text, resolve_paragraph};
 use crate::format::normalize_color;
-use crate::layout::find_body_section_slots;
+use crate::layout::{
+    find_body_section_slots, section_usable_width_twips_at_offset,
+    section_usable_width_twips_for_table,
+};
 use crate::rich::compile_inline_xml;
 use crate::{ReviewError, TrackChangeBuilder};
 
@@ -1037,19 +1040,6 @@ struct CellBorderSlot {
     tc_pr: Option<PrContainerSpan>,
 }
 
-fn is_post_tbl_borders_child(name: &str) -> bool {
-    matches!(
-        name,
-        "w:shd"
-            | "w:tblLayout"
-            | "w:tblCellMar"
-            | "w:tblLook"
-            | "w:tblCaption"
-            | "w:tblDescription"
-            | "w:tblPrChange"
-    )
-}
-
 fn is_post_tc_borders_child(name: &str) -> bool {
     matches!(
         name,
@@ -1154,10 +1144,9 @@ pub fn table_style_preset(
 
     let mut tbl_depth = 0usize;
     let mut tbl_open_end: Option<usize> = None;
-    let mut tbl_pr: Option<PrContainerSpan> = None;
+    let mut tbl_pr_span: Option<ByteSpan> = None;
+    let mut tbl_pr_start = 0usize;
     let mut in_tbl_pr = false;
-    let mut in_tbl_borders = false;
-    let mut tbl_borders_start = 0usize;
 
     let mut cur_row_idx: Option<usize> = None;
     let mut next_row_idx = 0usize;
@@ -1195,28 +1184,9 @@ pub fn table_style_preset(
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:tblPr" if tbl_pr.is_none() && cur_row_idx.is_none() => {
+                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_idx.is_none() => {
                         in_tbl_pr = true;
-                        tbl_pr = Some(PrContainerSpan::new(
-                            ByteSpan {
-                                start: base + ev_start,
-                                end: base + ev_end,
-                            },
-                            false,
-                        ));
-                    }
-                    "w:tblBorders" if in_tbl_pr => {
-                        in_tbl_borders = true;
-                        tbl_borders_start = base + ev_start;
-                    }
-                    _ if in_tbl_pr && !in_tbl_borders => {
-                        if let Some(ref mut pr) = tbl_pr {
-                            if pr.insert_before_child.is_none()
-                                && is_post_tbl_borders_child(qn.as_ref())
-                            {
-                                pr.insert_before_child = Some(base + ev_start);
-                            }
-                        }
+                        tbl_pr_start = base + ev_start;
                     }
                     "w:tr" => {
                         cur_row_idx = Some(next_row_idx);
@@ -1278,31 +1248,11 @@ pub fn table_style_preset(
                 }
                 let qn = e.name();
                 match qn.as_ref() {
-                    "w:tblPr" if tbl_pr.is_none() && cur_row_idx.is_none() => {
-                        tbl_pr = Some(PrContainerSpan::new(
-                            ByteSpan {
-                                start: base + ev_start,
-                                end: base + ev_end,
-                            },
-                            true,
-                        ));
-                    }
-                    "w:tblBorders" if in_tbl_pr => {
-                        if let Some(ref mut pr) = tbl_pr {
-                            pr.existing_borders = Some(ByteSpan {
-                                start: base + ev_start,
-                                end: base + ev_end,
-                            });
-                        }
-                    }
-                    _ if in_tbl_pr && !in_tbl_borders => {
-                        if let Some(ref mut pr) = tbl_pr {
-                            if pr.insert_before_child.is_none()
-                                && is_post_tbl_borders_child(qn.as_ref())
-                            {
-                                pr.insert_before_child = Some(base + ev_start);
-                            }
-                        }
+                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_idx.is_none() => {
+                        tbl_pr_span = Some(ByteSpan {
+                            start: base + ev_start,
+                            end: base + ev_end,
+                        });
                     }
                     "w:trPr"
                         if cur_row_idx.is_some()
@@ -1361,21 +1311,12 @@ pub fn table_style_preset(
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:tblBorders" if in_tbl_borders => {
-                        in_tbl_borders = false;
-                        if let Some(ref mut pr) = tbl_pr {
-                            pr.existing_borders = Some(ByteSpan {
-                                start: tbl_borders_start,
-                                end: base + ev_end,
-                            });
-                        }
-                    }
                     "w:tblPr" if in_tbl_pr => {
                         in_tbl_pr = false;
-                        if let Some(ref mut pr) = tbl_pr {
-                            pr.close_start = Some(base + ev_start);
-                            pr.full_span.end = base + ev_end;
-                        }
+                        tbl_pr_span = Some(ByteSpan {
+                            start: tbl_pr_start,
+                            end: base + ev_end,
+                        });
                     }
                     "w:trPr" if in_tr_pr => {
                         in_tr_pr = false;
@@ -1433,14 +1374,26 @@ pub fn table_style_preset(
     })?;
 
     let mut patches = PatchSet::new();
-    patch_borders_container(
-        doc_xml,
-        &mut patches,
-        tbl_pr.as_ref(),
-        tbl_insert_offset,
-        "w:tblPr",
-        preset_tbl_borders(preset),
+    let mut tbl_children = if let Some(sp) = tbl_pr_span {
+        parse_tc_pr_direct_children(sp.slice(doc_xml))?
+    } else {
+        Vec::new()
+    };
+    upsert_ranked_child(
+        &mut tbl_children,
+        "w:tblBorders",
+        preset_tbl_borders(preset).to_string(),
+        tbl_pr_child_rank,
     );
+    if preset == TablePreset::ThreeLine || is_full_width_table(&tbl_children, doc_xml, tbl.span) {
+        ensure_centered_if_unaligned(&mut tbl_children);
+    }
+    let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
+    if let Some(sp) = tbl_pr_span {
+        patches.replace(sp, tbl_pr_xml);
+    } else {
+        patches.insert_at(tbl_insert_offset, tbl_pr_xml);
+    }
     let mut updated_count = 1usize;
 
     if repeat_header || cant_split {
@@ -1516,6 +1469,69 @@ pub fn table_style_preset(
             track_changes: false,
         },
     ))
+}
+
+fn has_negative_tbl_ind(tbl_children: &[(String, String)]) -> bool {
+    let Some((_, raw)) = tbl_children.iter().find(|(n, _)| n == "w:tblInd") else {
+        return false;
+    };
+    let mut reader = Reader::from_str(raw);
+    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
+        if let Some(val) = read_attr_str(e, "w:w") {
+            return val.trim().parse::<i64>().is_ok_and(|w| w < 0);
+        }
+    }
+    false
+}
+
+fn current_tbl_jc_val(tbl_children: &[(String, String)]) -> Option<String> {
+    let (_, raw) = tbl_children.iter().find(|(n, _)| n == "w:jc")?;
+    let mut reader = Reader::from_str(raw);
+    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
+        return read_attr_str(e, "w:val").map(|v| v.trim().to_ascii_lowercase());
+    }
+    None
+}
+
+fn ensure_centered_if_unaligned(tbl_children: &mut Vec<(String, String)>) {
+    let should_center = match current_tbl_jc_val(tbl_children).as_deref() {
+        None => true,
+        Some("left" | "start") => !has_negative_tbl_ind(tbl_children),
+        Some(_) => false,
+    };
+    if should_center {
+        upsert_ranked_child(
+            tbl_children,
+            "w:jc",
+            r#"<w:jc w:val="center"/>"#.to_string(),
+            tbl_pr_child_rank,
+        );
+    }
+}
+
+fn is_full_width_table(
+    tbl_children: &[(String, String)],
+    doc_xml: &str,
+    tbl_span: ByteSpan,
+) -> bool {
+    let usable_w = section_usable_width_twips_at_offset(doc_xml, tbl_span.start);
+    if let Some((_, raw)) = tbl_children.iter().find(|(n, _)| n == "w:tblW") {
+        let mut reader = Reader::from_str(raw);
+        if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
+            let w_type = read_attr_str(e, "w:type")
+                .unwrap_or_else(|| "dxa".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            let w_val = read_attr_str(e, "w:w").and_then(|v| v.trim().parse::<u32>().ok());
+            match (w_type.as_str(), w_val) {
+                ("pct", Some(pct)) => return pct >= 5000,
+                ("dxa" | "", Some(dxa)) => return dxa >= usable_w,
+                _ => {}
+            }
+        }
+    }
+    let grid_sum: u32 = parse_tbl_grid_col_widths(doc_xml, tbl_span).iter().sum();
+    grid_sum >= usable_w
 }
 
 fn tbl_pr_child_rank(name: &str) -> u8 {
@@ -2269,6 +2285,12 @@ pub fn table_set_props(
                 preset_tbl_borders(preset).to_string(),
                 tbl_pr_child_rank,
             );
+            if table_scoped_h_align.is_none()
+                && (preset == TablePreset::ThreeLine
+                    || is_full_width_table(&tbl_children, doc_xml, tbl.span))
+            {
+                ensure_centered_if_unaligned(&mut tbl_children);
+            }
         }
 
         if let Some(ref mar) = spec.cell_margins {
@@ -3357,11 +3379,17 @@ pub fn table_from_csv(
     };
 
     let effective_preset = opts.preset.unwrap_or(TablePreset::Grid);
-    let col_w = (9000usize / num_cols).max(1200);
-    let total_w = col_w * num_cols;
+    let usable_w = section_usable_width_twips_at_offset(doc_xml, insert_offset).max(1200) as usize;
+    let base_col_w = (usable_w / num_cols).max(1);
+    let rem = usable_w.saturating_sub(base_col_w * num_cols);
+    let col_widths: Vec<usize> = (0..num_cols)
+        .map(|c| base_col_w + usize::from(c < rem))
+        .collect();
+    let total_w: usize = col_widths.iter().sum();
     let tbl_borders = preset_tbl_borders(effective_preset);
-    let grid_cols: String = (0..num_cols)
-        .map(|_| format!(r#"<w:gridCol w:w="{col_w}"/>"#))
+    let grid_cols: String = col_widths
+        .iter()
+        .map(|w| format!(r#"<w:gridCol w:w="{w}"/>"#))
         .collect();
 
     let mut rows_xml = String::new();
@@ -3376,7 +3404,8 @@ pub fn table_from_csv(
         let is_header_row = opts.has_header && r_idx == 0;
 
         let mut cells_xml = String::new();
-        for cell_val in row {
+        for (c_idx, cell_val) in row.iter().enumerate() {
+            let col_w = col_widths[c_idx];
             let mut paras_xml = String::new();
             for raw_line in cell_val.split('\n') {
                 let line = raw_line.trim_end_matches('\r');
@@ -3397,7 +3426,7 @@ pub fn table_from_csv(
     }
 
     let tbl_xml = format!(
-        r#"<w:tbl><w:tblPr><w:tblW w:w="{total_w}" w:type="dxa"/>{tbl_borders}<w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{rows_xml}</w:tbl>"#
+        r#"<w:tbl><w:tblPr><w:tblW w:w="{total_w}" w:type="dxa"/><w:jc w:val="center"/>{tbl_borders}<w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{rows_xml}</w:tbl>"#
     );
 
     let mut patches = PatchSet::new();
@@ -3840,6 +3869,26 @@ pub fn table_split_cell(
 
 /// Synchronizes `<w:tblGrid><w:gridCol w:w="..."/></w:tblGrid>` and every row's
 /// `<w:tcPr><w:tcW w:w="..." w:type="dxa"/></w:tcPr>` (respecting `<w:gridSpan>`)
+/// in `table_idx`, resolving percentage widths against the enclosing section's
+/// usable content width (`page_w - margin_left - margin_right - gutter`).
+pub fn table_set_col_widths_in_section(
+    doc_xml: &str,
+    table_idx: usize,
+    widths_twips_or_pct: &[u32],
+    is_percent: bool,
+) -> Result<String, ReviewError> {
+    let usable_w = section_usable_width_twips_for_table(doc_xml, table_idx);
+    table_set_col_widths(
+        doc_xml,
+        table_idx,
+        widths_twips_or_pct,
+        is_percent,
+        usable_w,
+    )
+}
+
+/// Synchronizes `<w:tblGrid><w:gridCol w:w="..."/></w:tblGrid>` and every row's
+/// `<w:tcPr><w:tcW w:w="..." w:type="dxa"/></w:tcPr>` (respecting `<w:gridSpan>`)
 /// in `table_idx` using `PatchSet`.
 pub fn table_set_col_widths(
     doc_xml: &str,
@@ -3854,6 +3903,7 @@ pub fn table_set_col_widths(
         ));
     }
 
+    let mut is_full_width_pct = false;
     let col_widths: Vec<u32> = if is_percent {
         if page_content_width_twips == 0 {
             return Err(ReviewError::Edit(
@@ -3871,6 +3921,7 @@ pub fn table_set_col_widths(
             .map(|&p| ((page_content_width_twips as u64 * p as u64) / 100) as u32)
             .collect();
         if pct_sum == 100 {
+            is_full_width_pct = true;
             let assigned: u32 = twips.iter().sum();
             if let Some(last) = twips.last_mut() {
                 *last += page_content_width_twips.saturating_sub(assigned);
@@ -3900,7 +3951,7 @@ pub fn table_set_col_widths(
         }
     }
 
-    // Locate <w:tblPr>, <w:tblW>, and <w:tblGrid> at tbl_depth == 1.
+    // Locate <w:tblPr> and <w:tblGrid> at tbl_depth == 1.
     let base = tbl.span.start;
     let tbl_xml = tbl.span.slice(doc_xml);
     let mut reader = Reader::from_str(tbl_xml);
@@ -3908,10 +3959,8 @@ pub fn table_set_col_widths(
 
     let mut tbl_depth = 0usize;
     let mut tbl_open_end: Option<usize> = None;
-    let mut tbl_pr_end: Option<usize> = None;
-    let mut in_tbl_pr = false;
-    let mut tbl_w_start: Option<usize> = None;
-    let mut tbl_w_span: Option<ByteSpan> = None;
+    let mut tbl_pr_start: Option<usize> = None;
+    let mut tbl_pr_span: Option<ByteSpan> = None;
     let mut tbl_grid_span: Option<ByteSpan> = None;
     let mut grid_start = 0usize;
 
@@ -3936,9 +3985,8 @@ pub fn table_set_col_widths(
                     continue;
                 }
                 match e.name().as_ref() {
-                    "w:tblPr" if tbl_pr_end.is_none() => in_tbl_pr = true,
-                    "w:tblW" if in_tbl_pr && tbl_w_span.is_none() => {
-                        tbl_w_start = Some(base + ev_start);
+                    "w:tblPr" if tbl_pr_span.is_none() => {
+                        tbl_pr_start = Some(base + ev_start);
                     }
                     "w:tblGrid" if tbl_grid_span.is_none() => {
                         grid_start = base + ev_start;
@@ -3952,11 +4000,8 @@ pub fn table_set_col_widths(
                     continue;
                 }
                 match e.name().as_ref() {
-                    "w:tblPr" if tbl_pr_end.is_none() => {
-                        tbl_pr_end = Some(base + ev_end);
-                    }
-                    "w:tblW" if in_tbl_pr && tbl_w_span.is_none() => {
-                        tbl_w_span = Some(ByteSpan {
+                    "w:tblPr" if tbl_pr_span.is_none() => {
+                        tbl_pr_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
                         });
@@ -3979,13 +4024,9 @@ pub fn table_set_col_widths(
                     continue;
                 }
                 match e.name().as_ref() {
-                    "w:tblPr" if in_tbl_pr => {
-                        in_tbl_pr = false;
-                        tbl_pr_end = Some(base + ev_end);
-                    }
-                    "w:tblW" if in_tbl_pr => {
-                        if let Some(start) = tbl_w_start.take() {
-                            tbl_w_span = Some(ByteSpan {
+                    "w:tblPr" if tbl_pr_span.is_none() => {
+                        if let Some(start) = tbl_pr_start.take() {
+                            tbl_pr_span = Some(ByteSpan {
                                 start,
                                 end: base + ev_end,
                             });
@@ -4006,22 +4047,47 @@ pub fn table_set_col_widths(
 
     let mut patches = PatchSet::new();
     let total_width: u32 = col_widths.iter().sum();
-    if let Some(tw_span) = tbl_w_span {
-        patches.replace(
-            tw_span,
-            format!(r#"<w:tblW w:w="{total_width}" w:type="dxa"/>"#),
-        );
+    let mut tbl_children = if let Some(sp) = tbl_pr_span {
+        parse_tc_pr_direct_children(sp.slice(doc_xml))?
+    } else {
+        Vec::new()
+    };
+    upsert_ranked_child(
+        &mut tbl_children,
+        "w:tblW",
+        format!(r#"<w:tblW w:w="{total_width}" w:type="dxa"/>"#),
+        tbl_pr_child_rank,
+    );
+    if is_full_width_pct {
+        ensure_centered_if_unaligned(&mut tbl_children);
     }
+    let new_tbl_pr = render_pr_container("w:tblPr", &tbl_children);
 
     let grid_cols: String = col_widths
         .iter()
         .map(|w| format!(r#"<w:gridCol w:w="{w}"/>"#))
         .collect();
     let new_grid = format!("<w:tblGrid>{grid_cols}</w:tblGrid>");
-    if let Some(gs) = tbl_grid_span {
-        patches.replace(gs, new_grid);
-    } else if let Some(insert_at) = tbl_pr_end.or(tbl_open_end) {
-        patches.insert_at(insert_at, new_grid);
+    match (tbl_pr_span, tbl_grid_span) {
+        (Some(pr_sp), Some(gs)) => {
+            patches.replace(pr_sp, new_tbl_pr);
+            patches.replace(gs, new_grid);
+        }
+        (Some(pr_sp), None) => {
+            patches.replace(pr_sp, new_tbl_pr);
+            patches.insert_at(pr_sp.end, new_grid);
+        }
+        (None, Some(gs)) => {
+            if let Some(open_end) = tbl_open_end {
+                patches.insert_at(open_end, new_tbl_pr);
+            }
+            patches.replace(gs, new_grid);
+        }
+        (None, None) => {
+            if let Some(open_end) = tbl_open_end {
+                patches.insert_at(open_end, format!("{new_tbl_pr}{new_grid}"));
+            }
+        }
     }
 
     for row in &rows {
@@ -5327,6 +5393,78 @@ mod tests {
         assert_eq!(
             parse_tbl_grid_col_widths(&updated, idx.tables[0].span),
             vec![3000, 5000]
+        );
+    }
+
+    #[test]
+    fn gutter_aware_full_width_csv_col_widths_and_three_line_centering() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Sec 0</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>Sec 1</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="9298" w:type="dxa"/><w:jc w:val="left"/><w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid><w:gridCol w:w="4649"/><w:gridCol w:w="4649"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4649" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4649" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:gutter="400"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        // 1. Existing table in Sec 1 (16838 - 2880 - 400 = 13558) resized via percentage widths
+        //    gets exact 13558 total width and <w:jc w:val="center"/> in strict CT_TblPr order.
+        let resized = table_set_col_widths_in_section(doc, 0, &[40, 60], true).unwrap();
+        verify_well_formed_xml(&resized).unwrap();
+        assert!(resized.contains(r#"<w:tblW w:w="13558" w:type="dxa"/>"#));
+        assert!(resized.contains(r#"<w:gridCol w:w="5423"/><w:gridCol w:w="8135"/>"#));
+        assert!(resized.contains(r#"<w:jc w:val="center"/>"#));
+        let tbl_pr_pos = |s: &str| resized.find(s).unwrap();
+        assert!(tbl_pr_pos("<w:tblW") < tbl_pr_pos(r#"<w:jc w:val="center"/>"#));
+        assert!(tbl_pr_pos(r#"<w:jc w:val="center"/>"#) < tbl_pr_pos("<w:tblLook"));
+
+        // 2. Three-line preset on left-aligned table without negative tblInd centers it in strict CT_TblPr order.
+        let (styled, _) = table_style_three_line(doc, 0).unwrap();
+        verify_well_formed_xml(&styled).unwrap();
+        assert!(styled.contains(r#"<w:jc w:val="center"/>"#));
+        assert!(
+            styled.find("<w:tblW").unwrap() < styled.find(r#"<w:jc w:val="center"/>"#).unwrap()
+        );
+        assert!(
+            styled.find(r#"<w:jc w:val="center"/>"#).unwrap()
+                < styled.find("<w:tblBorders>").unwrap()
+        );
+        assert!(styled.find("<w:tblBorders>").unwrap() < styled.find("<w:tblLook").unwrap());
+
+        // 3. Explicit negative tblInd with left alignment is preserved when styling three-line.
+        let neg_ind_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="9014" w:type="dxa"/><w:jc w:val="left"/><w:tblInd w:w="-108" w:type="dxa"/></w:tblPr><w:tr><w:tc><w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (neg_styled, _) = table_style_three_line(neg_ind_doc, 0).unwrap();
+        assert!(neg_styled.contains(r#"<w:jc w:val="left"/>"#));
+        assert!(neg_styled.contains(r#"<w:tblInd w:w="-108" w:type="dxa"/>"#));
+
+        // 4. table_from_csv in Sec 0 (usable = 9014) creates 3-col centered table totaling 9014 twips.
+        let (csv_out, _) = table_from_csv(
+            doc,
+            "Col1,Col2,Col3\n1,2,3\n",
+            &TableFromCsvOptions {
+                after: Some("Sec 0".to_string()),
+                preset: Some(TablePreset::ThreeLine),
+                has_header: true,
+                delimiter: ',',
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&csv_out).unwrap();
+        assert!(csv_out.contains(
+            r#"<w:tblPr><w:tblW w:w="9014" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>"#
+        ));
+        assert!(
+            csv_out.contains(
+                r#"<w:gridCol w:w="3005"/><w:gridCol w:w="3005"/><w:gridCol w:w="3004"/>"#
+            )
         );
     }
 }
