@@ -331,6 +331,7 @@ struct ActiveChoiceTextbox {
 #[derive(Debug)]
 struct ActiveFbPara {
     start: usize,
+    ppr_depth: usize,
     plain_text: String,
     original_text: String,
     final_text: String,
@@ -345,6 +346,8 @@ struct ActiveFallbackTxbx {
     paragraphs: Vec<TextboxParagraphSpan>,
     ins_depth: usize,
     del_depth: usize,
+    run_depth: usize,
+    rpr_depth: usize,
     in_t: bool,
     in_del_t: bool,
 }
@@ -410,6 +413,8 @@ impl FallbackTextboxTracker {
                 paragraphs: Vec::new(),
                 ins_depth: 0,
                 del_depth: 0,
+                run_depth: 0,
+                rpr_depth: 0,
                 in_t: false,
                 in_del_t: false,
             });
@@ -417,14 +422,30 @@ impl FallbackTextboxTracker {
             match qname {
                 "w:p" => active.p_stack.push(ActiveFbPara {
                     start: ev_start,
+                    ppr_depth: 0,
                     plain_text: String::new(),
                     original_text: String::new(),
                     final_text: String::new(),
                 }),
+                "w:pPr" => {
+                    if let Some(p) = active.p_stack.last_mut() {
+                        p.ppr_depth += 1;
+                    }
+                }
+                "w:r" => active.run_depth += 1,
+                "w:rPr" => active.rpr_depth += 1,
                 "w:ins" | "w:moveTo" => active.ins_depth += 1,
                 "w:del" | "w:moveFrom" => active.del_depth += 1,
                 "w:t" => active.in_t = true,
                 "w:delText" => active.in_del_t = true,
+                "w:tab" => {
+                    if active.run_depth > 0
+                        && active.rpr_depth == 0
+                        && active.p_stack.last().is_some_and(|p| p.ppr_depth == 0)
+                    {
+                        active.push_inline_char('\t');
+                    }
+                }
                 "w:noBreakHyphen" | "w:sym" => active.handle_inline_char_tag(qname, e),
                 _ => {}
             }
@@ -496,7 +517,14 @@ impl FallbackTextboxTracker {
                         }
                     }
                 }
-                "w:tab" => active.push_inline_char('\t'),
+                "w:tab" => {
+                    if active.run_depth > 0
+                        && active.rpr_depth == 0
+                        && active.p_stack.last().is_some_and(|p| p.ppr_depth == 0)
+                    {
+                        active.push_inline_char('\t');
+                    }
+                }
                 "w:noBreakHyphen" | "w:sym" => active.handle_inline_char_tag(qname, e),
                 _ => {}
             }
@@ -581,6 +609,13 @@ impl FallbackTextboxTracker {
             match qname {
                 "w:t" => active.in_t = false,
                 "w:delText" => active.in_del_t = false,
+                "w:pPr" => {
+                    if let Some(p) = active.p_stack.last_mut() {
+                        p.ppr_depth = p.ppr_depth.saturating_sub(1);
+                    }
+                }
+                "w:r" => active.run_depth = active.run_depth.saturating_sub(1),
+                "w:rPr" => active.rpr_depth = active.rpr_depth.saturating_sub(1),
                 "w:ins" | "w:moveTo" => active.ins_depth = active.ins_depth.saturating_sub(1),
                 "w:del" | "w:moveFrom" => active.del_depth = active.del_depth.saturating_sub(1),
                 "w:p" => {
@@ -1680,6 +1715,21 @@ impl DocumentIndex {
                             drawing_meta_stack.push(ShapeMeta::default());
                         }
                         "w:softHyphen" => {}
+                        "w:tab" => {
+                            if current_run.is_some()
+                                && rpr_depth == 0
+                                && p_stack.last().is_some_and(|p| p.ppr_depth == 0)
+                            {
+                                push_doc_inline_char(
+                                    '\t',
+                                    rev_tracker.ins_depth,
+                                    rev_tracker.del_depth,
+                                    &mut p_stack,
+                                    &mut field_stack,
+                                    &mut simple_field_stack,
+                                );
+                            }
+                        }
                         _ => {
                             if !rev_tracker.handle_tag(qname, e, true, rpr_depth, &mut p_stack)
                                 && !handle_bookmark_tag(
@@ -1944,14 +1994,18 @@ impl DocumentIndex {
                             }
                         }
                         "w:tab" => {
-                            if let Some(p) = p_stack.last_mut() {
-                                if rev_tracker.del_depth == 0 {
-                                    p.plain_text.push('\t');
-                                    p.final_text.push('\t');
-                                }
-                                if rev_tracker.ins_depth == 0 {
-                                    p.original_text.push('\t');
-                                }
+                            if current_run.is_some()
+                                && rpr_depth == 0
+                                && p_stack.last().is_some_and(|p| p.ppr_depth == 0)
+                            {
+                                push_doc_inline_char(
+                                    '\t',
+                                    rev_tracker.ins_depth,
+                                    rev_tracker.del_depth,
+                                    &mut p_stack,
+                                    &mut field_stack,
+                                    &mut simple_field_stack,
+                                );
                             }
                         }
                         "w:softHyphen" => {}
@@ -2725,5 +2779,44 @@ mod tests {
         assert_eq!(idx2.paragraphs[0].p_pr_end, doc2.find("<w:r>"));
         assert_eq!(idx2.paragraphs[0].plain_text, "x");
         assert_eq!(idx2.paragraphs[0].final_text, "x");
+    }
+
+    #[test]
+    fn ppr_tab_stops_do_not_emit_tabs_while_inline_run_tabs_do() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" "#,
+            r#"xmlns:v="urn:schemas-microsoft-com:vml"><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="4536"/><w:tab w:val="right" w:pos="9072"/></w:tabs></w:pPr><w:r><w:t>Prose without inline tabs.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="4536"/><w:tab w:val="right" w:pos="9072"/></w:tabs></w:pPr><w:r><w:tab/></w:r><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath><w:r><w:tab></w:tab></w:r><w:r><w:t>(1)</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="1" name="Note"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="1800"/><w:tab w:val="right" w:pos="3600"/></w:tabs></w:pPr><w:r><w:t>ChoiceBox</w:t><w:tab/><w:t>Col2</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+            r#"<mc:Fallback><w:pict><v:rect><v:textbox><w:txbxContent>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="1800"/><w:tab w:val="right" w:pos="3600"/></w:tabs></w:pPr><w:r><w:t>FallbackBox</w:t><w:tab/><w:t>Col2</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></v:textbox></v:rect></w:pict></mc:Fallback>"#,
+            r#"</mc:AlternateContent></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.paragraphs[0].plain_text, "Prose without inline tabs.");
+        assert_eq!(idx.paragraphs[0].final_text, "Prose without inline tabs.");
+        assert_eq!(
+            idx.paragraphs[0].original_text,
+            "Prose without inline tabs."
+        );
+        assert_eq!(idx.paragraphs[1].plain_text, "\t\t(1)");
+        assert_eq!(idx.paragraphs[1].final_text, "\t\t(1)");
+        assert_eq!(idx.paragraphs[1].original_text, "\t\t(1)");
+        assert_eq!(idx.textboxes.len(), 1);
+        assert_eq!(idx.textboxes[0].text, "ChoiceBox\tCol2");
+        assert_eq!(
+            idx.textboxes[0].fallback_text.as_deref(),
+            Some("FallbackBox\tCol2")
+        );
     }
 }
