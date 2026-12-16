@@ -508,7 +508,11 @@ pub fn extract_editable_clusters_with_opts(
                         if p_depth == 1
                             && ppr_depth == 0
                             && del_depth == 0
-                            && embedded_depth == 0 =>
+                            && math_depth == 0
+                            && sdt_allows_edit(sdt_depth, sdt_pr_depth, &sdt_citation_stack)
+                            && fld_simple_depth == 0
+                            && embedded_depth == 0
+                            && complex_field_depth == 0 =>
                     {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         if let Some((abs_start, open_tag, indices)) = cur_ins.take() {
@@ -1161,7 +1165,7 @@ pub fn extract_protected_barriers_with_opts(
                         if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
                     {
                         math_depth = math_depth.saturating_sub(1);
-                        if math_depth == 0 {
+                        if math_depth == 0 && matches!(outer, Some(OuterBarrier::Math { .. })) {
                             if let Some(OuterBarrier::Math { start, text }) = outer.take() {
                                 barriers.push(ProtectedBarrier {
                                     span: ByteSpan {
@@ -1176,7 +1180,9 @@ pub fn extract_protected_barriers_with_opts(
                     }
                     "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
                         fld_simple_depth = fld_simple_depth.saturating_sub(1);
-                        if fld_simple_depth == 0 {
+                        if fld_simple_depth == 0
+                            && matches!(outer, Some(OuterBarrier::FldSimple { .. }))
+                        {
                             if let Some(OuterBarrier::FldSimple { start, text }) = outer.take() {
                                 barriers.push(ProtectedBarrier {
                                     span: ByteSpan {
@@ -1629,5 +1635,37 @@ mod tests {
                 assert_eq!(barriers.len(), 10);
             }
         }
+    }
+
+    #[test]
+    fn issue_349_math_inside_ins_vs_del_and_adjacent_del_barriers() {
+        let doc = concat!(
+            r#"<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0: <w:ins> wrapping <m:oMath> alongside runs inside and outside <w:ins>
+            r#"<w:p><w:ins w:id="1" w:author="A"><w:r><w:t xml:space="preserve">Before </w:t></w:r><m:oMath><m:r><m:t>y</m:t></m:r><w:ins w:id="9" w:author="A"/></m:oMath><w:r><w:t xml:space="preserve"> after</w:t></w:r></w:ins></w:p>"#,
+            // p1: <w:del> wrapping <m:oMath> must remain BarrierKind::Other, while sibling <w:ins><m:oMath> is Math
+            r#"<w:p><w:r><w:t xml:space="preserve">Left </w:t></w:r><w:del w:id="2" w:author="A"><m:oMath><m:r><m:t>old</m:t></m:r></m:oMath></w:del><w:ins w:id="3" w:author="A"><m:oMath><m:r><m:t>new</m:t></m:r></m:oMath></w:ins><w:r><w:t xml:space="preserve"> right</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let c0 = extract_editable_clusters_with_opts(doc, idx.paragraphs[0].span, false).unwrap();
+        assert_eq!(c0.len(), 2);
+        assert_eq!(c0[0].combined_text, "Before ");
+        assert!(c0[0].ins_wrapper.is_some());
+        assert_eq!(c0[1].combined_text, " after");
+        assert!(c0[1].ins_wrapper.is_some());
+        assert_eq!(c0[0].ins_wrapper, c0[1].ins_wrapper);
+
+        let b0 = extract_protected_barriers_with_opts(doc, idx.paragraphs[0].span, false).unwrap();
+        assert_eq!(b0.len(), 1);
+        assert_eq!(b0[0].kind, BarrierKind::Math);
+        assert_eq!(b0[0].visible_text, "y");
+
+        let b1 = extract_protected_barriers_with_opts(doc, idx.paragraphs[1].span, false).unwrap();
+        assert_eq!(b1.len(), 2);
+        assert_eq!(b1[0].kind, BarrierKind::Other);
+        assert_eq!(b1[1].kind, BarrierKind::Math);
+        assert_eq!(b1[1].visible_text, "new");
     }
 }

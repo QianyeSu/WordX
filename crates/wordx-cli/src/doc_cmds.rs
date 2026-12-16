@@ -6396,4 +6396,142 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn issue_349_cli_math_replace_track_flows_end_to_end() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue349_e2e");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("issue349.docx");
+        crate::commands::apply_new(&path, "nature", "a4", Some("Eq"), Some("Author"), false)
+            .unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+            let o1 = wordx_omml::compile_latex_to_omml("x^2", false).unwrap();
+            let body = format!(
+                r#"<w:body><w:p><w:r><w:t xml:space="preserve">Value </w:t></w:r>{o1}<w:r><w:t xml:space="preserve"> holds.</w:t></w:r></w:p><w:sectPr/></w:body>"#
+            );
+            let start = doc_xml.find("<w:body>").unwrap();
+            let end = doc_xml.find("</w:body>").unwrap() + "</w:body>".len();
+            let mut updated = String::new();
+            updated.push_str(&doc_xml[..start]);
+            updated.push_str(&body);
+            updated.push_str(&doc_xml[end..]);
+            let updated =
+                wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
+                    .unwrap();
+            pkg.set_part_string("word/document.xml", &updated);
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        // Flow 1: math replace --track -> edit replace-text --track with {{MATH}}.
+        cmd_math_replace(
+            &path,
+            None,
+            None,
+            None,
+            Some("p0"),
+            Some(0),
+            None,
+            "y^3",
+            false,
+            false,
+            true,
+            "Reviewer",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        crate::edit_cmds::cmd_edit_replace(
+            &path,
+            None,
+            None,
+            Some("p0"),
+            None,
+            "Value {{MATH}} holds.",
+            "Updated {{MATH}} remains valid.",
+            false,
+            false,
+            true,
+            true,
+            false,
+            "Reviewer",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        // Flow 2: math insert-numbered --layout table -> math replace --track -> review accept-all --dry-run (0 [H001]).
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let eq_rep = apply_math_insert_numbered(
+                &mut pkg,
+                Some("p0"),
+                None,
+                "E = m c^2",
+                Some("1"),
+                Some("table"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(eq_rep.layout, "table");
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        let tbl_math_para = {
+            let pkg = DocxPackage::open(&path).unwrap();
+            let entries = list_math_entries_with_scope(&pkg, None, &ScopeQuery::default()).unwrap();
+            format!("p{}", entries.last().unwrap().para_idx.unwrap())
+        };
+        cmd_math_replace(
+            &path,
+            None,
+            None,
+            None,
+            Some(&tbl_math_para),
+            Some(0),
+            None,
+            r"E = \gamma m c^2",
+            false,
+            false,
+            true,
+            "Reviewer",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        // Dry-run accept-all must report 0 H001 hazards.
+        let pkg_before_accept = DocxPackage::open(&path).unwrap();
+        let doc_before_accept = pkg_before_accept
+            .read_part_string("word/document.xml")
+            .unwrap();
+        let idx_before = DocumentIndex::parse(&doc_before_accept).unwrap();
+        let (acc_dry, dry_rep) =
+            wordx_review::accept_all_revisions(&doc_before_accept, &idx_before).unwrap();
+        assert!(
+            dry_rep.hazards.is_empty(),
+            "unexpected accept-all hazards: {:?}",
+            dry_rep.hazards
+        );
+        let acc_idx = DocumentIndex::parse(&acc_dry).unwrap();
+        assert_eq!(acc_idx.paragraphs[0].final_text, "Updated  remains valid.");
+        assert_eq!(acc_idx.math_spans.len(), 2);
+
+        // Actual CLI accept-all + package validation.
+        crate::edit_cmds::cmd_review_accept_all(
+            &path,
+            None,
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

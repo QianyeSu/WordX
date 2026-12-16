@@ -2149,8 +2149,14 @@ fn accept_revisions_impl(
     } else {
         HashMap::new()
     };
-    let hazards =
-        audit_post_revision_hazards(index, &updated, had_mutations, false, &post_para_origins)?;
+    let hazards = audit_post_revision_hazards(
+        doc_xml,
+        index,
+        &updated,
+        had_mutations,
+        false,
+        &post_para_origins,
+    )?;
 
     Ok((
         updated,
@@ -2767,8 +2773,14 @@ pub fn reject_revisions(
     } else {
         HashMap::new()
     };
-    let hazards =
-        audit_post_revision_hazards(index, &updated, had_mutations, true, &post_para_origins)?;
+    let hazards = audit_post_revision_hazards(
+        doc_xml,
+        index,
+        &updated,
+        had_mutations,
+        true,
+        &post_para_origins,
+    )?;
 
     Ok((
         updated,
@@ -2999,7 +3011,212 @@ fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
     Ok(())
 }
 
+fn is_eq_label_text(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 3 || t.len() > 24 {
+        return false;
+    }
+    let inner = if let Some(rest) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        rest.trim()
+    } else if let Some(rest) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        rest.trim()
+    } else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.chars().any(|c| c.is_ascii_alphanumeric())
+        && inner.split_whitespace().count() <= 2
+}
+
+fn is_equation_table_math_replacement(
+    orig_xml: &str,
+    orig_idx: &DocumentIndex,
+    op: &wordx_span::ParagraphSpan,
+    post_p: &wordx_span::ParagraphSpan,
+) -> bool {
+    if !op.in_table || !op.has_math || !post_p.has_math {
+        return false;
+    }
+    if !op.final_text.trim().is_empty() {
+        return false;
+    }
+    let op_xml = op.span.slice(orig_xml);
+    if !op_xml.contains("<w:del") {
+        return false;
+    }
+    let (Some(tbl_i), Some(row_i)) = (op.table_idx, op.row_idx) else {
+        return false;
+    };
+    let mut has_eq_label_sibling = false;
+    let mut sibling_has_prose = false;
+    for other in &orig_idx.paragraphs {
+        if other.table_idx != Some(tbl_i) || other.row_idx != Some(row_i) {
+            continue;
+        }
+        if other.col_idx == op.col_idx {
+            continue;
+        }
+        let other_txt = other.final_text.trim();
+        let has_seq_field = orig_idx.fields.iter().any(|f| {
+            f.para_idx == Some(other.index)
+                && f.balanced
+                && f.instr_text.to_ascii_uppercase().contains("SEQ")
+        });
+        if is_eq_label_text(other_txt) || has_seq_field {
+            has_eq_label_sibling = true;
+        } else if !other_txt.is_empty() && !other.has_math {
+            sibling_has_prose = true;
+        }
+    }
+    if has_eq_label_sibling && !sibling_has_prose {
+        return true;
+    }
+    !sibling_has_prose && op_xml.contains(r#"<w:jc w:val="center""#)
+}
+
+fn extract_para_text_with_math_placeholder(para_xml: &str, final_view: bool) -> String {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut out = String::new();
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut ins_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut in_t = false;
+    let mut in_del_t = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    _ if p_depth != 1 || ppr_depth > 0 => {}
+                    "w:ins" | "w:moveTo" => ins_depth += 1,
+                    "w:del" | "w:moveFrom" => del_depth += 1,
+                    "m:oMath" | "m:oMathPara" => {
+                        if math_depth == 0
+                            && ((final_view && del_depth == 0) || (!final_view && ins_depth == 0))
+                        {
+                            out.push('\u{FFFC}');
+                        }
+                        math_depth += 1;
+                    }
+                    "w:t" if math_depth == 0 => in_t = true,
+                    "w:delText" if math_depth == 0 => in_del_t = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if p_depth != 1 || ppr_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "m:oMath" | "m:oMathPara"
+                        if math_depth == 0
+                            && ((final_view && del_depth == 0)
+                                || (!final_view && ins_depth == 0)) =>
+                    {
+                        out.push('\u{FFFC}');
+                    }
+                    "w:tab" if math_depth == 0 => {
+                        if (final_view && del_depth == 0) || (!final_view && ins_depth == 0) {
+                            out.push('\t');
+                        }
+                    }
+                    "w:br" | "w:cr" if math_depth == 0 => {
+                        if final_view && del_depth == 0 {
+                            out.push(' ');
+                        } else if !final_view {
+                            if del_depth > 0 {
+                                out.push('\n');
+                            } else if ins_depth == 0 {
+                                out.push(' ');
+                            }
+                        }
+                    }
+                    "w:noBreakHyphen" if math_depth == 0 => {
+                        if (final_view && del_depth == 0) || (!final_view && ins_depth == 0) {
+                            out.push('\u{2011}');
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if fallback_depth > 0 || p_depth != 1 || ppr_depth > 0 || math_depth > 0 {
+                    continue;
+                }
+                let txt = e.xml10_content();
+                if final_view {
+                    if in_t && del_depth == 0 {
+                        out.push_str(txt.as_ref());
+                    }
+                } else if in_del_t || (in_t && ins_depth == 0) {
+                    out.push_str(txt.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if fallback_depth > 0 || p_depth != 1 || ppr_depth > 0 || math_depth > 0 {
+                    continue;
+                }
+                if let Ok(txt) = wordx_span::decode_general_ref(e) {
+                    if final_view {
+                        if in_t && del_depth == 0 {
+                            out.push_str(&txt);
+                        }
+                    } else if in_del_t || (in_t && ins_depth == 0) {
+                        out.push_str(&txt);
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    "w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
+                    _ if p_depth != 1 || ppr_depth > 0 => {}
+                    "w:ins" | "w:moveTo" => ins_depth = ins_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    "w:t" => in_t = false,
+                    "w:delText" => in_del_t = false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn audit_post_revision_hazards(
+    orig_xml: &str,
     orig_idx: &DocumentIndex,
     updated: &str,
     had_mutations: bool,
@@ -3033,6 +3250,9 @@ fn audit_post_revision_hazards(
                                 !op.final_text.trim().is_empty()
                             } else {
                                 !op.original_text.trim().is_empty()
+                                    && !is_equation_table_math_replacement(
+                                        orig_xml, orig_idx, op, p,
+                                    )
                             }
                     })
                 });
@@ -3048,12 +3268,24 @@ fn audit_post_revision_hazards(
                 }
             }
 
+            let any_math = p.has_math
+                || origin
+                    .orig_indices
+                    .iter()
+                    .any(|&oi| orig_idx.paragraphs.get(oi).is_some_and(|op| op.has_math));
             let (pre_h002, pre_h003) = origin
                 .orig_indices
                 .iter()
                 .filter_map(|&oi| orig_idx.paragraphs.get(oi))
                 .fold((0usize, 0usize), |(h2, h3), op| {
-                    let base_text = if is_reject {
+                    let owned;
+                    let base_text = if any_math {
+                        owned = extract_para_text_with_math_placeholder(
+                            op.span.slice(orig_xml),
+                            is_reject,
+                        );
+                        owned.trim()
+                    } else if is_reject {
                         op.final_text.trim()
                     } else {
                         op.original_text.trim()
@@ -3063,8 +3295,15 @@ fn audit_post_revision_hazards(
                         h3 + count_space_before_punct(base_text),
                     )
                 });
-            let post_h002 = count_double_spaces(clean);
-            let post_h003 = count_space_before_punct(clean);
+            let post_owned;
+            let post_text = if any_math {
+                post_owned = extract_para_text_with_math_placeholder(p.span.slice(updated), true);
+                post_owned.trim()
+            } else {
+                clean
+            };
+            let post_h002 = count_double_spaces(post_text);
+            let post_h003 = count_space_before_punct(post_text);
 
             if post_h002 > pre_h002 {
                 hazards.push(AcceptHazard {
@@ -4472,5 +4711,88 @@ mod tests {
         verify_well_formed_xml(&out).unwrap();
         assert_eq!(rep.ins_unwrapped, 1);
         assert!(rep.hazards.is_empty());
+    }
+
+    #[test]
+    fn issue_349_equation_table_math_replace_has_zero_false_h001_while_prose_del_still_flags() {
+        let base = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+            r#"<w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let (with_tbl, num_rep) = crate::xref::insert_numbered_equation(
+            base,
+            &crate::ParaSelector::Index(0),
+            false,
+            "E = m c^2",
+            &crate::xref::NumberedEqOptions {
+                layout: crate::xref::NumberedEqLayout::Table,
+                label: Some("1".to_string()),
+                seq: true,
+            },
+        )
+        .unwrap();
+        let (after_math_rep, _) = crate::rich::replace_math_span(
+            &with_tbl,
+            &crate::rich::MathSelector::ParaNth {
+                para_idx: num_rep.para_idx,
+                nth: 0,
+            },
+            r"E = \gamma m c^2",
+            None,
+            true,
+            "Reviewer",
+        )
+        .unwrap();
+        let idx_tracked = DocumentIndex::parse(&after_math_rep).unwrap();
+        let (accepted, rep) = accept_all_revisions(&after_math_rep, &idx_tracked).unwrap();
+        verify_well_formed_xml(&accepted).unwrap();
+        assert!(
+            rep.hazards.is_empty(),
+            "expected 0 hazards for equation-table math replacement, got: {:?}",
+            rep.hazards
+        );
+        let post_idx = DocumentIndex::parse(&accepted).unwrap();
+        assert_eq!(post_idx.math_spans.len(), 1);
+        assert_eq!(post_idx.revision_stats.del_count, 0);
+        assert_eq!(post_idx.revision_stats.ins_count, 0);
+        assert!(
+            crate::lint::lint_document(&accepted, &post_idx, crate::lint::LintProfile::Academic)
+                .iter()
+                .all(|i| i.code != "W007")
+        );
+
+        // Negative control: regular data table with sibling prose and deleted prose next to math still triggers H001.
+        let data_tbl = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>Parameter summary</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>Deprecated note</w:delText></w:r></w:del><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_data = DocumentIndex::parse(data_tbl).unwrap();
+        let (_acc_data, rep_data) = accept_all_revisions(data_tbl, &idx_data).unwrap();
+        assert!(rep_data.hazards.iter().any(|h| h.code == "H001"));
+
+        // Real double space next to inline <m:oMath> after deleting a word still triggers H002,
+        // while clean single-space flanking around <m:oMath> after math replace --track does not.
+        let inline_math_space = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Value </w:t></w:r><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>x</w:delText></w:r></w:del><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath><w:r><w:t xml:space="preserve"> holds.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r><w:del w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>word</w:delText></w:r></w:del><w:r><w:t xml:space="preserve"> </w:t></w:r><m:oMath><m:r><m:t>z</m:t></m:r></m:oMath><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_sp = DocumentIndex::parse(inline_math_space).unwrap();
+        let (_acc_sp, rep_sp) = accept_all_revisions(inline_math_space, &idx_sp).unwrap();
+        let codes_sp: Vec<(String, Option<usize>)> = rep_sp
+            .hazards
+            .iter()
+            .map(|h| (h.code.clone(), h.para_idx))
+            .collect();
+        assert_eq!(codes_sp, vec![("H002".to_string(), Some(1))]);
     }
 }

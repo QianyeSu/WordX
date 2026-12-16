@@ -2432,10 +2432,85 @@ fn parse_barrier_pattern(input: &str) -> BarrierPattern {
     BarrierPattern { pieces, tokens }
 }
 
+#[derive(Clone, Copy)]
 enum ParaItem {
     Segment(usize),
     Barrier(usize),
     OpaqueGap,
+}
+
+fn starts_with_xml_tag(slice: &str, tag: &str) -> bool {
+    slice.strip_prefix(tag).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.starts_with(' ')
+            || rest.starts_with('>')
+            || rest.starts_with('/')
+            || rest.starts_with('\t')
+            || rest.starts_with('\n')
+            || rest.starts_with('\r')
+    })
+}
+
+fn is_transparent_adjacent_barrier(doc_xml: &str, barrier: &ProtectedBarrier) -> bool {
+    if barrier.kind != BarrierKind::Other {
+        return false;
+    }
+    let slice = barrier.span.slice(doc_xml);
+    starts_with_xml_tag(slice, "<w:del")
+        || starts_with_xml_tag(slice, "<w:moveFrom")
+        || starts_with_xml_tag(slice, "<w:commentRangeStart")
+        || starts_with_xml_tag(slice, "<w:commentRangeEnd")
+}
+
+fn build_mode_b_groups(
+    doc_xml: &str,
+    items: &[ParaItem],
+    barriers: &[ProtectedBarrier],
+) -> Vec<Vec<ParaItem>> {
+    let mut groups: Vec<Vec<ParaItem>> = Vec::new();
+    let mut cur: Vec<ParaItem> = Vec::new();
+
+    for (idx, &item) in items.iter().enumerate() {
+        match item {
+            ParaItem::OpaqueGap => {
+                if !cur.is_empty() {
+                    groups.push(std::mem::take(&mut cur));
+                }
+            }
+            ParaItem::Segment(_) => {
+                cur.push(item);
+            }
+            ParaItem::Barrier(bi) => {
+                if barriers[bi].kind != BarrierKind::Other {
+                    if barriers[bi].visible_text.is_empty() {
+                        if !cur.is_empty() {
+                            groups.push(std::mem::take(&mut cur));
+                        }
+                    } else {
+                        cur.push(item);
+                    }
+                } else if is_transparent_adjacent_barrier(doc_xml, &barriers[bi]) {
+                    let prev_is_seg = matches!(cur.last(), Some(ParaItem::Segment(_)));
+                    let next_non_trans = items[idx + 1..].iter().find(|&&it| match it {
+                        ParaItem::Barrier(nbi) => {
+                            !is_transparent_adjacent_barrier(doc_xml, &barriers[nbi])
+                        }
+                        _ => true,
+                    });
+                    let next_is_seg = matches!(next_non_trans, Some(ParaItem::Segment(_)));
+                    if prev_is_seg && next_is_seg && !cur.is_empty() {
+                        groups.push(std::mem::take(&mut cur));
+                    }
+                } else if !cur.is_empty() {
+                    groups.push(std::mem::take(&mut cur));
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
 }
 
 fn interleave_segments_and_barriers(
@@ -2830,24 +2905,38 @@ fn apply_barrier_aware_replace(
                     continue;
                 }
 
-                // Check leading flank O_0.
+                // Check leading flank O_0, skipping transparent revision/comment markers
+                // (e.g., <w:del> left immediately before <m:oMath> by `math replace --track`).
                 let (left_seg, left_start_in_seg) = if o_pieces[0].is_empty() {
                     (None, 0usize)
                 } else {
-                    let Some(ParaItem::Segment(ls)) =
-                        start_item.checked_sub(1).and_then(|idx| items.get(idx))
-                    else {
+                    let mut probe = start_item;
+                    let left_seg_idx = loop {
+                        let Some(prev) = probe.checked_sub(1) else {
+                            break None;
+                        };
+                        match items[prev] {
+                            ParaItem::Barrier(bi)
+                                if is_transparent_adjacent_barrier(doc_xml, &barriers[bi]) =>
+                            {
+                                probe = prev;
+                            }
+                            ParaItem::Segment(ls) => break Some(ls),
+                            _ => break None,
+                        }
+                    };
+                    let Some(ls) = left_seg_idx else {
                         continue;
                     };
-                    let seg_txt = &segments[*ls].combined_text;
+                    let seg_txt = &segments[ls].combined_text;
                     if !seg_txt.ends_with(o_pieces[0]) {
                         continue;
                     }
                     let start_off = seg_txt.len() - o_pieces[0].len();
-                    if start_off < seg_cursors[*ls] {
+                    if start_off < seg_cursors[ls] {
                         continue;
                     }
-                    (Some(*ls), start_off)
+                    (Some(ls), start_off)
                 };
 
                 // Walk interior barriers 1..k and interior segments O_1..O_{k-1}.
@@ -2858,13 +2947,23 @@ fn apply_barrier_aware_replace(
                 let mut interior_ok = true;
 
                 for j in 1..k {
-                    let (mid_seg, next_b_item) = match items.get(cur_item + 1) {
+                    let mut probe = cur_item + 1;
+                    while let Some(&ParaItem::Barrier(bi)) = items.get(probe) {
+                        if !old_pat.tokens[j].matches(barriers[bi].kind)
+                            && is_transparent_adjacent_barrier(doc_xml, &barriers[bi])
+                        {
+                            probe += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let (mid_seg, next_b_item) = match items.get(probe) {
                         Some(ParaItem::Barrier(_)) => {
                             if !o_pieces[j].is_empty() {
                                 interior_ok = false;
                                 break;
                             }
-                            (None, cur_item + 1)
+                            (None, probe)
                         }
                         Some(ParaItem::Segment(ms_idx)) => {
                             if seg_cursors[*ms_idx] > 0
@@ -2873,8 +2972,18 @@ fn apply_barrier_aware_replace(
                                 interior_ok = false;
                                 break;
                             }
-                            match items.get(cur_item + 2) {
-                                Some(ParaItem::Barrier(_)) => (Some(*ms_idx), cur_item + 2),
+                            let mut after_seg = probe + 1;
+                            while let Some(&ParaItem::Barrier(bi)) = items.get(after_seg) {
+                                if !old_pat.tokens[j].matches(barriers[bi].kind)
+                                    && is_transparent_adjacent_barrier(doc_xml, &barriers[bi])
+                                {
+                                    after_seg += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            match items.get(after_seg) {
+                                Some(ParaItem::Barrier(_)) => (Some(*ms_idx), after_seg),
                                 _ => {
                                     interior_ok = false;
                                     break;
@@ -2903,17 +3012,25 @@ fn apply_barrier_aware_replace(
                 }
 
                 // Check trailing flank O_k.
-                let (right_seg, right_end_in_seg) = if o_pieces[k].is_empty() {
-                    (None, 0usize)
+                let (right_seg, right_end_in_seg, next_after_match) = if o_pieces[k].is_empty() {
+                    (None, 0usize, cur_item + 1)
                 } else {
-                    let Some(ParaItem::Segment(rs)) = items.get(cur_item + 1) else {
+                    let mut probe = cur_item + 1;
+                    while let Some(&ParaItem::Barrier(bi)) = items.get(probe) {
+                        if is_transparent_adjacent_barrier(doc_xml, &barriers[bi]) {
+                            probe += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some(ParaItem::Segment(rs)) = items.get(probe) else {
                         continue;
                     };
                     let seg_txt = &segments[*rs].combined_text;
                     if !seg_txt.starts_with(o_pieces[k]) {
                         continue;
                     }
-                    (Some(*rs), o_pieces[k].len())
+                    (Some(*rs), o_pieces[k].len(), probe + 1)
                 };
 
                 plan.record_match_pieces(
@@ -2931,10 +3048,8 @@ fn apply_barrier_aware_replace(
 
                 if let Some(rs) = right_seg {
                     seg_cursors[rs] = right_end_in_seg;
-                    next_item = cur_item + 2;
-                } else {
-                    next_item = cur_item + 1;
                 }
+                next_item = next_after_match;
                 matched = true;
                 break;
             }
@@ -2951,28 +3066,8 @@ fn apply_barrier_aware_replace(
             ));
         }
 
-        // Partition items at OpaqueGap, BarrierKind::Other, or empty-display Math/Field barriers.
-        let mut groups: Vec<&[ParaItem]> = Vec::new();
-        let mut g_start = 0usize;
-        for (idx, item) in items.iter().enumerate() {
-            let splits = match item {
-                ParaItem::OpaqueGap => true,
-                ParaItem::Barrier(bi) => {
-                    barriers[*bi].kind == BarrierKind::Other
-                        || barriers[*bi].visible_text.is_empty()
-                }
-                ParaItem::Segment(_) => false,
-            };
-            if splits {
-                if g_start < idx {
-                    groups.push(&items[g_start..idx]);
-                }
-                g_start = idx + 1;
-            }
-        }
-        if g_start < items.len() {
-            groups.push(&items[g_start..]);
-        }
+        // Partition items at OpaqueGap, non-transparent BarrierKind::Other, or empty-display Math/Field barriers.
+        let groups = build_mode_b_groups(doc_xml, &items, &barriers);
 
         enum GroupSpan {
             Segment {
@@ -2987,7 +3082,7 @@ fn apply_barrier_aware_replace(
             },
         }
 
-        for group in groups {
+        for group in &groups {
             let has_barrier = group.iter().any(|it| matches!(it, ParaItem::Barrier(_)));
             if !has_barrier {
                 continue;
@@ -5337,6 +5432,150 @@ mod tests {
         assert_eq!(
             DocumentIndex::parse(&u_tab).unwrap().paragraphs[3].final_text,
             "Start\tFinish"
+        );
+    }
+
+    #[test]
+    fn issue_349_math_replace_track_then_edit_replace_text_works_in_both_orders_and_modes() {
+        let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><w:r>{rpr}<w:t xml:space="preserve">The energy is </w:t></w:r><m:oMath><m:r><m:t>E</m:t></m:r></m:oMath><w:r>{rpr}<w:t xml:space="preserve"> here.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r>{rpr}<w:t xml:space="preserve">From </w:t></w:r><m:oMath><m:r><m:t>a</m:t></m:r></m:oMath><w:r>{rpr}<w:t xml:space="preserve"> to </w:t></w:r><m:oMath><m:r><m:t>b</m:t></m:r></m:oMath><w:r>{rpr}<w:t>.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r>{rpr}<w:t xml:space="preserve">Before </w:t></w:r><w:ins w:id="50" w:author="A" w:date="2026-12-05T00:00:00Z"><m:oMath><m:r><m:t>z</m:t></m:r></m:oMath></w:ins><w:r>{rpr}<w:t xml:space="preserve"> after.</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            rpr = rpr,
+        );
+
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-06T00:00:00Z".to_string()),
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        // 1. Order B: `math replace --track` FIRST, then `edit replace-text --track` with {{MATH}} (Mode A).
+        let (after_math, _) = crate::rich::replace_math_span(
+            &doc,
+            &crate::rich::MathSelector::ParaNth {
+                para_idx: 0,
+                nth: 0,
+            },
+            "mc^2",
+            None,
+            true,
+            "Reviewer",
+        )
+        .unwrap();
+        let idx_m = DocumentIndex::parse(&after_math).unwrap();
+        assert_eq!(idx_m.math_spans.len(), 4);
+        let (after_edit_a, rep_a) = edit_replace_text(
+            &after_math,
+            &idx_m,
+            &ParaSelector::Index(0),
+            "The energy is {{MATH}} here.",
+            "Total energy is {{MATH}} there.",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_a.replacements, 1);
+        let idx_a = DocumentIndex::parse(&after_edit_a).unwrap();
+        assert_eq!(idx_a.math_spans.len(), 4);
+        assert!(
+            crate::lint::lint_document(&after_edit_a, &idx_a, crate::lint::LintProfile::Academic)
+                .iter()
+                .all(|i| !(i.code == "W007" && i.para_idx == Some(0)))
+        );
+        let (acc_a, acc_rep_a) =
+            crate::accept::accept_all_revisions(&after_edit_a, &idx_a).unwrap();
+        assert!(acc_rep_a.hazards.is_empty(), "{:?}", acc_rep_a.hazards);
+        assert_eq!(
+            DocumentIndex::parse(&acc_a).unwrap().paragraphs[0].final_text,
+            "Total energy is  there."
+        );
+
+        // 2. Mode B (visible text across tracked math replacement) + multi-barrier interior segment.
+        let (after_m2, _) = crate::rich::replace_math_span(
+            &after_math,
+            &crate::rich::MathSelector::ParaNth {
+                para_idx: 1,
+                nth: 1,
+            },
+            "c",
+            None,
+            true,
+            "Reviewer",
+        )
+        .unwrap();
+        let idx_m2 = DocumentIndex::parse(&after_m2).unwrap();
+        let (after_edit_multi, rep_m) = edit_replace_text(
+            &after_m2,
+            &idx_m2,
+            &ParaSelector::Index(1),
+            "From {{MATH}} to {{MATH}}.",
+            "Between {{MATH}} and {{MATH}}.",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_m.replacements, 1);
+        let idx_em = DocumentIndex::parse(&after_edit_multi).unwrap();
+        let (acc_m, acc_rep_m) =
+            crate::accept::accept_all_revisions(&after_edit_multi, &idx_em).unwrap();
+        assert!(acc_rep_m.hazards.is_empty(), "{:?}", acc_rep_m.hazards);
+        assert_eq!(
+            DocumentIndex::parse(&acc_m).unwrap().paragraphs[1].final_text,
+            "Between  and ."
+        );
+
+        // Mode B on p0 after math replace --track ("mc2" is visible math text).
+        let (after_mode_b, rep_b) = edit_replace_text(
+            &after_math,
+            &idx_m,
+            &ParaSelector::Index(0),
+            "The energy is mc2 here.",
+            "Total energy is mc2 there.",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_b.replacements, 1);
+        let idx_b = DocumentIndex::parse(&after_mode_b).unwrap();
+        let (acc_b, acc_rep_b) =
+            crate::accept::accept_all_revisions(&after_mode_b, &idx_b).unwrap();
+        assert!(acc_rep_b.hazards.is_empty());
+        assert_eq!(
+            DocumentIndex::parse(&acc_b).unwrap().paragraphs[0].final_text,
+            "Total energy is  there."
+        );
+
+        // 3. Active <w:ins><m:oMath>...</m:oMath></w:ins> acts as {{MATH}} barrier consistently.
+        let idx_ins_math = DocumentIndex::parse(&doc).unwrap();
+        let (after_ins_math, rep_im) = edit_replace_text(
+            &doc,
+            &idx_ins_math,
+            &ParaSelector::Index(2),
+            "Before {{MATH}} after.",
+            "Start {{MATH}} end.",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_im.replacements, 1);
+        let idx_im2 = DocumentIndex::parse(&after_ins_math).unwrap();
+        let (acc_im, acc_rep_im) =
+            crate::accept::accept_all_revisions(&after_ins_math, &idx_im2).unwrap();
+        assert!(acc_rep_im.hazards.is_empty(), "{:?}", acc_rep_im.hazards);
+        assert_eq!(
+            DocumentIndex::parse(&acc_im).unwrap().paragraphs[2].final_text,
+            "Start  end."
         );
     }
 }
