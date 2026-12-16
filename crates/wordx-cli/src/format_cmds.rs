@@ -2833,6 +2833,7 @@ pub fn cmd_format_math_with_scope(
     font: &str,
     fix_minus: bool,
     normalize_sty: bool,
+    only_minus: bool,
     upright_tokens: &[String],
     commit: CommitOptions,
     json_out: bool,
@@ -2863,6 +2864,7 @@ pub fn cmd_format_math_with_scope(
         font: font.to_string(),
         fix_minus,
         normalize_sty,
+        only_minus,
         upright_tokens: upright_tokens
             .iter()
             .map(|s| s.trim().to_string())
@@ -3791,6 +3793,7 @@ mod tests {
             "Cambria Math",
             true,
             true,
+            false,
             &[],
             CommitOptions::default(),
             false,
@@ -3856,6 +3859,7 @@ mod tests {
             "Cambria Math",
             false,
             true,
+            false,
             &["c".to_string()],
             CommitOptions::default(),
             false,
@@ -3880,6 +3884,7 @@ mod tests {
             "Cambria Math",
             true,
             true,
+            false,
             &["c".to_string()],
             CommitOptions::default(),
             false,
@@ -3894,6 +3899,97 @@ mod tests {
         );
         assert!(doc_after.contains("<m:t>lat-p</m:t>"), "{doc_after}");
         assert!(wordx_omml::lint_omml(&doc_after).is_empty());
+    }
+
+    #[test]
+    fn issue_347_cmd_format_math_only_minus_and_italic_products() {
+        let dir = crate::config::TempDirGuard::create_unique("wordx_format_math_347");
+        let path = dir.path().join("math_347.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Math 347"), None, true).unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><m:oMath>"#,
+                r#"<m:r><m:rPr><m:sty m:val="plain"/></m:rPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><m:t>sin</m:t></m:r>"#,
+                r#"<m:r><m:t>LP</m:t></m:r><m:r><m:t>=</m:t></m:r><m:r><m:t>Q</m:t></m:r><m:r><m:t>+</m:t></m:r><m:r><m:t>H</m:t></m:r>"#,
+                r#"<m:r><m:t>LE</m:t></m:r><m:r><m:t>≈</m:t></m:r><m:r><m:t>LH</m:t></m:r>"#,
+                r#"<m:sSub><m:e><m:r><m:t>D</m:t></m:r></m:e><m:sub><m:r><m:t>v</m:t></m:r><m:r><m:t>'</m:t></m:r><m:r><m:t>T</m:t></m:r><m:r><m:t>'</m:t></m:r></m:sub></m:sSub>"#,
+                r#"<m:sSub><m:e><m:r><m:t>D</m:t></m:r></m:e><m:sub><m:r><m:t>Q</m:t></m:r></m:sub></m:sSub>"#,
+                r#"<m:r><m:t>x-y</m:t></m:r>"#,
+                r#"</m:oMath></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // First: only_minus=true fixes ASCII '-' -> '−' without mutating <m:sty> or <w:rFonts>.
+        cmd_format_math_with_scope(
+            &path,
+            None,
+            true,
+            false,
+            None,
+            None,
+            &ScopeQuery::default(),
+            "Cambria Math",
+            true,
+            true,
+            true,
+            &[],
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let doc_om = DocxPackage::open(&path)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(doc_om.contains("<m:t>x\u{2212}y</m:t>"), "{doc_om}");
+        assert!(doc_om.contains(r#"<m:sty m:val="plain"/>"#), "{doc_om}");
+        assert!(doc_om.contains(r#"w:ascii="Times New Roman""#), "{doc_om}");
+        assert!(!doc_om.contains(r#"<m:sty m:val="p"/>"#), "{doc_om}");
+
+        // Second: normal pass (only_minus=false) upgrades fonts and operators, while keeping LP, LE, LH, T, Q italic.
+        cmd_format_math_with_scope(
+            &path,
+            None,
+            true,
+            false,
+            None,
+            None,
+            &ScopeQuery::default(),
+            "Cambria Math",
+            true,
+            true,
+            false,
+            &[],
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let doc_after = DocxPackage::open(&path)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        for var_tok in ["LP", "LE", "LH", "T", "Q"] {
+            assert!(
+                !doc_after.contains(&format!(r#"<m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{var_tok}</m:t>"#)),
+                "{var_tok} should stay italic: {doc_after}"
+            );
+        }
+        assert!(doc_after.contains(r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>=</m:t></m:r>"#));
     }
 
     #[test]
