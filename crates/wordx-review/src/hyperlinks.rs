@@ -271,17 +271,11 @@ pub fn add_hyperlink(
             let m_start = search_from + rel_pos;
             let m_end = m_start + target_text.len();
 
-            let mut acc = 0usize;
-            let mut run_offsets = Vec::with_capacity(c.runs.len());
-            for r in &c.runs {
-                let next = acc + r.text.len();
-                run_offsets.push((acc, next));
-                acc = next;
-            }
-            let first_idx = run_offsets.iter().position(|(_, e)| *e > m_start).unwrap();
-            let last_idx = run_offsets.iter().rposition(|(s, _)| *s < m_end).unwrap();
-            let span_start = c.runs[first_idx].run_span.start;
-            let span_end = c.runs[last_idx].run_span.end;
+            let run_offsets = crate::track::cluster_run_offsets(c);
+            let (first_idx, last_idx, match_span) =
+                crate::track::cluster_match_bounds(c, &run_offsets, m_start, m_end);
+            let span_start = match_span.start;
+            let span_end = match_span.end;
 
             let inside_existing = existing_links
                 .iter()
@@ -324,35 +318,37 @@ pub fn add_hyperlink(
         start: cluster.runs[first_idx].run_span.start,
         end: cluster.runs[last_idx].run_span.end,
     };
-    let rpr_start = cluster.runs[first_idx].rpr_xml.as_deref().unwrap_or("");
-    let rpr_end = cluster.runs[last_idx].rpr_xml.as_deref().unwrap_or("");
-    let hyperlink_rpr = inject_hyperlink_style(cluster.runs[first_idx].rpr_xml.as_deref());
-
-    let lead = &cluster.combined_text[run_offsets[first_idx].0..m_start];
     let mid = &cluster.combined_text[m_start..m_end];
-    let tail = &cluster.combined_text[m_end..run_offsets[last_idx].1];
+    let lead_xml = crate::track::emit_cluster_slice(
+        cluster,
+        &run_offsets,
+        run_offsets[first_idx].0,
+        m_start,
+        false,
+    );
+    let mid_runs_xml = crate::track::emit_cluster_slice_with(
+        cluster,
+        &run_offsets,
+        m_start,
+        m_end,
+        false,
+        |rpr| Some(std::borrow::Cow::Owned(inject_hyperlink_style(rpr))),
+    );
+    let tail_xml = crate::track::emit_cluster_slice(
+        cluster,
+        &run_offsets,
+        m_end,
+        run_offsets[last_idx].1,
+        false,
+    );
 
     let mut rebuilt = String::new();
-    if !lead.is_empty() {
-        rebuilt.push_str(&format!(
-            "<w:r>{rpr_start}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(lead),
-            escape_xml_text(lead)
-        ));
-    }
+    rebuilt.push_str(&lead_xml);
     rebuilt.push_str(&format!(
-        r#"<w:hyperlink r:id="{}"><w:r>{hyperlink_rpr}<w:t{}>{}</w:t></w:r></w:hyperlink>"#,
+        r#"<w:hyperlink r:id="{}">{mid_runs_xml}</w:hyperlink>"#,
         escape_xml_attr(&r_id),
-        space_preserve_attr(mid),
-        escape_xml_text(mid)
     ));
-    if !tail.is_empty() {
-        rebuilt.push_str(&format!(
-            "<w:r>{rpr_end}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(tail),
-            escape_xml_text(tail)
-        ));
-    }
+    rebuilt.push_str(&tail_xml);
 
     let mut doc_patches = PatchSet::new();
     doc_patches.replace(span, rebuilt);
@@ -1797,5 +1793,49 @@ mod tests {
         let items = list_hyperlinks(doc, rels).unwrap();
         assert_eq!(items.len(), 1);
         assert!(items[0].broken);
+    }
+
+    #[test]
+    fn add_hyperlink_preserves_multi_run_formatting() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">See </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> italic</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mono</w:t></w:r>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+        let res = add_hyperlink(
+            doc,
+            rels,
+            &ParaSelector::Index(0),
+            "ee bold italic2 mo",
+            "https://example.org/styled",
+        )
+        .unwrap();
+
+        verify_well_formed_xml(&res.updated_doc_xml).unwrap();
+        verify_well_formed_xml(&res.updated_rels_xml).unwrap();
+        assert!(validate_hyperlinks(&res.updated_doc_xml, &res.updated_rels_xml).is_empty());
+        assert!(
+            res.updated_doc_xml
+                .contains(r#"<w:r><w:t>S</w:t></w:r><w:hyperlink r:id="rId1">"#)
+        );
+        assert!(res.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t xml:space="preserve">ee </w:t></w:r>"#));
+        assert!(res.updated_doc_xml.contains(
+            r#"<w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:b/></w:rPr><w:t>bold</w:t></w:r>"#
+        ));
+        assert!(res.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:i/></w:rPr><w:t xml:space="preserve"> italic</w:t></w:r>"#));
+        assert!(res.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#));
+        assert!(res.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mo</w:t></w:r></w:hyperlink>"#));
+        assert!(res.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>no</w:t></w:r>"#));
+
+        let items = list_hyperlinks(&res.updated_doc_xml, &res.updated_rels_xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "ee bold italic2 mo");
     }
 }

@@ -212,48 +212,16 @@ pub fn add_bookmark(
             ))
         })?;
 
-        let mut acc = 0usize;
-        let mut run_offsets = Vec::with_capacity(cluster.runs.len());
-        for r in &cluster.runs {
-            let next = acc + r.text.len();
-            run_offsets.push((acc, next));
-            acc = next;
-        }
-        let first_idx = run_offsets.iter().position(|(_, e)| *e > m_start).unwrap();
-        let last_idx = run_offsets.iter().rposition(|(s, _)| *s < m_end).unwrap();
-
-        let span = ByteSpan {
-            start: cluster.runs[first_idx].run_span.start,
-            end: cluster.runs[last_idx].run_span.end,
-        };
-        let rpr_start = cluster.runs[first_idx].rpr_xml.as_deref().unwrap_or("");
-        let rpr_end = cluster.runs[last_idx].rpr_xml.as_deref().unwrap_or("");
-
-        let lead = &cluster.combined_text[run_offsets[first_idx].0..m_start];
-        let mid = &cluster.combined_text[m_start..m_end];
-        let tail = &cluster.combined_text[m_end..run_offsets[last_idx].1];
-
-        let lead_xml = if lead.is_empty() {
-            String::new()
-        } else {
-            crate::track::build_run_with_rpr_xml(Some(rpr_start), lead, false)
-        };
-        let mid_xml = crate::track::build_run_with_rpr_xml(Some(rpr_start), mid, false);
-        let tail_xml = if tail.is_empty() {
-            String::new()
-        } else {
-            crate::track::build_run_with_rpr_xml(Some(rpr_end), tail, false)
-        };
+        let run_offsets = crate::track::cluster_run_offsets(cluster);
         let start_marker = format!(r#"<w:bookmarkStart w:id="{id_str}" w:name="{esc_name}"/>"#);
         let end_marker = format!(r#"<w:bookmarkEnd w:id="{id_str}"/>"#);
-        let (patch_span, rebuilt) = crate::track::build_split_ins_marker_patch(
-            cluster.ins_wrapper.as_ref(),
-            span,
-            &lead_xml,
+        let (patch_span, rebuilt) = crate::track::build_wrapped_cluster_marker_patch(
+            cluster,
+            &run_offsets,
+            m_start,
+            m_end,
             &start_marker,
-            &mid_xml,
             &end_marker,
-            &tail_xml,
             index.revision_stats.max_id + 1,
         );
         patches.replace(patch_span, rebuilt);
@@ -797,5 +765,66 @@ mod tests {
         )
         .unwrap();
         crate::track::assert_clean_ins_xml(&res_second.updated_doc_xml, "bookmarks_second");
+    }
+
+    #[test]
+    fn add_bookmark_preserves_multi_run_formatting() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">See </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> italic</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mono</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:p><w:ins w:id="3" w:author="Alice" w:date="2026-12-01T00:00:00Z">"#,
+            r#"<w:r><w:t xml:space="preserve">See </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r>"#,
+            r#"</w:ins></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let res0 = add_bookmark(
+            doc,
+            &ParaSelector::Index(0),
+            "BmStyled",
+            Some("ee bold italic2 mo"),
+        )
+        .unwrap();
+        assert!(validate_bookmarks(&res0.updated_doc_xml).is_empty());
+        assert!(
+            res0.updated_doc_xml
+                .contains(r#"<w:r><w:t>S</w:t></w:r><w:bookmarkStart"#)
+        );
+        assert!(
+            res0.updated_doc_xml
+                .contains(r#"<w:r><w:t xml:space="preserve">ee </w:t></w:r>"#)
+        );
+        assert!(
+            res0.updated_doc_xml
+                .contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>"#)
+        );
+        assert!(res0.updated_doc_xml.contains(
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> italic</w:t></w:r>"#
+        ));
+        assert!(res0.updated_doc_xml.contains(
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>"#
+        ));
+        assert!(res0.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mo</w:t></w:r><w:bookmarkEnd"#));
+        assert!(res0.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>no</w:t></w:r>"#));
+
+        let res1 = add_bookmark(
+            &res0.updated_doc_xml,
+            &ParaSelector::Index(1),
+            "BmInsStyled",
+            Some("See bold*"),
+        )
+        .unwrap();
+        crate::track::assert_clean_ins_xml(&res1.updated_doc_xml, "bookmarks_multi_ins");
+        assert!(validate_bookmarks(&res1.updated_doc_xml).is_empty());
+        assert!(res1.updated_doc_xml.contains(r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r></w:ins><w:bookmarkEnd"#));
     }
 }
