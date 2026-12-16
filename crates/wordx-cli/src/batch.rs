@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
+use wordx_review::edit::{ReplaceTextOptions, VertAlignWarning, edit_replace_text_detailed};
 use wordx_review::{
     AlignKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
     LineSpacingSpec, MetaSetSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
     ParaSelector, RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph,
-    edit_insert_paragraph, edit_replace_text, format_page, format_para, format_preset, format_text,
-    normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value, table_append_row,
-    table_set_cell, toggle_checkbox,
+    edit_insert_paragraph, format_page, format_para, format_preset, format_text, normalize_color,
+    parse_font_size_pt, parse_length_twips, parse_pt_value, table_append_row, table_set_cell,
+    toggle_checkbox,
 };
 use wordx_span::DocumentIndex;
 
@@ -127,6 +128,8 @@ pub enum BatchOp {
         track: Option<bool>,
         #[serde(default = "default_true")]
         word_diff: bool,
+        #[serde(default)]
+        preserve_vert_align: bool,
     },
     InsertAfter {
         #[serde(default)]
@@ -742,6 +745,8 @@ pub struct BatchSummary {
     pub sha256_before: Option<String>,
     pub sha256_after: Option<String>,
     pub details: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<VertAlignWarning>,
 }
 
 fn parse_batch_script_bytes(bytes: &[u8]) -> Result<BatchScript, String> {
@@ -782,6 +787,10 @@ pub fn cmd_batch(
         config_zotero_db,
         commit,
     )?;
+
+    for line in crate::edit_cmds::format_vert_align_warning_lines(&summary.warnings) {
+        eprintln!("{line}");
+    }
 
     if json_out {
         println!(
@@ -855,6 +864,7 @@ pub fn execute_batch_script(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut track_used = false;
     let mut details = Vec::with_capacity(script.ops.len());
+    let mut warnings: Vec<VertAlignWarning> = Vec::new();
     let mut cached_doc: Option<(String, DocumentIndex)> = None;
     let mut pending_splits: Vec<(usize, PreparedSplit)> = Vec::new();
     let mut planned_split_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -871,29 +881,35 @@ pub fn execute_batch_script(
                 plain,
                 track,
                 word_diff,
+                preserve_vert_align,
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
                 let part_path = resolve_part_path(part.as_deref());
                 let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
                     .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
-                let opts = EditOptions {
-                    track_changes: use_track,
-                    author: author.clone(),
-                    date_iso: None,
-                    mode: if plain {
-                        RichMode::Plain
-                    } else {
-                        RichMode::Markup
+                let opts = ReplaceTextOptions {
+                    base: EditOptions {
+                        track_changes: use_track,
+                        author: author.clone(),
+                        date_iso: None,
+                        mode: if plain {
+                            RichMode::Plain
+                        } else {
+                            RichMode::Markup
+                        },
+                        allow_citation_delete: false,
+                        word_diff,
+                        preserve_heading_props: false,
                     },
-                    allow_citation_delete: false,
-                    word_diff,
-                    preserve_heading_props: false,
+                    include_sdt: false,
+                    preserve_vert_align,
                 };
                 let (updated, rep) = if part_path == "word/document.xml" {
                     let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
-                    let res = edit_replace_text(doc_xml, idx, &selector, &old, &new, all, &opts)
-                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                    let res =
+                        edit_replace_text_detailed(doc_xml, idx, &selector, &old, &new, all, &opts)
+                            .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                     cached_doc = None;
                     res
                 } else {
@@ -903,7 +919,7 @@ pub fn execute_batch_script(
                     let pidx = DocumentIndex::parse(&px)
                         .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                     let (updated, rep) =
-                        edit_replace_text(&px, &pidx, &selector, &old, &new, all, &opts)
+                        edit_replace_text_detailed(&px, &pidx, &selector, &old, &new, all, &opts)
                             .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                     let updated_idx = DocumentIndex::parse(&updated)
                         .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
@@ -915,9 +931,10 @@ pub fn execute_batch_script(
                     (updated, rep)
                 };
                 pkg.set_part_string(&part_path, &updated);
+                warnings.extend(rep.warnings);
                 details.push(format!(
                     "replace_text ({part_path}) p{}: {} replacement(s)",
-                    rep.para_idx, rep.replacements
+                    rep.base.para_idx, rep.base.replacements
                 ));
             }
             BatchOp::InsertAfter {
@@ -2082,6 +2099,7 @@ pub fn execute_batch_script(
         sha256_before: hashes.sha256_before,
         sha256_after: hashes.sha256_after,
         details,
+        warnings,
     })
 }
 
@@ -2632,5 +2650,102 @@ mod tests {
             first_xml.contains("Updated alpha") || second_xml.contains("Updated alpha"),
             "split slices must reflect prior in-memory batch mutations"
         );
+    }
+
+    #[test]
+    fn issue_346_batch_replace_text_warns_and_preserves_vert_align() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_346");
+        let dir = _dir_guard.path();
+        let src = dir.join("batch_units.docx");
+        let out_warn = dir.join("batch_warn.docx");
+        let out_pres = dir.join("batch_pres.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Flux reaches 300 W m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &src,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Plain batch replace_text without preserve_vert_align surfaces warning in summary & JSON.
+        let warn_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "replace_text",
+                    "para": "p0",
+                    "old": "Flux reaches 300 W m−2",
+                    "new": "Flux exceeds 300 W m−2",
+                    "plain": true
+                }
+            ]
+        }))
+        .unwrap();
+        let warn_summary = execute_batch_script(
+            &src,
+            Some(&out_warn),
+            warn_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(warn_summary.warnings.len(), 1);
+        assert_eq!(warn_summary.warnings[0].code, "VERT_ALIGN_FLATTENED");
+        let warn_json = serde_json::to_value(&warn_summary).unwrap();
+        assert_eq!(
+            warn_json["warnings"][0]["code"].as_str(),
+            Some("VERT_ALIGN_FLATTENED")
+        );
+
+        // 2. Plain batch replace_text WITH preserve_vert_align: true preserves superscript and emits no warnings.
+        let pres_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "track_changes": true,
+            "ops": [
+                {
+                    "op": "replace_text",
+                    "para": "p0",
+                    "old": "Flux reaches 300 W m−2",
+                    "new": "Flux exceeds 300 W m−2",
+                    "plain": true,
+                    "preserve_vert_align": true
+                }
+            ]
+        }))
+        .unwrap();
+        let pres_summary = execute_batch_script(
+            &src,
+            Some(&out_pres),
+            pres_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(pres_summary.warnings.is_empty());
+        let pres_json = serde_json::to_value(&pres_summary).unwrap();
+        assert!(pres_json.get("warnings").is_none());
+
+        let pkg_out = DocxPackage::open(&out_pres).unwrap();
+        let xml_out = pkg_out.read_part_string("word/document.xml").unwrap();
+        assert!(xml_out.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(!xml_out.contains("<w:delText>−2</w:delText>"));
     }
 }

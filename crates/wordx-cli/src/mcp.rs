@@ -14,6 +14,7 @@ use wordx_cite::{
 };
 use wordx_omml::{compile_latex_to_omml, lint_omml, strip_outer_math_delimiters};
 use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
+use wordx_review::edit::{ReplaceTextOptions, edit_replace_text_detailed};
 use wordx_review::rich::{delete_math_span, replace_math_span};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
@@ -24,14 +25,14 @@ use wordx_review::{
     MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope,
     ParaSelector, RichMode, ScopeQuery, SdtSelector, SplitParaOptions, StatsFilterOptions,
     TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
-    clear_direct_formatting, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, edit_split_paragraph, format_math_in_scope,
-    format_para_with_clear_tabs, format_preset, format_revision_summary_markdown, format_text,
-    inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, list_sections, list_styles, list_textboxes, list_xrefs,
-    normalize_color, parse_comment_export_format, parse_comments_full, parse_csv_f64_values,
-    parse_csv_strings, parse_font_size_pt, parse_length_twips, parse_pt_value, read_textbox,
-    sdt_get, sdt_list, table_append_row, table_export, table_set_cell, toggle_checkbox,
+    clear_direct_formatting, edit_delete_paragraph, edit_insert_paragraph, edit_split_paragraph,
+    format_math_in_scope, format_para_with_clear_tabs, format_preset,
+    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
+    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_sections,
+    list_styles, list_textboxes, list_xrefs, normalize_color, parse_comment_export_format,
+    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
+    parse_length_twips, parse_pt_value, read_textbox, sdt_get, sdt_list, table_append_row,
+    table_export, table_set_cell, toggle_checkbox,
 };
 use wordx_span::settings::{parse_compatibility_mode, upgrade_compatibility_mode_in_settings};
 use wordx_span::{DocumentIndex, parse_table_structure};
@@ -3530,15 +3531,19 @@ fn dispatch_tool_with_hashes(
                 .read_part_string(&part_path)
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let (updated, rep) = edit_replace_text_with_opts(
+            let rt_opts = ReplaceTextOptions {
+                base: opts,
+                include_sdt: opt_bool(args, "include_sdt", false),
+                preserve_vert_align: opt_bool(args, "preserve_vert_align", false),
+            };
+            let (updated, rep) = edit_replace_text_detailed(
                 &doc_xml,
                 &idx,
                 &selector,
                 req_str(args, "old")?,
                 req_str(args, "new")?,
                 opt_bool(args, "all", false),
-                opt_bool(args, "include_sdt", false),
-                &opts,
+                &rt_opts,
             )
             .map_err(|e| e.to_string())?;
             if part_path != "word/document.xml" {
@@ -8539,6 +8544,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "track": { "type": "boolean" },
                 "word_diff": { "type": "boolean" },
                 "include_sdt": { "type": "boolean" },
+                "preserve_vert_align": { "type": "boolean", "description": "Preserve matching inline <w:vertAlign> superscript/subscript spans when replacing text (especially with plain=true)" },
                 "author": { "type": "string" },
                 "template_action": { "type": "string", "enum": ["inspect", "fill"] },
                 "template_data": { "type": "object" },
@@ -21658,6 +21664,178 @@ mod tests {
         assert_eq!(tool_definitions().len(), 50);
 
         let _ = fs::remove_file(&outside_existing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_346_mcp_replace_text_and_batch_vert_align_warnings_and_preserve() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_346");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("units.docx");
+        let out_pres = dir.join("units_pres.docx");
+        let out_batch = dir.join("units_batch.docx");
+        apply_new(&doc_path, "blank", "a4", Some("Units 346"), None, true).unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Flux reaches 300 W m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(tool_definitions().len(), 50);
+        let tools_def = tool_definitions();
+        let rep_tool = tools_def
+            .iter()
+            .find(|t| t["name"] == "wordx_edit_replace_text")
+            .unwrap();
+        assert!(
+            rep_tool["inputSchema"]["properties"]
+                .get("preserve_vert_align")
+                .is_some(),
+            "wordx_edit_replace_text schema must expose preserve_vert_align"
+        );
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let doc_s = doc_path.display().to_string();
+        let pres_s = out_pres.display().to_string();
+        let batch_s = out_batch.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &doc_s,
+                        "para": "p0",
+                        "old": "Flux reaches 300 W m−2",
+                        "new": "Flux exceeds 300 W m−2",
+                        "plain": true,
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &doc_s,
+                        "output": &pres_s,
+                        "para": "p0",
+                        "old": "Flux reaches 300 W m−2",
+                        "new": "Flux exceeds 300 W m−2",
+                        "plain": true,
+                        "track": true,
+                        "preserve_vert_align": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &doc_s,
+                        "dry_run": true,
+                        "ops": [{
+                            "op": "replace_text",
+                            "para": "p0",
+                            "old": "Flux reaches 300 W m−2",
+                            "new": "Flux exceeds 300 W m−2",
+                            "plain": true
+                        }]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &doc_s,
+                        "output": &batch_s,
+                        "ops": [{
+                            "op": "replace_text",
+                            "para": "p0",
+                            "old": "Flux reaches 300 W m−2",
+                            "new": "Flux exceeds 300 W m−2",
+                            "plain": true,
+                            "preserve_vert_align": true
+                        }]
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        for (idx, resp) in resps.iter().enumerate() {
+            assert_eq!(resp["result"]["isError"], false, "call {idx}: {resp}");
+        }
+
+        // Call 1: dry_run plain replace_text emits structured warning in report.warnings.
+        let r1: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r1["report"]["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            r1["report"]["warnings"][0]["code"].as_str(),
+            Some("VERT_ALIGN_FLATTENED")
+        );
+        assert_eq!(r1["report"]["warnings"][0]["old_vert_align_runs"], 1);
+        assert_eq!(r1["report"]["warnings"][0]["new_vert_align_runs"], 0);
+
+        // Call 2: preserve_vert_align=true produces no warnings and preserves superscript XML.
+        let r2: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(r2["report"].get("warnings").is_none());
+        let pkg2 = DocxPackage::open(&out_pres).unwrap();
+        let xml2 = pkg2.read_part_string("word/document.xml").unwrap();
+        assert!(xml2.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(!xml2.contains("<w:delText>−2</w:delText>"));
+
+        // Call 3: wordx_batch dry_run plain replace_text surfaces warning in summary.warnings.
+        let r3: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r3["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            r3["warnings"][0]["code"].as_str(),
+            Some("VERT_ALIGN_FLATTENED")
+        );
+
+        // Call 4: wordx_batch with preserve_vert_align=true emits no warnings and preserves superscript.
+        let r4: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(r4.get("warnings").is_none());
+        let pkg4 = DocxPackage::open(&out_batch).unwrap();
+        let xml4 = pkg4.read_part_string("word/document.xml").unwrap();
+        assert!(xml4.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
