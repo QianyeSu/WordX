@@ -1097,6 +1097,7 @@ fn merge_deleted_para_breaks_for_accept(
         close_start: usize,
         ppr_span: Option<ByteSpan>,
         ppr_close_start: Option<usize>,
+        ppr_change_start: Option<usize>,
         ppr_has_sect_pr: bool,
         ppr_sect_pr_xml: Option<String>,
         rpr_in_ppr_span: Option<ByteSpan>,
@@ -1118,6 +1119,7 @@ fn merge_deleted_para_breaks_for_accept(
         ppr_start: Option<usize>,
         ppr_span: Option<ByteSpan>,
         ppr_close_start: Option<usize>,
+        ppr_change_start: Option<usize>,
         ppr_has_sect_pr: bool,
         ppr_sect_pr_xml: Option<String>,
         sect_pr_depth: Option<usize>,
@@ -1197,6 +1199,20 @@ fn merge_deleted_para_breaks_for_accept(
                     continue;
                 }
                 if PROP_CHANGE_TAGS.contains(&tag) {
+                    if let Some(frame) = container_stack.last_mut()
+                        && let Some(ref mut ap) = frame.active_para
+                    {
+                        if tag == "w:pPrChange"
+                            && ap.ppr_depth.is_some_and(|ppr_d| depth == ppr_d + 1)
+                            && ap.ppr_change_start.is_none()
+                        {
+                            ap.ppr_change_start = Some(ev_start);
+                        } else if tag == "w:rPrChange"
+                            && ap.rpr_depth.is_some_and(|rpr_d| depth == rpr_d + 1)
+                        {
+                            ap.rpr_other_children = true;
+                        }
+                    }
                     prop_snapshot_depth = 1;
                     continue;
                 }
@@ -1221,6 +1237,7 @@ fn merge_deleted_para_breaks_for_accept(
                                 ppr_start: None,
                                 ppr_span: None,
                                 ppr_close_start: None,
+                                ppr_change_start: None,
                                 ppr_has_sect_pr: false,
                                 ppr_sect_pr_xml: None,
                                 sect_pr_depth: None,
@@ -1303,6 +1320,7 @@ fn merge_deleted_para_breaks_for_accept(
                                 close_start: ev_end,
                                 ppr_span: None,
                                 ppr_close_start: None,
+                                ppr_change_start: None,
                                 ppr_has_sect_pr: false,
                                 ppr_sect_pr_xml: None,
                                 rpr_in_ppr_span: None,
@@ -1329,6 +1347,10 @@ fn merge_deleted_para_breaks_for_accept(
                             if empty_depth == ppr_d + 1 && tag == "w:sectPr" {
                                 ap.ppr_has_sect_pr = true;
                                 ap.ppr_sect_pr_xml = Some(xml[ev_start..ev_end].to_string());
+                            } else if empty_depth == ppr_d + 1 && tag == "w:pPrChange" {
+                                if ap.ppr_change_start.is_none() {
+                                    ap.ppr_change_start = Some(ev_start);
+                                }
                             } else if let Some(rpr_d) = ap.rpr_depth {
                                 if empty_depth == rpr_d + 1 {
                                     if tag == "w:del"
@@ -1434,6 +1456,7 @@ fn merge_deleted_para_breaks_for_accept(
                                 close_start: ev_start,
                                 ppr_span: done_p.ppr_span,
                                 ppr_close_start: done_p.ppr_close_start,
+                                ppr_change_start: done_p.ppr_change_start,
                                 ppr_has_sect_pr: done_p.ppr_has_sect_pr,
                                 ppr_sect_pr_xml: done_p.ppr_sect_pr_xml,
                                 rpr_in_ppr_span: done_p.rpr_span,
@@ -1488,62 +1511,74 @@ fn merge_deleted_para_breaks_for_accept(
                 first.matched_para_del.unwrap()
             };
 
-            let mut tail_ppr_extra = String::new();
-            if let ContainerItem::Para(last_p) = &items[end_idx] {
-                if let Some(ref unmatched) = last_p.unmatched_para_del_xml {
-                    tail_ppr_extra.push_str("<w:rPr>");
-                    tail_ppr_extra.push_str(unmatched);
-                    tail_ppr_extra.push_str("</w:rPr>");
+            let unmatched_del = if let ContainerItem::Para(last_p) = &items[end_idx] {
+                last_p.unmatched_para_del_xml.as_deref()
+            } else {
+                None
+            };
+            let rpr_repl = match unmatched_del {
+                Some(unmatched) if !first.rpr_in_ppr_other_children => {
+                    format!("<w:rPr>{unmatched}</w:rPr>")
                 }
-            }
-            if !first.ppr_has_sect_pr {
-                let mut carried_sect: Option<&str> = None;
+                Some(unmatched) => unmatched.to_string(),
+                None => String::new(),
+            };
+
+            let carried_sect: Option<&str> = if !first.ppr_has_sect_pr {
+                let mut found: Option<&str> = None;
                 for item in &items[idx + 1..=end_idx] {
-                    if let ContainerItem::Para(p) = item {
-                        if let Some(ref sxml) = p.ppr_sect_pr_xml {
-                            carried_sect = Some(sxml.as_str());
-                        }
+                    if let ContainerItem::Para(p) = item
+                        && let Some(ref sxml) = p.ppr_sect_pr_xml
+                    {
+                        found = Some(sxml.as_str());
                     }
                 }
-                if let Some(sxml) = carried_sect {
-                    tail_ppr_extra.push_str(sxml);
-                }
-            }
+                found
+            } else {
+                None
+            };
 
-            if tail_ppr_extra.is_empty() {
-                patches.delete(del_span);
-                ops.push(AppliedOp {
-                    span: del_span,
-                    repl_len: 0,
-                });
-            } else if let Some(ppr_close) = first.ppr_close_start {
-                if del_span.end == ppr_close {
+            let sect_insert_pos = first.ppr_change_start.or(first.ppr_close_start);
+            match (carried_sect, sect_insert_pos) {
+                (Some(sxml), Some(ins_pos)) if del_span.end == ins_pos => {
+                    let mut combined = rpr_repl;
+                    combined.push_str(sxml);
                     ops.push(AppliedOp {
                         span: del_span,
-                        repl_len: tail_ppr_extra.len(),
+                        repl_len: combined.len(),
                     });
-                    patches.replace(del_span, tail_ppr_extra);
-                } else {
-                    patches.delete(del_span);
+                    patches.replace(del_span, combined);
+                }
+                (Some(sxml), Some(ins_pos)) => {
                     ops.push(AppliedOp {
                         span: del_span,
-                        repl_len: 0,
+                        repl_len: rpr_repl.len(),
                     });
+                    if rpr_repl.is_empty() {
+                        patches.delete(del_span);
+                    } else {
+                        patches.replace(del_span, rpr_repl);
+                    }
                     ops.push(AppliedOp {
                         span: ByteSpan {
-                            start: ppr_close,
-                            end: ppr_close,
+                            start: ins_pos,
+                            end: ins_pos,
                         },
-                        repl_len: tail_ppr_extra.len(),
+                        repl_len: sxml.len(),
                     });
-                    patches.insert_at(ppr_close, tail_ppr_extra);
+                    patches.insert_at(ins_pos, sxml);
                 }
-            } else {
-                patches.delete(del_span);
-                ops.push(AppliedOp {
-                    span: del_span,
-                    repl_len: 0,
-                });
+                _ => {
+                    ops.push(AppliedOp {
+                        span: del_span,
+                        repl_len: rpr_repl.len(),
+                    });
+                    if rpr_repl.is_empty() {
+                        patches.delete(del_span);
+                    } else {
+                        patches.replace(del_span, rpr_repl);
+                    }
+                }
             }
 
             let mut merged_starts = Vec::with_capacity(end_idx - idx);
@@ -2527,30 +2562,17 @@ pub fn reject_revisions(
                                         }
                                     }
                                     let inner_xml = &doc_xml[frame.open_span.end..ev_start];
-                                    let restored = enclosing_pr_tag_for_change(qn.as_ref())
-                                        .and_then(|pt| {
-                                            let snap = extract_snapshot_pr(inner_xml, pt)?;
-                                            let snap_inner = extract_pr_inner(snap, pt)?;
-                                            let (ps, _) = pr_stack
-                                                .iter()
-                                                .rev()
-                                                .find(|(_, t)| *t == pt)
-                                                .copied()?;
-                                            let pe = find_matching_pr_end(doc_xml, ps, pt)?;
-                                            let (outer_empty, base_span) =
-                                                inspect_outer_pr_base_span(doc_xml, ps, pe, pt)?;
-                                            Some((outer_empty, base_span, snap, snap_inner))
-                                        });
-                                    if let Some((outer_empty, base_span, snap, snap_inner)) =
-                                        restored
-                                    {
-                                        if outer_empty {
-                                            pr_replacements.push((base_span, snap.to_string()));
-                                        } else {
-                                            if !base_span.is_empty() || !snap_inner.is_empty() {
-                                                pr_replacements
-                                                    .push((base_span, snap_inner.to_string()));
-                                            }
+                                    if qn.as_ref() == "w:pPrChange" {
+                                        if let Some((outer, snap_inner)) =
+                                            extract_ppr_change_context(
+                                                doc_xml, inner_xml, &pr_stack,
+                                            )
+                                        {
+                                            apply_ppr_change_restoration(
+                                                &outer,
+                                                snap_inner,
+                                                &mut pr_replacements,
+                                            )?;
                                             pending_ops.push((
                                                 ByteSpan {
                                                     start: frame.open_span.start,
@@ -2558,9 +2580,47 @@ pub fn reject_revisions(
                                                 },
                                                 String::new(),
                                             ));
+                                            prop_changes_removed += 1;
+                                            continue;
                                         }
-                                        prop_changes_removed += 1;
-                                        continue;
+                                    } else {
+                                        let restored = enclosing_pr_tag_for_change(qn.as_ref())
+                                            .and_then(|pt| {
+                                                let snap = extract_snapshot_pr(inner_xml, pt)?;
+                                                let snap_inner = extract_pr_inner(snap, pt)?;
+                                                let (ps, _) = pr_stack
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|(_, t)| *t == pt)
+                                                    .copied()?;
+                                                let pe = find_matching_pr_end(doc_xml, ps, pt)?;
+                                                let (outer_empty, base_span) =
+                                                    inspect_outer_pr_base_span(
+                                                        doc_xml, ps, pe, pt,
+                                                    )?;
+                                                Some((outer_empty, base_span, snap, snap_inner))
+                                            });
+                                        if let Some((outer_empty, base_span, snap, snap_inner)) =
+                                            restored
+                                        {
+                                            if outer_empty {
+                                                pr_replacements.push((base_span, snap.to_string()));
+                                            } else {
+                                                if !base_span.is_empty() || !snap_inner.is_empty() {
+                                                    pr_replacements
+                                                        .push((base_span, snap_inner.to_string()));
+                                                }
+                                                pending_ops.push((
+                                                    ByteSpan {
+                                                        start: frame.open_span.start,
+                                                        end: ev_end,
+                                                    },
+                                                    String::new(),
+                                                ));
+                                            }
+                                            prop_changes_removed += 1;
+                                            continue;
+                                        }
                                     }
                                     pending_ops.push((
                                         ByteSpan {
@@ -2966,6 +3026,328 @@ fn inspect_outer_pr_base_span(
             _ => {}
         }
     }
+}
+
+struct OuterPPrTail {
+    span: ByteSpan,
+    has_revisions: bool,
+}
+
+struct OuterPPrInfo {
+    base_span: ByteSpan,
+    rpr: Option<OuterPPrTail>,
+    sect_pr: Option<OuterPPrTail>,
+}
+
+fn is_ppr_tail_revision_tag(tag: &str) -> bool {
+    PROP_CHANGE_TAGS.contains(&tag) || matches!(tag, "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo")
+}
+
+fn extract_ppr_change_context<'a>(
+    doc_xml: &str,
+    inner_xml: &'a str,
+    pr_stack: &[(usize, &'static str)],
+) -> Option<(OuterPPrInfo, &'a str)> {
+    let snap = extract_snapshot_pr(inner_xml, "w:pPr")?;
+    let snap_inner = extract_pr_inner(snap, "w:pPr")?;
+    let (ps, _) = pr_stack
+        .iter()
+        .rev()
+        .find(|(_, t)| *t == "w:pPr")
+        .copied()?;
+    let pe = find_matching_pr_end(doc_xml, ps, "w:pPr")?;
+    let outer = inspect_outer_ppr(doc_xml, ps, pe)?;
+    Some((outer, snap_inner))
+}
+
+fn inspect_outer_ppr(doc_xml: &str, ps: usize, pe: usize) -> Option<OuterPPrInfo> {
+    let outer = &doc_xml[ps..pe];
+    let mut reader = Reader::from_str(outer);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut open_end = 0usize;
+    let mut first_tail_start: Option<usize> = None;
+    let mut rpr: Option<OuterPPrTail> = None;
+    let mut sect_pr: Option<OuterPPrTail> = None;
+    let mut active_tail: Option<(bool, usize, bool)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => return None,
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == "w:pPr" => {
+                return None;
+            }
+            Event::Start(ref e) if depth == 0 && e.name().as_ref() == "w:pPr" => {
+                open_end = ps + ev_end;
+                depth = 1;
+            }
+            Event::Start(ref e) => {
+                let tag = e.name();
+                let tag_str = tag.as_ref();
+                if depth == 1 {
+                    if is_preserved_pr_tail_child("w:pPr", tag_str) {
+                        first_tail_start.get_or_insert(ps + ev_start);
+                    }
+                    if tag_str == "w:rPr" && rpr.is_none() {
+                        active_tail = Some((true, ps + ev_start, false));
+                    } else if tag_str == "w:sectPr" && sect_pr.is_none() {
+                        active_tail = Some((false, ps + ev_start, false));
+                    }
+                } else if depth >= 2
+                    && let Some((_, _, ref mut has_rev)) = active_tail
+                    && is_ppr_tail_revision_tag(tag_str)
+                {
+                    *has_rev = true;
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let tag = e.name();
+                let tag_str = tag.as_ref();
+                if depth == 1 {
+                    if is_preserved_pr_tail_child("w:pPr", tag_str) {
+                        first_tail_start.get_or_insert(ps + ev_start);
+                    }
+                    if tag_str == "w:rPr" && rpr.is_none() {
+                        rpr = Some(OuterPPrTail {
+                            span: ByteSpan {
+                                start: ps + ev_start,
+                                end: ps + ev_end,
+                            },
+                            has_revisions: false,
+                        });
+                    } else if tag_str == "w:sectPr" && sect_pr.is_none() {
+                        sect_pr = Some(OuterPPrTail {
+                            span: ByteSpan {
+                                start: ps + ev_start,
+                                end: ps + ev_end,
+                            },
+                            has_revisions: false,
+                        });
+                    }
+                } else if depth >= 2
+                    && let Some((_, _, ref mut has_rev)) = active_tail
+                    && is_ppr_tail_revision_tag(tag_str)
+                {
+                    *has_rev = true;
+                }
+            }
+            Event::End(ref e) if depth > 0 => {
+                depth -= 1;
+                if depth == 1
+                    && let Some((is_rpr, start, has_rev)) = active_tail.take()
+                {
+                    let tail = OuterPPrTail {
+                        span: ByteSpan {
+                            start,
+                            end: ps + ev_end,
+                        },
+                        has_revisions: has_rev,
+                    };
+                    if is_rpr {
+                        rpr = Some(tail);
+                    } else {
+                        sect_pr = Some(tail);
+                    }
+                } else if depth == 0 && e.name().as_ref() == "w:pPr" {
+                    let base_end = first_tail_start.unwrap_or(ps + ev_start);
+                    return Some(OuterPPrInfo {
+                        base_span: ByteSpan {
+                            start: open_end,
+                            end: base_end,
+                        },
+                        rpr,
+                        sect_pr,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SnapPPrCapture {
+    RPr,
+    SectPr,
+    Skip,
+}
+
+fn split_ppr_snap_inner(
+    snap_inner: &str,
+) -> Result<(String, Option<&str>, Option<&str>), ReviewError> {
+    let mut reader = Reader::from_str(snap_inner);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut base_cursor = 0usize;
+    let mut snap_base = String::new();
+    let mut snap_rpr: Option<&str> = None;
+    let mut snap_sectpr: Option<&str> = None;
+    let mut capture: Option<(SnapPPrCapture, usize, usize)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        if let Some((kind, cap_start, mut cap_depth)) = capture.take() {
+            match ev {
+                Event::Eof => break,
+                Event::Start(_) => {
+                    cap_depth += 1;
+                    capture = Some((kind, cap_start, cap_depth));
+                }
+                Event::End(_) => {
+                    cap_depth -= 1;
+                    if cap_depth == 0 {
+                        match kind {
+                            SnapPPrCapture::RPr => {
+                                if snap_rpr.is_none() {
+                                    snap_rpr = Some(&snap_inner[cap_start..ev_end]);
+                                }
+                            }
+                            SnapPPrCapture::SectPr => {
+                                if snap_sectpr.is_none() {
+                                    snap_sectpr = Some(&snap_inner[cap_start..ev_end]);
+                                }
+                            }
+                            SnapPPrCapture::Skip => {}
+                        }
+                        base_cursor = ev_end;
+                    } else {
+                        capture = Some((kind, cap_start, cap_depth));
+                    }
+                }
+                _ => {
+                    capture = Some((kind, cap_start, cap_depth));
+                }
+            }
+            continue;
+        }
+
+        match ev {
+            Event::Eof => {
+                snap_base.push_str(&snap_inner[base_cursor..]);
+                break;
+            }
+            Event::Start(ref e) if depth == 0 => match e.name().as_ref() {
+                "w:rPr" => {
+                    snap_base.push_str(&snap_inner[base_cursor..ev_start]);
+                    capture = Some((SnapPPrCapture::RPr, ev_start, 1));
+                }
+                "w:sectPr" => {
+                    snap_base.push_str(&snap_inner[base_cursor..ev_start]);
+                    capture = Some((SnapPPrCapture::SectPr, ev_start, 1));
+                }
+                "w:pPrChange" => {
+                    snap_base.push_str(&snap_inner[base_cursor..ev_start]);
+                    capture = Some((SnapPPrCapture::Skip, ev_start, 1));
+                }
+                _ => depth += 1,
+            },
+            Event::Start(_) => depth += 1,
+            Event::Empty(ref e) if depth == 0 => match e.name().as_ref() {
+                "w:rPr" => {
+                    snap_base.push_str(&snap_inner[base_cursor..ev_start]);
+                    if snap_rpr.is_none() {
+                        snap_rpr = Some(&snap_inner[ev_start..ev_end]);
+                    }
+                    base_cursor = ev_end;
+                }
+                "w:sectPr" => {
+                    snap_base.push_str(&snap_inner[base_cursor..ev_start]);
+                    if snap_sectpr.is_none() {
+                        snap_sectpr = Some(&snap_inner[ev_start..ev_end]);
+                    }
+                    base_cursor = ev_end;
+                }
+                "w:pPrChange" => {
+                    snap_base.push_str(&snap_inner[base_cursor..ev_start]);
+                    base_cursor = ev_end;
+                }
+                _ => {}
+            },
+            Event::End(_) if depth > 0 => depth -= 1,
+            _ => {}
+        }
+    }
+
+    Ok((snap_base, snap_rpr, snap_sectpr))
+}
+
+fn apply_ppr_change_restoration(
+    outer: &OuterPPrInfo,
+    snap_inner: &str,
+    pr_replacements: &mut Vec<(ByteSpan, String)>,
+) -> Result<(), ReviewError> {
+    let (mut base_repl, snap_rpr, snap_sectpr) = split_ppr_snap_inner(snap_inner)?;
+    let mut rpr_patch: Option<(ByteSpan, String)> = None;
+    let mut sect_patch: Option<(ByteSpan, String)> = None;
+
+    match (&outer.rpr, snap_rpr) {
+        (Some(orpr), Some(srpr)) if !orpr.has_revisions => {
+            rpr_patch = Some((orpr.span, srpr.to_string()));
+        }
+        (Some(_), _) => {}
+        (None, Some(srpr)) => {
+            base_repl.push_str(srpr);
+        }
+        (None, None) => {}
+    }
+
+    match (&outer.sect_pr, snap_sectpr) {
+        (Some(ospr), Some(sspr)) if !ospr.has_revisions => {
+            sect_patch = Some((ospr.span, sspr.to_string()));
+        }
+        (Some(_), _) => {}
+        (None, Some(sspr)) => {
+            if let Some((_, repl)) = rpr_patch.as_mut() {
+                repl.push_str(sspr);
+            } else if let Some(orpr) = &outer.rpr {
+                sect_patch = Some((
+                    ByteSpan {
+                        start: orpr.span.end,
+                        end: orpr.span.end,
+                    },
+                    sspr.to_string(),
+                ));
+            } else {
+                base_repl.push_str(sspr);
+            }
+        }
+        (None, None) => {}
+    }
+
+    if outer.base_span.is_empty() && !base_repl.is_empty() {
+        if let Some((rpr_sp, rpr_repl)) = rpr_patch.as_mut()
+            && outer.base_span.end == rpr_sp.start
+        {
+            *rpr_repl = format!("{base_repl}{rpr_repl}");
+            base_repl.clear();
+        } else if let Some((sect_sp, sect_repl)) = sect_patch.as_mut()
+            && !sect_sp.is_empty()
+            && outer.base_span.end == sect_sp.start
+        {
+            *sect_repl = format!("{base_repl}{sect_repl}");
+            base_repl.clear();
+        }
+    }
+
+    if !outer.base_span.is_empty() || !base_repl.is_empty() {
+        pr_replacements.push((outer.base_span, base_repl));
+    }
+    if let Some(patch) = rpr_patch {
+        pr_replacements.push(patch);
+    }
+    if let Some(patch) = sect_patch {
+        pr_replacements.push(patch);
+    }
+    Ok(())
 }
 
 fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
@@ -4794,5 +5176,202 @@ mod tests {
             .map(|h| (h.code.clone(), h.para_idx))
             .collect();
         assert_eq!(codes_sp, vec![("H002".to_string(), Some(1))]);
+    }
+
+    #[test]
+    fn merge_deleted_para_breaks_reconciles_single_rpr_and_sectpr_order() {
+        // 1. first.rpr_in_ppr_other_children = true + last_p.unmatched_para_del_xml = Some(...)
+        // must merge into the existing <w:rPr> rather than emitting a duplicate <w:rPr>
+        // or inserting <w:rPr> after <w:sectPr>/<w:pPrChange>.
+        let doc_existing_rpr = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:b/><w:del w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"/></w:rPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr><w:pPrChange w:id="9" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Body"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t xml:space="preserve">First </w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="2" w:author="Bob" w:date="2026-01-02T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t>Second</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Third</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx1 = DocumentIndex::parse(doc_existing_rpr).unwrap();
+        let (out1, rep1) = accept_revisions(
+            doc_existing_rpr,
+            &idx1,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Alice".to_string()),
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&out1).unwrap();
+        assert_eq!(rep1.para_breaks_merged, 1);
+        assert_eq!(out1.matches("<w:rPr>").count(), 1);
+        assert_eq!(out1.matches("</w:rPr>").count(), 1);
+        assert!(out1.contains("<w:b/>"));
+        assert!(out1.contains(r#"<w:del w:id="2" w:author="Bob""#));
+        assert!(!out1.contains(r#"w:id="1""#));
+        let rpr_end1 = out1.find("</w:rPr>").unwrap();
+        let sect_start1 = out1.find("<w:sectPr>").unwrap();
+        let ppr_chg_start1 = out1.find("<w:pPrChange").unwrap();
+        assert!(rpr_end1 < sect_start1);
+        assert!(sect_start1 < ppr_chg_start1);
+
+        // 2. first.rpr_in_ppr_other_children = false + first has <w:sectPr>/<w:pPrChange>
+        // + last_p.unmatched_para_del_xml = Some(...) must keep <w:rPr> before <w:sectPr>/<w:pPrChange>.
+        let doc_replace_rpr = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:del w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"/></w:rPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr><w:pPrChange w:id="9" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Body"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t xml:space="preserve">A </w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="2" w:author="Bob" w:date="2026-01-02T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t>B</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>C</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx2 = DocumentIndex::parse(doc_replace_rpr).unwrap();
+        let (out2, rep2) = accept_revisions(
+            doc_replace_rpr,
+            &idx2,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Alice".to_string()),
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&out2).unwrap();
+        assert_eq!(rep2.para_breaks_merged, 1);
+        assert_eq!(out2.matches("<w:rPr>").count(), 1);
+        assert!(out2.contains(r#"<w:del w:id="2" w:author="Bob""#));
+        assert!(out2.find("</w:rPr>").unwrap() < out2.find("<w:sectPr>").unwrap());
+        assert!(out2.find("</w:sectPr>").unwrap() < out2.find("<w:pPrChange").unwrap());
+
+        // 3. Carried <w:sectPr> from last_p must be inserted before first's <w:pPrChange>.
+        let doc_carry_sect = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:rPr><w:b/><w:del w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"/></w:rPr><w:pPrChange w:id="9" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Body"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t xml:space="preserve">X </w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="2" w:author="Bob" w:date="2026-01-02T00:00:00Z"/></w:rPr><w:sectPr><w:pgSz w:w="16838" w:h="11906"/></w:sectPr></w:pPr><w:r><w:t>Y</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Z</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx3 = DocumentIndex::parse(doc_carry_sect).unwrap();
+        let (out3, rep3) = accept_revisions(
+            doc_carry_sect,
+            &idx3,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Alice".to_string()),
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&out3).unwrap();
+        assert_eq!(rep3.para_breaks_merged, 1);
+        assert_eq!(out3.matches("<w:rPr>").count(), 1);
+        assert_eq!(out3.matches("<w:sectPr>").count(), 1);
+        assert!(out3.find("</w:rPr>").unwrap() < out3.find("<w:sectPr>").unwrap());
+        assert!(out3.find("</w:sectPr>").unwrap() < out3.find("<w:pPrChange").unwrap());
+    }
+
+    #[test]
+    fn reject_ppr_change_reconciles_rpr_and_sectpr_without_duplicates_or_misordering() {
+        // Case A: Outer <w:pPr> has plain <w:rPr> and <w:sectPr>, and <w:pPrChange> snapshot
+        // also contains <w:rPr> and <w:sectPr>. Rejecting restores snapshot without duplicates.
+        let doc_plain_tails = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr>"#,
+            r#"<w:pStyle w:val="Heading1"/>"#,
+            r#"<w:rPr><w:b/></w:rPr>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906"/></w:sectPr>"#,
+            r#"<w:pPrChange w:id="1" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:i/></w:rPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr><w:r><w:t>Para A</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_a = DocumentIndex::parse(doc_plain_tails).unwrap();
+        let (out_a, rep_a) = reject_all_revisions(doc_plain_tails, &idx_a).unwrap();
+        verify_well_formed_xml(&out_a).unwrap();
+        assert_eq!(rep_a.prop_changes_removed, 1);
+        assert_eq!(out_a.matches("<w:rPr>").count(), 1);
+        assert_eq!(out_a.matches("<w:sectPr>").count(), 1);
+        assert!(out_a.contains(r#"<w:pStyle w:val="Normal"/>"#));
+        assert!(out_a.contains("<w:rPr><w:i/></w:rPr>"));
+        assert!(!out_a.contains("<w:b/>"));
+        assert!(out_a.contains(r#"<w:pgSz w:w="11906" w:h="16838"/>"#));
+        assert!(!out_a.contains(r#"w:w="16838""#));
+        assert!(out_a.find("<w:pStyle").unwrap() < out_a.find("<w:rPr>").unwrap());
+        assert!(out_a.find("</w:rPr>").unwrap() < out_a.find("<w:sectPr>").unwrap());
+
+        // Case B: Outer <w:pPr> has NO base children, <w:rPr> with Alice's <w:ins/>, and NO <w:sectPr>,
+        // while Bob's <w:pPrChange> snapshot has <w:pStyle>, <w:rPr>, and <w:sectPr>.
+        // Selective reject of Bob must preserve Alice's <w:rPr><w:ins/></w:rPr> and place snapshot <w:sectPr> AFTER </w:rPr>.
+        let doc_nested_ins_and_snap_sect = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr>"#,
+            r#"<w:rPr><w:ins w:id="4" w:author="Alice" w:date="2026-12-01T00:00:00Z"/></w:rPr>"#,
+            r#"<w:pPrChange w:id="1" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:i/></w:rPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr><w:r><w:t>Para B</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_b = DocumentIndex::parse(doc_nested_ins_and_snap_sect).unwrap();
+        let (out_b, rep_b) = reject_revisions(
+            doc_nested_ins_and_snap_sect,
+            &idx_b,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Bob".to_string()),
+            },
+            false,
+        )
+        .unwrap();
+        verify_well_formed_xml(&out_b).unwrap();
+        assert_eq!(rep_b.prop_changes_removed, 1);
+        assert_eq!(out_b.matches("<w:rPr>").count(), 1);
+        assert_eq!(out_b.matches("<w:sectPr>").count(), 1);
+        assert!(out_b.contains(r#"<w:pStyle w:val="Normal"/>"#));
+        assert!(out_b.contains(r#"<w:ins w:id="4" w:author="Alice""#));
+        assert!(!out_b.contains("<w:i/>"));
+        assert!(out_b.find("<w:pStyle").unwrap() < out_b.find("<w:rPr>").unwrap());
+        assert!(out_b.find("</w:rPr>").unwrap() < out_b.find("<w:sectPr>").unwrap());
+
+        // Case C: Outer <w:pPr> has nested <w:rPrChange> and <w:sectPrChange>, and <w:pPrChange>
+        // snapshot also carries <w:rPr> and <w:sectPr>. Reject all restores inner changes with single tails.
+        let doc_nested_changes = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr>"#,
+            r#"<w:pStyle w:val="Heading1"/>"#,
+            r#"<w:rPr><w:b/><w:rPrChange w:id="2" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:rPr><w:u/></w:rPr></w:rPrChange></w:rPr>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906"/><w:sectPrChange w:id="3" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+            r#"<w:pPrChange w:id="1" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:i/></w:rPr><w:sectPr><w:pgSz w:w="9999" w:h="9999"/></w:sectPr></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr><w:r><w:t>Para C</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_c = DocumentIndex::parse(doc_nested_changes).unwrap();
+        let (out_c, rep_c) = reject_all_revisions(doc_nested_changes, &idx_c).unwrap();
+        verify_well_formed_xml(&out_c).unwrap();
+        assert_eq!(rep_c.prop_changes_removed, 3);
+        assert_eq!(out_c.matches("<w:rPr>").count(), 1);
+        assert_eq!(out_c.matches("<w:sectPr>").count(), 1);
+        assert!(out_c.contains(r#"<w:pStyle w:val="Normal"/>"#));
+        assert!(out_c.contains("<w:rPr><w:u/></w:rPr>"));
+        assert!(!out_c.contains("<w:i/>"));
+        assert!(out_c.contains(r#"<w:pgSz w:w="11906" w:h="16838"/>"#));
+        assert!(!out_c.contains(r#"w:w="9999""#));
+        assert!(out_c.find("<w:pStyle").unwrap() < out_c.find("<w:rPr>").unwrap());
+        assert!(out_c.find("</w:rPr>").unwrap() < out_c.find("<w:sectPr>").unwrap());
+
+        // Case D: Outer <w:pPr> has empty base (starts directly with <w:rPr>) and plain <w:sectPr>,
+        // while snapshot has <w:pStyle>, <w:rPr>, and <w:sectPr>. Empty base_span must not drop <w:pStyle>.
+        let doc_empty_outer_base = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr>"#,
+            r#"<w:rPr><w:b/></w:rPr>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906"/></w:sectPr>"#,
+            r#"<w:pPrChange w:id="1" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:i/></w:rPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr><w:r><w:t>Para D</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_d = DocumentIndex::parse(doc_empty_outer_base).unwrap();
+        let (out_d, rep_d) = reject_all_revisions(doc_empty_outer_base, &idx_d).unwrap();
+        verify_well_formed_xml(&out_d).unwrap();
+        assert_eq!(rep_d.prop_changes_removed, 1);
+        assert_eq!(out_d.matches("<w:rPr>").count(), 1);
+        assert_eq!(out_d.matches("<w:sectPr>").count(), 1);
+        assert!(out_d.contains(r#"<w:pStyle w:val="Normal"/>"#));
+        assert!(out_d.contains("<w:rPr><w:i/></w:rPr>"));
+        assert!(out_d.contains(r#"<w:pgSz w:w="11906" w:h="16838"/>"#));
+        assert!(out_d.find("<w:pStyle").unwrap() < out_d.find("<w:rPr>").unwrap());
+        assert!(out_d.find("</w:rPr>").unwrap() < out_d.find("<w:sectPr>").unwrap());
     }
 }
