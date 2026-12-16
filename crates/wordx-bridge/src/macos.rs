@@ -15,6 +15,12 @@ pub struct MacOsWordBridge;
 
 const OSASCRIPT_TIMEOUT_SECS: u64 = 15;
 const APPLE_EVENT_1708_RETRY_CHARS: usize = 32;
+const DOC_OPEN_POLL_INTERVAL_MS: u64 = 150;
+const DOC_OPEN_INITIAL_WAIT: Duration = Duration::from_secs(6);
+const DOC_OPEN_RETRY_WAIT: Duration = Duration::from_secs(4);
+const LOCK_FILE_SETTLE_WAIT: Duration = Duration::from_millis(800);
+const EXPORT_PDF_LOOKUP_ATTEMPTS: usize = 6;
+const EXPORT_PDF_LOOKUP_DELAY_SECS: &str = "0.2";
 
 fn escape_applescript(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -98,7 +104,8 @@ fn launch_services_open(abs_path: &Path) -> Result<(), BridgeError> {
 }
 
 /// Generates an AppleScript block that sets `targetDoc` by matching `full name`
-/// (POSIX path comparison) first, then folder+name, avoiding basename collisions.
+/// (POSIX path comparison, resolving aliases/symlinks) first, then folder+name,
+/// avoiding basename collisions and tolerating concurrent document list shifts.
 fn applescript_find_doc_block(abs_path: &Path, raw_abs: &Path, doc_name: &str) -> String {
     let expr_p1 = applescript_string_expr(&abs_path.display().to_string());
     let expr_p2 = applescript_string_expr(&raw_abs.display().to_string());
@@ -110,67 +117,90 @@ fn applescript_find_doc_block(abs_path: &Path, raw_abs: &Path, doc_name: &str) -
         set targetName to {expr_name}
         set docCount to (count of documents)
         repeat with i from 1 to docCount
-            set d to document i
-            set fnText to ""
             try
-                set fnText to (full name of d) as text
-            end try
-            set fnPosix to ""
-            if fnText is not "" then
-                try
-                    set fnPosix to POSIX path of (fnText as alias)
-                on error
-                    if fnText starts with "/" then
-                        set fnPosix to fnText
-                    end if
-                end try
-            end if
-            if fnPosix is not "" then
-                if fnPosix is targetPosix1 or fnPosix is targetPosix2 then
-                    set targetDoc to d
-                    exit repeat
-                end if
-            else if fnText is targetPosix1 or fnText is targetPosix2 then
-                set targetDoc to d
-                exit repeat
-            end if
-        end repeat
-        if targetDoc is missing value then
-            repeat with i from 1 to docCount
                 set d to document i
-                set dName to ""
-                set dPath to ""
                 set fnText to ""
-                try
-                    set dName to (name of d) as text
-                end try
-                try
-                    set dPath to (path of d) as text
-                end try
                 try
                     set fnText to (full name of d) as text
                 end try
-                if dName is targetName then
-                    if dPath is "" and (fnText is "" or fnText is targetName) then
-                        set targetDoc to d
-                        exit repeat
-                    end if
-                    if dPath is not "" then
-                        set joinedPosix to dPath & "/" & dName
-                        set joinedHfs to dPath & ":" & dName
-                        if joinedPosix is targetPosix1 or joinedPosix is targetPosix2 or fnText is targetPosix1 or fnText is targetPosix2 then
-                            set targetDoc to d
-                            exit repeat
-                        end if
+                set fnPosix to ""
+                if fnText is not "" then
+                    if fnText starts with "/" then
                         try
-                            set resolvedPosix to POSIX path of (joinedHfs as alias)
-                            if resolvedPosix is targetPosix1 or resolvedPosix is targetPosix2 then
-                                set targetDoc to d
-                                exit repeat
-                            end if
+                            set fnPosix to POSIX path of ((POSIX file fnText) as alias)
+                        on error
+                            set fnPosix to fnText
+                        end try
+                    else
+                        try
+                            set fnPosix to POSIX path of (fnText as alias)
                         end try
                     end if
                 end if
+                if fnPosix is not "" and (fnPosix is targetPosix1 or fnPosix is targetPosix2) then
+                    set targetDoc to d
+                    exit repeat
+                else if fnText is targetPosix1 or fnText is targetPosix2 then
+                    set targetDoc to d
+                    exit repeat
+                end if
+            end try
+        end repeat
+        if targetDoc is missing value then
+            repeat with i from 1 to docCount
+                try
+                    set d to document i
+                    set dName to ""
+                    set dPath to ""
+                    set fnText to ""
+                    try
+                        set dName to (name of d) as text
+                    end try
+                    try
+                        set dPath to (path of d) as text
+                    end try
+                    try
+                        set fnText to (full name of d) as text
+                    end try
+                    if dName is targetName then
+                        if dPath is "" and (fnText is "" or fnText is targetName) then
+                            set targetDoc to d
+                            exit repeat
+                        end if
+                        if dPath is not "" then
+                            if dPath ends with "/" then
+                                set joinedPosix to dPath & dName
+                            else
+                                set joinedPosix to dPath & "/" & dName
+                            end if
+                            if dPath ends with ":" then
+                                set joinedHfs to dPath & dName
+                            else
+                                set joinedHfs to dPath & ":" & dName
+                            end if
+                            if joinedPosix is targetPosix1 or joinedPosix is targetPosix2 or fnText is targetPosix1 or fnText is targetPosix2 then
+                                set targetDoc to d
+                                exit repeat
+                            end if
+                            if joinedPosix starts with "/" then
+                                try
+                                    set resolvedPosix to POSIX path of ((POSIX file joinedPosix) as alias)
+                                    if resolvedPosix is targetPosix1 or resolvedPosix is targetPosix2 then
+                                        set targetDoc to d
+                                        exit repeat
+                                    end if
+                                end try
+                            end if
+                            try
+                                set resolvedPosix to POSIX path of (joinedHfs as alias)
+                                if resolvedPosix is targetPosix1 or resolvedPosix is targetPosix2 then
+                                    set targetDoc to d
+                                    exit repeat
+                                end if
+                            end try
+                        end if
+                    end if
+                end try
             end repeat
         end if"#
     )
@@ -210,9 +240,64 @@ fn build_pdf_temp_candidates(doc_path: &Path, out_pdf: &Path) -> Vec<PathBuf> {
     dirs.into_iter().map(|d| d.join(&tmp_name)).collect()
 }
 
-fn wait_until_doc_open(abs: &Path, raw_abs: &Path, doc_name: &str, max_wait: Duration) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportPdfFailureKind {
+    PermissionDenied,
+    DocumentLookupTimeout,
+    Other,
+}
+
+pub(crate) fn is_tcc_permission_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("-1743")
+        || msg.contains("-1744")
+        || msg.contains("-10004")
+        || lower.contains("not authorized")
+        || lower.contains("not authorised")
+        || lower.contains("erraeeventnotpermitted")
+        || lower.contains("privilege violation")
+        || lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("access denied")
+        || msg.contains("未授权")
+        || msg.contains("没有权限")
+}
+
+pub(crate) fn is_doc_lookup_timeout_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("document could not be located in microsoft word")
+        || lower.contains("document not open in microsoft word")
+        || lower.contains("timed out waiting for document")
+        || lower.contains("could not be located in microsoft word")
+}
+
+pub(crate) fn classify_export_pdf_error(msg: &str) -> ExportPdfFailureKind {
+    if is_tcc_permission_error(msg) {
+        ExportPdfFailureKind::PermissionDenied
+    } else if is_doc_lookup_timeout_error(msg) {
+        ExportPdfFailureKind::DocumentLookupTimeout
+    } else {
+        ExportPdfFailureKind::Other
+    }
+}
+
+pub(crate) fn format_export_pdf_fallback_error(word_err: &str) -> String {
+    match classify_export_pdf_error(word_err) {
+        ExportPdfFailureKind::PermissionDenied => format!(
+            "Microsoft Word PDF export failed ({word_err}) and LibreOffice is unavailable. Grant Automation/Files permission for Microsoft Word in System Settings > Privacy & Security, or install LibreOffice."
+        ),
+        ExportPdfFailureKind::DocumentLookupTimeout => format!(
+            "Microsoft Word PDF export failed ({word_err}) and LibreOffice is unavailable. Microsoft Word did not surface the opened document before the lookup timeout (Automation permissions appear intact). Retry the export, dismiss any modal dialog in Microsoft Word, or install LibreOffice."
+        ),
+        ExportPdfFailureKind::Other => format!(
+            "Microsoft Word PDF export failed ({word_err}) and LibreOffice is unavailable. Check that Microsoft Word can open and export the document without modal dialogs, or install LibreOffice."
+        ),
+    }
+}
+
+pub(crate) fn build_wait_doc_open_script(abs: &Path, raw_abs: &Path, doc_name: &str) -> String {
     let find_block = applescript_find_doc_block(abs, raw_abs, doc_name);
-    let probe = format!(
+    format!(
         r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
     tell application "Microsoft Word"
         try
@@ -222,22 +307,197 @@ fn wait_until_doc_open(abs: &Path, raw_abs: &Path, doc_name: &str, max_wait: Dur
             else
                 return "YES"
             end if
-        on error
-            return "NO"
+        on error errMsg number errNum
+            return "ERR:" & (errNum as string) & ":" & errMsg
         end try
     end tell
 end timeout"#
-    );
-    let deadline = Instant::now() + max_wait;
-    while Instant::now() < deadline {
-        if let Ok(out) = run_osascript(&probe)
-            && String::from_utf8_lossy(&out.stdout).trim() == "YES"
-        {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(150));
+    )
+}
+
+pub(crate) fn parse_doc_open_probe_output(
+    status_ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<bool, BridgeError> {
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    if !status_ok {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if let Some(err) = stdout.strip_prefix("ERR:") {
+            err.trim()
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            "osascript document probe failed with non-zero exit status"
+        };
+        return Err(BridgeError::Automation(detail.to_string()));
     }
-    false
+    if let Some(err) = stdout.strip_prefix("ERR:") {
+        return Err(BridgeError::Automation(err.trim().to_string()));
+    }
+    match stdout {
+        "YES" => Ok(true),
+        "NO" => Ok(false),
+        _ => Err(BridgeError::Automation(format!(
+            "unexpected osascript document probe output: {stdout}"
+        ))),
+    }
+}
+
+fn wait_until_doc_open(
+    abs: &Path,
+    raw_abs: &Path,
+    doc_name: &str,
+    max_wait: Duration,
+) -> Result<bool, BridgeError> {
+    let probe = build_wait_doc_open_script(abs, raw_abs, doc_name);
+    let deadline = Instant::now() + max_wait;
+    let mut saw_clean_no = false;
+    let mut last_err: Option<BridgeError> = None;
+
+    loop {
+        match run_osascript(&probe) {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                match parse_doc_open_probe_output(out.status.success(), &stdout, &stderr) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {
+                        saw_clean_no = true;
+                    }
+                    Err(BridgeError::Automation(msg)) if is_tcc_permission_error(&msg) => {
+                        return Err(BridgeError::Automation(msg));
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            Err(err) => {
+                if is_tcc_permission_error(&err.to_string()) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(DOC_OPEN_POLL_INTERVAL_MS));
+    }
+
+    if saw_clean_no {
+        Ok(false)
+    } else if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(false)
+    }
+}
+
+fn wait_for_lock_file_clear(doc_path: &Path, max_wait: Duration) {
+    let Some(lock) = lock_file_path(doc_path) else {
+        return;
+    };
+    let deadline = Instant::now() + max_wait;
+    while lock.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn open_and_wait_for_doc(abs: &Path, raw_abs: &Path, doc_name: &str) -> Result<bool, BridgeError> {
+    wait_for_lock_file_clear(abs, LOCK_FILE_SETTLE_WAIT);
+    launch_services_open(abs)?;
+    if wait_until_doc_open(abs, raw_abs, doc_name, DOC_OPEN_INITIAL_WAIT)? {
+        return Ok(true);
+    }
+    launch_services_open(abs)?;
+    wait_until_doc_open(abs, raw_abs, doc_name, DOC_OPEN_RETRY_WAIT)
+}
+
+pub(crate) fn build_export_pdf_script(
+    target_abs: &Path,
+    target_raw: &Path,
+    target_name: &str,
+    tmp_pdf: &Path,
+    was_already_open: bool,
+    close_on_error: bool,
+) -> String {
+    let find_block = applescript_find_doc_block(target_abs, target_raw, target_name);
+    let tmp_pdf_expr = applescript_string_expr(&tmp_pdf.display().to_string());
+    let was_open_flag = if was_already_open { "true" } else { "false" };
+    let close_on_err_flag = if close_on_error && !was_already_open {
+        "true"
+    } else {
+        "false"
+    };
+    format!(
+        r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
+    tell application "Microsoft Word"
+        set targetDoc to missing value
+        try
+            repeat with lookupAttempt from 1 to {EXPORT_PDF_LOOKUP_ATTEMPTS}
+{find_block}
+                if targetDoc is not missing value then
+                    exit repeat
+                end if
+                if lookupAttempt < {EXPORT_PDF_LOOKUP_ATTEMPTS} then
+                    delay {EXPORT_PDF_LOOKUP_DELAY_SECS}
+                end if
+            end repeat
+            if targetDoc is missing value then
+                return "ERR:document could not be located in Microsoft Word"
+            end if
+            save as targetDoc file name ((POSIX file {tmp_pdf_expr}) as text) file format format PDF
+            if not {was_open_flag} then
+                close targetDoc saving no
+            end if
+            return "OK"
+        on error errMsg number errNum
+            if {close_on_err_flag} and targetDoc is not missing value then
+                try
+                    close targetDoc saving no
+                end try
+            end if
+            return "ERR:" & (errNum as string) & ":" & errMsg
+        end try
+    end tell
+end timeout"#
+    )
+}
+
+pub(crate) fn parse_export_pdf_output(
+    status_ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), String> {
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    if status_ok && stdout == "OK" {
+        return Ok(());
+    }
+    if let Some(msg) = stdout.strip_prefix("ERR:") {
+        let trimmed = msg.trim();
+        return Err(if trimmed.is_empty() {
+            "unknown Microsoft Word AppleScript error".to_string()
+        } else {
+            trimmed.to_string()
+        });
+    }
+    if !status_ok {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            "osascript export_pdf failed with non-zero exit status"
+        };
+        return Err(detail.to_string());
+    }
+    Err(format!("unexpected osascript export_pdf output: {stdout}"))
 }
 
 fn build_save_and_close_script(abs: &Path, raw_abs: &Path, doc_name: &str) -> String {
@@ -283,7 +543,7 @@ fn parse_save_and_close_output(
     let stderr = stderr.trim();
     if !status_ok {
         let detail = if !stderr.is_empty() {
-            if stderr.contains("-1743") {
+            if is_tcc_permission_error(stderr) {
                 format!(
                     "osascript save_and_close failed (macOS Automation/TCC permission denied: {stderr}). Grant Automation permission for Microsoft Word in System Settings > Privacy & Security > Automation."
                 )
@@ -332,8 +592,11 @@ fn prepare_locate_target(
         .to_string();
 
     // Open a staged field-safe copy via LaunchServices if Word isn't running or doesn't have it open.
-    let was_already_open = bridge.is_live()
-        && wait_until_doc_open(&abs, &raw_abs, &doc_name, Duration::from_millis(400));
+    let was_already_open = if bridge.is_live() {
+        wait_until_doc_open(&abs, &raw_abs, &doc_name, Duration::from_millis(400))?
+    } else {
+        false
+    };
     let mut staged_guard: Option<TempDirGuard> = None;
     let (target_abs, target_raw, target_name) = if was_already_open {
         (abs, raw_abs, doc_name)
@@ -341,7 +604,7 @@ fn prepare_locate_target(
         if !abs.exists() {
             return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
         }
-        match stage_docx_without_dirty_fields(&abs)? {
+        let (open_abs, open_raw, open_name) = match stage_docx_without_dirty_fields(&abs)? {
             Some((guard, staged_path)) => {
                 staged_guard = Some(guard);
                 let staged_abs =
@@ -351,21 +614,12 @@ fn prepare_locate_target(
                     .and_then(|n| n.to_str())
                     .unwrap_or(&doc_name)
                     .to_string();
-                launch_services_open(&staged_abs)?;
-                let _ = wait_until_doc_open(
-                    &staged_abs,
-                    &staged_path,
-                    &staged_name,
-                    Duration::from_secs(4),
-                );
                 (staged_abs, staged_path, staged_name)
             }
-            None => {
-                launch_services_open(&abs)?;
-                let _ = wait_until_doc_open(&abs, &raw_abs, &doc_name, Duration::from_secs(4));
-                (abs, raw_abs, doc_name)
-            }
-        }
+            None => (abs, raw_abs, doc_name),
+        };
+        let _ = open_and_wait_for_doc(&open_abs, &open_raw, &open_name)?;
+        (open_abs, open_raw, open_name)
     };
 
     Ok(LocateTarget {
@@ -972,13 +1226,11 @@ impl WordBridge for MacOsWordBridge {
                 let retry_phrase = shorten_for_1708_retry(&sanitized);
                 thread::sleep(Duration::from_millis(150));
                 if !target.was_already_open {
-                    launch_services_open(&target.target_abs)?;
-                    let _ = wait_until_doc_open(
+                    let _ = open_and_wait_for_doc(
                         &target.target_abs,
                         &target.target_raw,
                         &target.target_name,
-                        Duration::from_secs(4),
-                    );
+                    )?;
                 }
                 let retry_script = build_locate_phrase_script(
                     &target.target_abs,
@@ -1051,115 +1303,121 @@ impl WordBridge for MacOsWordBridge {
             let raw_abs = absolutize_path(doc_path);
             let abs_doc = fs::canonicalize(&raw_abs).unwrap_or_else(|_| raw_abs.clone());
             if let Some(doc_name) = abs_doc.file_name().and_then(|n| n.to_str()) {
-                let was_already_open = self.is_live()
-                    && wait_until_doc_open(
+                let was_already_open = if self.is_live() {
+                    match wait_until_doc_open(
                         &abs_doc,
                         &raw_abs,
                         doc_name,
                         Duration::from_millis(300),
-                    );
-                let mut _staged_guard: Option<TempDirGuard> = None;
-                let (target_abs, target_raw, target_name) = if was_already_open {
-                    (abs_doc.clone(), raw_abs.clone(), doc_name.to_string())
-                } else {
-                    match stage_docx_without_dirty_fields(&abs_doc) {
-                        Ok(Some((guard, staged_path))) => {
-                            _staged_guard = Some(guard);
-                            let staged_abs = fs::canonicalize(&staged_path)
-                                .unwrap_or_else(|_| staged_path.clone());
-                            let staged_name = staged_abs
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(doc_name)
-                                .to_string();
-                            if let Err(e) = launch_services_open(&staged_abs) {
-                                word_err = Some(e.to_string());
-                            } else {
-                                let _ = wait_until_doc_open(
-                                    &staged_abs,
-                                    &staged_path,
-                                    &staged_name,
-                                    Duration::from_secs(4),
-                                );
-                            }
-                            (staged_abs, staged_path, staged_name)
-                        }
-                        Ok(None) => {
-                            if let Err(e) = launch_services_open(&abs_doc) {
-                                word_err = Some(e.to_string());
-                            } else {
-                                let _ = wait_until_doc_open(
-                                    &abs_doc,
-                                    &raw_abs,
-                                    doc_name,
-                                    Duration::from_secs(4),
-                                );
-                            }
-                            (abs_doc.clone(), raw_abs.clone(), doc_name.to_string())
-                        }
+                    ) {
+                        Ok(open) => open,
                         Err(e) => {
                             word_err = Some(e.to_string());
-                            (abs_doc.clone(), raw_abs.clone(), doc_name.to_string())
+                            false
                         }
                     }
+                } else {
+                    false
+                };
+                let mut _staged_guard: Option<TempDirGuard> = None;
+                let (target_abs, target_raw, target_name) = if word_err.is_some()
+                    || was_already_open
+                {
+                    (abs_doc.clone(), raw_abs.clone(), doc_name.to_string())
+                } else {
+                    let (open_abs, open_raw, open_name) =
+                        match stage_docx_without_dirty_fields(&abs_doc) {
+                            Ok(Some((guard, staged_path))) => {
+                                _staged_guard = Some(guard);
+                                let staged_abs = fs::canonicalize(&staged_path)
+                                    .unwrap_or_else(|_| staged_path.clone());
+                                let staged_name = staged_abs
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(doc_name)
+                                    .to_string();
+                                (staged_abs, staged_path, staged_name)
+                            }
+                            Ok(None) => (abs_doc.clone(), raw_abs.clone(), doc_name.to_string()),
+                            Err(e) => {
+                                word_err = Some(e.to_string());
+                                (abs_doc.clone(), raw_abs.clone(), doc_name.to_string())
+                            }
+                        };
+                    if word_err.is_none() {
+                        match open_and_wait_for_doc(&open_abs, &open_raw, &open_name) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                word_err = Some(format!(
+                                    "document '{open_name}' could not be located in Microsoft Word after waiting for open"
+                                ));
+                            }
+                            Err(e) => {
+                                word_err = Some(e.to_string());
+                            }
+                        }
+                    }
+                    (open_abs, open_raw, open_name)
                 };
 
                 if word_err.is_none() {
-                    let find_block =
-                        applescript_find_doc_block(&target_abs, &target_raw, &target_name);
                     let candidates = build_pdf_temp_candidates(&abs_doc, out_pdf);
-                    let was_open_flag = if was_already_open { "true" } else { "false" };
+                    let candidate_count = candidates.len();
 
-                    for tmp_pdf in candidates {
+                    for (idx, tmp_pdf) in candidates.into_iter().enumerate() {
                         let _guard = TempFileGuard(tmp_pdf.clone());
-                        let tmp_pdf_expr = applescript_string_expr(&tmp_pdf.display().to_string());
-                        let script = format!(
-                            r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
-    tell application "Microsoft Word"
-        try
-{find_block}
-            if targetDoc is missing value then
-                return "ERR:document could not be located in Microsoft Word"
-            end if
-            save as targetDoc file name ((POSIX file {tmp_pdf_expr}) as text) file format format PDF
-            if not {was_open_flag} then
-                close targetDoc saving no
-            end if
-            return "OK"
-        on error errMsg
-            if not {was_open_flag} then
-                try
-                    close targetDoc saving no
-                end try
-            end if
-            return "ERR:" & errMsg
-        end try
-    end tell
-end timeout"#
+                        let is_last = idx + 1 == candidate_count;
+                        let script = build_export_pdf_script(
+                            &target_abs,
+                            &target_raw,
+                            &target_name,
+                            &tmp_pdf,
+                            was_already_open,
+                            is_last,
                         );
 
                         match run_osascript(&script) {
                             Ok(out) => {
-                                let stdout =
-                                    String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                if out.status.success() && stdout == "OK" {
-                                    if fs::metadata(&tmp_pdf).is_ok_and(|m| m.len() > 0) {
-                                        move_file_cross_fs(&tmp_pdf, out_pdf)?;
-                                        return Ok(());
+                                let stdout = String::from_utf8_lossy(&out.stdout);
+                                let stderr = String::from_utf8_lossy(&out.stderr);
+                                match parse_export_pdf_output(
+                                    out.status.success(),
+                                    &stdout,
+                                    &stderr,
+                                ) {
+                                    Ok(()) => {
+                                        if fs::metadata(&tmp_pdf).is_ok_and(|m| m.len() > 0) {
+                                            move_file_cross_fs(&tmp_pdf, out_pdf)?;
+                                            return Ok(());
+                                        }
+                                        word_err = Some(
+                                            "Microsoft Word produced an empty PDF file".to_string(),
+                                        );
                                     }
-                                    word_err = Some(
-                                        "Microsoft Word produced an empty PDF file".to_string(),
-                                    );
-                                } else if let Some(msg) = stdout.strip_prefix("ERR:") {
-                                    word_err = Some(msg.to_string());
-                                } else if !out.status.success() {
-                                    word_err = Some(
-                                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                                    );
+                                    Err(msg) => {
+                                        let kind = classify_export_pdf_error(&msg);
+                                        word_err = Some(msg);
+                                        if matches!(
+                                            kind,
+                                            ExportPdfFailureKind::PermissionDenied
+                                                | ExportPdfFailureKind::DocumentLookupTimeout
+                                        ) {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
-                                word_err = Some(e.to_string());
+                                let msg = e.to_string();
+                                let kind = classify_export_pdf_error(&msg);
+                                word_err = Some(msg);
+                                if matches!(
+                                    kind,
+                                    ExportPdfFailureKind::PermissionDenied
+                                        | ExportPdfFailureKind::DocumentLookupTimeout
+                                ) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1178,9 +1436,8 @@ end timeout"#
                 Ok(())
             }
             Err(BridgeError::UnsupportedPlatform) if word_err.is_some() => {
-                Err(BridgeError::Automation(format!(
-                    "Microsoft Word PDF export failed ({}) and LibreOffice is unavailable. Grant Automation/Files permission for Microsoft Word in System Settings > Privacy & Security, or install LibreOffice.",
-                    word_err.unwrap_or_default()
+                Err(BridgeError::Automation(format_export_pdf_fallback_error(
+                    &word_err.unwrap_or_default(),
                 )))
             }
             Err(e) => Err(e),
@@ -1206,11 +1463,13 @@ end timeout"#
             .and_then(|n| n.to_str())
             .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
 
-        let was_already_open = self.is_live()
-            && wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(300));
+        let was_already_open = if self.is_live() {
+            wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(300))?
+        } else {
+            false
+        };
         if !was_already_open {
-            launch_services_open(&abs)?;
-            let _ = wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_secs(4));
+            let _ = open_and_wait_for_doc(&abs, &raw_abs, doc_name)?;
         }
 
         let find_block = applescript_find_doc_block(&abs, &raw_abs, doc_name);
@@ -1811,5 +2070,169 @@ mod tests {
         assert!(
             matches!(err_1708, BridgeError::Automation(ref m) if m.contains("-1708") && m.contains("second"))
         );
+    }
+
+    #[test]
+    fn applescript_doc_matcher_resolves_posix_files_trailing_separators_and_cjk() {
+        let cjk_doc = Path::new("/tmp/目录/气候论文.docx");
+        let block = applescript_find_doc_block(
+            Path::new("/private/tmp/目录/气候论文.docx"),
+            cjk_doc,
+            "气候论文.docx",
+        );
+        assert!(block.contains("POSIX path of ((POSIX file fnText) as alias)"));
+        assert!(block.contains("POSIX path of (fnText as alias)"));
+        assert!(block.contains("if dPath ends with \"/\" then"));
+        assert!(block.contains("if dPath ends with \":\" then"));
+        assert!(block.contains("POSIX path of ((POSIX file joinedPosix) as alias)"));
+        assert!(block.contains(&applescript_string_expr("/private/tmp/目录/气候论文.docx")));
+        assert!(block.contains(&applescript_string_expr("气候论文.docx")));
+    }
+
+    #[test]
+    fn wait_doc_open_script_and_probe_parser_surface_tcc_errors_instead_of_swallowing() {
+        let p = Path::new("/tmp/sample.docx");
+        let script = build_wait_doc_open_script(p, p, "sample.docx");
+        assert!(script.contains("on error errMsg number errNum"));
+        assert!(script.contains(r#"return "ERR:" & (errNum as string) & ":" & errMsg"#));
+        assert!(script.contains("return \"YES\""));
+        assert!(script.contains("return \"NO\""));
+
+        assert!(parse_doc_open_probe_output(true, "YES\n", "").unwrap());
+        assert!(!parse_doc_open_probe_output(true, "  NO\r\n", "").unwrap());
+
+        let tcc_stderr = parse_doc_open_probe_output(
+            false,
+            "",
+            "execution error: Not authorized to send Apple events to Microsoft Word. (-1743)",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            tcc_stderr,
+            BridgeError::Automation(ref m) if is_tcc_permission_error(m) && m.contains("-1743")
+        ));
+
+        let tcc_stdout = parse_doc_open_probe_output(
+            true,
+            "ERR:-1743:Not authorized to send Apple events to Microsoft Word.",
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            tcc_stdout,
+            BridgeError::Automation(ref m) if is_tcc_permission_error(m)
+        ));
+
+        let empty_out = parse_doc_open_probe_output(true, "", "").unwrap_err();
+        assert!(matches!(
+            empty_out,
+            BridgeError::Automation(ref m) if m.contains("unexpected osascript document probe output")
+        ));
+    }
+
+    #[test]
+    fn export_pdf_script_polls_document_lookup_and_preserves_doc_across_intermediate_candidates() {
+        let doc = Path::new("/private/tmp/sample.docx");
+        let raw_doc = Path::new("/tmp/sample.docx");
+        let tmp_pdf = Path::new("/tmp/wordx-tmp-1.pdf");
+
+        let intermediate =
+            build_export_pdf_script(doc, raw_doc, "sample.docx", tmp_pdf, false, false);
+        assert!(intermediate.contains("repeat with lookupAttempt from 1 to 6"));
+        assert!(intermediate.contains("delay 0.2"));
+        assert!(intermediate.contains("if targetDoc is not missing value then"));
+        assert!(intermediate.contains("exit repeat"));
+        assert!(intermediate.contains("full name of d"));
+        assert!(intermediate.contains("POSIX path of ((POSIX file fnText) as alias)"));
+        assert!(intermediate.contains("on error errMsg number errNum"));
+        assert!(intermediate.contains(r#"return "ERR:" & (errNum as string) & ":" & errMsg"#));
+        assert!(
+            intermediate.contains("if not false then\n                close targetDoc saving no")
+        );
+        assert!(intermediate.contains("if false and targetDoc is not missing value then"));
+
+        let final_cand = build_export_pdf_script(doc, raw_doc, "sample.docx", tmp_pdf, false, true);
+        assert!(final_cand.contains("if true and targetDoc is not missing value then"));
+
+        let already_open_cand =
+            build_export_pdf_script(doc, raw_doc, "sample.docx", tmp_pdf, true, true);
+        assert!(already_open_cand.contains("if not true then"));
+        assert!(already_open_cand.contains("if false and targetDoc is not missing value then"));
+
+        let cjk_script = build_export_pdf_script(
+            Path::new("/tmp/研究/气候.docx"),
+            Path::new("/tmp/研究/气候.docx"),
+            "气候.docx",
+            Path::new("/tmp/研究/导出.pdf"),
+            false,
+            true,
+        );
+        assert!(cjk_script.contains(&applescript_string_expr("/tmp/研究/导出.pdf")));
+        assert!(cjk_script.contains(&applescript_string_expr("气候.docx")));
+        assert!(!cjk_script.contains("导出.pdf"));
+    }
+
+    #[test]
+    fn export_pdf_output_parser_and_error_classifier_distinguish_lookup_races_from_tcc() {
+        assert!(parse_export_pdf_output(true, "OK\n", "").is_ok());
+
+        let lookup_err = parse_export_pdf_output(
+            true,
+            "ERR:document could not be located in Microsoft Word\n",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_export_pdf_error(&lookup_err),
+            ExportPdfFailureKind::DocumentLookupTimeout
+        );
+        let lookup_msg = format_export_pdf_fallback_error(&lookup_err);
+        assert!(lookup_msg.contains("lookup timeout"));
+        assert!(lookup_msg.contains("Automation permissions appear intact"));
+        assert!(!lookup_msg.contains("Grant Automation/Files permission"));
+
+        let wait_timeout_msg = format_export_pdf_fallback_error(
+            "document 'sample.docx' could not be located in Microsoft Word after waiting for open",
+        );
+        assert!(wait_timeout_msg.contains("lookup timeout"));
+        assert!(!wait_timeout_msg.contains("Grant Automation/Files permission"));
+
+        let tcc_err = parse_export_pdf_output(
+            false,
+            "",
+            "execution error: Not authorized to send Apple events to Microsoft Word. (-1743)",
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_export_pdf_error(&tcc_err),
+            ExportPdfFailureKind::PermissionDenied
+        );
+        let tcc_msg = format_export_pdf_fallback_error(&tcc_err);
+        assert!(tcc_msg.contains("Grant Automation/Files permission for Microsoft Word"));
+
+        assert_eq!(
+            classify_export_pdf_error("-1744:User authorization required"),
+            ExportPdfFailureKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_export_pdf_error("-10004:A privilege violation occurred."),
+            ExportPdfFailureKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_export_pdf_error("未授权向“Microsoft Word”发送 Apple 事件。"),
+            ExportPdfFailureKind::PermissionDenied
+        );
+
+        let empty_pdf_err = "Microsoft Word produced an empty PDF file";
+        assert_eq!(
+            classify_export_pdf_error(empty_pdf_err),
+            ExportPdfFailureKind::Other
+        );
+        let other_msg = format_export_pdf_fallback_error(empty_pdf_err);
+        assert!(other_msg.contains("without modal dialogs"));
+        assert!(!other_msg.contains("Grant Automation/Files permission"));
+
+        let unexpected = parse_export_pdf_output(true, "", "").unwrap_err();
+        assert!(unexpected.contains("unexpected osascript export_pdf output"));
     }
 }
