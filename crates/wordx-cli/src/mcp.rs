@@ -5508,6 +5508,7 @@ fn dispatch_tool_with_hashes(
                         .unwrap_or("Cambria Math");
                     let fix_minus = opt_bool(args, "fix_minus", false);
                     let normalize_sty = opt_bool(args, "normalize_sty", true);
+                    let only_minus = opt_bool(args, "only_minus", false);
                     let upright_tokens = parse_str_list_arg(args, "upright_tokens");
                     let scope_query = parse_mcp_scope_query(args)?;
                     let scope = if !opt_bool(args, "all", false)
@@ -5529,6 +5530,7 @@ fn dispatch_tool_with_hashes(
                         font: font.to_string(),
                         fix_minus,
                         normalize_sty,
+                        only_minus,
                         upright_tokens,
                     };
                     let (updated_math, rep) = format_math_in_scope(
@@ -8855,6 +8857,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "cjk_font": { "type": "string" },
                     "fix_minus": { "type": "boolean", "description": "For target=math: convert ASCII '-' inside <m:t> to Unicode minus '−' (U+2212); defaults to false" },
                     "normalize_sty": { "type": "boolean", "description": "For target=math: normalize <m:sty> and split merged operator/Roman-identifier math runs; defaults to true" },
+                    "only_minus": { "type": "boolean", "description": "For target=math: strictly convert ASCII '-' inside <m:t> to Unicode minus '−' (U+2212) without mutating <m:sty> or font tags; defaults to false" },
                     "upright_tokens": { "type": ["string", "array"], "items": { "type": "string" }, "description": "For target=math: additional tokens to force upright (<m:sty m:val=\"p\"/>), comma-separated string or array (e.g. 'O,A,c')" },
                     "text": { "type": "string" },
                     "angle": { "type": "integer" },
@@ -12624,6 +12627,115 @@ mod tests {
         assert_eq!(r2["report"]["minus_fixed"], 1);
         assert_eq!(r2["report"]["ascii_minus_remaining"], 0);
         assert!(r2["report"]["warnings"].as_array().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_format_math_only_minus_and_preserves_variable_products_and_subscripts() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_math_347");
+        let dir = _dir_guard.path().to_path_buf();
+        let docx_path = dir.join("math_347.docx");
+        apply_new(&docx_path, "blank", "a4", Some("Math 347"), None, true).unwrap();
+
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><m:oMath>"#,
+                r#"<m:r><m:rPr><m:sty m:val="plain"/></m:rPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><m:t>sin</m:t></m:r>"#,
+                r#"<m:r><m:t>LP</m:t></m:r><m:r><m:t>=</m:t></m:r><m:r><m:t>Q</m:t></m:r><m:r><m:t>+</m:t></m:r><m:r><m:t>H</m:t></m:r>"#,
+                r#"<m:r><m:t>LE</m:t></m:r><m:r><m:t>≈</m:t></m:r><m:r><m:t>LH</m:t></m:r>"#,
+                r#"<m:sSub><m:e><m:r><m:t>D</m:t></m:r></m:e><m:sub><m:r><m:t>v</m:t></m:r><m:r><m:t>'</m:t></m:r><m:r><m:t>T</m:t></m:r><m:r><m:t>'</m:t></m:r></m:sub></m:sSub>"#,
+                r#"<m:sSub><m:e><m:r><m:t>D</m:t></m:r></m:e><m:sub><m:r><m:t>Q</m:t></m:r></m:sub></m:sSub>"#,
+                r#"<m:r><m:t>x-y</m:t></m:r>"#,
+                r#"</m:oMath></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p_s = docx_path.display().to_string();
+
+        // Pass 1: fix_minus=true, only_minus=true -> converts '-' to '−' without mutating <m:sty> or fonts.
+        let req1 = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "math", "fix_minus": true, "only_minus": true } }
+        });
+        let mut out1 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(format!("{req1}\n").as_bytes()),
+            &mut out1,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resp1: Value =
+            serde_json::from_str(String::from_utf8(out1).unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(
+            resp1["result"]["isError"], false,
+            "unexpected error: {resp1}"
+        );
+        let r1: Value =
+            serde_json::from_str(resp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(r1["report"]["minus_fixed"], 1);
+        assert_eq!(r1["report"]["sty_normalized"], 0);
+        assert_eq!(r1["report"]["fonts_updated"], 0);
+        assert_eq!(r1["report"]["fonts_inserted"], 0);
+
+        let doc_om = DocxPackage::open(&docx_path)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(doc_om.contains("<m:t>x\u{2212}y</m:t>"));
+        assert!(doc_om.contains(r#"<m:sty m:val="plain"/>"#));
+        assert!(doc_om.contains(r#"w:ascii="Times New Roman""#));
+
+        // Pass 2: normal format_apply target=math -> preserves italic LP, LE, LH, T, Q.
+        let req2 = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "math", "fix_minus": true } }
+        });
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(format!("{req2}\n").as_bytes()),
+            &mut out2,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resp2: Value =
+            serde_json::from_str(String::from_utf8(out2).unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(
+            resp2["result"]["isError"], false,
+            "unexpected error: {resp2}"
+        );
+
+        let doc_after = DocxPackage::open(&docx_path)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        for var_tok in ["LP", "LE", "LH", "T", "Q"] {
+            assert!(
+                !doc_after.contains(&format!(r#"<m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{var_tok}</m:t>"#)),
+                "{var_tok} should stay italic: {doc_after}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

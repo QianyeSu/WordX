@@ -20,6 +20,8 @@ pub struct MathFormatOptions {
     pub fix_minus: bool,
     pub normalize_sty: bool,
     #[serde(default)]
+    pub only_minus: bool,
+    #[serde(default)]
     pub upright_tokens: Vec<String>,
 }
 
@@ -29,6 +31,7 @@ impl Default for MathFormatOptions {
             font: "Cambria Math".to_string(),
             fix_minus: false,
             normalize_sty: true,
+            only_minus: false,
             upright_tokens: Vec::new(),
         }
     }
@@ -429,8 +432,7 @@ const CHEMICAL_ELEMENTS_2: &[&str] = &[
 ];
 
 const KNOWN_2LETTER_ROMAN_TOKENS: &[&str] = &[
-    "ln", "tr", "Re", "Im", "eq", "up", "dn", "in", "sw", "lw", "sh", "lh", "ke", "pe", "oc", "at",
-    "cr", "ef", "to", "st",
+    "ln", "lg", "tr", "Re", "Im", "Hz", "dB", "kW", "MW", "GW", "kJ", "MJ", "eV",
 ];
 
 fn is_pure_plain_math_token(s: &str) -> bool {
@@ -494,17 +496,6 @@ fn should_be_plain_math_token(s: &str, in_sub: bool, extra_upright: &[String]) -
     if is_pure_plain_math_token(s) {
         return true;
     }
-    if trimmed
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_uppercase)
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        && trimmed.bytes().filter(u8::is_ascii_uppercase).count() >= 2
-    {
-        return true;
-    }
     if is_chemical_formula(trimmed) {
         return true;
     }
@@ -514,18 +505,8 @@ fn should_be_plain_math_token(s: &str, in_sub: bool, extra_upright: &[String]) -
     if KNOWN_2LETTER_ROMAN_TOKENS.contains(&trimmed) {
         return true;
     }
-    if in_sub {
-        if trimmed.len() >= 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return true;
-        }
-        if trimmed.len() == 1 {
-            let b = trimmed.as_bytes()[0];
-            if b.is_ascii_uppercase()
-                && !matches!(b, b'I' | b'J' | b'K' | b'M' | b'N' | b'X' | b'Y' | b'Z')
-            {
-                return true;
-            }
-        }
+    if in_sub && trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_lowercase()) {
+        return true;
     }
     false
 }
@@ -909,6 +890,9 @@ pub fn normalize_omml_xml_in_spans(
     } else {
         opts.font.trim()
     };
+    let effective_fix_minus = opts.fix_minus || opts.only_minus;
+    let effective_normalize_sty = opts.normalize_sty && !opts.only_minus;
+    let normalize_fonts = !opts.only_minus;
 
     let sorted_targets = sort_target_paras(target_paras);
     let mut rep = MathFormatReport {
@@ -1124,19 +1108,21 @@ pub fn normalize_omml_xml_in_spans(
                 }
                 match e.name().as_ref() {
                     "m:ctrlPr" if cur_mr.is_none() => {
-                        patches.replace(
-                            ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            },
-                            format!(
-                                "<m:ctrlPr><w:rPr>{}</w:rPr></m:ctrlPr>",
-                                canonical_rfonts_xml(target_font)
-                            ),
-                        );
-                        rep.fonts_inserted += 1;
-                        if let Some(p_idx) = active_math_para {
-                            rep.patched_paras.push(p_idx);
+                        if normalize_fonts {
+                            patches.replace(
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                format!(
+                                    "<m:ctrlPr><w:rPr>{}</w:rPr></m:ctrlPr>",
+                                    canonical_rfonts_xml(target_font)
+                                ),
+                            );
+                            rep.fonts_inserted += 1;
+                            if let Some(p_idx) = active_math_para {
+                                rep.patched_paras.push(p_idx);
+                            }
                         }
                     }
                     "m:rPr" if cur_mr.as_ref().is_some_and(|mr| !mr.in_wrpr && !mr.in_mt) => {
@@ -1398,7 +1384,9 @@ pub fn normalize_omml_xml_in_spans(
                             }
                         }
                         "m:ctrlPr" if cur_mr.is_none() => {
-                            if let Some(ctrl) = cur_ctrl.take() {
+                            if let Some(ctrl) = cur_ctrl.take()
+                                && normalize_fonts
+                            {
                                 let before = patches.len();
                                 if let Some(wrpr) = ctrl.wrpr.as_ref() {
                                     process_wrpr(wrpr, target_font, &mut patches, &mut rep);
@@ -1422,7 +1410,7 @@ pub fn normalize_omml_xml_in_spans(
                         "m:r" => {
                             if let Some(mr) = cur_mr.take() {
                                 let before = patches.len();
-                                let can_split = opts.normalize_sty
+                                let can_split = effective_normalize_sty
                                     && !mr.has_nor
                                     && mr.sty_span.is_none()
                                     && !mr.has_rpr_change
@@ -1461,7 +1449,7 @@ pub fn normalize_omml_xml_in_spans(
                                             mr.wrpr.as_ref(),
                                             &opts.upright_tokens,
                                         );
-                                        let seg_text = if opts.fix_minus && seg.contains('-') {
+                                        let seg_text = if effective_fix_minus && seg.contains('-') {
                                             rep.minus_fixed += seg.matches('-').count();
                                             seg.replace('-', "\u{2212}")
                                         } else {
@@ -1487,7 +1475,9 @@ pub fn normalize_omml_xml_in_spans(
                                         }
                                         rebuilt.push_str("</m:r>");
                                     }
-                                    if !opts.fix_minus && has_disallowed_ascii_minus(&mr.mt_text) {
+                                    if !effective_fix_minus
+                                        && has_disallowed_ascii_minus(&mr.mt_text)
+                                    {
                                         let cnt: usize =
                                             mr.mt_text_spans.iter().map(|(_, c)| *c).sum();
                                         rep.ascii_minus_remaining += cnt;
@@ -1501,117 +1491,153 @@ pub fn normalize_omml_xml_in_spans(
                                     );
                                     rep.runs_split += 1;
                                 } else {
-                                    let desired_sty: Option<&'static str> = if opts.normalize_sty
-                                        && !mr.has_nor
-                                        && mr.sty_span.is_none()
-                                    {
-                                        desired_sty_for_token(
-                                            &mr.mt_text,
-                                            mr.in_sub,
-                                            mr.wrpr.as_ref(),
-                                            &opts.upright_tokens,
-                                        )
-                                    } else {
-                                        None
-                                    };
-
-                                    let rfonts = canonical_rfonts_xml(target_font);
-                                    match (mr.mrpr_empty_span, mr.mrpr_after_end, mr.wrpr.as_ref())
-                                    {
-                                        (None, None, None) => {
-                                            let mut ins = String::new();
-                                            if let Some(sty) = desired_sty {
-                                                ins.push_str(&format!(
-                                                    r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
-                                                ));
-                                                rep.sty_normalized += 1;
-                                            }
-                                            ins.push_str(&format!("<w:rPr>{rfonts}</w:rPr>"));
-                                            rep.fonts_inserted += 1;
-                                            patches.insert_at(mr.open_tag_end, ins);
-                                        }
-                                        (None, None, Some(wrpr)) => {
-                                            if let Some(sty) = desired_sty {
-                                                patches.insert_at(
-                                                    mr.open_tag_end,
-                                                    format!(
-                                                        r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
-                                                    ),
-                                                );
-                                                rep.sty_normalized += 1;
-                                            }
-                                            process_wrpr(wrpr, target_font, &mut patches, &mut rep);
-                                        }
-                                        (Some(mrpr_span), _, None) => {
-                                            if let Some(sty) = desired_sty {
-                                                patches.replace(
-                                                    mrpr_span,
-                                                    format!(
-                                                        r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr><w:rPr>{rfonts}</w:rPr>"#
-                                                    ),
-                                                );
-                                                rep.sty_normalized += 1;
+                                    if normalize_fonts || effective_normalize_sty {
+                                        let desired_sty: Option<&'static str> =
+                                            if effective_normalize_sty
+                                                && !mr.has_nor
+                                                && mr.sty_span.is_none()
+                                            {
+                                                desired_sty_for_token(
+                                                    &mr.mt_text,
+                                                    mr.in_sub,
+                                                    mr.wrpr.as_ref(),
+                                                    &opts.upright_tokens,
+                                                )
                                             } else {
-                                                patches.insert_at(
-                                                    mrpr_span.end,
-                                                    format!("<w:rPr>{rfonts}</w:rPr>"),
-                                                );
-                                            }
-                                            rep.fonts_inserted += 1;
-                                        }
-                                        (Some(mrpr_span), _, Some(wrpr)) => {
-                                            if let Some(sty) = desired_sty {
-                                                patches.replace(
-                                                    mrpr_span,
-                                                    format!(
+                                                None
+                                            };
+
+                                        let rfonts = canonical_rfonts_xml(target_font);
+                                        match (
+                                            mr.mrpr_empty_span,
+                                            mr.mrpr_after_end,
+                                            mr.wrpr.as_ref(),
+                                        ) {
+                                            (None, None, None) => {
+                                                let mut ins = String::new();
+                                                if let Some(sty) = desired_sty {
+                                                    ins.push_str(&format!(
                                                         r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
-                                                    ),
-                                                );
-                                                rep.sty_normalized += 1;
+                                                    ));
+                                                    rep.sty_normalized += 1;
+                                                }
+                                                if normalize_fonts {
+                                                    ins.push_str(&format!(
+                                                        "<w:rPr>{rfonts}</w:rPr>"
+                                                    ));
+                                                    rep.fonts_inserted += 1;
+                                                }
+                                                if !ins.is_empty() {
+                                                    patches.insert_at(mr.open_tag_end, ins);
+                                                }
                                             }
-                                            process_wrpr(wrpr, target_font, &mut patches, &mut rep);
-                                        }
-                                        (None, Some(after_mrpr), wrpr_opt) => {
-                                            if let Some((span, cur_val)) = mr.sty_span.as_ref() {
-                                                if opts.normalize_sty
-                                                    && let Some(norm) =
-                                                        normalize_sty_val(cur_val.as_deref())
-                                                {
-                                                    patches.replace(
-                                                        *span,
-                                                        format!(r#"<m:sty m:val="{norm}"/>"#),
+                                            (None, None, Some(wrpr)) => {
+                                                if let Some(sty) = desired_sty {
+                                                    patches.insert_at(
+                                                        mr.open_tag_end,
+                                                        format!(
+                                                            r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
+                                                        ),
                                                     );
                                                     rep.sty_normalized += 1;
                                                 }
-                                            } else if let Some(sty) = desired_sty
-                                                && let Some(end_mrpr) = mr.mrpr_end_tag_start
-                                            {
-                                                let pos = mr.mrpr_post_sty_pos.unwrap_or(end_mrpr);
-                                                patches.insert_at(
-                                                    pos,
-                                                    format!(r#"<m:sty m:val="{sty}"/>"#),
-                                                );
-                                                rep.sty_normalized += 1;
+                                                if normalize_fonts {
+                                                    process_wrpr(
+                                                        wrpr,
+                                                        target_font,
+                                                        &mut patches,
+                                                        &mut rep,
+                                                    );
+                                                }
                                             }
-                                            if let Some(wrpr) = wrpr_opt {
-                                                process_wrpr(
-                                                    wrpr,
-                                                    target_font,
-                                                    &mut patches,
-                                                    &mut rep,
-                                                );
-                                            } else {
-                                                patches.insert_at(
-                                                    after_mrpr,
-                                                    format!("<w:rPr>{rfonts}</w:rPr>"),
-                                                );
-                                                rep.fonts_inserted += 1;
+                                            (Some(mrpr_span), _, None) => {
+                                                if let Some(sty) = desired_sty {
+                                                    let font_xml = if normalize_fonts {
+                                                        rep.fonts_inserted += 1;
+                                                        format!("<w:rPr>{rfonts}</w:rPr>")
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    patches.replace(
+                                                        mrpr_span,
+                                                        format!(
+                                                            r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>{font_xml}"#
+                                                        ),
+                                                    );
+                                                    rep.sty_normalized += 1;
+                                                } else if normalize_fonts {
+                                                    patches.insert_at(
+                                                        mrpr_span.end,
+                                                        format!("<w:rPr>{rfonts}</w:rPr>"),
+                                                    );
+                                                    rep.fonts_inserted += 1;
+                                                }
+                                            }
+                                            (Some(mrpr_span), _, Some(wrpr)) => {
+                                                if let Some(sty) = desired_sty {
+                                                    patches.replace(
+                                                        mrpr_span,
+                                                        format!(
+                                                            r#"<m:rPr><m:sty m:val="{sty}"/></m:rPr>"#
+                                                        ),
+                                                    );
+                                                    rep.sty_normalized += 1;
+                                                }
+                                                if normalize_fonts {
+                                                    process_wrpr(
+                                                        wrpr,
+                                                        target_font,
+                                                        &mut patches,
+                                                        &mut rep,
+                                                    );
+                                                }
+                                            }
+                                            (None, Some(after_mrpr), wrpr_opt) => {
+                                                if let Some((span, cur_val)) = mr.sty_span.as_ref()
+                                                {
+                                                    if effective_normalize_sty
+                                                        && let Some(norm) =
+                                                            normalize_sty_val(cur_val.as_deref())
+                                                    {
+                                                        patches.replace(
+                                                            *span,
+                                                            format!(r#"<m:sty m:val="{norm}"/>"#),
+                                                        );
+                                                        rep.sty_normalized += 1;
+                                                    }
+                                                } else if let Some(sty) = desired_sty
+                                                    && let Some(end_mrpr) = mr.mrpr_end_tag_start
+                                                {
+                                                    let pos =
+                                                        mr.mrpr_post_sty_pos.unwrap_or(end_mrpr);
+                                                    patches.insert_at(
+                                                        pos,
+                                                        format!(r#"<m:sty m:val="{sty}"/>"#),
+                                                    );
+                                                    rep.sty_normalized += 1;
+                                                }
+                                                if normalize_fonts {
+                                                    if let Some(wrpr) = wrpr_opt {
+                                                        process_wrpr(
+                                                            wrpr,
+                                                            target_font,
+                                                            &mut patches,
+                                                            &mut rep,
+                                                        );
+                                                    } else {
+                                                        patches.insert_at(
+                                                            after_mrpr,
+                                                            format!("<w:rPr>{rfonts}</w:rPr>"),
+                                                        );
+                                                        rep.fonts_inserted += 1;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
 
                                     if !mr.has_nor && has_disallowed_ascii_minus(&mr.mt_text) {
-                                        if opts.fix_minus {
+                                        if effective_fix_minus {
                                             for (span, minus_cnt) in &mr.mt_text_spans {
                                                 let raw_slice = &xml[span.start..span.end];
                                                 let fixed = if raw_slice.contains('-') {
@@ -1657,7 +1683,7 @@ pub fn normalize_omml_xml_in_spans(
 
     if rep.ascii_minus_remaining > 0 {
         rep.warnings.push(format!(
-            "{} ASCII hyphen '-' character(s) (OMML003) remain inside math <m:t> runs because `fix_minus` is false; pass `--fix-minus` (CLI) or `fix_minus: true` (MCP) to convert them to Unicode minus '−' (U+2212)",
+            "{} ASCII hyphen '-' character(s) (OMML003) remain inside math <m:t> runs because `fix_minus` is false; pass `--fix-minus` (or `--fix-minus --only-minus` to preserve existing <m:sty>/font tags) in CLI, or `fix_minus: true` / `only_minus: true` in MCP, to convert them to Unicode minus '−' (U+2212)",
             rep.ascii_minus_remaining
         ));
     }
@@ -1997,8 +2023,6 @@ mod tests {
     fn issue_334_roman_identifiers_subscripts_and_upright_tokens() {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
-            r#"<m:r><m:t>SH</m:t></m:r>"#,
-            r#"<m:r><m:t>LH</m:t></m:r>"#,
             r#"<m:r><m:t>TOA</m:t></m:r>"#,
             r#"<m:r><m:t>CO2</m:t></m:r>"#,
             r#"<m:r><m:t>O2</m:t></m:r>"#,
@@ -2027,13 +2051,13 @@ mod tests {
             font: "Cambria Math".to_string(),
             fix_minus: true,
             normalize_sty: true,
-            upright_tokens: vec!["c".to_string()],
+            upright_tokens: vec!["c".to_string(), "O".to_string(), "A".to_string()],
+            ..Default::default()
         };
         let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
 
         for tok in [
-            "SH", "LH", "TOA", "CO2", "O2", "O3", "N2", "Na2", "sin", "net", "eff", "ln", "Re",
-            "c", "ab",
+            "TOA", "CO2", "O2", "O3", "N2", "Na2", "sin", "net", "eff", "ln", "Re", "c", "ab",
         ] {
             assert!(
                 updated.contains(&format!(
@@ -2042,15 +2066,12 @@ mod tests {
                 "expected upright sty for {tok}: {updated}"
             );
         }
-        // Outside <m:sub>, single letters `x` and `O` remain italic (no <m:sty>).
+        // Single letter `x` remains italic (no <m:sty>).
         assert!(updated.contains(
             r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>x</m:t></m:r>"#
         ));
-        assert!(updated.contains(
-            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>O</m:t></m:r>"#
-        ));
-        // Inside <m:sub>, descriptive uppercase letters O, A, S, E get upright sty, while index I and lowercase i remain italic.
-        for sub_tok in ["O", "A", "S", "E"] {
+        // Tokens listed in `upright_tokens` (O, A) get upright sty in subscripts, while un-listed single-letter subscripts (S, E, I, i) remain italic.
+        for sub_tok in ["O", "A"] {
             assert!(
                 updated.contains(&format!(
                     r#"<m:sub><m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{sub_tok}</m:t></m:r></m:sub>"#
@@ -2058,13 +2079,12 @@ mod tests {
                 "expected upright subscript for {sub_tok}: {updated}"
             );
         }
-        assert!(updated.contains(
-            r#"<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>I</m:t></m:r></m:sub>"#
-        ));
-        assert!(updated.contains(
-            r#"<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>i</m:t></m:r></m:sub>"#
-        ));
-        // Inside <m:sup>, single uppercase `S` is NOT in <m:sub>, so remains italic.
+        for sub_tok in ["S", "E", "I", "i"] {
+            assert!(updated.contains(&format!(
+                r#"<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{sub_tok}</m:t></m:r></m:sub>"#
+            )));
+        }
+        // Inside <m:sup>, single uppercase `S` remains italic.
         assert!(updated.contains(
             r#"<m:sup><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>S</m:t></m:r></m:sup>"#
         ));
@@ -2080,8 +2100,8 @@ mod tests {
     fn issue_334_splits_merged_operator_identifier_runs_and_preserves_wrpr_children() {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
-            r#"<m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr><m:t>x+SH-LH</m:t></m:r>"#,
-            r#"<m:r><m:t>+SH+LH</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr><m:t>x+TOA-eff</m:t></m:r>"#,
+            r#"<m:r><m:t>+TOA+eff</m:t></m:r>"#,
             r#"<m:r><m:t>lat-p</m:t></m:r>"#,
             r#"<m:r><m:t>φ-p</m:t></m:r>"#,
             r#"</m:oMath></w:p></w:body></w:document>"#,
@@ -2091,7 +2111,7 @@ mod tests {
             font: "Cambria Math".to_string(),
             fix_minus: true,
             normalize_sty: true,
-            upright_tokens: Vec::new(),
+            ..Default::default()
         };
         let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
         assert_eq!(rep.runs_split, 2);
@@ -2099,7 +2119,7 @@ mod tests {
         assert_eq!(rep.ascii_minus_remaining, 0);
         assert!(rep.warnings.is_empty());
 
-        // Merged `x+SH-LH` splits into italic `x` and upright `+`, `SH`, `−`, `LH`,
+        // Merged `x+TOA-eff` splits into italic `x` and upright `+`, `TOA`, `−`, `eff`,
         // preserving `<w:color>` and `<w:sz>` while upgrading `<w:rFonts>`.
         let expected_wrpr = r#"<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr>"#;
         assert!(updated.contains(&format!(r#"<m:r>{expected_wrpr}<m:t>x</m:t></m:r>"#)));
@@ -2107,13 +2127,13 @@ mod tests {
             r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>+</m:t></m:r>"#
         )));
         assert!(updated.contains(&format!(
-            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>SH</m:t></m:r>"#
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>TOA</m:t></m:r>"#
         )));
         assert!(updated.contains(&format!(
             r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>−</m:t></m:r>"#
         )));
         assert!(updated.contains(&format!(
-            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>LH</m:t></m:r>"#
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr>{expected_wrpr}<m:t>eff</m:t></m:r>"#
         )));
         // Coordinate pairs remain unsplit and keep ASCII hyphen.
         assert!(updated.contains("<m:t>lat-p</m:t>"));
@@ -2132,7 +2152,7 @@ mod tests {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>"#,
             r#"<m:oMath>"#,
-            r#"<m:r><m:t>x+SH-LH</m:t></m:r>"#,
+            r#"<m:r><m:t>x+TOA-eff</m:t></m:r>"#,
             r#"<m:r><m:t>-1</m:t></m:r>"#,
             r#"<m:r><m:t>lat-p</m:t></m:r>"#,
             r#"<m:r><m:t>φ-p</m:t></m:r>"#,
@@ -2146,7 +2166,7 @@ mod tests {
         let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
         assert_eq!(rep.runs_split, 1);
         assert_eq!(rep.minus_fixed, 0);
-        assert_eq!(rep.ascii_minus_remaining, 2); // `x+SH-LH` and `-1`; skips lat-p, φ-p, multi-model, Fallback
+        assert_eq!(rep.ascii_minus_remaining, 2); // `x+TOA-eff` and `-1`; skips lat-p, φ-p, multi-model, Fallback
         assert_eq!(rep.warnings.len(), 1);
         assert!(
             rep.warnings[0].contains("--fix-minus"),
@@ -2161,5 +2181,92 @@ mod tests {
         assert_eq!(rep2.total_patches, 0);
         assert_eq!(rep2.ascii_minus_remaining, 2);
         assert_eq!(rep2.warnings.len(), 1);
+    }
+
+    #[test]
+    fn issue_347_preserves_italic_products_and_single_letter_subscripts_and_supports_only_minus() {
+        let xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
+            r#"<m:r><m:t>LP</m:t></m:r>"#,
+            r#"<m:r><m:t>=</m:t></m:r>"#,
+            r#"<m:r><m:t>Q</m:t></m:r>"#,
+            r#"<m:r><m:t>+</m:t></m:r>"#,
+            r#"<m:r><m:t>H</m:t></m:r>"#,
+            r#"<m:r><m:t>LE</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>≈</m:t></m:r>"#,
+            r#"<m:r><m:t>LH</m:t></m:r>"#,
+            r#"<m:r><m:t>Δ</m:t></m:r>"#,
+            r#"<m:sSub><m:e><m:r><m:t>D</m:t></m:r></m:e><m:sub><m:r><m:t>v</m:t></m:r><m:r><m:t>'</m:t></m:r><m:r><m:t>T</m:t></m:r><m:r><m:t>'</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSub><m:e><m:r><m:t>D</m:t></m:r></m:e><m:sub><m:r><m:t>v'T'</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:sSub><m:e><m:r><m:t>D</m:t></m:r></m:e><m:sub><m:r><m:t>Q</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:r><m:t>x-y</m:t></m:r>"#,
+            r#"</m:oMath></w:p></w:body></w:document>"#,
+        );
+
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+            only_minus: false,
+            upright_tokens: Vec::new(),
+        };
+        let (updated, rep) = normalize_omml_xml(xml, &opts).unwrap();
+        assert_eq!(rep.minus_fixed, 1);
+
+        // Multi-letter uppercase variable products (LP, LE, LH) stay italic (no <m:sty m:val="p"/>).
+        for var_prod in ["LP", "LE", "LH", "Q", "H"] {
+            assert!(
+                updated.contains(&format!(
+                    r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{var_prod}</m:t></m:r>"#
+                )),
+                "expected {var_prod} to remain italic: {updated}"
+            );
+        }
+        // Operators `=` and `+` still get upright <m:sty m:val="p"/>.
+        for op in ["=", "+"] {
+            assert!(updated.contains(&format!(
+                r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>{op}</m:t></m:r>"#
+            )));
+        }
+        // Single-letter variable subscripts `T`, `Q`, and `v'T'` stay italic.
+        assert!(updated.contains(
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>T</m:t></m:r>"#
+        ));
+        assert!(updated.contains(
+            r#"<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>v'T'</m:t></m:r></m:sub>"#
+        ));
+        assert!(updated.contains(
+            r#"<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>Q</m:t></m:r></m:sub>"#
+        ));
+        assert!(updated.contains("<m:t>x\u{2212}y</m:t>"));
+
+        // Now verify `only_minus: true`: converts `-` -> `−` strictly without mutating `<m:sty>` or `<w:rFonts>`.
+        let only_minus_xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
+            r#"<m:r><m:rPr><m:sty m:val="plain"/></m:rPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><m:t>sin</m:t></m:r>"#,
+            r#"<m:r><m:t>x - sin</m:t></m:r>"#,
+            r#"<m:r><m:t>-1</m:t></m:r>"#,
+            r#"<m:r><m:t>lat-p</m:t></m:r>"#,
+            r#"</m:oMath></w:p></w:body></w:document>"#,
+        );
+        let om_opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+            only_minus: true,
+            upright_tokens: vec!["x".to_string()],
+        };
+        let (om_updated, om_rep) = normalize_omml_xml(only_minus_xml, &om_opts).unwrap();
+        assert_eq!(om_rep.minus_fixed, 2);
+        assert_eq!(om_rep.sty_normalized, 0);
+        assert_eq!(om_rep.fonts_updated, 0);
+        assert_eq!(om_rep.fonts_inserted, 0);
+        assert_eq!(om_rep.runs_split, 0);
+        assert_eq!(om_rep.total_patches, 2);
+        assert!(om_updated.contains(r#"<m:sty m:val="plain"/>"#));
+        assert!(om_updated.contains(r#"w:ascii="Times New Roman""#));
+        assert!(om_updated.contains("<m:t>x \u{2212} sin</m:t>"));
+        assert!(om_updated.contains("<m:t>\u{2212}1</m:t>"));
+        assert!(om_updated.contains("<m:t>lat-p</m:t>"));
     }
 }

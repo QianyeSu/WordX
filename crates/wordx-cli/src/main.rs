@@ -4393,12 +4393,15 @@ enum FormatCmd {
         /// Target OMML math font family
         #[arg(long, default_value = "Cambria Math")]
         font: String,
-        /// Replace ASCII `-` inside `<m:t>` with Unicode minus U+2212 (`−`); defaults to `false` unless `--fix-minus` is passed
+        /// Replace ASCII `-` inside `<m:t>` with Unicode minus U+2212 (`−`); defaults to `false` unless `--fix-minus` (or `--only-minus`) is passed
         #[arg(long)]
         fix_minus: bool,
         /// Normalize `<m:sty>` style tags on math runs and split merged operator+identifier runs (default `true`)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         normalize_sty: bool,
+        /// With `--fix-minus` (or standalone), strictly convert ASCII `-` inside `<m:t>` to Unicode minus U+2212 (`−`) without mutating `<m:sty>` or math font tags
+        #[arg(long)]
+        only_minus: bool,
         /// Additional tokens to force upright (`<m:sty m:val="p"/>`), comma-separated (e.g. `--upright-tokens O,A,c`)
         #[arg(long, value_delimiter = ',')]
         upright_tokens: Vec<String>,
@@ -5910,6 +5913,7 @@ fn run_main() -> u8 {
                 font,
                 fix_minus,
                 normalize_sty,
+                only_minus,
                 upright_tokens,
                 commit,
                 json,
@@ -5924,6 +5928,7 @@ fn run_main() -> u8 {
                 &font,
                 fix_minus,
                 normalize_sty,
+                only_minus,
                 &upright_tokens,
                 make_commit_args(&commit, &cfg),
                 json,
@@ -9135,6 +9140,7 @@ mod tests {
                         "--section",
                         "Model",
                         "--fix-minus",
+                        "--only-minus",
                     ])
                     .is_ok()
                 );
