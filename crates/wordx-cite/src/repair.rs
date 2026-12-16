@@ -4,16 +4,15 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, RunBuilder, escape_xml_text, verify_well_formed_xml,
-};
+use wordx_span::{ByteSpan, DocumentIndex, PatchSet, RunBuilder, verify_well_formed_xml};
 
 use crate::CiteError;
 use crate::audit::detect_zotero_modified_lock;
 use crate::backend::generate_citation_id;
 use crate::bib_sync::{
-    build_field_xml_from_payload, contains_revision_tag, csl_html_to_ooxml_runs,
-    extract_field_run_style, format_author_year_items, strip_csl_inline_html,
+    FieldRunKind, build_chunked_instr_runs, build_field_xml_from_payload, contains_revision_tag,
+    csl_html_to_ooxml_runs, extract_field_run_style, format_author_year_items, is_simple_field,
+    patch_field_run_region, preserve_markers_around_field, strip_csl_inline_html,
     update_payload_properties,
 };
 use crate::custom_props::{
@@ -386,24 +385,30 @@ pub fn repair_citations_in_parts_with_options(
         let mut patched_this_field = false;
 
         let is_simple = is_simple_field(field_slice, pf.begin_run_span, pf.separate_run_span);
-        if props_need_backfill || pf.separate_run_span.is_none() || is_simple {
-            if pf.in_revision || contains_revision_tag(field_slice) {
-                report.warnings.push(format!(
-                    "{}: field {} overlaps Track Changes; skipped structural field rebuild",
-                    part_name, pf.field_index
-                ));
-                continue;
-            }
+        if (props_need_backfill
+            || pf.separate_run_span.is_none()
+            || pf.end_run_span.is_none()
+            || is_simple)
+            && (pf.in_revision || contains_revision_tag(field_slice))
+        {
+            report.warnings.push(format!(
+                "{}: field {} overlaps Track Changes; skipped structural field rebuild",
+                part_name, pf.field_index
+            ));
+            continue;
+        }
+        if pf.separate_run_span.is_none() || pf.end_run_span.is_none() || is_simple {
             let final_disp = target_display_opt
                 .clone()
                 .unwrap_or_else(|| pf.display_text.clone());
             let rebuilt =
                 build_field_xml_from_payload(&pf.payload, &final_disp, superscript, &run_style)?;
-            part_patches[pf.part_idx].replace(pf.full_span, rebuilt);
+            let replacement = preserve_markers_around_field(field_slice, rebuilt);
+            part_patches[pf.part_idx].replace(pf.full_span, replacement);
             patched_this_field = true;
         } else {
             let sep_span = pf.separate_run_span.expect("checked Some above");
-            let end_span = pf.end_run_span.expect("balanced field has end_run_span");
+            let end_span = pf.end_run_span.expect("checked Some above");
             if pf.begin_run_span.end > sep_span.start || sep_span.end > end_span.start {
                 report.warnings.push(format!(
                     "{}: field {} has overlapping field spans; skipped",
@@ -412,7 +417,7 @@ pub fn repair_citations_in_parts_with_options(
                 continue;
             }
 
-            if rtf_changed || need_id_reassign {
+            if rtf_changed || need_id_reassign || props_need_backfill {
                 let instr_span = ByteSpan {
                     start: pf.begin_run_span.end,
                     end: sep_span.start,
@@ -424,14 +429,20 @@ pub fn repair_citations_in_parts_with_options(
                         part_name, pf.field_index
                     ));
                 } else {
-                    let json_out = if need_id_reassign {
+                    let json_out = if need_id_reassign || props_need_backfill {
                         serde_json::to_string(&pf.payload)?
                     } else {
                         pf.sanitized_json.clone()
                     };
                     let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_out} ");
                     let instr_xml = build_chunked_instr_runs(&full_instr, &run_style);
-                    part_patches[pf.part_idx].replace(instr_span, instr_xml);
+                    patch_field_run_region(
+                        xml,
+                        instr_span,
+                        FieldRunKind::Instr,
+                        &instr_xml,
+                        &mut part_patches[pf.part_idx],
+                    )?;
                     patched_this_field = true;
                 }
             }
@@ -454,7 +465,13 @@ pub fn repair_citations_in_parts_with_options(
                         run_style.clone()
                     };
                     let disp_run = csl_html_to_ooxml_runs(target_disp, &disp_style, superscript);
-                    part_patches[pf.part_idx].replace(disp_span, disp_run);
+                    patch_field_run_region(
+                        xml,
+                        disp_span,
+                        FieldRunKind::Display,
+                        &disp_run,
+                        &mut part_patches[pf.part_idx],
+                    )?;
                     patched_this_field = true;
                 }
             }
@@ -607,25 +624,6 @@ pub fn sanitize_zotero_json_rtf_escapes(raw: &str) -> (String, usize) {
     }
 
     (out, fixed)
-}
-
-fn build_chunked_instr_runs(full_instr: &str, style: &wordx_span::RunStyle) -> String {
-    let field_rpr = RunBuilder::from_style("", style).build_rpr_xml();
-    let chars: Vec<char> = full_instr.chars().collect();
-    let mut instr_runs = String::new();
-    for chunk in chars.chunks(512) {
-        let s: String = chunk.iter().collect();
-        let escaped = escape_xml_text(&s);
-        let space_attr = if s.starts_with(' ') || s.ends_with(' ') {
-            r#" xml:space="preserve""#
-        } else {
-            ""
-        };
-        instr_runs.push_str(&format!(
-            "<w:r>{field_rpr}<w:instrText{space_attr}>{escaped}</w:instrText></w:r>"
-        ));
-    }
-    instr_runs
 }
 
 fn payload_wants_superscript(payload: &Value, field_slice: &str) -> bool {
@@ -1164,10 +1162,6 @@ fn repair_endnote_field_if_needed(
             display_text,
         });
     }
-}
-
-fn is_simple_field(field_slice: &str, begin: ByteSpan, sep: Option<ByteSpan>) -> bool {
-    field_slice.trim_start().starts_with("<w:fldSimple") || sep.is_some_and(|s| begin.end > s.start)
 }
 
 fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) -> usize {
@@ -1773,7 +1767,7 @@ mod tests {
     use crate::backend::{BibEntry, ZoteroLiveBuilder, build_zotero_bib_field_xml};
     use crate::custom_props::{default_zotero_pref_xml, read_zotero_prefs};
     use crate::validate::validate_citations;
-    use wordx_span::RunStyle;
+    use wordx_span::{RunStyle, escape_xml_text};
 
     fn sample_entry(key: &str, author: &str, year: &str) -> BibEntry {
         BibEntry {
@@ -2230,5 +2224,156 @@ mod tests {
         .unwrap();
         // Only the <w:del> and corrupt fields retain track hazards.
         assert_eq!(audit_after.track_changes_hazards.len(), 2);
+    }
+
+    #[test]
+    fn repair_citations_preserves_interleaved_comments_and_bookmarks() {
+        let e1 = sample_entry("K1", "Smith", "2020");
+        let e2 = sample_entry("K2", "Taylor", "2022");
+        let e3 = sample_entry("K3", "Chen", "2023");
+
+        let field_rpr = RunBuilder::from_style("", &RunStyle::default()).build_rpr_xml();
+        let begin_marker = format!(r#"<w:r>{field_rpr}<w:fldChar w:fldCharType="begin"/></w:r>"#);
+        let sep_marker = format!(r#"<w:r>{field_rpr}<w:fldChar w:fldCharType="separate"/></w:r>"#);
+        let end_marker = format!(r#"<w:r>{field_rpr}<w:fldChar w:fldCharType="end"/></w:r>"#);
+
+        // Anchor field so dupID gets reassigned on f_rtf_dup_disp.
+        let f_anchor =
+            ZoteroLiveBuilder::build_field_xml("dupCid1", &[e1.clone()], "1", true).unwrap();
+
+        // 1. Separated complex field needing RTF escape repair, ID reassignment, and display normalization.
+        let f_rtf_dup_disp = ZoteroLiveBuilder::build_field_xml("dupCid1", &[e1], "1", true)
+            .unwrap()
+            .replace(r"\\super", r"\super")
+            .replace(r"\\nosupersub", r"\nosupersub")
+            .replace("<w:t>1</w:t>", "<w:t>stale</w:t>")
+            .replacen(
+                &begin_marker,
+                &format!(r#"{begin_marker}<w:commentRangeStart w:id="7"/><w:bookmarkStart w:id="1" w:name="_RefInstr"/>"#),
+                1,
+            )
+            .replacen(
+                &sep_marker,
+                &format!(r#"<w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r>{sep_marker}<w:commentRangeStart w:id="8"/>"#),
+                1,
+            )
+            .replacen(
+                &end_marker,
+                &format!(r#"<w:bookmarkEnd w:id="1"/><w:commentRangeEnd w:id="8"/><w:r><w:commentReference w:id="8"/></w:r>{end_marker}"#),
+                1,
+            );
+
+        // 2. Separated complex field with missing plainCitation/formattedCitation (props_need_backfill).
+        let backfill_payload = json!({
+            "citationID": "cidBackfill1",
+            "properties": { "noteIndex": 0 },
+            "citationItems": [{
+                "id": e2.uri,
+                "uris": [e2.uri],
+                "itemData": e2.csl_json
+            }]
+        })
+        .to_string();
+        let f_backfill = format!(
+            concat!(
+                r#"{begin}"#,
+                r#"<w:commentRangeStart w:id="9"/>"#,
+                r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {json} </w:instrText></w:r>"#,
+                r#"{sep}"#,
+                r#"<w:bookmarkStart w:id="2" w:name="_RefBackfill"/>"#,
+                r#"<w:r><w:t></w:t></w:r>"#,
+                r#"<w:bookmarkEnd w:id="2"/>"#,
+                r#"<w:commentRangeEnd w:id="9"/>"#,
+                r#"<w:r><w:commentReference w:id="9"/></w:r>"#,
+                r#"{end}"#,
+            ),
+            begin = begin_marker,
+            json = escape_xml_text(&backfill_payload),
+            sep = sep_marker,
+            end = end_marker,
+        );
+
+        // 3. Simple <w:fldSimple> field with interleaved comment & bookmark markers.
+        let simple_payload = json!({
+            "citationID": "cidSimpleMk",
+            "properties": {
+                "formattedCitation": "(Chen, 2023)",
+                "plainCitation": "(Chen, 2023)"
+            },
+            "citationItems": [{
+                "id": e3.uri,
+                "uris": [e3.uri],
+                "itemData": e3.csl_json
+            }]
+        })
+        .to_string();
+        let simple_instr = format!(
+            " ADDIN ZOTERO_ITEM CSL_CITATION {} ",
+            simple_payload.replace('"', "&quot;")
+        );
+        let f_simple = format!(
+            concat!(
+                r#"<w:fldSimple w:instr="{instr}">"#,
+                r#"<w:commentRangeStart w:id="10"/>"#,
+                r#"<w:bookmarkStart w:id="3" w:name="_RefSimple"/>"#,
+                r#"<w:r><w:t>stale</w:t></w:r>"#,
+                r#"<w:bookmarkEnd w:id="3"/>"#,
+                r#"<w:commentRangeEnd w:id="10"/>"#,
+                r#"<w:r><w:commentReference w:id="10"/></w:r>"#,
+                r#"</w:fldSimple>"#,
+            ),
+            instr = simple_instr,
+        );
+
+        let doc = wrap_doc(&format!(
+            "<w:p>{f_anchor}<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>{f_rtf_dup_disp}<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>{f_backfill}<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>{f_simple}</w:p>"
+        ));
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_markers").unwrap();
+
+        let res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(res.report.rtf_escapes_repaired.len(), 1);
+        assert_eq!(res.report.citation_ids_reassigned.len(), 1);
+        assert_eq!(res.report.display_runs_normalized.len(), 3);
+
+        let repaired_doc = &res.updated_parts[0].1;
+        verify_well_formed_xml(repaired_doc).unwrap();
+        let idx_after = DocumentIndex::parse(repaired_doc).unwrap();
+        assert!(validate_citations(repaired_doc, &idx_after).is_ok());
+        assert_eq!(idx_after.fields.len(), 4);
+        assert_eq!(idx_after.fields[1].display_text, "1");
+        assert_eq!(idx_after.fields[2].display_text, "(Taylor, 2022)");
+        assert_eq!(idx_after.fields[3].display_text, "(Chen, 2023)");
+
+        for expected_marker in [
+            r#"<w:commentRangeStart w:id="7"/>"#,
+            r#"<w:commentRangeEnd w:id="7"/>"#,
+            r#"<w:commentReference w:id="7"/>"#,
+            r#"<w:commentRangeStart w:id="8"/>"#,
+            r#"<w:commentRangeEnd w:id="8"/>"#,
+            r#"<w:commentReference w:id="8"/>"#,
+            r#"<w:commentRangeStart w:id="9"/>"#,
+            r#"<w:commentRangeEnd w:id="9"/>"#,
+            r#"<w:commentReference w:id="9"/>"#,
+            r#"<w:commentRangeStart w:id="10"/>"#,
+            r#"<w:commentRangeEnd w:id="10"/>"#,
+            r#"<w:commentReference w:id="10"/>"#,
+            r#"<w:bookmarkStart w:id="1" w:name="_RefInstr"/>"#,
+            r#"<w:bookmarkEnd w:id="1"/>"#,
+            r#"<w:bookmarkStart w:id="2" w:name="_RefBackfill"/>"#,
+            r#"<w:bookmarkEnd w:id="2"/>"#,
+            r#"<w:bookmarkStart w:id="3" w:name="_RefSimple"/>"#,
+            r#"<w:bookmarkEnd w:id="3"/>"#,
+        ] {
+            assert!(
+                repaired_doc.contains(expected_marker),
+                "missing preserved marker {expected_marker} in {repaired_doc}"
+            );
+        }
     }
 }
