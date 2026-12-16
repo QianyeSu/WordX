@@ -160,6 +160,50 @@ struct FState {
     is_lin: bool,
 }
 
+fn check_rfonts_issue(
+    e: &BytesStart<'_>,
+    omml_xml: &str,
+    ev_start: usize,
+    ev_end: usize,
+    skip_east_asia: bool,
+    issues: &mut Vec<OmmlIssue>,
+) {
+    let bad = collect_non_cambria_fonts(e, skip_east_asia);
+    if !bad.is_empty() {
+        issues.push(OmmlIssue {
+            code: "OMML002".to_string(),
+            message: format!(
+                "non-Cambria Math font in OMML ({}); normalize with `wordx format math`",
+                bad.join(", ")
+            ),
+            snippet: omml_xml[ev_start..ev_end].chars().take(120).collect(),
+        });
+    }
+}
+
+fn check_mt_text_issues(
+    text: &str,
+    mr_is_nor: bool,
+    in_lin_frac: bool,
+    issues: &mut Vec<OmmlIssue>,
+) {
+    if !mr_is_nor && !in_lin_frac && text.contains('/') {
+        issues.push(OmmlIssue {
+            code: "OMML001".to_string(),
+            message: "slash '/' found inside <m:t>; use stacked <m:f> fraction instead".to_string(),
+            snippet: text.to_string(),
+        });
+    }
+    if !mr_is_nor && has_disallowed_ascii_minus(text) {
+        issues.push(OmmlIssue {
+            code: "OMML003".to_string(),
+            message: "ASCII hyphen '-' found inside <m:t>; use Unicode minus '−' (U+2212) instead"
+                .to_string(),
+            snippet: text.to_string(),
+        });
+    }
+}
+
 /// Checks an OMML XML fragment for slash-degraded fractions (`OMML001`),
 /// non-`Cambria Math` fonts (`OMML002`), and ASCII `-` minus signs (`OMML003`).
 pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
@@ -230,17 +274,14 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                         in_ctrl_pr += 1;
                     }
                     "w:rFonts" if in_mr || in_ctrl_pr > 0 => {
-                        let bad = collect_non_cambria_fonts(e, in_mr && mr_is_nor);
-                        if !bad.is_empty() {
-                            issues.push(OmmlIssue {
-                                code: "OMML002".to_string(),
-                                message: format!(
-                                    "non-Cambria Math font in OMML ({}); normalize with `wordx format math`",
-                                    bad.join(", ")
-                                ),
-                                snippet: omml_xml[ev_start..ev_end].chars().take(120).collect(),
-                            });
-                        }
+                        check_rfonts_issue(
+                            e,
+                            omml_xml,
+                            ev_start,
+                            ev_end,
+                            in_mr && mr_is_nor,
+                            &mut issues,
+                        );
                     }
                     "m:t" => {
                         in_mt = true;
@@ -270,17 +311,14 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                         }
                     }
                     "w:rFonts" if in_mr || in_ctrl_pr > 0 => {
-                        let bad = collect_non_cambria_fonts(e, in_mr && mr_is_nor);
-                        if !bad.is_empty() {
-                            issues.push(OmmlIssue {
-                                code: "OMML002".to_string(),
-                                message: format!(
-                                    "non-Cambria Math font in OMML ({}); normalize with `wordx format math`",
-                                    bad.join(", ")
-                                ),
-                                snippet: omml_xml[ev_start..ev_end].chars().take(120).collect(),
-                            });
-                        }
+                        check_rfonts_issue(
+                            e,
+                            omml_xml,
+                            ev_start,
+                            ev_end,
+                            in_mr && mr_is_nor,
+                            &mut issues,
+                        );
                     }
                     _ => {}
                 }
@@ -325,44 +363,14 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                 }
             }
             Event::Text(ref e) if in_mt && fallback_depth == 0 && rpr_change_depth == 0 => {
-                let text = e.xml10_content().into_owned();
+                let text = e.xml10_content();
                 let in_lin_frac = f_stack.last().is_some_and(|f| f.is_lin);
-                if !mr_is_nor && !in_lin_frac && text.contains('/') {
-                    issues.push(OmmlIssue {
-                        code: "OMML001".to_string(),
-                        message: "slash '/' found inside <m:t>; use stacked <m:f> fraction instead"
-                            .to_string(),
-                        snippet: text.clone(),
-                    });
-                }
-                if !mr_is_nor && has_disallowed_ascii_minus(&text) {
-                    issues.push(OmmlIssue {
-                        code: "OMML003".to_string(),
-                        message: "ASCII hyphen '-' found inside <m:t>; use Unicode minus '−' (U+2212) instead".to_string(),
-                        snippet: text,
-                    });
-                }
+                check_mt_text_issues(&text, mr_is_nor, in_lin_frac, &mut issues);
             }
             Event::GeneralRef(ref e) if in_mt && fallback_depth == 0 && rpr_change_depth == 0 => {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
-                    let text = t.into_owned();
                     let in_lin_frac = f_stack.last().is_some_and(|f| f.is_lin);
-                    if !mr_is_nor && !in_lin_frac && text.contains('/') {
-                        issues.push(OmmlIssue {
-                            code: "OMML001".to_string(),
-                            message:
-                                "slash '/' found inside <m:t>; use stacked <m:f> fraction instead"
-                                    .to_string(),
-                            snippet: text.clone(),
-                        });
-                    }
-                    if !mr_is_nor && has_disallowed_ascii_minus(&text) {
-                        issues.push(OmmlIssue {
-                            code: "OMML003".to_string(),
-                            message: "ASCII hyphen '-' found inside <m:t>; use Unicode minus '−' (U+2212) instead".to_string(),
-                            snippet: text,
-                        });
-                    }
+                    check_mt_text_issues(&t, mr_is_nor, in_lin_frac, &mut issues);
                 }
             }
             _ => {}
@@ -785,57 +793,32 @@ fn extract_m_val(e: &BytesStart<'_>) -> Option<String> {
     None
 }
 
-fn handle_wrpr_start(
-    wrpr: &mut WrprScan,
-    e: &BytesStart<'_>,
-    ev_start: usize,
-    target_font: &str,
-    skip_east_asia: bool,
-) {
-    match e.name().as_ref() {
-        "w:rFonts" => {
-            let matches = rfonts_matches_target(e, target_font, skip_east_asia);
-            wrpr.open_rfonts = Some((ev_start, matches));
-        }
-        "w:b" => {
-            if attr_is_on(e) {
-                wrpr.has_bold = true;
-            } else {
-                wrpr.bold_off = true;
-            }
-        }
-        "w:i" => {
-            if attr_is_on(e) {
-                wrpr.has_italic = true;
-            } else {
-                wrpr.italic_off = true;
-            }
-        }
-        _ => {}
-    }
-}
-
-fn handle_wrpr_empty(
+fn handle_wrpr_tag(
     wrpr: &mut WrprScan,
     e: &BytesStart<'_>,
     ev_start: usize,
     ev_end: usize,
+    is_empty: bool,
     target_font: &str,
     skip_east_asia: bool,
 ) {
     match e.name().as_ref() {
-        "w:rStyle" => {
+        "w:rStyle" if is_empty => {
             wrpr.rstyle_end = Some(ev_end);
         }
         "w:rFonts" => {
             let matches = rfonts_matches_target(e, target_font, skip_east_asia);
-            wrpr.rfonts_spans.push((
-                ByteSpan {
-                    start: ev_start,
-                    end: ev_end,
-                },
-                matches,
-            ));
+            if is_empty {
+                wrpr.rfonts_spans.push((
+                    ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    },
+                    matches,
+                ));
+            } else {
+                wrpr.open_rfonts = Some((ev_start, matches));
+            }
         }
         "w:b" => {
             if attr_is_on(e) {
@@ -1091,7 +1074,15 @@ pub fn normalize_omml_xml_in_spans(
                                 if mr.in_wrpr
                                     && let Some(wrpr) = mr.wrpr.as_mut()
                                 {
-                                    handle_wrpr_start(wrpr, e, ev_start, target_font, mr.has_nor);
+                                    handle_wrpr_tag(
+                                        wrpr,
+                                        e,
+                                        ev_start,
+                                        ev_end,
+                                        false,
+                                        target_font,
+                                        mr.has_nor,
+                                    );
                                 } else {
                                     mr.has_complex_children = true;
                                 }
@@ -1099,7 +1090,15 @@ pub fn normalize_omml_xml_in_spans(
                                 && ctrl.in_wrpr
                                 && let Some(wrpr) = ctrl.wrpr.as_mut()
                             {
-                                handle_wrpr_start(wrpr, e, ev_start, target_font, false);
+                                handle_wrpr_tag(
+                                    wrpr,
+                                    e,
+                                    ev_start,
+                                    ev_end,
+                                    false,
+                                    target_font,
+                                    false,
+                                );
                             }
                         }
                     },
@@ -1220,11 +1219,12 @@ pub fn normalize_omml_xml_in_spans(
                             if mr.in_wrpr
                                 && let Some(wrpr) = mr.wrpr.as_mut()
                             {
-                                handle_wrpr_empty(
+                                handle_wrpr_tag(
                                     wrpr,
                                     e,
                                     ev_start,
                                     ev_end,
+                                    true,
                                     target_font,
                                     mr.has_nor,
                                 );
@@ -1235,7 +1235,7 @@ pub fn normalize_omml_xml_in_spans(
                             && ctrl.in_wrpr
                             && let Some(wrpr) = ctrl.wrpr.as_mut()
                         {
-                            handle_wrpr_empty(wrpr, e, ev_start, ev_end, target_font, false);
+                            handle_wrpr_tag(wrpr, e, ev_start, ev_end, true, target_font, false);
                         }
                     }
                 }

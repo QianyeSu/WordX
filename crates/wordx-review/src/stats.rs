@@ -769,79 +769,9 @@ fn is_caption_paragraph(p: &ParagraphSpan, text: &str, styles_meta: &StylesMeta)
     // Guard against uppercase prose starters such as "Figure 1 Shows ...".
     if let Some(caps) = caption_lead_prose_check_regex().captures(clean)
         && let Some(word) = caps.get(1)
+        && crate::lint::is_caption_prose_starter(&word.as_str().to_ascii_lowercase())
     {
-        let lower = word.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "shows"
-                | "show"
-                | "illustrates"
-                | "illustrate"
-                | "presents"
-                | "present"
-                | "displays"
-                | "display"
-                | "demonstrates"
-                | "demonstrate"
-                | "compares"
-                | "compare"
-                | "summarizes"
-                | "summarize"
-                | "summarises"
-                | "summarise"
-                | "reveals"
-                | "reveal"
-                | "confirms"
-                | "confirm"
-                | "indicates"
-                | "indicate"
-                | "depicts"
-                | "depict"
-                | "plots"
-                | "plot"
-                | "maps"
-                | "map"
-                | "highlights"
-                | "highlight"
-                | "provides"
-                | "provide"
-                | "lists"
-                | "list"
-                | "reports"
-                | "report"
-                | "suggests"
-                | "suggest"
-                | "gives"
-                | "give"
-                | "contains"
-                | "contain"
-                | "describes"
-                | "describe"
-                | "examines"
-                | "examine"
-                | "evaluates"
-                | "evaluate"
-                | "quantifies"
-                | "quantify"
-                | "is"
-                | "are"
-                | "was"
-                | "were"
-                | "has"
-                | "have"
-                | "can"
-                | "may"
-                | "will"
-                | "would"
-                | "also"
-                | "further"
-                | "clearly"
-                | "directly"
-                | "and"
-                | "or"
-        ) {
-            return false;
-        }
+        return false;
     }
     true
 }

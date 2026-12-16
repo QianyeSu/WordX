@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "quick_xml::Writer::new", reason = "Use byte-span patching in wordx-span to preserve mc:Ignorable namespaces and untouched XML; annotate intentionally isolated generators with #[allow(clippy::disallowed_methods)]." },
+    { path = "quick_xml::Writer::new_with_indent", reason = "Use byte-span patching in wordx-span to preserve mc:Ignorable namespaces and untouched XML; annotate intentionally isolated generators with #[allow(clippy::disallowed_methods)]." },
+    { path = "rusqlite::Connection::open", reason = "Use Connection::open_with_flags(..., OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) to avoid SQLite lock/write side effects; annotate test-only writers with #[allow(clippy::disallowed_methods)]." },
+    { path = "std::fs::rename", reason = "Use wordx_pkg::atomic::write_bytes_atomic or an audited atomic helper so cross-device fallback, sync, and session backups stay consistent; annotate audited internals with #[allow(clippy::disallowed_methods)]." },
+    { path = "zip::ZipWriter::new", reason = "Use wordx_pkg::DocxPackage::save_atomic (or save_to_bytes) raw-copy passthrough to preserve untouched ZIP parts; annotate audited package/scaffold internals with #[allow(clippy::disallowed_methods)]." },
+]

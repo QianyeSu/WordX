@@ -14,11 +14,11 @@ use wordx_cite::{
     RemoteStyleSearchReport, RepairOptions, ResolvedCitationItem, ResolvedJournalStyle,
     StyleFetchReport, StyleInstallReport, StyleListReport, StyleRemoveReport, StyleSearchReport,
     SyncItemDataOptions, SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions,
-    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
-    ZoteroImportReport, ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
-    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
-    audit_citations_in_parts_with_options, build_zotero_bib_field_xml, collect_cited_keys_and_dois,
-    detect_citations_in_part, discover_zotero_styles_dir, ensure_custom_props_in_content_types,
+    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportReport,
+    ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
+    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts_with_options,
+    build_zotero_bib_field_xml, collect_cited_keys_and_dois, detect_citations_in_part,
+    discover_zotero_styles_dir, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, expand_tilde,
     export_embedded_citations_in_parts, fetch_csl_style, format_author_year_items,
     generate_citation_id, get_csl_style_info, import_bib_files_to_zotero_with_opts,
@@ -80,27 +80,6 @@ pub fn parse_citation_mode(raw: &str) -> Result<CitationInsertMode, String> {
     }
 }
 
-#[allow(dead_code)]
-pub fn search_citations_data_filtered(
-    query: &str,
-    limit: usize,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    filter: &ZoteroSearchFilter,
-) -> Result<(String, Vec<BibEntry>), String> {
-    search_citations_data_with_bbt(
-        query,
-        limit,
-        explicit_db,
-        config_override,
-        bib_file,
-        filter,
-        false,
-        None,
-    )
-}
-
 pub fn list_zotero_libraries(
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
@@ -136,30 +115,6 @@ pub fn cmd_cite_list_libraries(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn search_citations_data_with_bbt(
-    query: &str,
-    limit: usize,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    filter: &ZoteroSearchFilter,
-    use_bbt: bool,
-    bbt_endpoint: Option<&str>,
-) -> Result<(String, Vec<BibEntry>), String> {
-    search_citations_data_with_bbt_and_library(
-        query,
-        limit,
-        explicit_db,
-        config_override,
-        bib_file,
-        filter,
-        use_bbt,
-        bbt_endpoint,
-        None,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,15 +236,6 @@ pub fn search_citations_data_with_bbt_library_and_wal(
     ))
 }
 
-#[allow(dead_code)]
-pub fn cmd_cite_db_info(
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_db_info_with_opts(explicit_db, config_override, false, json_out)
-}
-
 pub fn cmd_cite_db_info_with_opts(
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
@@ -383,58 +329,6 @@ pub fn cmd_cite_db_info_with_opts(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_cite_search(
-    query: &str,
-    limit: usize,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    filter: &ZoteroSearchFilter,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_search_with_bbt_and_library(
-        query,
-        limit,
-        explicit_db,
-        config_override,
-        bib_file,
-        filter,
-        false,
-        None,
-        None,
-        false,
-        json_out,
-    )
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_cite_search_with_bbt(
-    query: &str,
-    limit: usize,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    filter: &ZoteroSearchFilter,
-    use_bbt: bool,
-    bbt_endpoint: Option<&str>,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_search_with_bbt_and_library(
-        query,
-        limit,
-        explicit_db,
-        config_override,
-        bib_file,
-        filter,
-        use_bbt,
-        bbt_endpoint,
-        None,
-        false,
-        json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1382,76 +1276,6 @@ fn default_display_label(entries: &[BibEntry], mode: CitationInsertMode) -> Stri
     }
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_cite_inject_with_bbt(
-    input: &Path,
-    output: Option<&Path>,
-    target_part: Option<&str>,
-    note_id: Option<u64>,
-    table: Option<usize>,
-    row: Option<usize>,
-    col: Option<usize>,
-    para: Option<&str>,
-    anchor: Option<&str>,
-    after: Option<&str>,
-    keys: &[String],
-    label: Option<&str>,
-    display: Option<&str>,
-    locator: Option<&str>,
-    locator_label: Option<&str>,
-    prefix: Option<&str>,
-    suffix: Option<&str>,
-    suppress_author: bool,
-    item_specs_json: Option<&str>,
-    mode: CitationInsertMode,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    use_bbt: bool,
-    bbt_endpoint: Option<&str>,
-    style_id: Option<&str>,
-    superscript: bool,
-    track: bool,
-    author: &str,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_inject_with_bbt_and_library(
-        input,
-        output,
-        target_part,
-        note_id,
-        table,
-        row,
-        col,
-        para,
-        anchor,
-        after,
-        keys,
-        label,
-        display,
-        locator,
-        locator_label,
-        prefix,
-        suffix,
-        suppress_author,
-        item_specs_json,
-        mode,
-        explicit_db,
-        config_override,
-        bib_file,
-        use_bbt,
-        bbt_endpoint,
-        None,
-        style_id,
-        superscript,
-        track,
-        author,
-        commit,
-        json_out,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_cite_inject_with_bbt_and_library(
     input: &Path,
@@ -1928,92 +1752,6 @@ pub fn apply_cite_edit_with_specs_in_library_with_opts(
     .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
     Ok(res)
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_cite_edit(
-    input: &Path,
-    output: Option<&Path>,
-    field: &str,
-    append_keys: &[String],
-    remove_keys: &[String],
-    locator: Option<&str>,
-    label: Option<&str>,
-    prefix: Option<&str>,
-    suffix: Option<&str>,
-    suppress_author: bool,
-    item_specs_json: Option<&str>,
-    update_attrs_json: Option<&str>,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_edit_in_library(
-        input,
-        output,
-        field,
-        append_keys,
-        remove_keys,
-        locator,
-        label,
-        prefix,
-        suffix,
-        suppress_author,
-        item_specs_json,
-        update_attrs_json,
-        explicit_db,
-        config_override,
-        bib_file,
-        None,
-        commit,
-        json_out,
-    )
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_cite_edit_in_library(
-    input: &Path,
-    output: Option<&Path>,
-    field: &str,
-    append_keys: &[String],
-    remove_keys: &[String],
-    locator: Option<&str>,
-    label: Option<&str>,
-    prefix: Option<&str>,
-    suffix: Option<&str>,
-    suppress_author: bool,
-    item_specs_json: Option<&str>,
-    update_attrs_json: Option<&str>,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    library: Option<&str>,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_edit_in_library_with_opts(
-        input,
-        output,
-        field,
-        append_keys,
-        remove_keys,
-        locator,
-        label,
-        prefix,
-        suffix,
-        suppress_author,
-        item_specs_json,
-        update_attrs_json,
-        explicit_db,
-        config_override,
-        bib_file,
-        library,
-        false,
-        commit,
-        json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2803,7 +2541,7 @@ pub fn collect_citation_audit_parts(pkg: &DocxPackage) -> Result<Vec<(String, St
     Ok(out)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn apply_cite_audit(
     pkg: &DocxPackage,
     explicit_db: Option<&Path>,
@@ -2821,7 +2559,7 @@ pub fn apply_cite_audit(
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn apply_cite_audit_in_library(
     pkg: &DocxPackage,
     explicit_db: Option<&Path>,
@@ -2841,7 +2579,7 @@ pub fn apply_cite_audit_in_library(
     Ok(rep)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn apply_cite_audit_in_library_with_wal(
     pkg: &DocxPackage,
     explicit_db: Option<&Path>,
@@ -2943,48 +2681,6 @@ pub fn apply_cite_audit_in_library_with_wal_and_options(
     )
     .map_err(|e| e.to_string())?;
     Ok((rep, wal_warning))
-}
-
-#[allow(dead_code)]
-pub fn cmd_cite_audit(
-    path: &Path,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    collection: Option<&str>,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_audit_in_library(
-        path,
-        explicit_db,
-        config_override,
-        bib_file,
-        collection,
-        None,
-        json_out,
-    )
-}
-
-#[allow(dead_code)]
-pub fn cmd_cite_audit_in_library(
-    path: &Path,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    collection: Option<&str>,
-    library: Option<&str>,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_audit_in_library_with_options(
-        path,
-        explicit_db,
-        config_override,
-        bib_file,
-        collection,
-        library,
-        CitationAuditOptions::default(),
-        json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3264,11 +2960,6 @@ pub struct CiteRepairCliReport {
     pub destination: Option<String>,
 }
 
-#[allow(dead_code)]
-pub fn apply_cite_repair(pkg: &mut DocxPackage) -> Result<CiteRepairReport, String> {
-    apply_cite_repair_with_options(pkg, RepairOptions::default())
-}
-
 pub fn apply_cite_repair_with_options(
     pkg: &mut DocxPackage,
     options: RepairOptions,
@@ -3321,23 +3012,6 @@ pub fn apply_cite_repair_with_options(
     }
 
     Ok(res.report)
-}
-
-#[allow(dead_code)]
-pub fn cmd_cite_repair(
-    input: &Path,
-    output: Option<&Path>,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_repair_with_options(
-        input,
-        output,
-        RepairOptions::default(),
-        false,
-        commit,
-        json_out,
-    )
 }
 
 pub fn cmd_cite_repair_with_options(
@@ -3648,24 +3322,6 @@ fn load_citation_library_for_upgrade_or_relink(
     }
 }
 
-#[allow(dead_code)]
-pub fn apply_cite_upgrade_temp(
-    pkg: &mut DocxPackage,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    superscript: bool,
-) -> Result<UpgradeTempReport, String> {
-    apply_cite_upgrade_temp_in_library(
-        pkg,
-        explicit_db,
-        config_override,
-        bib_file,
-        None,
-        superscript,
-    )
-}
-
 pub fn apply_cite_upgrade_temp_in_library(
     pkg: &mut DocxPackage,
     explicit_db: Option<&Path>,
@@ -3709,30 +3365,6 @@ pub fn apply_cite_upgrade_temp_in_library(
         let _ = ensure_pkg_zotero_prefs(pkg, None)?;
     }
     Ok(rep)
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_cite_upgrade_temp(
-    input: &Path,
-    output: Option<&Path>,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    superscript: bool,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_cite_upgrade_temp_in_library(
-        input,
-        output,
-        explicit_db,
-        config_override,
-        bib_file,
-        None,
-        superscript,
-        commit,
-        json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4041,7 +3673,6 @@ pub fn apply_cite_styles_search_remote(
     search_remote_csl_styles(query, styles_dir, opts).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
 pub fn cmd_cite_styles_search(
     query: &str,
     styles_dir: Option<&Path>,
@@ -4250,31 +3881,6 @@ pub fn apply_cite_import_with_opts(
     Ok(rep)
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn apply_cite_import(
-    files: &[std::path::PathBuf],
-    collection: Option<&str>,
-    tags: &[String],
-    explicit_db: Option<&Path>,
-    config_db: Option<&Path>,
-    port: Option<u16>,
-    skip_duplicates: bool,
-    split_cjk_names: bool,
-    dry_run: bool,
-) -> Result<ZoteroImportReport, String> {
-    let opts = CiteImportOptions::from(ZoteroImportOptions {
-        collection: collection.map(ToString::to_string),
-        tags: tags.to_vec(),
-        db: explicit_db.map(Path::to_path_buf),
-        config_db: config_db.map(Path::to_path_buf),
-        port,
-        skip_duplicates,
-        split_cjk_names,
-        dry_run,
-    });
-    apply_cite_import_with_opts(files, &opts)
-}
-
 pub fn cmd_cite_import_with_opts(
     files: &[std::path::PathBuf],
     opts: &CiteImportOptions,
@@ -4322,32 +3928,6 @@ pub fn cmd_cite_import_with_opts(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_cite_import(
-    files: &[std::path::PathBuf],
-    collection: Option<&str>,
-    tags: &[String],
-    explicit_db: Option<&Path>,
-    config_db: Option<&Path>,
-    port: Option<u16>,
-    skip_duplicates: bool,
-    split_cjk_names: bool,
-    dry_run: bool,
-    json_out: bool,
-) -> Result<(), String> {
-    let opts = CiteImportOptions::from(ZoteroImportOptions {
-        collection: collection.map(ToString::to_string),
-        tags: tags.to_vec(),
-        db: explicit_db.map(Path::to_path_buf),
-        config_db: config_db.map(Path::to_path_buf),
-        port,
-        skip_duplicates,
-        split_cjk_names,
-        dry_run,
-    });
-    cmd_cite_import_with_opts(files, &opts, json_out)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4913,6 +4493,12 @@ pub fn cmd_cite_merge(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn open_test_sqlite(path: &Path) -> Result<rusqlite::Connection, rusqlite::Error> {
+    rusqlite::Connection::open(path)
 }
 
 #[cfg(test)]
@@ -5664,7 +5250,7 @@ mod tests {
             "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
             "INSERT INTO itemCreators VALUES (10, 1, 1, 0), (20, 2, 1, 0), (21, 3, 1, 0);"
         );
-        let conn = rusqlite::Connection::open(&db_path).expect("open test group sqlite db");
+        let conn = open_test_sqlite(&db_path).expect("open test group sqlite db");
         conn.execute_batch(sql)
             .expect("seed test group sqlite fixture");
 
@@ -5829,7 +5415,7 @@ mod tests {
         let dir = temp_dir("wal_snap_cli");
         let db_path = dir.join("zotero.sqlite");
         {
-            let writer = rusqlite::Connection::open(&db_path).unwrap();
+            let writer = open_test_sqlite(&db_path).unwrap();
             writer
                 .execute_batch(concat!(
                     "PRAGMA journal_mode = WAL;",
@@ -5939,7 +5525,7 @@ mod tests {
         // 2. Build synthetic SQLite DB with live item DRFT0001 (uppercase ZHAO, no language)
         let db_path = dir.join("zotero.sqlite");
         {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let conn = open_test_sqlite(&db_path).unwrap();
             conn.execute_batch(concat!(
                 "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
                 "INSERT INTO settings VALUES ('account', 'userID', '99999');",

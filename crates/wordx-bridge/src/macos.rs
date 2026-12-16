@@ -1,17 +1,12 @@
-use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
-
+use crate::dirty::stage_docx_without_dirty_fields;
 use crate::{
-    BridgeError, FieldSyncBridgeReport, PageLine, WordBridge, absolutize_path,
+    BridgeError, FieldSyncBridgeReport, PageLine, TempDirGuard, WordBridge, absolutize_path,
     export_pdf_libreoffice, move_file_cross_fs, run_command_with_timeout, sanitize_locate_query,
     truncate_at_word_or_char_boundary,
 };
@@ -51,370 +46,6 @@ impl Drop for TempFileGuard {
             let _ = fs::remove_file(&self.0);
         }
     }
-}
-
-static STAGED_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
-    let bytes = xml.as_bytes();
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => {
-                if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
-                    return Some(i + 1);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn strip_dirty_attr_from_tag(tag: &str, prefix_len: usize) -> Option<String> {
-    let (inner, suffix) = if let Some(prefix) = tag.strip_suffix("/>") {
-        (&prefix[prefix_len..], "/>")
-    } else {
-        let prefix = tag.strip_suffix('>')?;
-        (&prefix[prefix_len..], ">")
-    };
-
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    let mut rebuilt = String::with_capacity(inner.len());
-    let mut stripped = false;
-
-    while i < bytes.len() {
-        let ws_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            if !rebuilt.is_empty() {
-                rebuilt.push_str(&inner[ws_start..i]);
-            }
-            break;
-        }
-
-        let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let attr_name = &inner[name_start..i];
-
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-
-        let mut attr_val: Option<&str> = None;
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                attr_val = Some(&inner[val_start..i]);
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let val_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                attr_val = Some(&inner[val_start..i]);
-            }
-        }
-
-        let is_dirty_true = attr_name == "w:dirty"
-            && attr_val.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        if is_dirty_true {
-            stripped = true;
-        } else {
-            rebuilt.push_str(&inner[ws_start..i]);
-        }
-    }
-
-    if !stripped {
-        return None;
-    }
-
-    let mut out = String::with_capacity(prefix_len + rebuilt.len() + suffix.len());
-    out.push_str(&tag[..prefix_len]);
-    out.push_str(&rebuilt);
-    out.push_str(suffix);
-    Some(out)
-}
-
-fn strip_dirty_fields_xml(xml: &str) -> Option<String> {
-    if !xml.contains("w:dirty") {
-        return None;
-    }
-    let bytes = xml.as_bytes();
-    let mut out = String::with_capacity(xml.len());
-    let mut last_copy = 0usize;
-    let mut modified = false;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if xml[i..].starts_with("<!--") {
-            if let Some(end) = xml[i + 4..].find("-->") {
-                i = i + 4 + end + 3;
-                continue;
-            }
-            break;
-        }
-        if xml[i..].starts_with("<![CDATA[") {
-            if let Some(end) = xml[i + 9..].find("]]>") {
-                i = i + 9 + end + 3;
-                continue;
-            }
-            break;
-        }
-
-        let tag_prefix_len = if xml[i..].starts_with("<w:fldChar")
-            && bytes
-                .get(i + "<w:fldChar".len())
-                .is_some_and(u8::is_ascii_whitespace)
-        {
-            "<w:fldChar".len()
-        } else if xml[i..].starts_with("<w:fldSimple")
-            && bytes
-                .get(i + "<w:fldSimple".len())
-                .is_some_and(u8::is_ascii_whitespace)
-        {
-            "<w:fldSimple".len()
-        } else {
-            i += 1;
-            continue;
-        };
-
-        let Some(tag_end) = find_xml_tag_end(xml, i + tag_prefix_len) else {
-            break;
-        };
-        let tag = &xml[i..tag_end];
-        if let Some(stripped_tag) = strip_dirty_attr_from_tag(tag, tag_prefix_len) {
-            out.push_str(&xml[last_copy..i]);
-            out.push_str(&stripped_tag);
-            last_copy = tag_end;
-            modified = true;
-        }
-        i = tag_end;
-    }
-
-    if !modified {
-        return None;
-    }
-    out.push_str(&xml[last_copy..]);
-    Some(out)
-}
-
-fn strip_update_fields_xml(xml: &str) -> Option<String> {
-    if !xml.contains("w:updateFields") {
-        return None;
-    }
-    let bytes = xml.as_bytes();
-    let mut out = String::with_capacity(xml.len());
-    let mut last_copy = 0usize;
-    let mut modified = false;
-    let mut i = 0usize;
-    let tag_prefix = "<w:updateFields";
-
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if xml[i..].starts_with("<!--") {
-            if let Some(end) = xml[i + 4..].find("-->") {
-                i = i + 4 + end + 3;
-                continue;
-            }
-            break;
-        }
-        if xml[i..].starts_with("<![CDATA[") {
-            if let Some(end) = xml[i + 9..].find("]]>") {
-                i = i + 9 + end + 3;
-                continue;
-            }
-            break;
-        }
-
-        if xml[i..].starts_with(tag_prefix)
-            && bytes
-                .get(i + tag_prefix.len())
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
-        {
-            let Some(tag_end) = find_xml_tag_end(xml, i + tag_prefix.len()) else {
-                break;
-            };
-            let remove_end = if xml[i..tag_end].ends_with("/>") {
-                tag_end
-            } else if let Some(rel_close) = xml[tag_end..].find("</w:updateFields>") {
-                tag_end + rel_close + "</w:updateFields>".len()
-            } else {
-                tag_end
-            };
-            out.push_str(&xml[last_copy..i]);
-            last_copy = remove_end;
-            modified = true;
-            i = remove_end;
-            continue;
-        }
-
-        i += 1;
-    }
-
-    if !modified {
-        return None;
-    }
-    out.push_str(&xml[last_copy..]);
-    Some(out)
-}
-
-fn is_word_story_xml(norm_path: &str) -> bool {
-    if !norm_path.ends_with(".xml") {
-        return false;
-    }
-    let Some(rel) = norm_path.strip_prefix("word/") else {
-        return false;
-    };
-    let file_name = rel.strip_prefix("glossary/").unwrap_or(rel);
-    if file_name.contains('/') {
-        return false;
-    }
-    file_name.starts_with("document")
-        || file_name == "footnotes.xml"
-        || file_name == "endnotes.xml"
-        || file_name.starts_with("header")
-        || file_name.starts_with("footer")
-        || file_name.starts_with("comments")
-}
-
-/// Preflights `src_path` in read-only mode; returns `Ok(None)` with zero temp-disk
-/// writes when no `w:dirty` or `<w:updateFields .../>` attributes exist. Otherwise
-/// copies `src_path` into a `TempDirGuard`-managed staged `.docx` with those triggers
-/// stripped, raw-copying all untouched ZIP entries without mutating `src_path`.
-fn stage_docx_without_dirty_fields(
-    src_path: &Path,
-) -> Result<Option<(TempDirGuard, PathBuf)>, BridgeError> {
-    let file = fs::File::open(src_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| {
-        BridgeError::Automation(format!(
-            "failed to open docx archive '{}': {e}",
-            src_path.display()
-        ))
-    })?;
-    let zip_err = |e: zip::result::ZipError| {
-        BridgeError::Automation(format!(
-            "failed to stage docx archive '{}': {e}",
-            src_path.display()
-        ))
-    };
-
-    let mut rewritten: HashMap<usize, (String, CompressionMethod, String)> = HashMap::new();
-    for i in 0..archive.len() {
-        let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
-        let raw_name = raw_file.name().map_err(zip_err)?.to_string();
-        let norm = raw_name.replace('\\', "/");
-        let norm_trimmed = norm.trim_start_matches('/');
-        let is_settings = norm_trimmed == "word/settings.xml";
-        let is_story = !is_settings && is_word_story_xml(norm_trimmed);
-        if !(is_settings || is_story) {
-            continue;
-        }
-        let orig_compression = raw_file.compression();
-        drop(raw_file);
-
-        let mut entry = archive.by_index(i).map_err(zip_err)?;
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        drop(entry);
-
-        let updated = if let Ok(text) = std::str::from_utf8(&bytes) {
-            if is_settings {
-                strip_update_fields_xml(text)
-            } else {
-                strip_dirty_fields_xml(text)
-            }
-        } else {
-            None
-        };
-        if let Some(updated_xml) = updated {
-            rewritten.insert(i, (raw_name, orig_compression, updated_xml));
-        }
-    }
-
-    if rewritten.is_empty() {
-        return Ok(None);
-    }
-
-    let seq = STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let stage_dir = std::env::temp_dir().join(format!(
-        "wordx-bridge-stage-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&stage_dir)?;
-    let guard = TempDirGuard(stage_dir.clone());
-
-    let file_name = src_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("staged.docx");
-    let staged_path = stage_dir.join(file_name);
-
-    let out_file = fs::File::create(&staged_path)?;
-    let mut writer = ZipWriter::new(BufWriter::new(out_file));
-
-    for i in 0..archive.len() {
-        if let Some((raw_name, orig_compression, updated_xml)) = rewritten.remove(&i) {
-            let method = match orig_compression {
-                CompressionMethod::Stored => CompressionMethod::Stored,
-                _ => CompressionMethod::Deflated,
-            };
-            let opts = SimpleFileOptions::default().compression_method(method);
-            writer.start_file(&raw_name, opts).map_err(zip_err)?;
-            writer.write_all(updated_xml.as_bytes())?;
-        } else {
-            let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
-            writer.raw_copy_file(raw_file).map_err(zip_err)?;
-        }
-    }
-
-    writer.finish().map_err(zip_err)?;
-    Ok(Some((guard, staged_path)))
 }
 
 fn run_osascript(script: &str) -> Result<Output, BridgeError> {
@@ -1532,6 +1163,14 @@ end timeout"#
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufReader, Read};
+
+    use zip::{CompressionMethod, ZipArchive};
+
+    use crate::dirty::{
+        assert_skips_staging_for_clean_docx, strip_dirty_fields_xml, strip_update_fields_xml,
+        write_test_docx,
+    };
 
     #[test]
     fn escapes_applescript_and_resolves_word_lock_file() {
@@ -1673,13 +1312,8 @@ mod tests {
 
     #[test]
     fn stages_docx_without_mutating_source_preserves_untouched_parts_and_cleans_up() {
-        let src_dir = std::env::temp_dir().join(format!(
-            "wordx-macos-stage-src-{}",
-            STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&src_dir).unwrap();
-        let _src_guard = TempDirGuard(src_dir.clone());
-        let src_docx = src_dir.join("manuscript.docx");
+        let _src_guard = TempDirGuard::create_unique("wordx-macos-stage-src").unwrap();
+        let src_docx = _src_guard.path().join("manuscript.docx");
 
         let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:document><w:body><w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r></w:p></w:body></w:document>"#;
         let settings_xml =
@@ -1688,23 +1322,23 @@ mod tests {
             br#"<w:styles><w:style w:type="paragraph" w:styleId="Normal"/></w:styles>"#;
         let media_bytes = b"\x89PNG\r\n\x1a\nFAKEPNGPAYLOAD";
 
-        {
-            let file = fs::File::create(&src_docx).unwrap();
-            let mut writer = ZipWriter::new(file);
-            let deflated =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-
-            writer.start_file("word/document.xml", deflated).unwrap();
-            writer.write_all(doc_xml).unwrap();
-            writer.start_file("word/settings.xml", deflated).unwrap();
-            writer.write_all(settings_xml).unwrap();
-            writer.start_file("word/styles.xml", deflated).unwrap();
-            writer.write_all(styles_xml).unwrap();
-            writer.start_file("word/media/image1.png", stored).unwrap();
-            writer.write_all(media_bytes).unwrap();
-            writer.finish().unwrap();
-        }
+        write_test_docx(
+            &src_docx,
+            &[
+                ("word/document.xml", CompressionMethod::Deflated, doc_xml),
+                (
+                    "word/settings.xml",
+                    CompressionMethod::Deflated,
+                    settings_xml,
+                ),
+                ("word/styles.xml", CompressionMethod::Deflated, styles_xml),
+                (
+                    "word/media/image1.png",
+                    CompressionMethod::Stored,
+                    media_bytes,
+                ),
+            ],
+        );
 
         let orig_bytes = fs::read(&src_docx).unwrap();
         let (orig_styles_crc, orig_media_crc) = {
@@ -1758,38 +1392,7 @@ mod tests {
 
     #[test]
     fn skips_staging_when_no_dirty_or_update_fields_present() {
-        let src_dir = std::env::temp_dir().join(format!(
-            "wordx-macos-stage-clean-{}",
-            STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&src_dir).unwrap();
-        let _src_guard = TempDirGuard(src_dir.clone());
-        let src_docx = src_dir.join("clean.docx");
-
-        {
-            let file = fs::File::create(&src_docx).unwrap();
-            let mut writer = ZipWriter::new(file);
-            let deflated =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-            writer.start_file("word/document.xml", deflated).unwrap();
-            writer
-                .write_all(br#"<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#)
-                .unwrap();
-            writer.start_file("word/settings.xml", deflated).unwrap();
-            writer
-                .write_all(br#"<w:settings><w:zoom w:percent="100"/></w:settings>"#)
-                .unwrap();
-            writer.start_file("word/media/image1.png", stored).unwrap();
-            writer.write_all(b"\x89PNG\r\n\x1a\nCLEAN").unwrap();
-            writer.finish().unwrap();
-        }
-
-        assert!(
-            stage_docx_without_dirty_fields(&src_docx)
-                .unwrap()
-                .is_none()
-        );
+        assert_skips_staging_for_clean_docx("wordx-macos-stage-clean");
     }
 
     #[test]

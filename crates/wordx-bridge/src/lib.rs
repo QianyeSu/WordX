@@ -1,9 +1,12 @@
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+mod dirty;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod offline;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;
 
+#[cfg(any(target_os = "windows", test))]
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -95,10 +98,10 @@ pub fn select_bridge(live: bool) -> Box<dyn WordBridge> {
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(pub(crate) PathBuf);
 
 impl TempDirGuard {
-    fn create_unique(prefix: &str) -> std::io::Result<Self> {
+    pub(crate) fn create_unique(prefix: &str) -> std::io::Result<Self> {
         let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -110,7 +113,7 @@ impl TempDirGuard {
         Ok(Self(dir))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -121,16 +124,8 @@ impl Drop for TempDirGuard {
     }
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
 const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
 fn drain_pipe_capped<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut captured = Vec::new();
     let mut buf = [0u8; 8192];
@@ -149,10 +144,6 @@ fn drain_pipe_capped<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Resul
     Ok(captured)
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
 fn join_pipe_thread(
     handle: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
 ) -> Result<Vec<u8>, BridgeError> {
@@ -167,10 +158,6 @@ fn join_pipe_thread(
     }
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
 pub(crate) fn run_command_with_timeout(
     cmd: Command,
     timeout: Duration,
@@ -178,10 +165,6 @@ pub(crate) fn run_command_with_timeout(
     run_command_with_timeout_and_cap(cmd, timeout, MAX_PIPE_CAPTURE_BYTES)
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
 pub(crate) fn run_command_with_timeout_and_cap(
     mut cmd: Command,
     timeout: Duration,
@@ -362,7 +345,7 @@ pub(crate) fn normalize_external_tool_path(path: &Path) -> PathBuf {
     PathBuf::from(strip_windows_verbatim_prefix(&abs.to_string_lossy()))
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn collect_windows_libreoffice_candidates(
     program_files: Option<&OsStr>,
     program_w6432: Option<&OsStr>,
@@ -428,6 +411,9 @@ fn libreoffice_candidates() -> Vec<PathBuf> {
 }
 
 pub(crate) fn move_file_cross_fs(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    // Low-level move from a private TempDirGuard staging dir to the requested output path,
+    // falling back to copy+remove across filesystems (never touches live user .docx targets).
+    #[allow(clippy::disallowed_methods)]
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
@@ -582,22 +568,13 @@ fn clear_page_pngs(out_dir: &Path) {
     }
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) const WORD_FIND_MAX_CHARS: usize = 255;
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) const WORD_FIND_TRUNCATE_CHARS: usize = 200;
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn truncate_at_word_or_char_boundary(s: &str, max_units: usize) -> String {
     let mut utf16_count = 0usize;
     let mut cut_byte = 0usize;
@@ -621,10 +598,7 @@ pub(crate) fn truncate_at_word_or_char_boundary(s: &str, max_units: usize) -> St
     prefix.trim_end().to_string()
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn sanitize_locate_query(phrase: &str) -> String {
     let mut normalized = String::with_capacity(phrase.len());
     for ch in phrase.chars() {
@@ -647,7 +621,7 @@ pub(crate) fn sanitize_locate_query(phrase: &str) -> String {
     truncate_at_word_or_char_boundary(trimmed, WORD_FIND_TRUNCATE_CHARS)
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn escape_ps_single(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -659,7 +633,7 @@ pub(crate) fn escape_ps_single(s: &str) -> String {
     out
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn build_winrt_pdf_render_script(clean_pdf_path: &str, clean_out_dir: &str, dpi: u32) -> String {
     format!(
         r#"$ErrorActionPreference = 'Stop'

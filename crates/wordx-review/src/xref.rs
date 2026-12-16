@@ -15,6 +15,7 @@ use wordx_span::{
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::figure::section_textwidth_emu;
 use crate::template::ensure_part_xmlns;
+use crate::track::{build_cluster_edit_replacement, cluster_base_rpr, cluster_byte_span};
 use crate::{EditOptions, ReviewError, TrackChangeBuilder};
 
 enum CachedRegex {
@@ -1280,198 +1281,27 @@ pub fn sync_figures_auto_with_opts(
         mode == NumberingMode::Chapter,
     )?;
 
-    let mut tb = TrackChangeBuilder::new(
-        &opts.author,
-        opts.resolved_date(),
-        index.revision_stats.max_id,
-    );
-    let mut patches = PatchSet::new();
-    let mut changes = Vec::new();
-    let mut dangling_refs = Vec::new();
-    let mut modified_paras = BTreeSet::new();
-    let mut native_xrefs_updated = 0usize;
-
-    // 1. Update matching SEQ and REF fields directly from mapped block labels
-    let mut seq_to_new: HashMap<usize, LabelKey> = HashMap::new();
-    let mut bm_to_new: HashMap<String, LabelKey> = HashMap::new();
-    for (blk, old_lbl) in blocks.iter().zip(parsed_labels.iter()) {
-        if let Some(new_lbl) = id_map.get(&old_lbl.norm_key()) {
-            if let Some(fi) = blk.seq_field_idx {
-                seq_to_new.insert(fi, new_lbl.clone());
-            }
-            if let Some(ref bm) = blk.bookmark_name {
-                bm_to_new.insert(bm.clone(), new_lbl.clone());
-            }
-        }
-    }
-
-    let bm_names: HashSet<&str> = index.bookmarks.iter().map(|b| b.name.as_str()).collect();
-    let scope_bm_prefix = match scope {
-        FigureScope::Main => "_RefWordxFig",
-        FigureScope::ExtendedData => "_RefWordxEDFig",
-        FigureScope::Supplementary => "_RefWordxSuppFig",
-    };
-
-    for f in &index.fields {
-        if !f.balanced {
-            continue;
-        }
-        if let Some(new_lbl) = seq_to_new.get(&f.index) {
-            let new_disp = new_lbl.seq.to_string();
-            if f.display_text.trim() != new_disp {
-                if let Some((span, xml)) = build_field_display_replacement(doc_xml, f, &new_disp) {
-                    patches.replace(span, xml);
-                    native_xrefs_updated += 1;
-                    if let Some(pi) = f.para_idx {
-                        modified_paras.insert(pi);
-                    }
-                }
-            }
-        } else if let Some((kind, target)) = parse_ref_target(&f.instr_text) {
-            if kind == "REF" {
-                if let Some(new_lbl) = bm_to_new.get(&target) {
-                    let new_disp = format_label_for_display_change(&f.display_text, new_lbl, mode);
-                    if new_disp != f.display_text {
-                        if let Some((span, xml)) =
-                            build_field_display_replacement(doc_xml, f, &new_disp)
-                        {
-                            patches.replace(span, xml);
-                            native_xrefs_updated += 1;
-                            if let Some(pi) = f.para_idx {
-                                modified_paras.insert(pi);
-                            }
-                        }
-                    }
-                } else if !bm_names.contains(target.as_str()) && target.starts_with(scope_bm_prefix)
-                {
-                    dangling_refs.push(DanglingRef {
-                        para_index: f.para_idx.unwrap_or(0),
-                        text: f.display_text.trim().to_string(),
-                        missing_number: None,
-                        reason: format!("bookmark '{target}' no longer exists"),
-                    });
-                }
-            }
-        }
-    }
-
-    // 2. Single-pass collision-free plain-text rewrite across captions & prose
-    for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(&index, p_idx) {
-            continue;
-        }
-        let final_text = para.final_text.trim();
-        if final_text.is_empty()
-            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
-            || !ref_re.is_match(final_text)
-        {
-            continue;
-        }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
-
-        for cluster in clusters {
-            if cluster.runs.is_empty() {
-                continue;
-            }
-            let hay = &cluster.combined_text;
-            let mut local_edits: Vec<(usize, usize, String, String)> = Vec::new();
-
-            for caps in ref_re.captures_iter(hay) {
-                let full = caps.get(0).unwrap();
-                let extra_prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let fig_word = caps.get(2).unwrap().as_str();
-                let space = caps.get(3).unwrap().as_str();
-                let num_expr = caps.get(4).unwrap().as_str();
-
-                if is_cjk_prefix_char(fig_word) {
-                    if fig_word == "图"
-                        && has_bad_prev_cjk(hay, full.start(), extra_prefix, BAD_PREV_CHARS_TU)
-                    {
-                        continue;
-                    }
-                } else if extra_prefix.is_empty() && !has_english_word_boundary(hay, full.start()) {
-                    continue;
-                }
-                if followed_by_file_ext(&hay[full.end()..]) {
-                    continue;
-                }
-
-                let s_marker = if num_expr.starts_with('S') || num_expr.starts_with('s') {
-                    "S"
-                } else {
-                    ""
-                };
-                if scope_of_fig_prefix(extra_prefix, s_marker) != scope {
-                    continue;
-                }
-
-                let is_chinese = is_cjk_prefix_char(fig_word) || is_cjk_prefix_char(extra_prefix);
-                let new_expr_opt = if mode == NumberingMode::Chapter {
-                    rewrite_chapter_label_expr(
-                        num_expr,
-                        &id_map,
-                        p_idx,
-                        full.as_str(),
-                        "figure",
-                        is_chinese,
-                        &mut dangling_refs,
-                    )
-                } else {
-                    rewrite_flat_number_expr(
-                        num_expr,
-                        &id_map,
-                        p_idx,
-                        full.as_str(),
-                        "figure",
-                        is_chinese,
-                        &mut dangling_refs,
-                    )
-                };
-
-                if let Some(new_expr) = new_expr_opt {
-                    let adjusted_word = adjust_fig_word_plurality(fig_word, &new_expr);
-                    let replacement = format!("{extra_prefix}{adjusted_word}{space}{new_expr}");
-                    if replacement != full.as_str() {
-                        local_edits.push((
-                            full.start(),
-                            full.end(),
-                            full.as_str().to_string(),
-                            replacement,
-                        ));
-                    }
-                }
-            }
-
-            if local_edits.is_empty() {
-                continue;
-            }
-
-            for (_, _, before, after) in &local_edits {
-                changes.push(RenumberEdit {
-                    para_index: p_idx,
-                    before: before.clone(),
-                    after: after.clone(),
-                });
-                modified_paras.insert(p_idx);
-            }
-
-            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
-                &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
-                &local_edits,
-                opts.track_changes,
-                &mut tb,
-            )?;
-            patches.replace(patch_span, replacement_xml);
-        }
-    }
-
-    let final_xml = if patches.is_empty() {
-        doc_xml.to_string()
-    } else {
-        patches.apply(doc_xml)?
-    };
+    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
+        .iter()
+        .map(|b| CaptionBlockRef {
+            caption_para: b.caption_para,
+            secondary_caption_para: b.secondary_caption_para,
+            bookmark_name: b.bookmark_name.as_deref(),
+            seq_field_idx: b.seq_field_idx,
+        })
+        .collect();
+    let (final_xml, changes, dangling_refs, modified_paras_count, native_xrefs_updated) =
+        sync_fig_or_table_mentions(
+            doc_xml,
+            &index,
+            &block_refs,
+            &parsed_labels,
+            &id_map,
+            mode,
+            LinkTargetKind::Figure(scope),
+            &ref_re,
+            opts,
+        )?;
 
     Ok((
         final_xml,
@@ -1482,7 +1312,7 @@ pub fn sync_figures_auto_with_opts(
             number_mapping: mapping_pairs,
             label_mapping: label_pairs,
             replacements: changes.len(),
-            paragraphs_modified: modified_paras.len(),
+            paragraphs_modified: modified_paras_count,
             changes,
             dangling_refs,
             native_xrefs_updated,
@@ -1732,169 +1562,29 @@ pub fn link_figure_xrefs_with_opts(
         .collect();
     let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
 
-    let mut next_bm_id = next_bookmark_id(&index);
-    let mut next_rev_id = index.revision_stats.max_id + 1;
-    let seq_id = scope.seq_identifier();
-    let mut fig_to_bm: HashMap<(Option<String>, usize), String> = HashMap::new();
-    let mut caption_para_set: HashSet<usize> = HashSet::new();
-    for (b, key) in blocks.iter().zip(parsed_labels.iter()) {
-        caption_para_set.insert(b.caption_para);
-        if let Some(sec) = b.secondary_caption_para {
-            caption_para_set.insert(sec);
-        }
-        let bm = b
-            .bookmark_name
-            .clone()
-            .unwrap_or_else(|| scope.bookmark_name(key));
-        fig_to_bm.insert(key.norm_key(), bm);
-    }
-
     let cap_re = build_figure_caption_regex(xref_opts.custom_label.as_deref())?;
     let prose_single_re = build_figure_single_link_regex(
         xref_opts.custom_label.as_deref(),
         mode == NumberingMode::Chapter,
     )?;
-    let compound_after_re = fig_table_compound_after_regex();
-
-    let mut patches = PatchSet::new();
-    let mut captions_linked = 0usize;
-    let mut prose_refs_linked = 0usize;
-    let mut bookmarks_created = Vec::new();
-
-    for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(&index, p_idx) {
-            continue;
-        }
-
-        if caption_para_set.contains(&p_idx) {
-            if let Some(blk) = blocks.iter().find(|b| b.caption_para == p_idx) {
-                if blk.seq_field_idx.is_some() {
-                    continue;
-                }
-                let style = extract_para_style_template(para.span.slice(doc_xml));
-                let clusters = extract_editable_clusters(doc_xml, para.span)?;
-                if let Some(first_cluster) = clusters.first() {
-                    if first_cluster.runs.is_empty() {
-                        continue;
-                    }
-                    let hay = &first_cluster.combined_text;
-                    let trimmed_lead = hay.len() - hay.trim_start().len();
-                    if let Some(caps) = cap_re.captures(&hay[trimmed_lead..]) {
-                        let m_full = caps.get(0).unwrap();
-                        let abs_start = trimmed_lead + m_full.start();
-                        let abs_end = trimmed_lead + m_full.end();
-                        let id_match = caps.get(4).unwrap();
-                        let raw_id = id_match.as_str();
-                        let key = LabelKey::parse(raw_id)?;
-
-                        // For chapter-numbered caption `图1-2`, keep `图1-` in prefix and SEQ only the `2`
-                        let (prefix_end_rel, seq_num_str) = if let Some(ref _ch) = key.chapter {
-                            let (after_sep, tail) = split_chapter_sep_tail(raw_id);
-                            (id_match.start() + after_sep, tail)
-                        } else {
-                            (id_match.start(), raw_id)
-                        };
-                        let prefix_before_num = &hay[trimmed_lead..trimmed_lead + prefix_end_rel];
-
-                        let bm_name = fig_to_bm[&key.norm_key()].clone();
-                        let bm_id = next_bm_id;
-                        next_bm_id += 1;
-                        bookmarks_created.push(bm_name.clone());
-                        captions_linked += 1;
-
-                        let (patch_span, xml) = build_caption_seq_cluster_xml(
-                            first_cluster,
-                            &cluster_base_rpr(first_cluster, &style.run_style),
-                            abs_start,
-                            abs_end,
-                            prefix_before_num,
-                            seq_id,
-                            seq_num_str,
-                            "",
-                            bm_id,
-                            &bm_name,
-                            &mut next_rev_id,
-                        );
-                        patches.replace(patch_span, xml);
-                    }
-                }
-            }
-            continue;
-        }
-
-        let final_text = para.final_text.trim();
-        if final_text.is_empty()
-            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
-            || !prose_single_re.is_match(final_text)
-        {
-            continue;
-        }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
-
-        for cluster in clusters {
-            if cluster.runs.is_empty() {
-                continue;
-            }
-            let hay = &cluster.combined_text;
-            let mut local_matches: Vec<(usize, usize, String, String)> = Vec::new();
-            for caps in prose_single_re.captures_iter(hay) {
-                let full = caps.get(0).unwrap();
-                let extra = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let core = caps.get(2).unwrap().as_str();
-                let s_prefix = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let raw_id = caps.get(5).unwrap().as_str();
-
-                if is_cjk_prefix_char(core) {
-                    if core == "图" && has_bad_prev_cjk(hay, full.start(), extra, BAD_PREV_CHARS_TU)
-                    {
-                        continue;
-                    }
-                } else if extra.is_empty() && !has_english_word_boundary(hay, full.start()) {
-                    continue;
-                }
-                if followed_by_file_ext(&hay[full.end()..]) {
-                    continue;
-                }
-                if scope_of_fig_prefix(extra, s_prefix) != scope {
-                    continue;
-                }
-                if compound_after_re.is_match(&hay[full.end()..]) {
-                    continue;
-                }
-                let Ok(key) = LabelKey::parse(raw_id) else {
-                    continue;
-                };
-                let Some(bm) = fig_to_bm.get(&key.norm_key()) else {
-                    continue;
-                };
-                local_matches.push((
-                    full.start(),
-                    full.end(),
-                    full.as_str().to_string(),
-                    bm.clone(),
-                ));
-            }
-            if local_matches.is_empty() {
-                continue;
-            }
-
-            let (patch_span, xml) = build_linked_prose_cluster_xml(
-                &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
-                &local_matches,
-                &mut next_rev_id,
-            );
-            prose_refs_linked += local_matches.len();
-            patches.replace(patch_span, xml);
-        }
-    }
-
-    let updated = if patches.is_empty() {
-        doc_xml.to_string()
-    } else {
-        patches.apply(doc_xml)?
-    };
+    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
+        .iter()
+        .map(|b| CaptionBlockRef {
+            caption_para: b.caption_para,
+            secondary_caption_para: b.secondary_caption_para,
+            bookmark_name: b.bookmark_name.as_deref(),
+            seq_field_idx: b.seq_field_idx,
+        })
+        .collect();
+    let (updated, captions_linked, prose_refs_linked, bookmarks_created) = link_caption_xrefs_core(
+        doc_xml,
+        &index,
+        &block_refs,
+        &parsed_labels,
+        LinkTargetKind::Figure(scope),
+        &cap_re,
+        &prose_single_re,
+    )?;
 
     Ok((
         updated,
@@ -2327,196 +2017,27 @@ pub fn sync_tables_auto_with_opts(
         mode == NumberingMode::Chapter,
     )?;
 
-    let mut tb = TrackChangeBuilder::new(
-        &opts.author,
-        opts.resolved_date(),
-        index.revision_stats.max_id,
-    );
-    let mut patches = PatchSet::new();
-    let mut changes = Vec::new();
-    let mut dangling_refs = Vec::new();
-    let mut modified_paras = BTreeSet::new();
-    let mut native_xrefs_updated = 0usize;
-
-    let mut seq_to_new: HashMap<usize, LabelKey> = HashMap::new();
-    let mut bm_to_new: HashMap<String, LabelKey> = HashMap::new();
-    for (blk, old_lbl) in blocks.iter().zip(parsed_labels.iter()) {
-        if let Some(new_lbl) = id_map.get(&old_lbl.norm_key()) {
-            if let Some(fi) = blk.seq_field_idx {
-                seq_to_new.insert(fi, new_lbl.clone());
-            }
-            if let Some(ref bm) = blk.bookmark_name {
-                bm_to_new.insert(bm.clone(), new_lbl.clone());
-            }
-        }
-    }
-
-    let bm_names: HashSet<&str> = index.bookmarks.iter().map(|b| b.name.as_str()).collect();
-    let scope_bm_prefix = match scope {
-        TableScope::Main => "_RefWordxTbl",
-        TableScope::ExtendedData => "_RefWordxEDTbl",
-        TableScope::Supplementary => "_RefWordxSuppTbl",
-    };
-
-    for f in &index.fields {
-        if !f.balanced {
-            continue;
-        }
-        if let Some(new_lbl) = seq_to_new.get(&f.index) {
-            let new_disp = new_lbl.seq.to_string();
-            if f.display_text.trim() != new_disp {
-                if let Some((span, xml)) = build_field_display_replacement(doc_xml, f, &new_disp) {
-                    patches.replace(span, xml);
-                    native_xrefs_updated += 1;
-                    if let Some(pi) = f.para_idx {
-                        modified_paras.insert(pi);
-                    }
-                }
-            }
-        } else if let Some((kind, target)) = parse_ref_target(&f.instr_text) {
-            if kind == "REF" {
-                if let Some(new_lbl) = bm_to_new.get(&target) {
-                    let new_disp = format_label_for_display_change(&f.display_text, new_lbl, mode);
-                    if new_disp != f.display_text {
-                        if let Some((span, xml)) =
-                            build_field_display_replacement(doc_xml, f, &new_disp)
-                        {
-                            patches.replace(span, xml);
-                            native_xrefs_updated += 1;
-                            if let Some(pi) = f.para_idx {
-                                modified_paras.insert(pi);
-                            }
-                        }
-                    }
-                } else if !bm_names.contains(target.as_str()) && target.starts_with(scope_bm_prefix)
-                {
-                    dangling_refs.push(DanglingRef {
-                        para_index: f.para_idx.unwrap_or(0),
-                        text: f.display_text.trim().to_string(),
-                        missing_number: None,
-                        reason: format!("bookmark '{target}' no longer exists"),
-                    });
-                }
-            }
-        }
-    }
-
-    for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(&index, p_idx) {
-            continue;
-        }
-        let final_text = para.final_text.trim();
-        if final_text.is_empty()
-            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
-            || !ref_re.is_match(final_text)
-        {
-            continue;
-        }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
-
-        for cluster in clusters {
-            if cluster.runs.is_empty() {
-                continue;
-            }
-            let hay = &cluster.combined_text;
-            let mut local_edits: Vec<(usize, usize, String, String)> = Vec::new();
-
-            for caps in ref_re.captures_iter(hay) {
-                let full = caps.get(0).unwrap();
-                let extra_prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let tbl_word = caps.get(2).unwrap().as_str();
-                let space = caps.get(3).unwrap().as_str();
-                let num_expr = caps.get(4).unwrap().as_str();
-
-                if is_cjk_prefix_char(tbl_word) {
-                    if tbl_word == "表"
-                        && has_bad_prev_cjk(hay, full.start(), extra_prefix, BAD_PREV_CHARS_BIAO)
-                    {
-                        continue;
-                    }
-                } else if extra_prefix.is_empty() && !has_english_word_boundary(hay, full.start()) {
-                    continue;
-                }
-                if followed_by_file_ext(&hay[full.end()..]) {
-                    continue;
-                }
-
-                let s_marker = if num_expr.starts_with('S') || num_expr.starts_with('s') {
-                    "S"
-                } else {
-                    ""
-                };
-                if scope_of_table_prefix(extra_prefix, s_marker) != scope {
-                    continue;
-                }
-
-                let is_chinese = is_cjk_prefix_char(tbl_word) || is_cjk_prefix_char(extra_prefix);
-                let new_expr_opt = if mode == NumberingMode::Chapter {
-                    rewrite_chapter_label_expr(
-                        num_expr,
-                        &id_map,
-                        p_idx,
-                        full.as_str(),
-                        "table",
-                        is_chinese,
-                        &mut dangling_refs,
-                    )
-                } else {
-                    rewrite_flat_number_expr(
-                        num_expr,
-                        &id_map,
-                        p_idx,
-                        full.as_str(),
-                        "table",
-                        is_chinese,
-                        &mut dangling_refs,
-                    )
-                };
-
-                if let Some(new_expr) = new_expr_opt {
-                    let adjusted_word = adjust_table_word_plurality(tbl_word, &new_expr);
-                    let replacement = format!("{extra_prefix}{adjusted_word}{space}{new_expr}");
-                    if replacement != full.as_str() {
-                        local_edits.push((
-                            full.start(),
-                            full.end(),
-                            full.as_str().to_string(),
-                            replacement,
-                        ));
-                    }
-                }
-            }
-
-            if local_edits.is_empty() {
-                continue;
-            }
-
-            for (_, _, before, after) in &local_edits {
-                changes.push(RenumberEdit {
-                    para_index: p_idx,
-                    before: before.clone(),
-                    after: after.clone(),
-                });
-                modified_paras.insert(p_idx);
-            }
-
-            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
-                &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
-                &local_edits,
-                opts.track_changes,
-                &mut tb,
-            )?;
-            patches.replace(patch_span, replacement_xml);
-        }
-    }
-
-    let final_xml = if patches.is_empty() {
-        doc_xml.to_string()
-    } else {
-        patches.apply(doc_xml)?
-    };
+    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
+        .iter()
+        .map(|b| CaptionBlockRef {
+            caption_para: b.caption_para,
+            secondary_caption_para: b.secondary_caption_para,
+            bookmark_name: b.bookmark_name.as_deref(),
+            seq_field_idx: b.seq_field_idx,
+        })
+        .collect();
+    let (final_xml, changes, dangling_refs, modified_paras_count, native_xrefs_updated) =
+        sync_fig_or_table_mentions(
+            doc_xml,
+            &index,
+            &block_refs,
+            &parsed_labels,
+            &id_map,
+            mode,
+            LinkTargetKind::Table(scope),
+            &ref_re,
+            opts,
+        )?;
 
     Ok((
         final_xml,
@@ -2527,7 +2048,7 @@ pub fn sync_tables_auto_with_opts(
             number_mapping: mapping_pairs,
             label_mapping: label_pairs,
             replacements: changes.len(),
-            paragraphs_modified: modified_paras.len(),
+            paragraphs_modified: modified_paras_count,
             changes,
             dangling_refs,
             native_xrefs_updated,
@@ -2667,169 +2188,29 @@ pub fn link_table_xrefs_with_opts(
         .collect();
     let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
 
-    let mut next_bm_id = next_bookmark_id(&index);
-    let mut next_rev_id = index.revision_stats.max_id + 1;
-    let seq_id = scope.seq_identifier();
-    let mut tbl_to_bm: HashMap<(Option<String>, usize), String> = HashMap::new();
-    let mut caption_para_set: HashSet<usize> = HashSet::new();
-    for (b, key) in blocks.iter().zip(parsed_labels.iter()) {
-        caption_para_set.insert(b.caption_para);
-        if let Some(sec) = b.secondary_caption_para {
-            caption_para_set.insert(sec);
-        }
-        let bm = b
-            .bookmark_name
-            .clone()
-            .unwrap_or_else(|| scope.bookmark_name(key));
-        tbl_to_bm.insert(key.norm_key(), bm);
-    }
-
     let cap_re = build_table_caption_regex(xref_opts.custom_label.as_deref())?;
     let prose_single_re = build_table_single_link_regex(
         xref_opts.custom_label.as_deref(),
         mode == NumberingMode::Chapter,
     )?;
-    let compound_after_re = fig_table_compound_after_regex();
-
-    let mut patches = PatchSet::new();
-    let mut captions_linked = 0usize;
-    let mut prose_refs_linked = 0usize;
-    let mut bookmarks_created = Vec::new();
-
-    for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(&index, p_idx) {
-            continue;
-        }
-
-        if caption_para_set.contains(&p_idx) {
-            if let Some(blk) = blocks.iter().find(|b| b.caption_para == p_idx) {
-                if blk.seq_field_idx.is_some() {
-                    continue;
-                }
-                let style = extract_para_style_template(para.span.slice(doc_xml));
-                let clusters = extract_editable_clusters(doc_xml, para.span)?;
-                if let Some(first_cluster) = clusters.first() {
-                    if first_cluster.runs.is_empty() {
-                        continue;
-                    }
-                    let hay = &first_cluster.combined_text;
-                    let trimmed_lead = hay.len() - hay.trim_start().len();
-                    if let Some(caps) = cap_re.captures(&hay[trimmed_lead..]) {
-                        let m_full = caps.get(0).unwrap();
-                        let abs_start = trimmed_lead + m_full.start();
-                        let abs_end = trimmed_lead + m_full.end();
-                        let id_match = caps.get(4).unwrap();
-                        let raw_id = id_match.as_str();
-                        let key = LabelKey::parse(raw_id)?;
-
-                        let (prefix_end_rel, seq_num_str) = if key.chapter.is_some() {
-                            let (after_sep, tail) = split_chapter_sep_tail(raw_id);
-                            (id_match.start() + after_sep, tail)
-                        } else {
-                            (id_match.start(), raw_id)
-                        };
-                        let prefix_before_num = &hay[trimmed_lead..trimmed_lead + prefix_end_rel];
-
-                        let bm_name = tbl_to_bm[&key.norm_key()].clone();
-                        let bm_id = next_bm_id;
-                        next_bm_id += 1;
-                        bookmarks_created.push(bm_name.clone());
-                        captions_linked += 1;
-
-                        let (patch_span, xml) = build_caption_seq_cluster_xml(
-                            first_cluster,
-                            &cluster_base_rpr(first_cluster, &style.run_style),
-                            abs_start,
-                            abs_end,
-                            prefix_before_num,
-                            seq_id,
-                            seq_num_str,
-                            "",
-                            bm_id,
-                            &bm_name,
-                            &mut next_rev_id,
-                        );
-                        patches.replace(patch_span, xml);
-                    }
-                }
-            }
-            continue;
-        }
-
-        let final_text = para.final_text.trim();
-        if final_text.is_empty()
-            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
-            || !prose_single_re.is_match(final_text)
-        {
-            continue;
-        }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
-
-        for cluster in clusters {
-            if cluster.runs.is_empty() {
-                continue;
-            }
-            let hay = &cluster.combined_text;
-            let mut local_matches: Vec<(usize, usize, String, String)> = Vec::new();
-            for caps in prose_single_re.captures_iter(hay) {
-                let full = caps.get(0).unwrap();
-                let extra = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let core = caps.get(2).unwrap().as_str();
-                let s_prefix = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let raw_id = caps.get(5).unwrap().as_str();
-
-                if is_cjk_prefix_char(core) {
-                    if core == "表"
-                        && has_bad_prev_cjk(hay, full.start(), extra, BAD_PREV_CHARS_BIAO)
-                    {
-                        continue;
-                    }
-                } else if extra.is_empty() && !has_english_word_boundary(hay, full.start()) {
-                    continue;
-                }
-                if followed_by_file_ext(&hay[full.end()..]) {
-                    continue;
-                }
-                if scope_of_table_prefix(extra, s_prefix) != scope {
-                    continue;
-                }
-                if compound_after_re.is_match(&hay[full.end()..]) {
-                    continue;
-                }
-                let Ok(key) = LabelKey::parse(raw_id) else {
-                    continue;
-                };
-                let Some(bm) = tbl_to_bm.get(&key.norm_key()) else {
-                    continue;
-                };
-                local_matches.push((
-                    full.start(),
-                    full.end(),
-                    full.as_str().to_string(),
-                    bm.clone(),
-                ));
-            }
-            if local_matches.is_empty() {
-                continue;
-            }
-
-            let (patch_span, xml) = build_linked_prose_cluster_xml(
-                &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
-                &local_matches,
-                &mut next_rev_id,
-            );
-            prose_refs_linked += local_matches.len();
-            patches.replace(patch_span, xml);
-        }
-    }
-
-    let updated = if patches.is_empty() {
-        doc_xml.to_string()
-    } else {
-        patches.apply(doc_xml)?
-    };
+    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
+        .iter()
+        .map(|b| CaptionBlockRef {
+            caption_para: b.caption_para,
+            secondary_caption_para: b.secondary_caption_para,
+            bookmark_name: b.bookmark_name.as_deref(),
+            seq_field_idx: b.seq_field_idx,
+        })
+        .collect();
+    let (updated, captions_linked, prose_refs_linked, bookmarks_created) = link_caption_xrefs_core(
+        doc_xml,
+        &index,
+        &block_refs,
+        &parsed_labels,
+        LinkTargetKind::Table(scope),
+        &cap_re,
+        &prose_single_re,
+    )?;
 
     Ok((
         updated,
@@ -3433,47 +2814,18 @@ pub fn sync_equations_auto_with_opts(
     }
 
     let bm_names: HashSet<&str> = index.bookmarks.iter().map(|b| b.name.as_str()).collect();
-    for f in &index.fields {
-        if !f.balanced {
-            continue;
-        }
-        if let Some(new_lbl) = eq_seq_to_new.get(&f.index) {
-            let new_disp = new_lbl.seq.to_string();
-            if f.display_text.trim() != new_disp {
-                if let Some((span, xml)) = build_field_display_replacement(doc_xml, f, &new_disp) {
-                    patches.replace(span, xml);
-                    native_xrefs_updated += 1;
-                    if let Some(pi) = f.para_idx {
-                        modified_paras.insert(pi);
-                    }
-                }
-            }
-        } else if let Some((kind, target)) = parse_ref_target(&f.instr_text) {
-            if kind == "REF" {
-                if let Some(new_lbl) = eq_bm_to_new.get(&target) {
-                    let new_disp = format_label_for_display_change(&f.display_text, new_lbl, mode);
-                    if new_disp != f.display_text {
-                        if let Some((span, xml)) =
-                            build_field_display_replacement(doc_xml, f, &new_disp)
-                        {
-                            patches.replace(span, xml);
-                            native_xrefs_updated += 1;
-                            if let Some(pi) = f.para_idx {
-                                modified_paras.insert(pi);
-                            }
-                        }
-                    }
-                } else if !bm_names.contains(target.as_str()) && target.starts_with("_RefWordxEq") {
-                    dangling_refs.push(DanglingRef {
-                        para_index: f.para_idx.unwrap_or(0),
-                        text: f.display_text.trim().to_string(),
-                        missing_number: None,
-                        reason: format!("bookmark '{target}' no longer exists"),
-                    });
-                }
-            }
-        }
-    }
+    native_xrefs_updated += update_caption_seq_and_ref_fields(
+        doc_xml,
+        &index,
+        &eq_seq_to_new,
+        &eq_bm_to_new,
+        &bm_names,
+        "_RefWordxEq",
+        mode,
+        &mut patches,
+        &mut modified_paras,
+        &mut dangling_refs,
+    );
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
         if para_inside_toc_field(&index, p_idx) {
@@ -3555,47 +2907,32 @@ pub fn sync_equations_auto_with_opts(
                     ) {
                         let adjusted_word = adjust_eq_word_plurality(eq_word, &new_expr);
                         let replacement = format!("{adjusted_word}{space}{new_expr}");
-                        if replacement != full.as_str() {
-                            local_edits.push((
-                                full.start(),
-                                full.end(),
-                                full.as_str().to_string(),
-                                replacement,
-                            ));
-                        }
+                        push_cluster_replacement_edit(
+                            &mut local_edits,
+                            full.start(),
+                            full.end(),
+                            full.as_str(),
+                            replacement,
+                        );
                     }
                 }
             }
 
-            if local_edits.is_empty() {
-                continue;
-            }
-
-            for (_, _, before, after) in &local_edits {
-                changes.push(RenumberEdit {
-                    para_index: p_idx,
-                    before: before.clone(),
-                    after: after.clone(),
-                });
-                modified_paras.insert(p_idx);
-            }
-
-            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
+            apply_cluster_renumber_edits(
                 &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
+                &style.run_style,
+                p_idx,
                 &local_edits,
                 opts.track_changes,
                 &mut tb,
+                &mut changes,
+                &mut modified_paras,
+                &mut patches,
             )?;
-            patches.replace(patch_span, replacement_xml);
         }
     }
 
-    let final_xml = if patches.is_empty() {
-        doc_xml.to_string()
-    } else {
-        patches.apply(doc_xml)?
-    };
+    let final_xml = apply_patches_or_keep(doc_xml, patches)?;
 
     Ok((
         final_xml,
@@ -6212,6 +5549,102 @@ fn attr_str_val(e: &quick_xml::events::BytesStart<'_>, keys: &[&str]) -> Option<
     None
 }
 
+struct PageBreakScanState {
+    in_p: bool,
+    para_count: usize,
+    para_open_end: usize,
+    para_content_seen: bool,
+    in_ppr: bool,
+    in_para_sect_pr: bool,
+    para_has_sect_pr: bool,
+    para_sect_continuous: bool,
+    para_sect_parity: u8, // 0 = nextPage, 1 = oddPage, 2 = evenPage
+    in_w_t: bool,
+    cur_page: usize,
+    just_broke_explicit: bool,
+    breaks: Vec<(usize, usize)>,
+}
+
+impl PageBreakScanState {
+    fn new() -> Self {
+        Self {
+            in_p: false,
+            para_count: 0,
+            para_open_end: 0,
+            para_content_seen: false,
+            in_ppr: false,
+            in_para_sect_pr: false,
+            para_has_sect_pr: false,
+            para_sect_continuous: false,
+            para_sect_parity: 0,
+            in_w_t: false,
+            cur_page: 1,
+            just_broke_explicit: false,
+            breaks: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn handle_common_elem(
+        &mut self,
+        nb: &str,
+        e: &quick_xml::events::BytesStart<'_>,
+        buf_pos: usize,
+    ) {
+        match nb {
+            "w:pageBreakBefore"
+                if self.in_p && self.in_ppr && !self.in_para_sect_pr && self.para_count > 1 =>
+            {
+                if !attr_is_falsy(e) {
+                    self.cur_page += 1;
+                    self.just_broke_explicit = true;
+                    self.breaks.push((self.para_open_end, self.cur_page));
+                }
+            }
+            "w:type" if self.in_para_sect_pr => {
+                if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
+                    if val.eq_ignore_ascii_case("continuous")
+                        || val.eq_ignore_ascii_case("nextColumn")
+                    {
+                        self.para_sect_continuous = true;
+                    } else if val.eq_ignore_ascii_case("oddPage") {
+                        self.para_sect_parity = 1;
+                    } else if val.eq_ignore_ascii_case("evenPage") {
+                        self.para_sect_parity = 2;
+                    }
+                }
+            }
+            "w:br" => {
+                if attr_str_val(e, &["w:type", "type"])
+                    .is_some_and(|v| v.eq_ignore_ascii_case("page"))
+                {
+                    self.cur_page += 1;
+                    self.just_broke_explicit = true;
+                    self.breaks.push((buf_pos, self.cur_page));
+                }
+            }
+            "w:lastRenderedPageBreak" => {
+                if self.just_broke_explicit {
+                    self.just_broke_explicit = false;
+                } else {
+                    self.cur_page += 1;
+                    let pos = if self.in_p && !self.para_content_seen {
+                        self.para_open_end
+                    } else {
+                        buf_pos
+                    };
+                    self.breaks.push((pos, self.cur_page));
+                }
+            }
+            "w:drawing" | "w:pict" => {
+                self.para_content_seen = true;
+                self.just_broke_explicit = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
@@ -6219,20 +5652,7 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
     let mut txbx_depth = 0usize;
-    let mut in_p = false;
-    let mut para_count = 0usize;
-    let mut para_open_end = 0usize;
-    let mut para_content_seen = false;
-    let mut in_ppr = false;
-    let mut in_para_sect_pr = false;
-    let mut para_has_sect_pr = false;
-    let mut para_sect_continuous = false;
-    let mut para_sect_parity = 0u8; // 0 = nextPage, 1 = oddPage, 2 = evenPage
-    let mut in_w_t = false;
-
-    let mut cur_page = 1usize;
-    let mut just_broke_explicit = false;
-    let mut breaks: Vec<(usize, usize)> = Vec::new();
+    let mut st = PageBreakScanState::new();
     let mut buf = Vec::new();
 
     loop {
@@ -6250,130 +5670,34 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                 } else if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 {
                     match nb {
                         "w:p" => {
-                            in_p = true;
-                            para_count += 1;
-                            para_open_end = reader.buffer_position() as usize;
-                            para_content_seen = false;
-                            in_ppr = false;
-                            in_para_sect_pr = false;
-                            para_has_sect_pr = false;
-                            para_sect_continuous = false;
-                            para_sect_parity = 0;
+                            st.in_p = true;
+                            st.para_count += 1;
+                            st.para_open_end = reader.buffer_position() as usize;
+                            st.para_content_seen = false;
+                            st.in_ppr = false;
+                            st.in_para_sect_pr = false;
+                            st.para_has_sect_pr = false;
+                            st.para_sect_continuous = false;
+                            st.para_sect_parity = 0;
                         }
-                        "w:pPr" if in_p => in_ppr = true,
-                        "w:sectPr" if in_p && in_ppr => {
-                            in_para_sect_pr = true;
-                            para_has_sect_pr = true;
+                        "w:pPr" if st.in_p => st.in_ppr = true,
+                        "w:sectPr" if st.in_p && st.in_ppr => {
+                            st.in_para_sect_pr = true;
+                            st.para_has_sect_pr = true;
                         }
-                        "w:pageBreakBefore"
-                            if in_p && in_ppr && !in_para_sect_pr && para_count > 1 =>
-                        {
-                            if !attr_is_falsy(e) {
-                                cur_page += 1;
-                                just_broke_explicit = true;
-                                breaks.push((para_open_end, cur_page));
-                            }
-                        }
-                        "w:type" if in_para_sect_pr => {
-                            if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
-                                if val.eq_ignore_ascii_case("continuous")
-                                    || val.eq_ignore_ascii_case("nextColumn")
-                                {
-                                    para_sect_continuous = true;
-                                } else if val.eq_ignore_ascii_case("oddPage") {
-                                    para_sect_parity = 1;
-                                } else if val.eq_ignore_ascii_case("evenPage") {
-                                    para_sect_parity = 2;
-                                }
-                            }
-                        }
-                        "w:br" => {
-                            if attr_str_val(e, &["w:type", "type"])
-                                .is_some_and(|v| v.eq_ignore_ascii_case("page"))
-                            {
-                                cur_page += 1;
-                                just_broke_explicit = true;
-                                breaks.push((reader.buffer_position() as usize, cur_page));
-                            }
-                        }
-                        "w:lastRenderedPageBreak" => {
-                            if just_broke_explicit {
-                                just_broke_explicit = false;
-                            } else {
-                                cur_page += 1;
-                                let pos = if in_p && !para_content_seen {
-                                    para_open_end
-                                } else {
-                                    reader.buffer_position() as usize
-                                };
-                                breaks.push((pos, cur_page));
-                            }
-                        }
-                        "w:drawing" | "w:pict" => {
-                            para_content_seen = true;
-                            just_broke_explicit = false;
-                        }
-                        "w:t" if in_p => in_w_t = true,
-                        _ => {}
+                        "w:t" if st.in_p => st.in_w_t = true,
+                        _ => st.handle_common_elem(nb, e, reader.buffer_position() as usize),
                     }
                 }
             }
             Ok(Event::Empty(ref e)) => {
                 if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 {
                     let name = e.name();
-                    match name.as_ref() {
-                        "w:p" => {
-                            para_count += 1;
-                        }
-                        "w:pageBreakBefore"
-                            if in_p && in_ppr && !in_para_sect_pr && para_count > 1 =>
-                        {
-                            if !attr_is_falsy(e) {
-                                cur_page += 1;
-                                just_broke_explicit = true;
-                                breaks.push((para_open_end, cur_page));
-                            }
-                        }
-                        "w:type" if in_para_sect_pr => {
-                            if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
-                                if val.eq_ignore_ascii_case("continuous")
-                                    || val.eq_ignore_ascii_case("nextColumn")
-                                {
-                                    para_sect_continuous = true;
-                                } else if val.eq_ignore_ascii_case("oddPage") {
-                                    para_sect_parity = 1;
-                                } else if val.eq_ignore_ascii_case("evenPage") {
-                                    para_sect_parity = 2;
-                                }
-                            }
-                        }
-                        "w:br" => {
-                            if attr_str_val(e, &["w:type", "type"])
-                                .is_some_and(|v| v.eq_ignore_ascii_case("page"))
-                            {
-                                cur_page += 1;
-                                just_broke_explicit = true;
-                                breaks.push((reader.buffer_position() as usize, cur_page));
-                            }
-                        }
-                        "w:lastRenderedPageBreak" => {
-                            if just_broke_explicit {
-                                just_broke_explicit = false;
-                            } else {
-                                cur_page += 1;
-                                let pos = if in_p && !para_content_seen {
-                                    para_open_end
-                                } else {
-                                    reader.buffer_position() as usize
-                                };
-                                breaks.push((pos, cur_page));
-                            }
-                        }
-                        "w:drawing" | "w:pict" => {
-                            para_content_seen = true;
-                            just_broke_explicit = false;
-                        }
-                        _ => {}
+                    let nb = name.as_ref();
+                    if nb == "w:p" {
+                        st.para_count += 1;
+                    } else {
+                        st.handle_common_elem(nb, e, reader.buffer_position() as usize);
                     }
                 }
             }
@@ -6381,17 +5705,17 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                 if fallback_depth == 0
                     && del_depth == 0
                     && txbx_depth == 0
-                    && in_w_t
+                    && st.in_w_t
                     && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
                 {
-                    para_content_seen = true;
-                    just_broke_explicit = false;
+                    st.para_content_seen = true;
+                    st.just_broke_explicit = false;
                 }
             }
             Ok(Event::GeneralRef(_)) => {
-                if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 && in_w_t {
-                    para_content_seen = true;
-                    just_broke_explicit = false;
+                if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 && st.in_w_t {
+                    st.para_content_seen = true;
+                    st.just_broke_explicit = false;
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -6405,21 +5729,21 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                     txbx_depth = txbx_depth.saturating_sub(1);
                 } else if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 {
                     match nb {
-                        "w:t" => in_w_t = false,
-                        "w:sectPr" if in_p => in_para_sect_pr = false,
-                        "w:pPr" if in_p => in_ppr = false,
-                        "w:p" if in_p => {
-                            if para_has_sect_pr && !para_sect_continuous {
-                                cur_page += match para_sect_parity {
+                        "w:t" => st.in_w_t = false,
+                        "w:sectPr" if st.in_p => st.in_para_sect_pr = false,
+                        "w:pPr" if st.in_p => st.in_ppr = false,
+                        "w:p" if st.in_p => {
+                            if st.para_has_sect_pr && !st.para_sect_continuous {
+                                st.cur_page += match st.para_sect_parity {
                                     1 => {
-                                        if cur_page % 2 == 1 {
+                                        if st.cur_page % 2 == 1 {
                                             2
                                         } else {
                                             1
                                         }
                                     }
                                     2 => {
-                                        if cur_page % 2 == 0 {
+                                        if st.cur_page % 2 == 0 {
                                             2
                                         } else {
                                             1
@@ -6427,13 +5751,14 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                     }
                                     _ => 1,
                                 };
-                                just_broke_explicit = true;
-                                breaks.push((reader.buffer_position() as usize, cur_page));
+                                st.just_broke_explicit = true;
+                                st.breaks
+                                    .push((reader.buffer_position() as usize, st.cur_page));
                             }
-                            in_p = false;
-                            in_ppr = false;
-                            in_para_sect_pr = false;
-                            para_has_sect_pr = false;
+                            st.in_p = false;
+                            st.in_ppr = false;
+                            st.in_para_sect_pr = false;
+                            st.para_has_sect_pr = false;
                         }
                         _ => {}
                     }
@@ -6444,7 +5769,7 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
         }
         buf.clear();
     }
-    breaks
+    st.breaks
 }
 
 fn page_at_offset(breaks: &[(usize, usize)], offset: usize) -> usize {
@@ -6466,100 +5791,521 @@ fn next_bookmark_id(index: &DocumentIndex) -> u64 {
         + 1
 }
 
-fn cluster_byte_span(cluster: &EditableCluster) -> ByteSpan {
-    ByteSpan {
-        start: cluster.runs.first().unwrap().run_span.start,
-        end: cluster.runs.last().unwrap().run_span.end,
+#[inline]
+fn apply_patches_or_keep(doc_xml: &str, patches: PatchSet) -> Result<String, ReviewError> {
+    if patches.is_empty() {
+        Ok(doc_xml.to_string())
+    } else {
+        Ok(patches.apply(doc_xml)?)
     }
 }
 
-fn cluster_base_rpr(cluster: &EditableCluster, fallback: &wordx_span::RunStyle) -> String {
-    cluster
-        .runs
-        .first()
-        .and_then(|r| r.rpr_xml.clone())
-        .unwrap_or_else(|| RunBuilder::from_style("", fallback).build_rpr_xml())
+#[inline]
+fn push_cluster_replacement_edit(
+    local_edits: &mut Vec<(usize, usize, String, String)>,
+    full_start: usize,
+    full_end: usize,
+    full_text: &str,
+    replacement: String,
+) {
+    if replacement != full_text {
+        local_edits.push((full_start, full_end, full_text.to_string(), replacement));
+    }
 }
 
-fn build_cluster_edit_replacement(
+#[allow(clippy::too_many_arguments)]
+fn apply_cluster_renumber_edits(
     cluster: &EditableCluster,
-    base_rpr: &str,
+    base_run_style: &wordx_span::RunStyle,
+    p_idx: usize,
     local_edits: &[(usize, usize, String, String)],
     track_changes: bool,
     tb: &mut TrackChangeBuilder,
-) -> Result<(ByteSpan, String), ReviewError> {
-    let span = cluster_byte_span(cluster);
-    let hay = &cluster.combined_text;
-    if track_changes {
-        let mut xml = String::new();
-        let mut last_reopen: Option<String> = None;
-        let mut c = 0usize;
-        for (s, e, before, after) in local_edits {
-            if *s > c {
-                let seg = &hay[c..*s];
-                xml.push_str(&format!(
-                    "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                    space_preserve_attr(seg),
-                    escape_xml_text(seg)
+    changes: &mut Vec<RenumberEdit>,
+    modified_paras: &mut BTreeSet<usize>,
+    patches: &mut PatchSet,
+) -> Result<(), ReviewError> {
+    if local_edits.is_empty() {
+        return Ok(());
+    }
+    for (_, _, before, after) in local_edits {
+        changes.push(RenumberEdit {
+            para_index: p_idx,
+            before: before.clone(),
+            after: after.clone(),
+        });
+        modified_paras.insert(p_idx);
+    }
+    let (patch_span, replacement_xml) = build_cluster_edit_replacement(
+        cluster,
+        &cluster_base_rpr(cluster, base_run_style),
+        local_edits,
+        track_changes,
+        tb,
+    )?;
+    patches.replace(patch_span, replacement_xml);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_caption_seq_and_ref_fields(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    seq_to_new: &HashMap<usize, LabelKey>,
+    bm_to_new: &HashMap<String, LabelKey>,
+    bm_names: &HashSet<&str>,
+    scope_bm_prefix: &str,
+    mode: NumberingMode,
+    patches: &mut PatchSet,
+    modified_paras: &mut BTreeSet<usize>,
+    dangling_refs: &mut Vec<DanglingRef>,
+) -> usize {
+    let mut native_xrefs_updated = 0usize;
+    for f in &index.fields {
+        if !f.balanced {
+            continue;
+        }
+        if let Some(new_lbl) = seq_to_new.get(&f.index) {
+            let new_disp = new_lbl.seq.to_string();
+            if f.display_text.trim() != new_disp
+                && let Some((span, xml)) = build_field_display_replacement(doc_xml, f, &new_disp)
+            {
+                patches.replace(span, xml);
+                native_xrefs_updated += 1;
+                if let Some(pi) = f.para_idx {
+                    modified_paras.insert(pi);
+                }
+            }
+        } else if let Some((kind, target)) = parse_ref_target(&f.instr_text)
+            && kind == "REF"
+        {
+            if let Some(new_lbl) = bm_to_new.get(&target) {
+                let new_disp = format_label_for_display_change(&f.display_text, new_lbl, mode);
+                if new_disp != f.display_text
+                    && let Some((span, xml)) =
+                        build_field_display_replacement(doc_xml, f, &new_disp)
+                {
+                    patches.replace(span, xml);
+                    native_xrefs_updated += 1;
+                    if let Some(pi) = f.para_idx {
+                        modified_paras.insert(pi);
+                    }
+                }
+            } else if !bm_names.contains(target.as_str()) && target.starts_with(scope_bm_prefix) {
+                dangling_refs.push(DanglingRef {
+                    para_index: f.para_idx.unwrap_or(0),
+                    text: f.display_text.trim().to_string(),
+                    missing_number: None,
+                    reason: format!("bookmark '{target}' no longer exists"),
+                });
+            }
+        }
+    }
+    native_xrefs_updated
+}
+
+struct CaptionBlockRef<'a> {
+    caption_para: usize,
+    secondary_caption_para: Option<usize>,
+    bookmark_name: Option<&'a str>,
+    seq_field_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum LinkTargetKind {
+    Figure(FigureScope),
+    Table(TableScope),
+}
+
+impl LinkTargetKind {
+    fn seq_identifier(self) -> &'static str {
+        match self {
+            Self::Figure(s) => s.seq_identifier(),
+            Self::Table(s) => s.seq_identifier(),
+        }
+    }
+
+    fn bookmark_name(self, key: &LabelKey) -> String {
+        match self {
+            Self::Figure(s) => s.bookmark_name(key),
+            Self::Table(s) => s.bookmark_name(key),
+        }
+    }
+
+    fn bad_prev_char_and_set(self) -> (&'static str, &'static [char]) {
+        match self {
+            Self::Figure(_) => ("图", BAD_PREV_CHARS_TU),
+            Self::Table(_) => ("表", BAD_PREV_CHARS_BIAO),
+        }
+    }
+
+    fn matches_prefix_scope(self, extra: &str, s_prefix: &str) -> bool {
+        match self {
+            Self::Figure(expected) => scope_of_fig_prefix(extra, s_prefix) == expected,
+            Self::Table(expected) => scope_of_table_prefix(extra, s_prefix) == expected,
+        }
+    }
+
+    fn scope_bm_prefix(self) -> &'static str {
+        match self {
+            Self::Figure(FigureScope::Main) => "_RefWordxFig",
+            Self::Figure(FigureScope::ExtendedData) => "_RefWordxEDFig",
+            Self::Figure(FigureScope::Supplementary) => "_RefWordxSuppFig",
+            Self::Table(TableScope::Main) => "_RefWordxTbl",
+            Self::Table(TableScope::ExtendedData) => "_RefWordxEDTbl",
+            Self::Table(TableScope::Supplementary) => "_RefWordxSuppTbl",
+        }
+    }
+
+    fn entity_kind(self) -> &'static str {
+        match self {
+            Self::Figure(_) => "figure",
+            Self::Table(_) => "table",
+        }
+    }
+
+    fn adjust_word_plurality(self, word: &str, new_expr: &str) -> String {
+        match self {
+            Self::Figure(_) => adjust_fig_word_plurality(word, new_expr),
+            Self::Table(_) => adjust_table_word_plurality(word, new_expr),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_fig_or_table_mentions(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    blocks: &[CaptionBlockRef<'_>],
+    parsed_labels: &[LabelKey],
+    id_map: &HashMap<(Option<String>, usize), LabelKey>,
+    mode: NumberingMode,
+    kind: LinkTargetKind,
+    ref_re: &Regex,
+    opts: &EditOptions,
+) -> Result<(String, Vec<RenumberEdit>, Vec<DanglingRef>, usize, usize), ReviewError> {
+    let mut tb = TrackChangeBuilder::new(
+        &opts.author,
+        opts.resolved_date(),
+        index.revision_stats.max_id,
+    );
+    let mut patches = PatchSet::new();
+    let mut changes = Vec::new();
+    let mut dangling_refs = Vec::new();
+    let mut modified_paras = BTreeSet::new();
+
+    let mut seq_to_new: HashMap<usize, LabelKey> = HashMap::new();
+    let mut bm_to_new: HashMap<String, LabelKey> = HashMap::new();
+    for (blk, old_lbl) in blocks.iter().zip(parsed_labels.iter()) {
+        if let Some(new_lbl) = id_map.get(&old_lbl.norm_key()) {
+            if let Some(fi) = blk.seq_field_idx {
+                seq_to_new.insert(fi, new_lbl.clone());
+            }
+            if let Some(bm) = blk.bookmark_name {
+                bm_to_new.insert(bm.to_string(), new_lbl.clone());
+            }
+        }
+    }
+
+    let bm_names: HashSet<&str> = index.bookmarks.iter().map(|b| b.name.as_str()).collect();
+    let native_xrefs_updated = update_caption_seq_and_ref_fields(
+        doc_xml,
+        index,
+        &seq_to_new,
+        &bm_to_new,
+        &bm_names,
+        kind.scope_bm_prefix(),
+        mode,
+        &mut patches,
+        &mut modified_paras,
+        &mut dangling_refs,
+    );
+
+    let (bad_core, bad_prev_chars) = kind.bad_prev_char_and_set();
+    let entity_kind = kind.entity_kind();
+
+    for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(index, p_idx) {
+            continue;
+        }
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !ref_re.is_match(final_text)
+        {
+            continue;
+        }
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+
+        for cluster in clusters {
+            if cluster.runs.is_empty() {
+                continue;
+            }
+            let hay = &cluster.combined_text;
+            let mut local_edits: Vec<(usize, usize, String, String)> = Vec::new();
+
+            for caps in ref_re.captures_iter(hay) {
+                let full = caps.get(0).unwrap();
+                let extra_prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let kw = caps.get(2).unwrap().as_str();
+                let space = caps.get(3).unwrap().as_str();
+                let num_expr = caps.get(4).unwrap().as_str();
+
+                if is_cjk_prefix_char(kw) {
+                    if kw == bad_core
+                        && has_bad_prev_cjk(hay, full.start(), extra_prefix, bad_prev_chars)
+                    {
+                        continue;
+                    }
+                } else if extra_prefix.is_empty() && !has_english_word_boundary(hay, full.start()) {
+                    continue;
+                }
+                if followed_by_file_ext(&hay[full.end()..]) {
+                    continue;
+                }
+
+                let s_marker = if num_expr.starts_with('S') || num_expr.starts_with('s') {
+                    "S"
+                } else {
+                    ""
+                };
+                if !kind.matches_prefix_scope(extra_prefix, s_marker) {
+                    continue;
+                }
+
+                let is_chinese = is_cjk_prefix_char(kw) || is_cjk_prefix_char(extra_prefix);
+                let new_expr_opt = if mode == NumberingMode::Chapter {
+                    rewrite_chapter_label_expr(
+                        num_expr,
+                        id_map,
+                        p_idx,
+                        full.as_str(),
+                        entity_kind,
+                        is_chinese,
+                        &mut dangling_refs,
+                    )
+                } else {
+                    rewrite_flat_number_expr(
+                        num_expr,
+                        id_map,
+                        p_idx,
+                        full.as_str(),
+                        entity_kind,
+                        is_chinese,
+                        &mut dangling_refs,
+                    )
+                };
+
+                if let Some(new_expr) = new_expr_opt {
+                    let adjusted_word = kind.adjust_word_plurality(kw, &new_expr);
+                    let replacement = format!("{extra_prefix}{adjusted_word}{space}{new_expr}");
+                    push_cluster_replacement_edit(
+                        &mut local_edits,
+                        full.start(),
+                        full.end(),
+                        full.as_str(),
+                        replacement,
+                    );
+                }
+            }
+
+            apply_cluster_renumber_edits(
+                &cluster,
+                &style.run_style,
+                p_idx,
+                &local_edits,
+                opts.track_changes,
+                &mut tb,
+                &mut changes,
+                &mut modified_paras,
+                &mut patches,
+            )?;
+        }
+    }
+
+    let final_xml = apply_patches_or_keep(doc_xml, patches)?;
+    Ok((
+        final_xml,
+        changes,
+        dangling_refs,
+        modified_paras.len(),
+        native_xrefs_updated,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_caption_xrefs_core(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    blocks: &[CaptionBlockRef<'_>],
+    parsed_labels: &[LabelKey],
+    kind: LinkTargetKind,
+    cap_re: &Regex,
+    prose_single_re: &Regex,
+) -> Result<(String, usize, usize, Vec<String>), ReviewError> {
+    let mut next_bm_id = next_bookmark_id(index);
+    let mut next_rev_id = index.revision_stats.max_id + 1;
+    let seq_id = kind.seq_identifier();
+    let mut label_to_bm: HashMap<(Option<String>, usize), String> = HashMap::new();
+    let mut caption_para_set: HashSet<usize> = HashSet::new();
+    for (b, key) in blocks.iter().zip(parsed_labels.iter()) {
+        caption_para_set.insert(b.caption_para);
+        if let Some(sec) = b.secondary_caption_para {
+            caption_para_set.insert(sec);
+        }
+        let bm = b
+            .bookmark_name
+            .map(str::to_string)
+            .unwrap_or_else(|| kind.bookmark_name(key));
+        label_to_bm.insert(key.norm_key(), bm);
+    }
+
+    let compound_after_re = fig_table_compound_after_regex();
+    let (bad_core, bad_prev_chars) = kind.bad_prev_char_and_set();
+
+    let mut patches = PatchSet::new();
+    let mut captions_linked = 0usize;
+    let mut prose_refs_linked = 0usize;
+    let mut bookmarks_created = Vec::new();
+
+    for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(index, p_idx) {
+            continue;
+        }
+
+        if caption_para_set.contains(&p_idx) {
+            if let Some(blk) = blocks.iter().find(|b| b.caption_para == p_idx) {
+                if blk.seq_field_idx.is_some() {
+                    continue;
+                }
+                let style = extract_para_style_template(para.span.slice(doc_xml));
+                let clusters = extract_editable_clusters(doc_xml, para.span)?;
+                if let Some(first_cluster) = clusters.first() {
+                    if first_cluster.runs.is_empty() {
+                        continue;
+                    }
+                    let hay = &first_cluster.combined_text;
+                    let trimmed_lead = hay.len() - hay.trim_start().len();
+                    if let Some(caps) = cap_re.captures(&hay[trimmed_lead..]) {
+                        let m_full = caps.get(0).unwrap();
+                        let abs_start = trimmed_lead + m_full.start();
+                        let abs_end = trimmed_lead + m_full.end();
+                        let id_match = caps.get(4).unwrap();
+                        let raw_id = id_match.as_str();
+                        let key = LabelKey::parse(raw_id)?;
+
+                        // For chapter-numbered captions, keep chapter+sep in prefix and SEQ only the tail.
+                        let (prefix_end_rel, seq_num_str) = if key.chapter.is_some() {
+                            let (after_sep, tail) = split_chapter_sep_tail(raw_id);
+                            (id_match.start() + after_sep, tail)
+                        } else {
+                            (id_match.start(), raw_id)
+                        };
+                        let prefix_before_num = &hay[trimmed_lead..trimmed_lead + prefix_end_rel];
+
+                        let bm_name = label_to_bm[&key.norm_key()].clone();
+                        let bm_id = next_bm_id;
+                        next_bm_id += 1;
+                        bookmarks_created.push(bm_name.clone());
+                        captions_linked += 1;
+
+                        let (patch_span, xml) = build_caption_seq_cluster_xml(
+                            first_cluster,
+                            &cluster_base_rpr(first_cluster, &style.run_style),
+                            abs_start,
+                            abs_end,
+                            prefix_before_num,
+                            seq_id,
+                            seq_num_str,
+                            "",
+                            bm_id,
+                            &bm_name,
+                            &mut next_rev_id,
+                        );
+                        patches.replace(patch_span, xml);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !prose_single_re.is_match(final_text)
+        {
+            continue;
+        }
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+
+        for cluster in clusters {
+            if cluster.runs.is_empty() {
+                continue;
+            }
+            let hay = &cluster.combined_text;
+            let mut local_matches: Vec<(usize, usize, String, String)> = Vec::new();
+            for caps in prose_single_re.captures_iter(hay) {
+                let full = caps.get(0).unwrap();
+                let extra = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let core = caps.get(2).unwrap().as_str();
+                let s_prefix = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let raw_id = caps.get(5).unwrap().as_str();
+
+                if is_cjk_prefix_char(core) {
+                    if core == bad_core
+                        && has_bad_prev_cjk(hay, full.start(), extra, bad_prev_chars)
+                    {
+                        continue;
+                    }
+                } else if extra.is_empty() && !has_english_word_boundary(hay, full.start()) {
+                    continue;
+                }
+                if followed_by_file_ext(&hay[full.end()..]) {
+                    continue;
+                }
+                if !kind.matches_prefix_scope(extra, s_prefix) {
+                    continue;
+                }
+                if compound_after_re.is_match(&hay[full.end()..]) {
+                    continue;
+                }
+                let Ok(key) = LabelKey::parse(raw_id) else {
+                    continue;
+                };
+                let Some(bm) = label_to_bm.get(&key.norm_key()) else {
+                    continue;
+                };
+                local_matches.push((
+                    full.start(),
+                    full.end(),
+                    full.as_str().to_string(),
+                    bm.clone(),
                 ));
             }
-            if cluster.ins_wrapper.is_some() {
-                xml.push_str("</w:ins>");
+            if local_matches.is_empty() {
+                continue;
             }
-            let del_run = format!(
-                "<w:r>{base_rpr}<w:delText{}>{}</w:delText></w:r>",
-                space_preserve_attr(before),
-                escape_xml_text(before)
+
+            let (patch_span, xml) = build_linked_prose_cluster_xml(
+                &cluster,
+                &cluster_base_rpr(&cluster, &style.run_style),
+                &local_matches,
+                &mut next_rev_id,
             );
-            xml.push_str(&tb.wrap_deletion(&del_run)?);
-            let ins_run = format!(
-                "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(after),
-                escape_xml_text(after)
-            );
-            xml.push_str(&tb.wrap_insertion(&ins_run)?);
-            if let Some(ref ins) = cluster.ins_wrapper {
-                let reopen = crate::track::reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id());
-                xml.push_str(&reopen);
-                last_reopen = Some(reopen);
-            }
-            c = *e;
+            prose_refs_linked += local_matches.len();
+            patches.replace(patch_span, xml);
         }
-        if c < hay.len() {
-            let tail = &hay[c..];
-            xml.push_str(&format!(
-                "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(tail),
-                escape_xml_text(tail)
-            ));
-            last_reopen = None;
-        }
-        let patch_span = crate::track::finalize_split_ins_patch(
-            cluster.ins_wrapper.as_ref(),
-            span.start,
-            span.end,
-            &mut xml,
-            last_reopen.as_deref(),
-        );
-        Ok((patch_span, xml))
-    } else {
-        let mut new_text = String::with_capacity(hay.len());
-        let mut cursor = 0usize;
-        for (s, e, _, after) in local_edits {
-            new_text.push_str(&hay[cursor..*s]);
-            new_text.push_str(after);
-            cursor = *e;
-        }
-        new_text.push_str(&hay[cursor..]);
-        Ok((
-            span,
-            format!(
-                "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                space_preserve_attr(&new_text),
-                escape_xml_text(&new_text)
-            ),
-        ))
     }
+
+    let updated = apply_patches_or_keep(doc_xml, patches)?;
+    Ok((
+        updated,
+        captions_linked,
+        prose_refs_linked,
+        bookmarks_created,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7474,48 +7220,35 @@ pub fn renumber_cross_doc_mentions(
                         CrossDocTarget::Table(_) => adjust_table_word_plurality(kw, &new_expr),
                     };
                     let replacement = format!("{extra_prefix}{adjusted_word}{space}{new_expr}");
-                    if replacement != full.as_str() {
-                        local_edits.push((
-                            full.start(),
-                            full.end(),
-                            full.as_str().to_string(),
-                            replacement,
-                        ));
-                    }
+                    push_cluster_replacement_edit(
+                        &mut local_edits,
+                        full.start(),
+                        full.end(),
+                        full.as_str(),
+                        replacement,
+                    );
                 }
             }
 
-            if local_edits.is_empty() {
-                continue;
-            }
-
-            for (_, _, before, after) in &local_edits {
-                changes.push(RenumberEdit {
-                    para_index: p_idx,
-                    before: before.clone(),
-                    after: after.clone(),
-                });
-                modified_paras.insert(p_idx);
-            }
-
-            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
+            apply_cluster_renumber_edits(
                 &cluster,
-                &cluster_base_rpr(&cluster, &style.run_style),
+                &style.run_style,
+                p_idx,
                 &local_edits,
                 opts.track_changes,
                 &mut tb,
+                &mut changes,
+                &mut modified_paras,
+                &mut patches,
             )?;
-            patches.replace(patch_span, replacement_xml);
         }
     }
 
-    let final_xml = if patches.is_empty() {
-        doc_xml.to_string()
-    } else {
-        let applied = patches.apply(doc_xml)?;
-        verify_well_formed_xml(&applied)?;
-        applied
-    };
+    let had_patches = !patches.is_empty();
+    let final_xml = apply_patches_or_keep(doc_xml, patches)?;
+    if had_patches {
+        verify_well_formed_xml(&final_xml)?;
+    }
 
     Ok((
         final_xml,

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use wordx_cite::redact_home_path;
-use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex, validate_part_name};
+use wordx_pkg::{DocxPackage, SaveReport, sha256_file_hex, sha256_hex, validate_part_name};
 use wordx_review::{
-    AlignKind, CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions,
+    AlignKind, CrossDocRenumberOptions, CrossDocRenumberReport, DanglingRef, EditOptions,
     FigureAuditExtendedOptions, FigureAuditReport, FigureCaptionOptions, FigureHAlign,
     FigureInsertOptions, FigureOverflowFixReport, FigurePropsReport, FigurePropsUpdate,
     FigureReorderReport, FigureScope, FigureSelector, FigureSyncReport, FigureWrapMode,
@@ -626,48 +626,6 @@ pub fn cmd_figure_replace(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn cmd_figure_insert(
-    input: &Path,
-    output: Option<&Path>,
-    image_path: &Path,
-    para: Option<&str>,
-    anchor: Option<&str>,
-    width_cm: Option<f64>,
-    height_cm: Option<f64>,
-    caption: Option<&str>,
-    descr: Option<&str>,
-    wrap_raw: &str,
-    h_align_raw: &str,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_figure_insert_with_opts(
-        input,
-        output,
-        image_path,
-        para,
-        anchor,
-        width_cm,
-        height_cm,
-        caption,
-        descr,
-        wrap_raw,
-        h_align_raw,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        commit,
-        json_out,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_figure_insert_with_opts(
     input: &Path,
@@ -756,6 +714,73 @@ struct WithCrossDocsReport<'a, T: Serialize> {
     primary: &'a T,
     #[serde(skip_serializing_if = "slice_is_empty")]
     cross_docs: &'a [CrossDocUpdateOutcome],
+}
+
+pub(crate) fn emit_cross_doc_write_json<T: Serialize>(
+    rep: &T,
+    cross_reports: &[CrossDocUpdateOutcome],
+    dest: &Path,
+    dry_run: bool,
+    save_rep: Option<&SaveReport>,
+) -> Result<(), String> {
+    if cross_reports.is_empty() {
+        emit_write_json(rep, dest, dry_run, save_rep)
+    } else {
+        emit_write_json(
+            &WithCrossDocsReport {
+                primary: rep,
+                cross_docs: cross_reports,
+            },
+            dest,
+            dry_run,
+            save_rep,
+        )
+    }
+}
+
+pub(crate) fn print_dangling_and_cross_docs(
+    dangling_refs: &[DanglingRef],
+    cross_reports: &[CrossDocUpdateOutcome],
+) {
+    for d in dangling_refs {
+        println!(
+            "  [DANGLING] p{}: ref '{}' ({})",
+            d.para_index, d.text, d.reason
+        );
+    }
+    for cd in cross_reports {
+        println!(
+            "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+            cd.file, cd.report.replacements, cd.report.paragraphs_modified
+        );
+    }
+}
+
+pub(crate) fn print_sync_details(
+    label_mapping: &[(String, String)],
+    number_mapping: &[(usize, usize)],
+    dangling_refs: &[DanglingRef],
+    cross_reports: &[CrossDocUpdateOutcome],
+    paren_mapping: bool,
+) {
+    if !label_mapping.is_empty() {
+        for (old_l, new_l) in label_mapping {
+            if paren_mapping {
+                println!("  mapping: ({old_l}) -> ({new_l})");
+            } else {
+                println!("  mapping: {old_l} -> {new_l}");
+            }
+        }
+    } else {
+        for (old_n, new_n) in number_mapping {
+            if paren_mapping {
+                println!("  mapping: ({old_n}) -> ({new_n})");
+            } else {
+                println!("  mapping: {old_n} -> {new_n}");
+            }
+        }
+    }
+    print_dangling_and_cross_docs(dangling_refs, cross_reports);
 }
 
 pub(crate) fn rule_to_old_new_pairs(rule: &RenumberRule, doc_xml: &str) -> Vec<(usize, usize)> {
@@ -884,19 +909,13 @@ pub fn cmd_figure_renumber(
     };
 
     if json_out {
-        if cross_reports.is_empty() {
-            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-        } else {
-            emit_write_json(
-                &WithCrossDocsReport {
-                    primary: &rep,
-                    cross_docs: &cross_reports,
-                },
-                dest,
-                commit.dry_run,
-                save_rep.as_ref(),
-            )?;
-        }
+        emit_cross_doc_write_json(
+            &rep,
+            &cross_reports,
+            dest,
+            commit.dry_run,
+            save_rep.as_ref(),
+        )?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -906,12 +925,7 @@ pub fn cmd_figure_renumber(
         for c in &rep.changes {
             println!("  p{}: '{}' -> '{}'", c.para_index, c.before, c.after);
         }
-        for cd in &cross_reports {
-            println!(
-                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
-                cd.file, cd.report.replacements, cd.report.paragraphs_modified
-            );
-        }
+        print_dangling_and_cross_docs(&[], &cross_reports);
     }
     Ok(())
 }
@@ -1051,19 +1065,13 @@ pub fn cmd_figure_sync(
     };
 
     if json_out {
-        if cross_reports.is_empty() {
-            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-        } else {
-            emit_write_json(
-                &WithCrossDocsReport {
-                    primary: &rep,
-                    cross_docs: &cross_reports,
-                },
-                dest,
-                commit.dry_run,
-                save_rep.as_ref(),
-            )?;
-        }
+        emit_cross_doc_write_json(
+            &rep,
+            &cross_reports,
+            dest,
+            commit.dry_run,
+            save_rep.as_ref(),
+        )?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1076,27 +1084,13 @@ pub fn cmd_figure_sync(
             rep.native_xrefs_updated,
             rep.dangling_refs.len()
         );
-        if !rep.label_mapping.is_empty() {
-            for (old_l, new_l) in &rep.label_mapping {
-                println!("  mapping: {old_l} -> {new_l}");
-            }
-        } else {
-            for (old_n, new_n) in &rep.number_mapping {
-                println!("  mapping: {old_n} -> {new_n}");
-            }
-        }
-        for d in &rep.dangling_refs {
-            println!(
-                "  [DANGLING] p{}: ref '{}' ({})",
-                d.para_index, d.text, d.reason
-            );
-        }
-        for cd in &cross_reports {
-            println!(
-                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
-                cd.file, cd.report.replacements, cd.report.paragraphs_modified
-            );
-        }
+        print_sync_details(
+            &rep.label_mapping,
+            &rep.number_mapping,
+            &rep.dangling_refs,
+            &cross_reports,
+            false,
+        );
     }
     Ok(())
 }
@@ -1208,19 +1202,13 @@ pub fn cmd_figure_reorder(
     };
 
     if json_out {
-        if cross_reports.is_empty() {
-            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-        } else {
-            emit_write_json(
-                &WithCrossDocsReport {
-                    primary: &rep,
-                    cross_docs: &cross_reports,
-                },
-                dest,
-                commit.dry_run,
-                save_rep.as_ref(),
-            )?;
-        }
+        emit_cross_doc_write_json(
+            &rep,
+            &cross_reports,
+            dest,
+            commit.dry_run,
+            save_rep.as_ref(),
+        )?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -1230,18 +1218,7 @@ pub fn cmd_figure_reorder(
             rep.sync.figures_detected,
             rep.sync.replacements
         );
-        for d in &rep.sync.dangling_refs {
-            println!(
-                "  [DANGLING] p{}: ref '{}' ({})",
-                d.para_index, d.text, d.reason
-            );
-        }
-        for cd in &cross_reports {
-            println!(
-                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
-                cd.file, cd.report.replacements, cd.report.paragraphs_modified
-            );
-        }
+        print_dangling_and_cross_docs(&rep.sync.dangling_refs, &cross_reports);
     }
     Ok(())
 }
@@ -1324,7 +1301,7 @@ pub fn cmd_xref_list(path: &Path, json_out: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn apply_xref_sync(pkg: &mut DocxPackage) -> Result<XrefSyncReport, String> {
     apply_xref_sync_with_opts(pkg, false).map(|(xref, _)| xref)
 }

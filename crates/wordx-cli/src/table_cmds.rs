@@ -17,17 +17,10 @@ use wordx_span::DocumentIndex;
 
 use crate::commands::{CommitOptions, commit_package};
 use crate::figure_cmds::{
-    CrossDocUpdateOutcome, apply_cross_docs_renumber, build_xref_opts, parse_label_list,
+    apply_cross_docs_renumber, build_xref_opts, emit_cross_doc_write_json, parse_label_list,
+    print_dangling_and_cross_docs, print_sync_details,
 };
 use crate::output::emit_write_json;
-
-#[derive(Debug, Serialize)]
-struct TableWithCrossDocsReport<'a, T: Serialize> {
-    #[serde(flatten)]
-    primary: &'a T,
-    #[serde(skip_serializing_if = "crate::figure_cmds::slice_is_empty")]
-    cross_docs: &'a [CrossDocUpdateOutcome],
-}
 
 pub fn apply_table_sync(
     pkg: &mut DocxPackage,
@@ -109,19 +102,13 @@ pub fn cmd_table_sync(
     };
 
     if json_out {
-        if cross_reports.is_empty() {
-            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-        } else {
-            emit_write_json(
-                &TableWithCrossDocsReport {
-                    primary: &rep,
-                    cross_docs: &cross_reports,
-                },
-                dest,
-                commit.dry_run,
-                save_rep.as_ref(),
-            )?;
-        }
+        emit_cross_doc_write_json(
+            &rep,
+            &cross_reports,
+            dest,
+            commit.dry_run,
+            save_rep.as_ref(),
+        )?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -134,27 +121,13 @@ pub fn cmd_table_sync(
             rep.native_xrefs_updated,
             rep.dangling_refs.len()
         );
-        if !rep.label_mapping.is_empty() {
-            for (old_l, new_l) in &rep.label_mapping {
-                println!("  mapping: {old_l} -> {new_l}");
-            }
-        } else {
-            for (old_n, new_n) in &rep.number_mapping {
-                println!("  mapping: {old_n} -> {new_n}");
-            }
-        }
-        for d in &rep.dangling_refs {
-            println!(
-                "  [DANGLING] p{}: ref '{}' ({})",
-                d.para_index, d.text, d.reason
-            );
-        }
-        for cd in &cross_reports {
-            println!(
-                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
-                cd.file, cd.report.replacements, cd.report.paragraphs_modified
-            );
-        }
+        print_sync_details(
+            &rep.label_mapping,
+            &rep.number_mapping,
+            &rep.dangling_refs,
+            &cross_reports,
+            false,
+        );
     }
     Ok(())
 }
@@ -266,19 +239,13 @@ pub fn cmd_table_reorder(
     };
 
     if json_out {
-        if cross_reports.is_empty() {
-            emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-        } else {
-            emit_write_json(
-                &TableWithCrossDocsReport {
-                    primary: &rep,
-                    cross_docs: &cross_reports,
-                },
-                dest,
-                commit.dry_run,
-                save_rep.as_ref(),
-            )?;
-        }
+        emit_cross_doc_write_json(
+            &rep,
+            &cross_reports,
+            dest,
+            commit.dry_run,
+            save_rep.as_ref(),
+        )?;
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -288,18 +255,7 @@ pub fn cmd_table_reorder(
             rep.sync.tables_detected,
             rep.sync.replacements
         );
-        for d in &rep.sync.dangling_refs {
-            println!(
-                "  [DANGLING] p{}: ref '{}' ({})",
-                d.para_index, d.text, d.reason
-            );
-        }
-        for cd in &cross_reports {
-            println!(
-                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
-                cd.file, cd.report.replacements, cd.report.paragraphs_modified
-            );
-        }
+        print_dangling_and_cross_docs(&rep.sync.dangling_refs, &cross_reports);
     }
     Ok(())
 }
@@ -567,29 +523,6 @@ pub fn cmd_table_delete_row_tracked(
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn cmd_table_delete_row(
-    input: &Path,
-    output: Option<&Path>,
-    table_idx: usize,
-    row_idx: usize,
-    allow_citation_delete: bool,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_table_delete_row_tracked(
-        input,
-        output,
-        table_idx,
-        row_idx,
-        allow_citation_delete,
-        false,
-        "WordX",
-        commit,
-        json_out,
-    )
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct TableConvertToTextReport {
     pub action: String,
@@ -700,21 +633,13 @@ pub fn cmd_eq_sync(
             rep.native_xrefs_updated,
             rep.dangling_refs.len()
         );
-        if !rep.label_mapping.is_empty() {
-            for (old_l, new_l) in &rep.label_mapping {
-                println!("  mapping: ({old_l}) -> ({new_l})");
-            }
-        } else {
-            for (old_n, new_n) in &rep.number_mapping {
-                println!("  mapping: ({old_n}) -> ({new_n})");
-            }
-        }
-        for d in &rep.dangling_refs {
-            println!(
-                "  [DANGLING] p{}: ref '{}' ({})",
-                d.para_index, d.text, d.reason
-            );
-        }
+        print_sync_details(
+            &rep.label_mapping,
+            &rep.number_mapping,
+            &rep.dangling_refs,
+            &[],
+            true,
+        );
     }
     Ok(())
 }

@@ -18,7 +18,7 @@ use wordx_review::{
 };
 use wordx_span::DocumentIndex;
 
-use crate::commands::{CommitOptions, PkgReadStore, PkgWriteStore, commit_package};
+use crate::commands::{CommitOptions, PkgStore, commit_package};
 use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
 
 fn normalize_review_part_arg(raw: &str) -> String {
@@ -153,20 +153,6 @@ pub fn apply_review_list_with_scope(
         });
     }
     Ok(items)
-}
-
-#[allow(dead_code)]
-pub fn cmd_review_list(path: &Path, json_out: bool) -> Result<(), String> {
-    cmd_review_list_with_part(path, None, json_out)
-}
-
-#[allow(dead_code)]
-pub fn cmd_review_list_with_part(
-    path: &Path,
-    part: Option<&str>,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_review_list_with_scope(path, part, &ScopeQuery::default(), json_out)
 }
 
 pub fn cmd_review_list_with_scope(
@@ -823,9 +809,9 @@ fn apply_review_merge_feedback_with_hashes(
     let from_pkg = DocxPackage::open(from).map_err(|e| e.to_string())?;
 
     let rep = {
-        let base_store = PkgReadStore(&base_pkg);
-        let from_store = PkgReadStore(&from_pkg);
-        let mut into_store = PkgWriteStore(&mut into_pkg);
+        let base_store = PkgStore(&base_pkg);
+        let from_store = PkgStore(&from_pkg);
+        let mut into_store = PkgStore(&mut into_pkg);
         merge_coauthor_feedback(
             &base_store,
             &mut into_store,

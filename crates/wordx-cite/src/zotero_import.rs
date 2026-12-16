@@ -1446,7 +1446,6 @@ mod tests {
     use super::*;
     use crate::bbt::find_header_end;
     use crate::bib_file::{parse_bibtex, parse_csl_json, parse_ris};
-    use rusqlite::Connection;
     use std::fs;
     use std::io::Read;
     use std::net::TcpListener;
@@ -1458,7 +1457,7 @@ mod tests {
     }
 
     fn create_dedup_sqlite_db(path: &Path) {
-        let conn = Connection::open(path).unwrap();
+        let conn = crate::open_test_sqlite_db(path);
         conn.execute_batch(
             "
             CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
@@ -1575,6 +1574,59 @@ mod tests {
             headers,
             body,
         }
+    }
+
+    fn spawn_mock_connector_server<F>(
+        expected_requests: usize,
+        mut responder: F,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<RecordedHttpRequest>>>,
+        thread::JoinHandle<()>,
+    )
+    where
+        F: FnMut(&RecordedHttpRequest) -> (&'static str, String) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                let (status_line, resp_body) = responder(&req);
+                recorded_srv.lock().unwrap().push(req);
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        (port, recorded, handle)
+    }
+
+    fn spawn_standard_connector_server() -> (
+        u16,
+        Arc<Mutex<Vec<RecordedHttpRequest>>>,
+        thread::JoinHandle<()>,
+    ) {
+        spawn_mock_connector_server(3, |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/connector/ping") => (
+                "HTTP/1.1 200 OK",
+                r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
+            ),
+            ("POST", "/connector/getSelectedCollection") => (
+                "HTTP/1.1 200 OK",
+                json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] }).to_string(),
+            ),
+            ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
+            other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
+        })
     }
 
     #[test]
@@ -1759,58 +1811,42 @@ mod tests {
         let bib_path = dir.join("batch52.bib");
         fs::write(&bib_path, &bib).unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = Arc::clone(&recorded);
-
         // Expect: 1 ping + 1 getSelectedCollection + 3 saveItems (1st returns 409 SESSION_EXISTS, 2nd succeeds for batch1, 3rd succeeds for batch2) + 2 updateSession = 7 HTTP calls.
-        let handle = thread::spawn(move || {
-            let mut save_attempts = 0usize;
-            for _ in 0..7 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let req = read_http_request(&mut stream);
-                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
-                    ("GET", "/connector/ping") => (
-                        "HTTP/1.1 200 OK",
-                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
-                    ),
-                    ("POST", "/connector/getSelectedCollection") => (
-                        "HTTP/1.1 200 OK",
-                        json!({
-                            "id": 7,
-                            "key": "COLROOT1",
-                            "name": "Adaptive Paper",
-                            "libraryID": 1,
-                            "libraryName": "My Library",
-                            "targets": [
-                                { "id": "C7", "name": "Adaptive Paper", "children": [] },
-                                { "id": "C8", "name": "Other", "children": [] }
-                            ]
-                        })
-                        .to_string(),
-                    ),
-                    ("POST", "/connector/saveItems") => {
-                        save_attempts += 1;
-                        if save_attempts == 1 {
-                            ("HTTP/1.1 409 Conflict", "SESSION_EXISTS".to_string())
-                        } else {
-                            ("HTTP/1.1 201 Created", "[]".to_string())
-                        }
+        let mut save_attempts = 0usize;
+        let (port, recorded, handle) = spawn_mock_connector_server(7, move |req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/connector/ping") => (
+                    "HTTP/1.1 200 OK",
+                    r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
+                ),
+                ("POST", "/connector/getSelectedCollection") => (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "id": 7,
+                        "key": "COLROOT1",
+                        "name": "Adaptive Paper",
+                        "libraryID": 1,
+                        "libraryName": "My Library",
+                        "targets": [
+                            { "id": "C7", "name": "Adaptive Paper", "children": [] },
+                            { "id": "C8", "name": "Other", "children": [] }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/connector/saveItems") => {
+                    save_attempts += 1;
+                    if save_attempts == 1 {
+                        ("HTTP/1.1 409 Conflict", "SESSION_EXISTS".to_string())
+                    } else {
+                        ("HTTP/1.1 201 Created", "[]".to_string())
                     }
-                    ("POST", "/connector/updateSession") => ("HTTP/1.1 200 OK", "{}".to_string()),
-                    other => (
-                        "HTTP/1.1 404 Not Found",
-                        format!("unexpected request: {other:?}"),
-                    ),
-                };
-                recorded_srv.lock().unwrap().push(req);
-                let resp = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                stream.flush().unwrap();
+                }
+                ("POST", "/connector/updateSession") => ("HTTP/1.1 200 OK", "{}".to_string()),
+                other => (
+                    "HTTP/1.1 404 Not Found",
+                    format!("unexpected request: {other:?}"),
+                ),
             }
         });
 
@@ -2082,37 +2118,7 @@ mod tests {
         )
         .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = Arc::clone(&recorded);
-
-        let handle = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let req = read_http_request(&mut stream);
-                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
-                    ("GET", "/connector/ping") => (
-                        "HTTP/1.1 200 OK",
-                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
-                    ),
-                    ("POST", "/connector/getSelectedCollection") => (
-                        "HTTP/1.1 200 OK",
-                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] })
-                            .to_string(),
-                    ),
-                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
-                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
-                };
-                recorded_srv.lock().unwrap().push(req);
-                let resp = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                stream.flush().unwrap();
-            }
-        });
+        let (port, recorded, handle) = spawn_standard_connector_server();
 
         let opts = ZoteroImportOptions {
             port: Some(port),
@@ -2358,37 +2364,7 @@ mod tests {
         assert_eq!(parsed[1].csl_json["language"], "en");
         assert_eq!(parsed[2].csl_json["language"], "zh-TW");
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = Arc::clone(&recorded);
-
-        let handle = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let req = read_http_request(&mut stream);
-                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
-                    ("GET", "/connector/ping") => (
-                        "HTTP/1.1 200 OK",
-                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
-                    ),
-                    ("POST", "/connector/getSelectedCollection") => (
-                        "HTTP/1.1 200 OK",
-                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] })
-                            .to_string(),
-                    ),
-                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
-                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
-                };
-                recorded_srv.lock().unwrap().push(req);
-                let resp = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                stream.flush().unwrap();
-            }
-        });
+        let (port, recorded, handle) = spawn_standard_connector_server();
 
         let opts = CiteImportOptions {
             port: Some(port),
@@ -2506,38 +2482,8 @@ mod tests {
         )
         .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = Arc::clone(&recorded);
-
         // Expect ONLY 3 calls: ping, getSelectedCollection, saveItems (NO updateSession).
-        let handle = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let req = read_http_request(&mut stream);
-                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
-                    ("GET", "/connector/ping") => (
-                        "HTTP/1.1 200 OK",
-                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
-                    ),
-                    ("POST", "/connector/getSelectedCollection") => (
-                        "HTTP/1.1 200 OK",
-                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] })
-                            .to_string(),
-                    ),
-                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
-                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
-                };
-                recorded_srv.lock().unwrap().push(req);
-                let resp = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                stream.flush().unwrap();
-            }
-        });
+        let (port, recorded, handle) = spawn_standard_connector_server();
 
         let opts = CiteImportOptions {
             port: Some(port),
@@ -2578,46 +2524,29 @@ mod tests {
         )
         .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = Arc::clone(&recorded);
-
-        let handle = thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let req = read_http_request(&mut stream);
-                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
-                    ("GET", "/connector/ping") => (
-                        "HTTP/1.1 200 OK",
-                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
-                    ),
-                    ("POST", "/connector/getSelectedCollection") => (
-                        "HTTP/1.1 200 OK",
-                        json!({
-                            "id": 7,
-                            "key": "COLROOT1",
-                            "name": "Target Folder",
-                            "targets": [{ "id": "C7", "name": "Target Folder", "children": [] }]
-                        })
-                        .to_string(),
-                    ),
-                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
-                    ("POST", "/connector/updateSession") => (
-                        "HTTP/1.1 500 Internal Server Error",
-                        "target not editable".to_string(),
-                    ),
-                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
-                };
-                recorded_srv.lock().unwrap().push(req);
-                let resp = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                stream.flush().unwrap();
-            }
-        });
+        let (port, recorded, handle) =
+            spawn_mock_connector_server(4, |req| match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/connector/ping") => (
+                    "HTTP/1.1 200 OK",
+                    r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
+                ),
+                ("POST", "/connector/getSelectedCollection") => (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "id": 7,
+                        "key": "COLROOT1",
+                        "name": "Target Folder",
+                        "targets": [{ "id": "C7", "name": "Target Folder", "children": [] }]
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
+                ("POST", "/connector/updateSession") => (
+                    "HTTP/1.1 500 Internal Server Error",
+                    "target not editable".to_string(),
+                ),
+                other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
+            });
 
         let opts = CiteImportOptions {
             port: Some(port),

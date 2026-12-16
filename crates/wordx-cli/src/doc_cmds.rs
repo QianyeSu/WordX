@@ -18,21 +18,21 @@ use wordx_review::{
     ChartInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec, ConvertNotesResult,
     DeleteBookmarkResult, ExportMarkdownExtOptions, ExportMarkdownOptions, FrontMatterSyncOptions,
     FrontMatterSyncReport, LintProfile, ListItemInput, ListKind, MarkdownView, MathEditReport,
-    MathEntry, MathSelector, MediaAuditReport, MergePackageRead, MergePackageWrite, MetaGetReport,
-    MetaSetResult, MetaSetSpec, MetadataReport, NestedXlsxPackage, NoteKind, NoteNumberFormat,
-    NotePropsSpec, NoteRestart, NumberedEqLayout, NumberedEqOptions, NumberedEqReport,
-    ParaSelector, RestartListResult, ReviewError, SanitizeReport, ScopeQuery, SdtSelector,
-    SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
-    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, TocSyncReport,
-    UpdateHyperlinkOptions, UpdateHyperlinkResult, XrefSyncReport, add_bookmark, add_hyperlink,
-    add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
-    audit_media_references, audit_package_security, convert_note, delete_bookmark,
-    delete_math_span, delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
-    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
-    ensure_theme_in_rels, export_markdown_with_ext_opts, fix_duplicate_docpr_ids_in_parts,
-    import_styles_xml, insert_numbered_equation, inspect_chart, inspect_full_metadata,
-    inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks,
-    list_math_spans, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    MathEntry, MathSelector, MediaAuditReport, MetaGetReport, MetaSetResult, MetaSetSpec,
+    MetadataReport, NestedXlsxPackage, NoteKind, NoteNumberFormat, NotePropsSpec, NoteRestart,
+    NumberedEqLayout, NumberedEqOptions, NumberedEqReport, ParaSelector, RestartListResult,
+    ReviewError, SanitizeReport, ScopeQuery, SdtSelector, SdtSetReport, SecurityAuditReport,
+    SetNotePropsResult, SplitByKind, SplitOptions, SplitPackageWrite, SplitReport,
+    StyleImportOptions, StyleImportReport, TocSyncReport, UpdateHyperlinkOptions,
+    UpdateHyperlinkResult, XrefSyncReport, add_bookmark, add_hyperlink, add_list_items_with_opts,
+    add_note, anonymize_authors_in_xml, apply_meta_set, audit_media_references,
+    audit_package_security, convert_note, delete_bookmark, delete_math_span, delete_note_with_opts,
+    ensure_notes_in_content_types, ensure_notes_in_rels, ensure_styles_in_content_types,
+    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
+    export_markdown_with_ext_opts, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
+    insert_numbered_equation, inspect_chart, inspect_full_metadata, inspect_metadata,
+    is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks, list_math_spans,
+    list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
     parse_csv_f64_values, parse_csv_strings, prune_content_type_overrides_for_parts,
     prune_unused_media_rels_in_xml, replace_math_span, resolve_paragraph,
     resolve_section_para_range, restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get,
@@ -46,8 +46,7 @@ use wordx_span::{
 };
 
 use crate::commands::{
-    CommitOptions, PkgReadStore, PkgWriteStore, commit_package, parse_range, rels_part_for_source,
-    resolve_part_path,
+    CommitOptions, PkgStore, commit_package, parse_range, rels_part_for_source, resolve_part_path,
 };
 use crate::figure_cmds::enable_update_fields_in_settings;
 use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes, write_stdout_str};
@@ -1512,7 +1511,8 @@ pub struct SanitizeCliReport {
     pub destination: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_sanitize(
     input: &Path,
     output: Option<&Path>,
@@ -1910,7 +1910,7 @@ pub fn apply_export_md_with_opts(
     let mut media_files_written = 0usize;
     let mut media_dir_created = false;
     let res = export_markdown_with_ext_opts(
-        &PkgReadStore(&pkg),
+        &PkgStore(&pkg),
         &ExportMarkdownExtOptions {
             base: ExportMarkdownOptions {
                 view,
@@ -2985,41 +2985,7 @@ pub fn cmd_style_import(
     Ok(())
 }
 
-struct PkgSplitStore(DocxPackage);
-
-impl MergePackageRead for PkgSplitStore {
-    fn has_part(&self, name: &str) -> bool {
-        self.0.has_part(name)
-    }
-
-    fn part_names(&self) -> Vec<String> {
-        self.0.part_names()
-    }
-
-    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
-        self.0
-            .read_part_string(name)
-            .map_err(|e| ReviewError::Edit(e.to_string()))
-    }
-
-    fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, ReviewError> {
-        self.0
-            .read_part_bytes(name)
-            .map_err(|e| ReviewError::Edit(e.to_string()))
-    }
-}
-
-impl MergePackageWrite for PkgSplitStore {
-    fn set_part_string(&mut self, name: &str, content: &str) {
-        self.0.set_part_string(name, content);
-    }
-
-    fn set_part_bytes(&mut self, name: &str, data: Vec<u8>) {
-        self.0.set_part_bytes(name, data);
-    }
-}
-
-impl SplitPackageWrite for PkgSplitStore {
+impl SplitPackageWrite for PkgStore<DocxPackage> {
     fn remove_part(&mut self, name: &str) {
         self.0.remove_part(name);
     }
@@ -3081,9 +3047,8 @@ pub fn apply_split_and_write(
         prefix,
     };
 
-    let (report, outputs) =
-        split_package(&PkgReadStore(pkg), &opts, || Ok(PkgSplitStore(pkg.clone())))
-            .map_err(|e| e.to_string())?;
+    let (report, outputs) = split_package(&PkgStore(pkg), &opts, || Ok(PkgStore(pkg.clone())))
+        .map_err(|e| e.to_string())?;
 
     let mut planned_paths = Vec::with_capacity(outputs.len());
     for out in &outputs {
@@ -3566,9 +3531,7 @@ pub fn cmd_math_delete(
     Ok(())
 }
 
-struct PkgNestedXlsx(DocxPackage);
-
-impl NestedXlsxPackage for PkgNestedXlsx {
+impl NestedXlsxPackage for PkgStore<DocxPackage> {
     fn has_part(&self, name: &str) -> bool {
         self.0.has_part(name)
     }
@@ -3604,11 +3567,11 @@ pub struct ChartUpdateCliReport {
 }
 
 pub fn apply_chart_list(pkg: &DocxPackage) -> Result<Vec<ChartSummary>, String> {
-    list_charts(&PkgReadStore(pkg)).map_err(|e| e.to_string())
+    list_charts(&PkgStore(pkg)).map_err(|e| e.to_string())
 }
 
 pub fn apply_chart_inspect(pkg: &DocxPackage, index_or_part: &str) -> Result<ChartInfo, String> {
-    inspect_chart(&PkgReadStore(pkg), index_or_part).map_err(|e| e.to_string())
+    inspect_chart(&PkgStore(pkg), index_or_part).map_err(|e| e.to_string())
 }
 
 pub fn apply_chart_update(
@@ -3616,11 +3579,11 @@ pub fn apply_chart_update(
     index_or_part: &str,
     spec: &ChartUpdateSpec,
 ) -> Result<ChartUpdateReport, String> {
-    let mut store = PkgWriteStore(pkg);
+    let mut store = PkgStore(pkg);
     update_chart_data(&mut store, index_or_part, spec, |bytes| {
         let nested = DocxPackage::from_bytes(bytes.to_vec())
             .map_err(|e| ReviewError::Edit(e.to_string()))?;
-        Ok(Box::new(PkgNestedXlsx(nested)))
+        Ok(Box::new(PkgStore(nested)))
     })
     .map_err(|e| e.to_string())
 }
@@ -5743,7 +5706,7 @@ mod tests {
 
         let reopened = DocxPackage::open(&docx_path).unwrap();
         let expected = wordx_review::export_markdown(
-            &PkgReadStore(&reopened),
+            &PkgStore(&reopened),
             &ExportMarkdownOptions {
                 view: MarkdownView::Final,
                 frontmatter: false,

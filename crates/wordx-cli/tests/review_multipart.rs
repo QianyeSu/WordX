@@ -1,64 +1,16 @@
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
 use wordx_pkg::{DocxPackage, NewDocOptions, SaveOptions, create_new_docx};
 use wordx_span::DocumentIndex;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create_unique(tag: &str) -> Self {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_{tag}_{}_{}_{}",
-            std::process::id(),
-            nanos,
-            seq
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    #[allow(dead_code)]
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for TempDirGuard {
-    type Target = std::path::Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<std::path::Path> for TempDirGuard {
-    fn as_ref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_test_dir(tag: &str) -> TempDirGuard {
-    TempDirGuard::create_unique(tag)
-}
+mod common;
+use common::TempDirGuard;
 
 #[test]
 fn cli_review_multipart_and_deleted_para_break_and_clean_comments() {
-    let dir = temp_test_dir("review_multipart");
+    let dir = TempDirGuard::create_unique("review_multipart");
     let src = dir.join("multi.docx");
     let accepted = dir.join("accepted.docx");
     let rejected = dir.join("rejected.docx");

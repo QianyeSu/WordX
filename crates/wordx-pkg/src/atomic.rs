@@ -296,6 +296,8 @@ pub fn write_bytes_atomic(
 
 #[cfg(not(windows))]
 pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(), PkgError> {
+    // Same-directory atomic POSIX rename replacing `dest` after temp write + sync_all().
+    #[allow(clippy::disallowed_methods)]
     fs::rename(tmp, dest)?;
     Ok(())
 }
@@ -1379,24 +1381,35 @@ mod tests {
         assert_eq!(count_tmp_files(dir.path()), 0);
     }
 
-    fn build_minimal_docx(body_text: &str) -> Vec<u8> {
+    fn build_zip_bytes(entries: &[(&str, &[u8], zip::CompressionMethod)]) -> Vec<u8> {
         use std::io::{Cursor, Write};
+        use zip::ZipWriter;
         use zip::write::SimpleFileOptions;
-        use zip::{CompressionMethod, ZipWriter};
 
         let mut buf = Cursor::new(Vec::new());
         {
+            // Test fixture builder constructing synthetic .docx/ZIP bytes in memory.
+            #[allow(clippy::disallowed_methods)]
             let mut w = ZipWriter::new(&mut buf);
-            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-            w.start_file("word/document.xml", opts).unwrap();
-            w.write_all(
-                format!("<w:document><w:body><w:p><w:r><w:t>{body_text}</w:t></w:r></w:p></w:body></w:document>")
-                    .as_bytes(),
-            )
-            .unwrap();
+            for (name, data, method) in entries {
+                let opts = SimpleFileOptions::default().compression_method(*method);
+                w.start_file(*name, opts).unwrap();
+                w.write_all(data).unwrap();
+            }
             w.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    fn build_minimal_docx(body_text: &str) -> Vec<u8> {
+        let doc_xml = format!(
+            "<w:document><w:body><w:p><w:r><w:t>{body_text}</w:t></w:r></w:p></w:body></w:document>"
+        );
+        build_zip_bytes(&[(
+            "word/document.xml",
+            doc_xml.as_bytes(),
+            zip::CompressionMethod::Deflated,
+        )])
     }
 
     #[test]
@@ -1556,21 +1569,11 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), current);
 
         // 3. Valid ZIP without word/document.xml -> MissingPart("word/document.xml"), target untouched.
-        {
-            use std::io::{Cursor, Write};
-            use zip::write::SimpleFileOptions;
-            use zip::{CompressionMethod, ZipWriter};
-            let mut buf = Cursor::new(Vec::new());
-            {
-                let mut w = ZipWriter::new(&mut buf);
-                let opts =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-                w.start_file("other/part.xml", opts).unwrap();
-                w.write_all(b"<ok/>").unwrap();
-                w.finish().unwrap();
-            }
-            fs::write(&backup, buf.into_inner()).unwrap();
-        }
+        fs::write(
+            &backup,
+            build_zip_bytes(&[("other/part.xml", b"<ok/>", zip::CompressionMethod::Stored)]),
+        )
+        .unwrap();
         let missing_part_err = restore_session_backup(&target, None, true).unwrap_err();
         assert!(matches!(
             missing_part_err,

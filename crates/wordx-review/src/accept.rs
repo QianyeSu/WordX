@@ -1648,6 +1648,119 @@ struct TrFrame {
     matched_tags: Vec<ByteSpan>,
 }
 
+impl TrFrame {
+    fn new(start: usize, tr_depth: usize) -> Self {
+        Self {
+            start,
+            tr_depth,
+            tr_pr_depth: None,
+            tr_pr_span_start: None,
+            tr_pr_has_other_children: false,
+            pending_tr_tag: None,
+            matched_del: false,
+            matched_ins: false,
+            matched_tags: Vec::new(),
+        }
+    }
+}
+
+enum TrStartOutcome {
+    Consumed { entered_tr_pr: bool },
+    Continue,
+}
+
+#[inline]
+fn matches_rev_filter(
+    e: &quick_xml::events::BytesStart<'_>,
+    filter: Option<&RevisionFilter>,
+) -> (bool, String) {
+    let (id, author, _) = extract_rev_attrs(e);
+    let matched = match filter {
+        None => true,
+        Some(f) => f.matches(&id, &author),
+    };
+    (matched, id)
+}
+
+#[inline]
+fn rev_ancestor_deleting(stack: &[RevFrame], is_accept: bool) -> bool {
+    if is_accept {
+        stack.iter().any(|f| {
+            f.matched
+                && matches!(
+                    f.kind,
+                    RevKind::Del | RevKind::MoveFrom | RevKind::PropChange
+                )
+        })
+    } else {
+        stack
+            .iter()
+            .any(|f| f.matched && matches!(f.kind, RevKind::Ins | RevKind::MoveTo))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_rev_start_tr_and_guards(
+    qn: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    ev_start: usize,
+    depth: usize,
+    fallback_depth: &mut usize,
+    prop_snapshot_depth: &mut usize,
+    tr_stack: &mut Vec<TrFrame>,
+    rev_stack: &[RevFrame],
+    filter: Option<&RevisionFilter>,
+    is_accept: bool,
+) -> TrStartOutcome {
+    if qn == "mc:Fallback" {
+        *fallback_depth += 1;
+        return TrStartOutcome::Consumed {
+            entered_tr_pr: false,
+        };
+    }
+    if *fallback_depth > 0 {
+        return TrStartOutcome::Consumed {
+            entered_tr_pr: false,
+        };
+    }
+    if *prop_snapshot_depth > 0 {
+        if PROP_CHANGE_TAGS.contains(&qn) {
+            *prop_snapshot_depth += 1;
+        }
+        return TrStartOutcome::Consumed {
+            entered_tr_pr: false,
+        };
+    }
+    if qn == "w:tr" {
+        tr_stack.push(TrFrame::new(ev_start, depth));
+        return TrStartOutcome::Consumed {
+            entered_tr_pr: false,
+        };
+    }
+    if let Some(tr) = tr_stack.last_mut() {
+        if tr.tr_pr_depth.is_none() && depth == tr.tr_depth + 1 && qn == "w:trPr" {
+            tr.tr_pr_depth = Some(depth);
+            tr.tr_pr_span_start = Some(ev_start);
+            return TrStartOutcome::Consumed {
+                entered_tr_pr: true,
+            };
+        }
+        if let Some(pr_d) = tr.tr_pr_depth {
+            if depth == pr_d + 1 && matches!(qn, "w:ins" | "w:del") {
+                let (m, _) = matches_rev_filter(e, filter);
+                let matched = !rev_ancestor_deleting(rev_stack, is_accept) && m;
+                tr.pending_tr_tag = Some((ev_start, depth, qn == "w:ins", matched));
+                return TrStartOutcome::Consumed {
+                    entered_tr_pr: false,
+                };
+            } else if depth == pr_d + 1 && !PROP_CHANGE_TAGS.contains(&qn) {
+                tr.tr_pr_has_other_children = true;
+            }
+        }
+    }
+    TrStartOutcome::Continue
+}
+
 fn outermost_spans(mut spans: Vec<ByteSpan>) -> Vec<ByteSpan> {
     spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
     let mut kept: Vec<ByteSpan> = Vec::new();
@@ -1689,24 +1802,10 @@ fn accept_revisions_impl(
     let mut matched_from_ids: HashSet<String> = HashSet::new();
     let mut matched_to_ids: HashSet<String> = HashSet::new();
 
-    let matches_filter = |e: &quick_xml::events::BytesStart<'_>| -> (bool, String) {
-        let (id, author, _) = extract_rev_attrs(e);
-        let matched = match filter {
-            None => true,
-            Some(f) => f.matches(&id, &author),
-        };
-        (matched, id)
-    };
+    let matches_filter =
+        |e: &quick_xml::events::BytesStart<'_>| -> (bool, String) { matches_rev_filter(e, filter) };
 
-    let ancestor_deleting = |stack: &[RevFrame]| -> bool {
-        stack.iter().any(|f| {
-            f.matched
-                && matches!(
-                    f.kind,
-                    RevKind::Del | RevKind::MoveFrom | RevKind::PropChange
-                )
-        })
-    };
+    let ancestor_deleting = |stack: &[RevFrame]| -> bool { rev_ancestor_deleting(stack, true) };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1720,55 +1819,22 @@ fn accept_revisions_impl(
             Event::Start(ref e) => {
                 depth += 1;
                 let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth += 1;
+                if matches!(
+                    handle_rev_start_tr_and_guards(
+                        qn.as_ref(),
+                        e,
+                        ev_start,
+                        depth,
+                        &mut fallback_depth,
+                        &mut prop_snapshot_depth,
+                        &mut tr_stack,
+                        &rev_stack,
+                        filter,
+                        true,
+                    ),
+                    TrStartOutcome::Consumed { .. }
+                ) {
                     continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if prop_snapshot_depth > 0 {
-                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                        prop_snapshot_depth += 1;
-                    }
-                    continue;
-                }
-
-                if qn.as_ref() == "w:tr" {
-                    tr_stack.push(TrFrame {
-                        start: ev_start,
-                        tr_depth: depth,
-                        tr_pr_depth: None,
-                        tr_pr_span_start: None,
-                        tr_pr_has_other_children: false,
-                        pending_tr_tag: None,
-                        matched_del: false,
-                        matched_ins: false,
-                        matched_tags: Vec::new(),
-                    });
-                    continue;
-                }
-
-                if let Some(tr) = tr_stack.last_mut() {
-                    if tr.tr_pr_depth.is_none()
-                        && depth == tr.tr_depth + 1
-                        && qn.as_ref() == "w:trPr"
-                    {
-                        tr.tr_pr_depth = Some(depth);
-                        tr.tr_pr_span_start = Some(ev_start);
-                        continue;
-                    }
-                    if let Some(pr_d) = tr.tr_pr_depth {
-                        if depth == pr_d + 1 && matches!(qn.as_ref(), "w:ins" | "w:del") {
-                            let (m, _) = matches_filter(e);
-                            let matched = !ancestor_deleting(&rev_stack) && m;
-                            tr.pending_tr_tag =
-                                Some((ev_start, depth, qn.as_ref() == "w:ins", matched));
-                            continue;
-                        } else if depth == pr_d + 1 && !PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                            tr.tr_pr_has_other_children = true;
-                        }
-                    }
                 }
 
                 if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
@@ -2145,17 +2211,12 @@ pub fn reject_revisions(
     let mut matched_from_ids: HashSet<String> = HashSet::new();
     let mut matched_to_ids: HashSet<String> = HashSet::new();
 
+    let eff_filter = if reject_all { None } else { Some(filter) };
     let matches_target = |e: &quick_xml::events::BytesStart<'_>| -> (bool, String) {
-        let (id, author, _) = extract_rev_attrs(e);
-        let matched = reject_all || filter.matches(&id, &author);
-        (matched, id)
+        matches_rev_filter(e, eff_filter)
     };
 
-    let ancestor_deleting = |stack: &[RevFrame]| -> bool {
-        stack
-            .iter()
-            .any(|f| f.matched && matches!(f.kind, RevKind::Ins | RevKind::MoveTo))
-    };
+    let ancestor_deleting = |stack: &[RevFrame]| -> bool { rev_ancestor_deleting(stack, false) };
 
     let nearest_del_matched = |stack: &[RevFrame]| -> bool {
         stack
@@ -2177,57 +2238,23 @@ pub fn reject_revisions(
             Event::Start(ref e) => {
                 depth += 1;
                 let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if prop_snapshot_depth > 0 {
-                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                        prop_snapshot_depth += 1;
-                    }
-                    continue;
-                }
-
-                if qn.as_ref() == "w:tr" {
-                    tr_stack.push(TrFrame {
-                        start: ev_start,
-                        tr_depth: depth,
-                        tr_pr_depth: None,
-                        tr_pr_span_start: None,
-                        tr_pr_has_other_children: false,
-                        pending_tr_tag: None,
-                        matched_del: false,
-                        matched_ins: false,
-                        matched_tags: Vec::new(),
-                    });
-                    continue;
-                }
-
-                if let Some(tr) = tr_stack.last_mut() {
-                    if tr.tr_pr_depth.is_none()
-                        && depth == tr.tr_depth + 1
-                        && qn.as_ref() == "w:trPr"
-                    {
-                        tr.tr_pr_depth = Some(depth);
-                        tr.tr_pr_span_start = Some(ev_start);
+                if let TrStartOutcome::Consumed { entered_tr_pr } = handle_rev_start_tr_and_guards(
+                    qn.as_ref(),
+                    e,
+                    ev_start,
+                    depth,
+                    &mut fallback_depth,
+                    &mut prop_snapshot_depth,
+                    &mut tr_stack,
+                    &rev_stack,
+                    eff_filter,
+                    false,
+                ) {
+                    if entered_tr_pr {
                         // Also push onto pr_stack so w:trPrChange rollback works seamlessly.
                         pr_stack.push((ev_start, "w:trPr"));
-                        continue;
                     }
-                    if let Some(pr_d) = tr.tr_pr_depth {
-                        if depth == pr_d + 1 && matches!(qn.as_ref(), "w:ins" | "w:del") {
-                            let (m, _) = matches_target(e);
-                            let matched = !ancestor_deleting(&rev_stack) && m;
-                            tr.pending_tr_tag =
-                                Some((ev_start, depth, qn.as_ref() == "w:ins", matched));
-                            continue;
-                        } else if depth == pr_d + 1 && !PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                            tr.tr_pr_has_other_children = true;
-                        }
-                    }
+                    continue;
                 }
 
                 if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {

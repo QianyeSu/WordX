@@ -435,47 +435,50 @@ fn rpr_contains_any_local_tag(rpr_xml: Option<&str>) -> bool {
     }
 }
 
-fn strip_local_formatting_from_rpr(rpr_xml: &str) -> Option<String> {
+pub(crate) fn strip_xml_children_by(
+    xml: &str,
+    root_tag: &str,
+    should_strip: fn(&quick_xml::events::BytesStart<'_>) -> bool,
+    fallback_on_patch_err: bool,
+) -> Option<String> {
     use quick_xml::Reader;
     use quick_xml::events::Event;
 
-    if rpr_xml.trim().is_empty() {
+    if xml.trim().is_empty() {
         return None;
     }
-    let mut reader = Reader::from_str(rpr_xml);
+
+    let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
+
     let mut patches = PatchSet::new();
     let mut elem_depth: usize = 0;
     let mut strip_depth: usize = 0;
     let mut strip_start: usize = 0;
     let mut has_remaining_child = false;
-    let mut saw_root_rpr = false;
+    let mut saw_root = false;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
         let ev = match reader.read_event() {
             Ok(Event::Eof) => break,
-            Err(_) => return Some(rpr_xml.to_string()),
+            Err(_) => return Some(xml.to_string()),
             Ok(ev) => ev,
         };
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
             Event::Start(ref e) => {
-                let name = e.name();
                 if elem_depth == 0 {
-                    if name.as_ref() == "w:rPr" {
-                        saw_root_rpr = true;
+                    if e.name().as_ref() == root_tag {
+                        saw_root = true;
                     }
                     elem_depth = 1;
                     continue;
                 }
                 if strip_depth > 0 {
                     strip_depth += 1;
-                } else if saw_root_rpr
-                    && elem_depth == 1
-                    && is_rpr_local_toggle_or_vert_align(name.as_ref())
-                {
+                } else if saw_root && elem_depth == 1 && should_strip(e) {
                     strip_start = ev_start;
                     strip_depth = 1;
                 } else if elem_depth == 1 {
@@ -484,20 +487,16 @@ fn strip_local_formatting_from_rpr(rpr_xml: &str) -> Option<String> {
                 elem_depth += 1;
             }
             Event::Empty(ref e) => {
-                let name = e.name();
                 if elem_depth == 0 {
-                    if name.as_ref() == "w:rPr" {
+                    if e.name().as_ref() == root_tag {
                         return None;
                     }
-                    return Some(rpr_xml.to_string());
+                    return Some(xml.to_string());
                 }
                 if strip_depth > 0 {
                     continue;
                 }
-                if saw_root_rpr
-                    && elem_depth == 1
-                    && is_rpr_local_toggle_or_vert_align(name.as_ref())
-                {
+                if saw_root && elem_depth == 1 && should_strip(e) {
                     patches.delete(ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -536,13 +535,29 @@ fn strip_local_formatting_from_rpr(rpr_xml: &str) -> Option<String> {
         }
     }
 
-    if saw_root_rpr && !has_remaining_child {
+    if saw_root && !has_remaining_child {
         return None;
     }
     if patches.is_empty() {
-        return Some(rpr_xml.to_string());
+        return Some(xml.to_string());
     }
-    patches.apply(rpr_xml).ok()
+    match patches.apply(xml) {
+        Ok(applied) => Some(applied),
+        Err(_) => fallback_on_patch_err.then(|| xml.to_string()),
+    }
+}
+
+fn is_rpr_local_toggle_or_vert_align_elem(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    is_rpr_local_toggle_or_vert_align(e.name().as_ref())
+}
+
+fn strip_local_formatting_from_rpr(rpr_xml: &str) -> Option<String> {
+    strip_xml_children_by(
+        rpr_xml,
+        "w:rPr",
+        is_rpr_local_toggle_or_vert_align_elem,
+        false,
+    )
 }
 
 fn apply_local_props_to_baseline(
@@ -3265,112 +3280,9 @@ fn should_strip_heading_ppr_child(e: &quick_xml::events::BytesStart<'_>) -> bool
 /// `<w:pStyle>` declarations from a cloned `<w:pPr>...</w:pPr>` fragment, collapsing
 /// an empty `<w:pPr></w:pPr>` or `<w:pPr/>` to an empty string when no other paragraph
 /// properties remain. Body styles (e.g. `BodyText`, `Normal`) are preserved.
-fn strip_heading_layout_props(ppr_xml: &str) -> String {
-    use quick_xml::Reader;
-    use quick_xml::events::Event;
-
-    if ppr_xml.trim().is_empty() {
-        return String::new();
-    }
-
-    let mut reader = Reader::from_str(ppr_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut patches = PatchSet::new();
-    let mut elem_depth: usize = 0;
-    let mut strip_depth: usize = 0;
-    let mut strip_start: usize = 0;
-    let mut has_remaining_child = false;
-    let mut saw_root_ppr = false;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Err(_) => return ppr_xml.to_string(),
-            Ok(ev) => ev,
-        };
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Start(ref e) => {
-                let name = e.name();
-                if elem_depth == 0 {
-                    if name.as_ref() == "w:pPr" {
-                        saw_root_ppr = true;
-                    }
-                    elem_depth = 1;
-                    continue;
-                }
-                if strip_depth > 0 {
-                    strip_depth += 1;
-                } else if saw_root_ppr && elem_depth == 1 && should_strip_heading_ppr_child(e) {
-                    strip_start = ev_start;
-                    strip_depth = 1;
-                } else if elem_depth == 1 {
-                    has_remaining_child = true;
-                }
-                elem_depth += 1;
-            }
-            Event::Empty(ref e) => {
-                let name = e.name();
-                if elem_depth == 0 {
-                    if name.as_ref() == "w:pPr" {
-                        return String::new();
-                    }
-                    return ppr_xml.to_string();
-                }
-                if strip_depth > 0 {
-                    continue;
-                }
-                if saw_root_ppr && elem_depth == 1 && should_strip_heading_ppr_child(e) {
-                    patches.delete(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                } else if elem_depth == 1 {
-                    has_remaining_child = true;
-                }
-            }
-            Event::End(_) => {
-                if elem_depth == 0 {
-                    continue;
-                }
-                elem_depth -= 1;
-                if strip_depth > 0 {
-                    strip_depth -= 1;
-                    if strip_depth == 0 {
-                        patches.delete(ByteSpan {
-                            start: strip_start,
-                            end: ev_end,
-                        });
-                    }
-                }
-            }
-            Event::Text(ref t) => {
-                if elem_depth == 1
-                    && strip_depth == 0
-                    && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
-                {
-                    has_remaining_child = true;
-                }
-            }
-            Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
-                has_remaining_child |= elem_depth == 1 && strip_depth == 0;
-            }
-            _ => {}
-        }
-    }
-
-    if saw_root_ppr && !has_remaining_child {
-        return String::new();
-    }
-    if patches.is_empty() {
-        return ppr_xml.to_string();
-    }
-    patches
-        .apply(ppr_xml)
-        .unwrap_or_else(|_| ppr_xml.to_string())
+pub(crate) fn strip_heading_layout_props(ppr_xml: &str) -> String {
+    strip_xml_children_by(ppr_xml, "w:pPr", should_strip_heading_ppr_child, true)
+        .unwrap_or_default()
 }
 
 /// Inserts a new styled paragraph before or after the selected anchor paragraph.

@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 use wordx_cite::validate_citations;
@@ -15,55 +14,8 @@ use wordx_review::{LintProfile, lint_document};
 use wordx_span::DocumentIndex;
 use wordx_span::streaming::DocumentStats;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create_unique(tag: &str) -> Self {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_{tag}_{}_{}_{}",
-            std::process::id(),
-            nanos,
-            seq
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    #[allow(dead_code)]
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for TempDirGuard {
-    type Target = std::path::Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<std::path::Path> for TempDirGuard {
-    fn as_ref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_test_dir(tag: &str) -> TempDirGuard {
-    TempDirGuard::create_unique(tag)
-}
+mod common;
+use common::TempDirGuard;
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -175,7 +127,7 @@ fn rejects_zip_bomb_ratios_and_size_limits() {
     .unwrap_err();
     assert!(matches!(err_entries, PkgError::ZipBombLimitExceeded(_)));
 
-    let dir = temp_test_dir("zip_bomb_cli");
+    let dir = TempDirGuard::create_unique("zip_bomb_cli");
     let bomb_path = dir.join("bomb.docx");
     fs::write(&bomb_path, &bomb_bytes).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_wordx"))
@@ -268,7 +220,7 @@ fn detects_unbalanced_word_fields_without_panic() {
     let lint_issues = lint_document(doc_xml, &idx, LintProfile::Academic);
     assert!(lint_issues.iter().any(|i| i.code == "W002"));
 
-    let dir = temp_test_dir("unbalanced_fields");
+    let dir = TempDirGuard::create_unique("unbalanced_fields");
     let path = dir.join("unbalanced.docx");
     create_new_docx(&path, &NewDocOptions::default()).unwrap();
     let mut pkg = DocxPackage::open(&path).unwrap();
@@ -356,7 +308,7 @@ fn flags_invalid_and_non_hex_para_id_via_validate_cli() {
     let idx = DocumentIndex::parse(doc_xml).unwrap();
     assert_eq!(idx.paragraphs.len(), 3);
 
-    let dir = temp_test_dir("invalid_paraid");
+    let dir = TempDirGuard::create_unique("invalid_paraid");
     let path = dir.join("paraid.docx");
     create_new_docx(&path, &NewDocOptions::default()).unwrap();
     let mut pkg = DocxPackage::open(&path).unwrap();
@@ -407,7 +359,7 @@ fn flags_malformed_zotero_csl_json_gracefully() {
     let lint_issues = lint_document(doc_xml, &idx, LintProfile::Academic);
     assert_eq!(lint_issues.iter().filter(|i| i.code == "W002").count(), 2);
 
-    let dir = temp_test_dir("malformed_zotero");
+    let dir = TempDirGuard::create_unique("malformed_zotero");
     let path = dir.join("zotero_bad.docx");
     create_new_docx(&path, &NewDocOptions::default()).unwrap();
     let mut pkg = DocxPackage::open(&path).unwrap();

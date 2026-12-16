@@ -15,7 +15,10 @@ use crate::CiteError;
 use crate::backend::{
     BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item,
 };
-use crate::csl_engine::{CompiledCslStyle, CslCitationInput};
+use crate::csl_engine::{
+    CompiledCslStyle, CslCitationInput, ParsedPerson as ParsedAuthor, contains_cjk,
+    parse_persons_from_array,
+};
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 use crate::validate::validate_citations;
 use crate::zotero_db::{normalize_doi_value, parse_zotero_extra};
@@ -2203,55 +2206,6 @@ fn format_author_year_items_with_style(
     format!("({})", entries.join("; "))
 }
 
-fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x4E00..=0x9FFF
-                | 0x3400..=0x4DBF
-                | 0x20000..=0x2A6DF
-                | 0xF900..=0xFAFF
-                | 0x3040..=0x30FF
-                | 0xAC00..=0xD7AF
-        )
-    })
-}
-
-#[derive(Clone, Default)]
-struct ParsedAuthor {
-    family: String,
-    given: String,
-    dropping_particle: String,
-    non_dropping_particle: String,
-    suffix: String,
-    #[allow(dead_code)]
-    comma_suffix: bool,
-    is_literal: bool,
-    is_cjk: bool,
-}
-
-impl ParsedAuthor {
-    fn full_family_with_ndp(&self) -> String {
-        if self.non_dropping_particle.is_empty() {
-            self.family.clone()
-        } else {
-            format!("{} {}", self.non_dropping_particle, self.family)
-        }
-    }
-
-    fn in_text_name(&self) -> String {
-        if self.is_literal {
-            self.family.clone()
-        } else if self.is_cjk && !self.given.is_empty() {
-            format!("{}{}", self.family, self.given)
-        } else if !self.non_dropping_particle.is_empty() {
-            format!("{} {}", self.non_dropping_particle, self.family)
-        } else {
-            self.family.clone()
-        }
-    }
-}
-
 fn extract_parsed_authors(item: &Value) -> Vec<ParsedAuthor> {
     let data = item.get("itemData").unwrap_or(item);
     let Some(arr) = data
@@ -2261,82 +2215,7 @@ fn extract_parsed_authors(item: &Value) -> Vec<ParsedAuthor> {
     else {
         return Vec::new();
     };
-    arr.iter()
-        .filter_map(|a| {
-            if let Some(fam) = a
-                .get("family")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let raw_given = a
-                    .get("given")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or_default();
-                let dropping_particle = a
-                    .get("dropping-particle")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string();
-                let non_dropping_particle = a
-                    .get("non-dropping-particle")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string();
-                let mut suffix = a
-                    .get("suffix")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string();
-                let mut comma_suffix = a
-                    .get("comma-suffix")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let given = if suffix.is_empty() && raw_given.contains(',') {
-                    let (g_opt, s_opt, cs) =
-                        crate::zotero_db::parse_zotero_firstname_suffix(raw_given);
-                    if let Some(s) = s_opt {
-                        suffix = s;
-                        comma_suffix = cs;
-                        g_opt.unwrap_or_default()
-                    } else {
-                        raw_given.to_string()
-                    }
-                } else {
-                    raw_given.to_string()
-                };
-                let is_cjk = contains_cjk(fam) || contains_cjk(&given);
-                Some(ParsedAuthor {
-                    family: fam.to_string(),
-                    given,
-                    dropping_particle,
-                    non_dropping_particle,
-                    suffix,
-                    comma_suffix,
-                    is_literal: false,
-                    is_cjk,
-                })
-            } else {
-                let lit = a
-                    .get("literal")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| a.get("name").and_then(|v| v.as_str()))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())?;
-                let is_cjk = contains_cjk(&lit);
-                Some(ParsedAuthor {
-                    family: lit,
-                    is_literal: true,
-                    is_cjk,
-                    ..Default::default()
-                })
-            }
-        })
-        .collect()
+    parse_persons_from_array(arr)
 }
 
 fn extract_author_label(item: &Value) -> String {
@@ -2356,7 +2235,7 @@ fn extract_author_label_for_style(item: &Value, style: PreviewCiteStyle) -> Stri
             .to_string();
     }
 
-    let names: Vec<String> = authors.iter().map(ParsedAuthor::in_text_name).collect();
+    let names: Vec<String> = authors.iter().map(ParsedAuthor::short_display).collect();
     let is_cjk = authors.iter().any(|a| a.is_cjk);
     match style {
         PreviewCiteStyle::Gbt7714AuthorYear => match names.len() {
@@ -2404,7 +2283,7 @@ fn format_expanded_author_label(
     keep: usize,
     style: PreviewCiteStyle,
 ) -> String {
-    let names: Vec<String> = authors.iter().map(ParsedAuthor::in_text_name).collect();
+    let names: Vec<String> = authors.iter().map(ParsedAuthor::short_display).collect();
     let is_cjk = authors.iter().any(|a| a.is_cjk);
     let n = keep.min(names.len()).max(1);
     if n < names.len() {
@@ -2458,7 +2337,7 @@ fn build_year_disambiguation(
         } else {
             authors
                 .iter()
-                .map(|a| a.in_text_name().to_ascii_lowercase())
+                .map(|a| a.short_display().to_ascii_lowercase())
                 .collect()
         };
 
@@ -2610,9 +2489,9 @@ fn format_gbt_author(a: &ParsedAuthor, author_case: AuthorCase) -> String {
         return a.family.clone();
     }
     if a.is_cjk {
-        return a.in_text_name();
+        return a.short_display();
     }
-    let fam = format_surname_with_case(&a.full_family_with_ndp(), author_case);
+    let fam = format_surname_with_case(&a.family_with_ndp(), author_case);
     let initials = format_initials(&a.given, false);
     let mut out = if initials.is_empty() {
         fam
@@ -2635,9 +2514,9 @@ fn format_apa_author(a: &ParsedAuthor) -> String {
         return a.family.clone();
     }
     if a.is_cjk {
-        return a.in_text_name();
+        return a.short_display();
     }
-    let fam = a.full_family_with_ndp();
+    let fam = a.family_with_ndp();
     let initials = format_initials(&a.given, true);
     let mut out = if initials.is_empty() {
         fam
@@ -2660,7 +2539,7 @@ fn format_ieee_author(a: &ParsedAuthor) -> String {
         return a.family.clone();
     }
     if a.is_cjk {
-        return a.in_text_name();
+        return a.short_display();
     }
     let mut parts = Vec::new();
     let initials = format_initials(&a.given, true);
@@ -2670,7 +2549,7 @@ fn format_ieee_author(a: &ParsedAuthor) -> String {
     if !a.dropping_particle.is_empty() {
         parts.push(a.dropping_particle.clone());
     }
-    parts.push(a.full_family_with_ndp());
+    parts.push(a.family_with_ndp());
     let mut out = parts.join(" ");
     if !a.suffix.is_empty() {
         out.push_str(", ");

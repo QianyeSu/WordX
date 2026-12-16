@@ -699,6 +699,22 @@ fn canonical_same_existing_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn collect_archive_part_sizes<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    entry_index: &HashMap<String, usize>,
+    removed_parts: &BTreeSet<String>,
+    modified_parts: &BTreeMap<String, Vec<u8>>,
+    sizes: &mut BTreeMap<String, u64>,
+) -> Result<(), PkgError> {
+    for (name, &idx) in entry_index {
+        if !removed_parts.contains(name) && !modified_parts.contains_key(name) {
+            let file = archive.by_index(idx)?;
+            sizes.insert(name.clone(), file.size());
+        }
+    }
+    Ok(())
+}
+
 fn archive_parts_differ_from_modified<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     from_archive: &[(String, usize)],
@@ -1000,25 +1016,23 @@ impl DocxPackage {
             match &self.source {
                 PackageSource::File(path) => {
                     let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                    for (name, &idx) in &self.entry_index {
-                        if !self.removed_parts.contains(name)
-                            && !self.modified_parts.contains_key(name)
-                        {
-                            let file = archive.by_index(idx)?;
-                            sizes.insert(name.clone(), file.size());
-                        }
-                    }
+                    collect_archive_part_sizes(
+                        &mut archive,
+                        &self.entry_index,
+                        &self.removed_parts,
+                        &self.modified_parts,
+                        &mut sizes,
+                    )?;
                 }
                 PackageSource::Bytes(bytes) => {
                     let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                    for (name, &idx) in &self.entry_index {
-                        if !self.removed_parts.contains(name)
-                            && !self.modified_parts.contains_key(name)
-                        {
-                            let file = archive.by_index(idx)?;
-                            sizes.insert(name.clone(), file.size());
-                        }
-                    }
+                    collect_archive_part_sizes(
+                        &mut archive,
+                        &self.entry_index,
+                        &self.removed_parts,
+                        &self.modified_parts,
+                        &mut sizes,
+                    )?;
                 }
             }
         }
@@ -1115,6 +1129,8 @@ impl DocxPackage {
         };
         let mut out = Cursor::new(Vec::with_capacity(cap + 4096));
         let (raw_copied, rewritten) = {
+            // Core in-memory ZIP serializer preserving untouched media entries via raw_copy_file.
+            #[allow(clippy::disallowed_methods)]
             let mut writer = ZipWriter::new(&mut out);
             let counts = self.write_to_zip(&mut writer)?;
             writer.finish()?;
@@ -1248,6 +1264,8 @@ impl DocxPackage {
                 .create_new(true)
                 .open(&tmp_path)?;
             let buf_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+            // Core streaming atomic ZIP writer targeting same-directory temp file before rename.
+            #[allow(clippy::disallowed_methods)]
             let mut zip_writer = ZipWriter::new(buf_writer);
             let (raw_copied_entries, rewritten_entries) = self.write_to_zip(&mut zip_writer)?;
             let mut buf_writer = zip_writer.finish()?;
@@ -1305,6 +1323,8 @@ mod tests {
     fn build_sample_docx_bytes(extra_entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
         {
+            // Test fixture builder constructing synthetic .docx ZIP bytes in memory.
+            #[allow(clippy::disallowed_methods)]
             let mut w = ZipWriter::new(&mut buf);
             let deflated =
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);

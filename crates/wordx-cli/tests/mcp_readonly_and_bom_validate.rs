@@ -1,60 +1,13 @@
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use wordx_pkg::{DocxPackage, NewDocOptions, SaveOptions, create_new_docx};
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create_unique(tag: &str) -> Self {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_{tag}_{}_{}_{}",
-            std::process::id(),
-            nanos,
-            seq
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    #[allow(dead_code)]
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for TempDirGuard {
-    type Target = std::path::Path;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<std::path::Path> for TempDirGuard {
-    fn as_ref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_test_dir(tag: &str) -> TempDirGuard {
-    TempDirGuard::create_unique(tag)
-}
+mod common;
+use common::TempDirGuard;
 
 fn encode_utf8_bom(s: &str) -> Vec<u8> {
     let mut out = vec![0xEF, 0xBB, 0xBF];
@@ -112,7 +65,7 @@ fn run_mcp_cli(dir: &Path, read_only: bool, requests: &[Value]) -> Vec<Value> {
 
 #[test]
 fn cli_validate_and_mcp_readonly_guard_with_bom_and_utf16_parity() {
-    let dir = temp_test_dir("mcp_ro_bom_validate");
+    let dir = TempDirGuard::create_unique("mcp_ro_bom_validate");
     let valid_bom = dir.join("valid_bom.docx");
     let bad_utf16 = dir.join("bad_styles_utf16.docx");
     let hidden_doc = dir.join("hidden.docx");

@@ -235,6 +235,68 @@ impl FormatScopeArgs {
     }
 }
 
+/// Shared CLI arguments for `wordx edit insert-after` and `wordx edit insert-before`.
+#[derive(clap::Args)]
+struct InsertParaArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Anchor paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
+    #[arg(long)]
+    para: Option<String>,
+    /// Anchor paragraph by unique substring
+    #[arg(long)]
+    anchor: Option<String>,
+    /// Text for the new paragraph (supports inline Markdown/`$math$` unless `--plain` is set)
+    #[arg(long)]
+    text: String,
+    /// Write modified `.docx` to a separate output path instead of overwriting the input file
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Treat `--text` as literal plain text without inline Markdown/math parsing
+    #[arg(long)]
+    plain: bool,
+    /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
+    #[arg(long)]
+    track: bool,
+    /// Preserve cloned heading layout properties (<w:keepNext/> and <w:outlineLvl>) from the anchor paragraph
+    #[arg(long)]
+    preserve_heading_props: bool,
+    /// Author name recorded on Track Changes elements (defaults to configured wordx author)
+    #[arg(long)]
+    author: Option<String>,
+    /// Simulate edits and emit the report without writing any changes to disk
+    #[arg(long)]
+    dry_run: bool,
+    /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
+    #[arg(long)]
+    word_sync: bool,
+    /// Require the destination file's current SHA-256 hex digest to match before writing
+    #[arg(long)]
+    if_match: Option<String>,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl InsertParaArgs {
+    fn execute(self, before: bool, cfg: &WordxConfig) -> Result<(), String> {
+        cmd_edit_insert(
+            &self.file,
+            self.output.as_deref(),
+            self.para.as_deref(),
+            self.anchor.as_deref(),
+            before,
+            &self.text,
+            self.plain,
+            self.track,
+            self.preserve_heading_props,
+            self.author.as_deref().unwrap_or(&cfg.author),
+            make_commit(self.dry_run, self.word_sync, cfg, self.if_match),
+            self.json,
+        )
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, or Markdown (--from-md)
@@ -928,85 +990,13 @@ enum EditCmd {
     },
     /// Insert a new styled paragraph after the anchor paragraph
     InsertAfter {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Anchor paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
-        #[arg(long)]
-        para: Option<String>,
-        /// Anchor paragraph by unique substring
-        #[arg(long)]
-        anchor: Option<String>,
-        /// Text for the new paragraph (supports inline Markdown/`$math$` unless `--plain` is set)
-        #[arg(long)]
-        text: String,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Treat `--text` as literal plain text without inline Markdown/math parsing
-        #[arg(long)]
-        plain: bool,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Preserve cloned heading layout properties (<w:keepNext/> and <w:outlineLvl>) from the anchor paragraph
-        #[arg(long)]
-        preserve_heading_props: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: InsertParaArgs,
     },
     /// Insert a new styled paragraph before the anchor paragraph
     InsertBefore {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Anchor paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
-        #[arg(long)]
-        para: Option<String>,
-        /// Anchor paragraph by unique substring
-        #[arg(long)]
-        anchor: Option<String>,
-        /// Text for the new paragraph (supports inline Markdown/`$math$` unless `--plain` is set)
-        #[arg(long)]
-        text: String,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Treat `--text` as literal plain text without inline Markdown/math parsing
-        #[arg(long)]
-        plain: bool,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Preserve cloned heading layout properties (<w:keepNext/> and <w:outlineLvl>) from the anchor paragraph
-        #[arg(long)]
-        preserve_heading_props: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: InsertParaArgs,
     },
     /// Delete a paragraph (or mark as <w:del> when --track is set)
     DeletePara {
@@ -5424,62 +5414,8 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            EditCmd::InsertAfter {
-                file,
-                para,
-                anchor,
-                text,
-                output,
-                plain,
-                track,
-                preserve_heading_props,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_edit_insert(
-                &file,
-                output.as_deref(),
-                para.as_deref(),
-                anchor.as_deref(),
-                false,
-                &text,
-                plain,
-                track,
-                preserve_heading_props,
-                author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
-            EditCmd::InsertBefore {
-                file,
-                para,
-                anchor,
-                text,
-                output,
-                plain,
-                track,
-                preserve_heading_props,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_edit_insert(
-                &file,
-                output.as_deref(),
-                para.as_deref(),
-                anchor.as_deref(),
-                true,
-                &text,
-                plain,
-                track,
-                preserve_heading_props,
-                author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            EditCmd::InsertAfter { args } => args.execute(false, &cfg),
+            EditCmd::InsertBefore { args } => args.execute(true, &cfg),
             EditCmd::DeletePara {
                 file,
                 para,
@@ -8852,12 +8788,8 @@ mod tests {
                 .unwrap();
                 match ins_after.command {
                     Commands::Edit {
-                        action:
-                            EditCmd::InsertAfter {
-                                preserve_heading_props,
-                                ..
-                            },
-                    } => assert!(preserve_heading_props),
+                        action: EditCmd::InsertAfter { args },
+                    } => assert!(args.preserve_heading_props),
                     _ => panic!("expected EditCmd::InsertAfter"),
                 }
                 let ins_before = Cli::try_parse_from([
@@ -8873,12 +8805,8 @@ mod tests {
                 .unwrap();
                 match ins_before.command {
                     Commands::Edit {
-                        action:
-                            EditCmd::InsertBefore {
-                                preserve_heading_props,
-                                ..
-                            },
-                    } => assert!(!preserve_heading_props),
+                        action: EditCmd::InsertBefore { args },
+                    } => assert!(!args.preserve_heading_props),
                     _ => panic!("expected EditCmd::InsertBefore"),
                 }
 

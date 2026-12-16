@@ -2418,7 +2418,7 @@ fn lookup_term<'a>(
 // Item Data Extraction & Name / Date / Number Formatting
 // ---------------------------------------------------------------------------
 
-fn contains_cjk(s: &str) -> bool {
+pub(crate) fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| {
         matches!(
             c as u32,
@@ -2433,19 +2433,19 @@ fn contains_cjk(s: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Default)]
-struct ParsedPerson {
-    family: String,
-    given: String,
-    dropping_particle: String,
-    non_dropping_particle: String,
-    suffix: String,
-    comma_suffix: bool,
-    is_literal: bool,
-    is_cjk: bool,
+pub(crate) struct ParsedPerson {
+    pub(crate) family: String,
+    pub(crate) given: String,
+    pub(crate) dropping_particle: String,
+    pub(crate) non_dropping_particle: String,
+    pub(crate) suffix: String,
+    pub(crate) comma_suffix: bool,
+    pub(crate) is_literal: bool,
+    pub(crate) is_cjk: bool,
 }
 
 impl ParsedPerson {
-    fn family_with_ndp(&self) -> String {
+    pub(crate) fn family_with_ndp(&self) -> String {
         if self.non_dropping_particle.is_empty() {
             self.family.clone()
         } else {
@@ -2453,7 +2453,7 @@ impl ParsedPerson {
         }
     }
 
-    fn short_display(&self) -> String {
+    pub(crate) fn short_display(&self) -> String {
         if self.is_literal {
             self.family.clone()
         } else if self.is_cjk && !self.given.is_empty() {
@@ -2464,11 +2464,7 @@ impl ParsedPerson {
     }
 }
 
-fn parse_persons_from_item(item: &Value, var: &str) -> Vec<ParsedPerson> {
-    let data = item.get("itemData").unwrap_or(item);
-    let Some(arr) = data.get(var).and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
+pub(crate) fn parse_persons_from_array(arr: &[Value]) -> Vec<ParsedPerson> {
     arr.iter()
         .filter_map(|a| {
             if let Some(fam) = a
@@ -2544,6 +2540,14 @@ fn parse_persons_from_item(item: &Value, var: &str) -> Vec<ParsedPerson> {
             }
         })
         .collect()
+}
+
+fn parse_persons_from_item(item: &Value, var: &str) -> Vec<ParsedPerson> {
+    let data = item.get("itemData").unwrap_or(item);
+    let Some(arr) = data.get(var).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    parse_persons_from_array(arr)
 }
 
 fn initialize_given_name(given: &str, init_with: &str, hyphenate: bool) -> String {
@@ -4889,16 +4893,9 @@ impl CompiledCslStyle {
 
                 rendered_entries.push(RenderedCitEntry {
                     html: full_item_html,
-                    body_html,
                     pure_cit_num,
                     author_group_key,
                     has_locator_or_suffix: has_loc || sfx.is_some(),
-                    year_base: parse_csl_date(item, "issued")
-                        .start
-                        .first()
-                        .map(|y| y.to_string())
-                        .unwrap_or_default(),
-                    year_suffix: item_meta.year_suffix.clone(),
                 });
 
                 seen_keys.insert(key.clone());
@@ -5313,7 +5310,7 @@ impl CompiledCslStyle {
                         && !prev.1
                         && prev.2.as_deref() == Some(cur_auth.as_str())
                     {
-                        // Strip leading author + optional comma/space from entry.body_html
+                        // Strip leading author + optional comma/space from entry.html
                         let stripped = strip_leading_author(&entry.html, cur_auth);
                         if !stripped.is_empty() {
                             prev.3.push(stripped);
@@ -5361,15 +5358,9 @@ impl CompiledCslStyle {
 
 struct RenderedCitEntry {
     html: String,
-    #[allow(dead_code)]
-    body_html: String,
     pure_cit_num: Option<(usize, bool)>,
     author_group_key: Option<String>,
     has_locator_or_suffix: bool,
-    #[allow(dead_code)]
-    year_base: String,
-    #[allow(dead_code)]
-    year_suffix: String,
 }
 
 fn strip_leading_author(full_html: &str, author: &str) -> String {

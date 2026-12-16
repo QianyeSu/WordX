@@ -18,25 +18,20 @@ use wordx_review::rich::{delete_math_span, replace_math_span};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
     CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions,
-    FigureAuditExtendedOptions, FigureCaptionOptions, FigureHAlign, FigureInsertOptions,
-    FigurePropsUpdate, FigureScope, FigureSelector, FigureWrapMode, FormatPreset, HeaderFooterSlot,
-    ImageFormat, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, LintProfile,
-    LintSeverity, MathFormatOptions, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec,
-    PaperKind, ParaFormatSpec, ParaScope, ParaSelector, RichMode, ScopeQuery, SdtSelector,
-    SplitParaOptions, StatsFilterOptions, TableScope, TemplateFillOptions, TemplateValue,
-    TextFormatSpec, TextboxSelector, append_image_relationship, build_drawing_xml,
-    build_svg_drawing_xml_with_wrap, clear_direct_formatting, compute_target_emu_with_max_width,
-    deduplicate_drawing_name, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, edit_split_paragraph, ensure_image_content_type,
-    ensure_svg_content_type, format_math_in_scope, format_para_with_clear_tabs, format_preset,
-    format_revision_summary_markdown, format_text, insert_figure_paragraph_with_opts,
+    FigureAuditExtendedOptions, FigureHAlign, FigurePropsUpdate, FigureScope, FigureSelector,
+    FigureWrapMode, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
+    LineNumberStyleSpec, LineSpacingSpec, LintProfile, LintSeverity, MathFormatOptions,
+    MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope,
+    ParaSelector, RichMode, ScopeQuery, SdtSelector, SplitParaOptions, StatsFilterOptions,
+    TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
+    clear_direct_formatting, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, edit_split_paragraph, format_math_in_scope,
+    format_para_with_clear_tabs, format_preset, format_revision_summary_markdown, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_sections, list_styles, list_textboxes, list_xrefs,
-    next_drawing_ids_across_parts, next_media_paths, normalize_color, parse_comment_export_format,
-    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
-    parse_length_twips, parse_pt_value, read_image_info, read_textbox, resolve_paragraph, sdt_get,
-    sdt_list, section_textwidth_emu, table_append_row, table_export, table_set_cell,
-    toggle_checkbox,
+    normalize_color, parse_comment_export_format, parse_comments_full, parse_csv_f64_values,
+    parse_csv_strings, parse_font_size_pt, parse_length_twips, parse_pt_value, read_textbox,
+    sdt_get, sdt_list, table_append_row, table_export, table_set_cell, toggle_checkbox,
 };
 use wordx_span::settings::{parse_compatibility_mode, upgrade_compatibility_mode_in_settings};
 use wordx_span::{DocumentIndex, parse_table_structure};
@@ -85,10 +80,11 @@ use crate::edit_cmds::{
     apply_edit_append_md_ext,
 };
 use crate::figure_cmds::{
-    FigureActionReport, FigurePropsCliReport, apply_cross_docs_renumber,
-    apply_figure_audit_with_opts, apply_figure_fix_overflow, apply_figure_link, apply_figure_props,
-    apply_figure_renumber, apply_figure_reorder, apply_figure_replace, apply_figure_sync,
-    apply_xref_sync_with_opts, build_xref_opts, parse_renumber_rule, rule_to_old_new_pairs,
+    FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, apply_cross_docs_renumber,
+    apply_figure_audit_with_opts, apply_figure_fix_overflow, apply_figure_insert_extended,
+    apply_figure_link, apply_figure_props, apply_figure_renumber, apply_figure_reorder,
+    apply_figure_replace, apply_figure_sync, apply_xref_sync_with_opts, build_xref_opts,
+    parse_renumber_rule, rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
@@ -604,8 +600,6 @@ pub fn cmd_mcp(
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcReq {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
     #[serde(default)]
     id: Option<Value>,
     method: String,
@@ -721,8 +715,8 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
 
 /// Executes the synchronous JSON-RPC 2.0 MCP server loop over arbitrary buffered streams.
 /// Supports standard newline-delimited JSON messages and Content-Length framed messages.
-#[allow(dead_code)]
-pub fn run_mcp_server<R: BufRead, W: Write>(
+#[cfg(test)]
+fn run_mcp_server<R: BufRead, W: Write>(
     reader: R,
     writer: W,
     sandbox: &McpSandbox,
@@ -1076,12 +1070,6 @@ impl McpDocCache {
                 idx += 1;
             }
         }
-    }
-
-    #[allow(dead_code)]
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.total_bytes = 0;
     }
 
     fn evict_over_budget(&mut self) {
@@ -2222,12 +2210,6 @@ fn mcp_apply_figure_insert(
     image_path: &Path,
     args: &Value,
 ) -> Result<FigureActionReport, String> {
-    let para = opt_str(args, "para");
-    let anchor = opt_str(args, "anchor");
-    let width_cm = args.get("width_cm").and_then(|v| v.as_f64());
-    let height_cm = args.get("height_cm").and_then(|v| v.as_f64());
-    let caption = opt_str(args, "caption");
-    let descr = opt_str(args, "descr");
     let wrap = opt_str(args, "wrap")
         .map(FigureWrapMode::parse)
         .transpose()
@@ -2244,21 +2226,10 @@ fn mcp_apply_figure_insert(
     } else {
         opt_bool(args, "keep_with_caption", true)
     };
-    let caption_align = opt_str(args, "caption_align")
-        .map(AlignKind::parse)
-        .transpose()
-        .map_err(|e| e.to_string())?
-        .unwrap_or(AlignKind::Left);
-    let caption_size_half_pt = match args.get("caption_size") {
+    let caption_size_str = match args.get("caption_size") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            let pt = parse_font_size_pt(s).map_err(|e| e.to_string())?;
-            Some((pt * 2.0).round() as u16)
-        }
-        Some(Value::Number(n)) => {
-            let pt = parse_font_size_pt(&n.to_string()).map_err(|e| e.to_string())?;
-            Some((pt * 2.0).round() as u16)
-        }
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
         Some(_) => {
             return Err(
                 "invalid 'caption_size' (expected font size string like '10.5pt'/'五号' or number)"
@@ -2266,164 +2237,152 @@ fn mcp_apply_figure_insert(
             );
         }
     };
-    let caption_bold = args.get("caption_bold").and_then(|v| v.as_bool());
-    let caption_italic = args.get("caption_italic").and_then(|v| v.as_bool());
+    let cli_opts = FigureInsertCliOptions {
+        wrap,
+        h_align,
+        name: opt_str(args, "name"),
+        keep_with_caption,
+        caption_style: opt_str(args, "caption_style"),
+        caption_font: opt_str(args, "caption_font"),
+        caption_font_ea: opt_str(args, "caption_font_ea")
+            .or_else(|| opt_str(args, "caption_east_asia")),
+        caption_size: caption_size_str.as_deref(),
+        caption_bold: args.get("caption_bold").and_then(|v| v.as_bool()),
+        caption_italic: args.get("caption_italic").and_then(|v| v.as_bool()),
+        caption_align: opt_str(args, "caption_align"),
+    };
+    apply_figure_insert_extended(
+        pkg,
+        image_path,
+        opt_str(args, "para"),
+        opt_str(args, "anchor"),
+        args.get("width_cm").and_then(|v| v.as_f64()),
+        args.get("height_cm").and_then(|v| v.as_f64()),
+        opt_str(args, "caption"),
+        opt_str(args, "descr"),
+        &cli_opts,
+    )
+}
 
-    let image_bytes = fs::read(image_path)
-        .map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
-    let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
-
-    let names = pkg.part_names();
-    let mut batch_targets: Vec<&str> = vec![
-        "word/document.xml",
-        "word/_rels/document.xml.rels",
-        "[Content_Types].xml",
-    ];
-    for part_name in &names {
-        if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
-            && part_name.ends_with(".xml")
-        {
-            batch_targets.push(part_name.as_str());
-        }
+#[allow(clippy::too_many_arguments)]
+fn mcp_cite_relink(
+    args: &Value,
+    sandbox: &McpSandbox,
+    cfg: &WordxConfig,
+    input: &Path,
+    dest: &Path,
+    dry_run: bool,
+    write_hashes: &mut Option<WriteHashes>,
+    include_action: bool,
+) -> Result<Value, String> {
+    let explicit_db = match opt_str(args, "db") {
+        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+        None => None,
+    };
+    let bib_file = match opt_str(args, "bib") {
+        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+        None => None,
+    };
+    let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+    let style = opt_str(args, "style");
+    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+    let has_if_match = commit_opts.expected_sha256.is_some();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let (rep, custom_props_updated) = apply_cite_relink(
+        &mut pkg,
+        explicit_db.as_deref(),
+        cfg.zotero_db_path.as_deref(),
+        bib_file.as_deref(),
+        library,
+        style,
+        dry_run,
+    )?;
+    let sr = if (!dry_run && (rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
+        || (has_if_match
+            && (dry_run || rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
+    {
+        mcp_commit_package(&mut pkg, input, dest, false, commit_opts, write_hashes)?
+    } else {
+        *write_hashes = Some(WriteHashes::from_commit(dest, dry_run, None));
+        None
+    };
+    let mut obj = json!({
+        "report": rep,
+        "custom_props_updated": custom_props_updated,
+        "dry_run": dry_run,
+        "destination": sr.map(|r| r.destination.display().to_string())
+    });
+    if include_action && let Value::Object(map) = &mut obj {
+        map.insert("action".to_string(), Value::String("relink".to_string()));
     }
-    let mut batch = pkg
-        .read_parts_batch_strings(&batch_targets)
-        .map_err(|e| e.to_string())?;
-    let doc_xml = batch
-        .remove("word/document.xml")
-        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-    let rels_xml = batch
-        .remove("word/_rels/document.xml.rels")
-        .ok_or_else(|| "missing required OOXML part: word/_rels/document.xml.rels".to_string())?;
-    let ct_xml = batch
-        .remove("[Content_Types].xml")
-        .ok_or_else(|| "missing required OOXML part: [Content_Types].xml".to_string())?;
-    let styles_xml = pkg.read_part_string("word/styles.xml").ok();
+    Ok(obj)
+}
 
-    let after_para_idx = if para.is_some() || anchor.is_some() {
-        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-        let sel = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
-        let target = resolve_paragraph(&idx, &sel).map_err(|e| e.to_string())?;
-        Some(target.index)
+fn mcp_cite_repair(
+    args: &Value,
+    cfg: &WordxConfig,
+    input: &Path,
+    dest: &Path,
+    dry_run: bool,
+    write_hashes: &mut Option<WriteHashes>,
+    include_action_and_null_bib_style: bool,
+) -> Result<Value, String> {
+    let unwrap_track_hazards = opt_bool(args, "unwrap_track_hazards", false);
+    let harden_bib_style = opt_bool(args, "harden_bib_style", false);
+    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+    let has_if_match = commit_opts.expected_sha256.is_some();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_cite_repair_with_options(
+        &mut pkg,
+        wordx_cite::RepairOptions {
+            unwrap_track_hazards,
+        },
+    )?;
+    let bib_style = if harden_bib_style {
+        Some(apply_format_bib_style(
+            &mut pkg,
+            &FormatBibStyleOptions {
+                dry_run,
+                ..Default::default()
+            },
+        )?)
     } else {
         None
     };
-
-    let max_width_emu = section_textwidth_emu(&doc_xml, after_para_idx);
-    let (cx_emu, cy_emu) =
-        compute_target_emu_with_max_width(&info, width_cm, height_cm, max_width_emu);
-
-    let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
-        ensure_svg_content_type(&ct_xml).map_err(|e| e.to_string())?
-    } else {
-        ensure_image_content_type(&ct_xml, info.format.ext(), info.format.content_type())
-            .map_err(|e| e.to_string())?
-    };
-    if ct_changed {
-        pkg.set_part_string("[Content_Types].xml", &ct2);
-    }
-
-    let (media_path, rel_target) = next_media_paths(&names, info.format.ext());
-    pkg.set_part_bytes(&media_path, image_bytes);
-
-    let (rels2, rid) =
-        append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
-
-    let extra_parts: Vec<String> = batch
-        .into_iter()
-        .filter(|(k, _)| {
-            (k.starts_with("word/header") || k.starts_with("word/footer")) && k.ends_with(".xml")
-        })
-        .map(|(_, v)| v)
-        .collect();
-    let mut part_refs = Vec::with_capacity(1 + extra_parts.len());
-    part_refs.push(doc_xml.as_str());
-    for s in &extra_parts {
-        part_refs.push(s.as_str());
-    }
-    let (doc_id_u32, _pic_id_u32) = next_drawing_ids_across_parts(&part_refs);
-    let doc_pr_id = u64::from(doc_id_u32);
-    let requested_name = opt_str(args, "name")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| image_path.file_stem().and_then(|s| s.to_str()))
-        .unwrap_or("Figure");
-    let fig_name = deduplicate_drawing_name(&part_refs, requested_name);
-
-    let drawing_xml = if info.format == ImageFormat::Svg {
-        build_svg_drawing_xml_with_wrap(
-            None, &rid, cx_emu, cy_emu, doc_pr_id, &fig_name, descr, wrap, h_align,
-        )
-    } else {
-        build_drawing_xml(
-            &rid, cx_emu, cy_emu, doc_pr_id, &fig_name, descr, wrap, h_align,
-        )
-    };
-    let insert_opts = FigureInsertOptions {
-        wrap,
-        h_align,
-        keep_with_caption,
-        caption: FigureCaptionOptions {
-            align: caption_align,
-            style_id: opt_str(args, "caption_style").map(str::to_string),
-            font: opt_str(args, "caption_font").map(str::to_string),
-            east_asia: opt_str(args, "caption_font_ea")
-                .or_else(|| opt_str(args, "caption_east_asia"))
-                .map(str::to_string),
-            size_half_pt: caption_size_half_pt,
-        },
-    };
-    let (mut final_doc, inserted_para_idx) = insert_figure_paragraph_with_opts(
-        &doc_xml,
-        &drawing_xml,
-        caption,
-        after_para_idx,
-        styles_xml.as_deref(),
-        &insert_opts,
-    )
-    .map_err(|e| e.to_string())?;
-    if caption.is_some_and(|c| !c.trim().is_empty())
-        && (caption_bold.is_some() || caption_italic.is_some())
+    let bib_changes = bib_style
+        .as_ref()
+        .map(|b| b.styles_updated + b.styles_created)
+        .unwrap_or(0);
+    let sr = if rep.repairs_applied > 0
+        || bib_changes > 0
+        || opt_str(args, "output").is_some()
+        || has_if_match
     {
-        let idx_cap = DocumentIndex::parse(&final_doc).map_err(|e| e.to_string())?;
-        let spec = TextFormatSpec {
-            bold: caption_bold,
-            italic: caption_italic,
-            ..Default::default()
-        };
-        let (formatted, _) = format_text(
-            &final_doc,
-            &idx_cap,
-            &ParaScope::Single(ParaSelector::Index(inserted_para_idx + 1)),
-            &spec,
-        )
-        .map_err(|e| e.to_string())?;
-        final_doc = formatted;
+        mcp_commit_package(&mut pkg, input, dest, false, commit_opts, write_hashes)?
+    } else {
+        *write_hashes = Some(WriteHashes::from_commit(dest, dry_run, None));
+        None
+    };
+    let mut obj = json!({
+        "report": rep,
+        "dry_run": dry_run,
+        "destination": sr.map(|r| r.destination.display().to_string())
+    });
+    if let Value::Object(map) = &mut obj {
+        if include_action_and_null_bib_style {
+            map.insert("action".to_string(), Value::String("repair".to_string()));
+            map.insert(
+                "bib_style".to_string(),
+                serde_json::to_value(bib_style).map_err(|e| e.to_string())?,
+            );
+        } else if let Some(bs) = bib_style {
+            map.insert(
+                "bib_style".to_string(),
+                serde_json::to_value(bs).map_err(|e| e.to_string())?,
+            );
+        }
     }
-    pkg.set_part_string("word/document.xml", &final_doc);
-
-    let figs_now = list_figures(&final_doc, Some(&rels2)).map_err(|e| e.to_string())?;
-    let new_fig_idx = figs_now
-        .iter()
-        .position(|f| f.para_index == inserted_para_idx)
-        .unwrap_or_else(|| figs_now.len().saturating_sub(1));
-    let is_floating = wrap != FigureWrapMode::Inline;
-
-    Ok(FigureActionReport {
-        action: "insert".to_string(),
-        figure_index: new_fig_idx,
-        para_index: inserted_para_idx,
-        media_path,
-        rid,
-        cx_emu,
-        cy_emu,
-        is_floating,
-        wrap_mode: wrap.as_str().to_string(),
-        h_align: Some(h_align.as_wp_align().to_string()),
-        dry_run: false,
-        destination: None,
-    })
+    Ok(obj)
 }
 
 #[cfg(test)]
@@ -6826,93 +6785,20 @@ fn dispatch_tool_with_hashes(
             };
 
             if action == Some("relink") {
-                let explicit_db = match opt_str(args, "db") {
-                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                    None => None,
-                };
-                let bib_file = match opt_str(args, "bib") {
-                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                    None => None,
-                };
-                let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
-                let style = opt_str(args, "style");
-                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let has_if_match = commit_opts.expected_sha256.is_some();
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let (rep, custom_props_updated) = apply_cite_relink(
-                    &mut pkg,
-                    explicit_db.as_deref(),
-                    cfg.zotero_db_path.as_deref(),
-                    bib_file.as_deref(),
-                    library,
-                    style,
+                return mcp_cite_relink(
+                    args,
+                    sandbox,
+                    cfg,
+                    &input,
+                    &dest,
                     dry_run,
-                )?;
-                let sr = if (!dry_run
-                    && (rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
-                    || (has_if_match
-                        && (dry_run
-                            || rep.markers_relinked > 0
-                            || opt_str(args, "output").is_some()))
-                {
-                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
-                } else {
-                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                    None
-                };
-                return Ok(json!({
-                    "action": "relink",
-                    "report": rep,
-                    "custom_props_updated": custom_props_updated,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| r.destination.display().to_string())
-                }));
+                    write_hashes,
+                    true,
+                );
             }
 
             if action == Some("repair") {
-                let unwrap_track_hazards = opt_bool(args, "unwrap_track_hazards", false);
-                let harden_bib_style = opt_bool(args, "harden_bib_style", false);
-                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let has_if_match = commit_opts.expected_sha256.is_some();
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let rep = apply_cite_repair_with_options(
-                    &mut pkg,
-                    wordx_cite::RepairOptions {
-                        unwrap_track_hazards,
-                    },
-                )?;
-                let bib_style = if harden_bib_style {
-                    Some(apply_format_bib_style(
-                        &mut pkg,
-                        &FormatBibStyleOptions {
-                            dry_run,
-                            ..Default::default()
-                        },
-                    )?)
-                } else {
-                    None
-                };
-                let bib_changes = bib_style
-                    .as_ref()
-                    .map(|b| b.styles_updated + b.styles_created)
-                    .unwrap_or(0);
-                let sr = if rep.repairs_applied > 0
-                    || bib_changes > 0
-                    || opt_str(args, "output").is_some()
-                    || has_if_match
-                {
-                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
-                } else {
-                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                    None
-                };
-                return Ok(json!({
-                    "action": "repair",
-                    "report": rep,
-                    "bib_style": bib_style,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| r.destination.display().to_string())
-                }));
+                return mcp_cite_repair(args, cfg, &input, &dest, dry_run, write_hashes, true);
             }
 
             if action == Some("remove") {
@@ -7523,61 +7409,7 @@ fn dispatch_tool_with_hashes(
                     } else {
                         sandbox.check_write_path(&dest_raw)?
                     };
-                    let unwrap_track_hazards = opt_bool(args, "unwrap_track_hazards", false);
-                    let harden_bib_style = opt_bool(args, "harden_bib_style", false);
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let has_if_match = commit_opts.expected_sha256.is_some();
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_repair_with_options(
-                        &mut pkg,
-                        wordx_cite::RepairOptions {
-                            unwrap_track_hazards,
-                        },
-                    )?;
-                    let bib_style = if harden_bib_style {
-                        Some(apply_format_bib_style(
-                            &mut pkg,
-                            &FormatBibStyleOptions {
-                                dry_run,
-                                ..Default::default()
-                            },
-                        )?)
-                    } else {
-                        None
-                    };
-                    let bib_changes = bib_style
-                        .as_ref()
-                        .map(|b| b.styles_updated + b.styles_created)
-                        .unwrap_or(0);
-                    let sr = if rep.repairs_applied > 0
-                        || bib_changes > 0
-                        || opt_str(args, "output").is_some()
-                        || has_if_match
-                    {
-                        mcp_commit_package(
-                            &mut pkg,
-                            &input,
-                            &dest,
-                            false,
-                            commit_opts,
-                            write_hashes,
-                        )?
-                    } else {
-                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                        None
-                    };
-                    let mut obj = json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    });
-                    if let (Some(bs), Value::Object(map)) = (bib_style, &mut obj) {
-                        map.insert(
-                            "bib_style".to_string(),
-                            serde_json::to_value(bs).map_err(|e| e.to_string())?,
-                        );
-                    }
-                    Ok(obj)
+                    mcp_cite_repair(args, cfg, &input, &dest, dry_run, write_hashes, false)
                 }
                 "upgrade_temp" => {
                     let dest_raw = opt_str(args, "output")
@@ -7629,53 +7461,16 @@ fn dispatch_tool_with_hashes(
                     } else {
                         sandbox.check_write_path(&dest_raw)?
                     };
-                    let explicit_db = match opt_str(args, "db") {
-                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                        None => None,
-                    };
-                    let bib_file = match opt_str(args, "bib") {
-                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                        None => None,
-                    };
-                    let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
-                    let style = opt_str(args, "style");
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let has_if_match = commit_opts.expected_sha256.is_some();
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let (rep, custom_props_updated) = apply_cite_relink(
-                        &mut pkg,
-                        explicit_db.as_deref(),
-                        cfg.zotero_db_path.as_deref(),
-                        bib_file.as_deref(),
-                        library,
-                        style,
+                    mcp_cite_relink(
+                        args,
+                        sandbox,
+                        cfg,
+                        &input,
+                        &dest,
                         dry_run,
-                    )?;
-                    let sr = if (!dry_run
-                        && (rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
-                        || (has_if_match
-                            && (dry_run
-                                || rep.markers_relinked > 0
-                                || opt_str(args, "output").is_some()))
-                    {
-                        mcp_commit_package(
-                            &mut pkg,
-                            &input,
-                            &dest,
-                            false,
-                            commit_opts,
-                            write_hashes,
-                        )?
-                    } else {
-                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                        None
-                    };
-                    Ok(json!({
-                        "report": rep,
-                        "custom_props_updated": custom_props_updated,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                        write_hashes,
+                        false,
+                    )
                 }
                 "unformat_endnote" => {
                     let dest_raw = opt_str(args, "output")
@@ -19213,7 +19008,8 @@ mod tests {
             "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
             "INSERT INTO itemCreators VALUES (10, 1, 1, 0), (20, 2, 1, 0), (21, 3, 1, 0);"
         );
-        let conn = rusqlite::Connection::open(&db_path).expect("open MCP test group sqlite db");
+        let conn =
+            crate::cite_cmds::open_test_sqlite(&db_path).expect("open MCP test group sqlite db");
         conn.execute_batch(sql)
             .expect("seed MCP test group sqlite fixture");
 
@@ -19857,7 +19653,7 @@ mod tests {
         // Synthetic SQLite DB for check_db_uri_drift
         let db_path = dir.join("zotero.sqlite");
         {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let conn = crate::cite_cmds::open_test_sqlite(&db_path).unwrap();
             conn.execute_batch(concat!(
                 "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
                 "INSERT INTO settings VALUES ('account', 'userID', '99999');",
