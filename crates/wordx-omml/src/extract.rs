@@ -329,9 +329,98 @@ fn is_lowercase_greek(c: char) -> bool {
         )
 }
 
+fn is_mathrm_letter(c: char) -> bool {
+    c.is_ascii_alphabetic() || is_lowercase_greek(c)
+}
+
 fn should_wrap_mathrm(text: &str) -> bool {
-    text.chars()
-        .any(|c| c.is_ascii_alphabetic() || is_lowercase_greek(c))
+    text.chars().any(is_mathrm_letter)
+}
+
+fn render_plain_run_into(run_text: &str, out: &mut String) {
+    if run_text == " mod " {
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(r"\bmod ");
+        return;
+    }
+
+    if !should_wrap_mathrm(run_text) {
+        out.push_str(run_text);
+        return;
+    }
+
+    let mut i = 0usize;
+    let n = run_text.len();
+    while i < n {
+        let ch = run_text[i..].chars().next().unwrap();
+        if !is_mathrm_letter(ch) {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        let start = i;
+        let mut end = i + ch.len_utf8();
+        let mut prev_ch = ch;
+        while end < n {
+            let rest = &run_text[end..];
+            let nc = rest.chars().next().unwrap();
+            if is_mathrm_letter(nc) || nc.is_ascii_digit() {
+                end += nc.len_utf8();
+                prev_ch = nc;
+            } else if nc == '.'
+                && prev_ch.is_ascii_digit()
+                && rest[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                end += 1;
+                prev_ch = '.';
+            } else if nc == '/' && rest[1..].chars().next().is_some_and(is_mathrm_letter) {
+                end += 1;
+                prev_ch = '/';
+            } else if nc == '+' && rest[1..].chars().next().is_none_or(is_mathrm_letter) {
+                end += 1;
+                prev_ch = '+';
+            } else if nc.is_whitespace() {
+                let ws_len = rest
+                    .char_indices()
+                    .find(|(_, c)| !c.is_whitespace())
+                    .map_or(rest.len(), |(idx, _)| idx);
+                let after_ws = &rest[ws_len..];
+                let is_bmod_next = after_ws.strip_prefix("mod").is_some_and(|after_mod| {
+                    after_mod.chars().next().is_some_and(char::is_whitespace)
+                });
+                if ws_len < rest.len()
+                    && after_ws.chars().next().is_some_and(is_mathrm_letter)
+                    && &run_text[start..end] != "mod"
+                    && !is_bmod_next
+                {
+                    end += ws_len;
+                    prev_ch = rest[..ws_len].chars().next_back().unwrap_or(' ');
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let word = &run_text[start..end];
+        if word == "mod"
+            && start > 0
+            && run_text[..start].ends_with(char::is_whitespace)
+            && end < n
+            && run_text[end..].starts_with(char::is_whitespace)
+        {
+            out.push_str(r"\bmod");
+        } else {
+            out.push_str(r"\mathrm{");
+            out.push_str(word);
+            out.push('}');
+        }
+        i = end;
+    }
 }
 
 fn normalize_func_name(raw: &str) -> String {
@@ -662,23 +751,22 @@ fn render_into(node: &Node, out: &mut String) {
                     if is_bold {
                         out.push('}');
                     }
+                } else if run_text.trim().is_empty() {
+                    out.push_str(&run_text);
                 } else {
-                    let sty_cmd = if run_text.trim().is_empty() {
-                        None
-                    } else {
-                        match normalize_extracted_sty(attr_val(node, "m:sty")) {
-                            Some("b") => Some(r"\mathbf{"),
-                            Some("bi") => Some(r"\boldsymbol{"),
-                            Some("p") if should_wrap_mathrm(&run_text) => Some(r"\mathrm{"),
-                            _ => None,
+                    match normalize_extracted_sty(attr_val(node, "m:sty")) {
+                        Some("b") => {
+                            out.push_str(r"\mathbf{");
+                            out.push_str(&run_text);
+                            out.push('}');
                         }
-                    };
-                    if let Some(cmd) = sty_cmd {
-                        out.push_str(cmd);
-                        out.push_str(&run_text);
-                        out.push('}');
-                    } else {
-                        out.push_str(&run_text);
+                        Some("bi") => {
+                            out.push_str(r"\boldsymbol{");
+                            out.push_str(&run_text);
+                            out.push('}');
+                        }
+                        Some("p") => render_plain_run_into(&run_text, out),
+                        _ => out.push_str(&run_text),
                     }
                 }
             }
@@ -1253,5 +1341,97 @@ mod tests {
             r#"</m:oMath>"#,
         );
         assert_eq!(extract_readable_math(bar_frac), r"\frac{a}{b}");
+    }
+
+    #[test]
+    fn round_trips_prime_dots_bmod_circ_and_separates_digits_ops_delims_from_mathrm() {
+        let x_prime = compile_latex_to_omml(r"x^{\prime}", false).unwrap();
+        let x_prime_ext = extract_readable_math(&x_prime);
+        assert_eq!(x_prime_ext, "x^′");
+        assert_eq!(compile_latex_to_omml(&x_prime_ext, false).unwrap(), x_prime);
+
+        let uv_prime = compile_latex_to_omml(r"u^{\prime}v^{\prime}", false).unwrap();
+        let uv_prime_ext = extract_readable_math(&uv_prime);
+        assert_eq!(uv_prime_ext, "u^′v^′");
+        assert_eq!(
+            compile_latex_to_omml(&uv_prime_ext, false).unwrap(),
+            uv_prime
+        );
+
+        let dots = compile_latex_to_omml(r"a_1 + \dots + a_n", false).unwrap();
+        let dots_ext = extract_readable_math(&dots);
+        assert_eq!(dots_ext, "a_1+…+a_n");
+        assert_eq!(compile_latex_to_omml(&dots_ext, false).unwrap(), dots);
+
+        let bmod = compile_latex_to_omml(r"17 \bmod 5", false).unwrap();
+        let bmod_ext = extract_readable_math(&bmod);
+        assert_eq!(bmod_ext, r"17 \bmod 5");
+        assert_eq!(compile_latex_to_omml(&bmod_ext, false).unwrap(), bmod);
+
+        let circ = compile_latex_to_omml(r"f \circ g + 90^{\circ}", false).unwrap();
+        let circ_ext = extract_readable_math(&circ);
+        assert_eq!(circ_ext, "f∘g+90^∘");
+        assert_eq!(compile_latex_to_omml(&circ_ext, false).unwrap(), circ);
+
+        let hours = compile_latex_to_omml(r"s=1\text{–}12\ \mathrm{h}", false).unwrap();
+        assert_eq!(extract_readable_math(&hours), r"s=1\text{–}12 \mathrm{h}");
+
+        let pressure = compile_latex_to_omml(r"p_0=1000\ \mathrm{hPa}", false).unwrap();
+        assert_eq!(extract_readable_math(&pressure), r"p_0=1000 \mathrm{hPa}");
+
+        let foo = compile_latex_to_omml(r"\mathrm{FOO}(\phi)", false).unwrap();
+        let foo_ext = extract_readable_math(&foo);
+        assert_eq!(foo_ext, r"\mathrm{FOO}(φ)");
+        assert_eq!(compile_latex_to_omml(&foo_ext, false).unwrap(), foo);
+
+        // Coalesced <m:sty m:val="p"/> runs as saved by Word must still keep digits,
+        // binary operators, and delimiters outside \mathrm{...}.
+        let coalesced_hours = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:r><m:t>s</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>=1</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:nor/></m:rPr><m:t>–</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>12 h</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        assert_eq!(
+            extract_readable_math(coalesced_hours),
+            r"s=1\text{–}12 \mathrm{h}"
+        );
+
+        let coalesced_pressure = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:sSub><m:e><m:r><m:t>p</m:t></m:r></m:e><m:sub><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>0</m:t></m:r></m:sub></m:sSub>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>=1000 hPa</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        assert_eq!(
+            extract_readable_math(coalesced_pressure),
+            r"p_0=1000 \mathrm{hPa}"
+        );
+
+        let coalesced_foo = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>FOO(</m:t></m:r>"#,
+            r#"<m:r><m:t>φ</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>)</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(coalesced_foo), r"\mathrm{FOO}(φ)");
+
+        // Valid \mathrm{...} groupings remain intact.
+        let valid_groupings = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>CO2</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>+</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>m/s</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>+</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>PM2.5</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        assert_eq!(
+            extract_readable_math(valid_groupings),
+            r"\mathrm{CO2}+\mathrm{m/s}+\mathrm{PM2.5}"
+        );
     }
 }
