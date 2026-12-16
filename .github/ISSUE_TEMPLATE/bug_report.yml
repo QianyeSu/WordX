@@ -31,7 +31,7 @@ body:
     attributes:
       label: WordX version
       description: Output of `wordx --version`
-      placeholder: "0.1.8"
+      placeholder: "0.1.9"
     validations:
       required: true
   - type: dropdown
