@@ -62,6 +62,21 @@ pub fn parse_pt_value(raw: &str) -> Result<f32, ReviewError> {
     Ok(pt)
 }
 
+/// Parses a paragraph spacing value in points (`0`, `6`, `12.5`, `6pt`) or
+/// length/twips units (`160tw`, `240twips`, `0.5in`, `1cm`, `10mm`) into points.
+pub fn parse_space_pt(raw: &str) -> Result<f32, ReviewError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.ends_with("twips")
+        || lower.ends_with("tw")
+        || lower.ends_with("in")
+        || lower.ends_with("cm")
+        || lower.ends_with("mm")
+    {
+        return Ok(parse_length_twips(raw)? as f32 / 20.0);
+    }
+    parse_pt_value(raw)
+}
+
 pub fn pt_to_half_pt(pt: f32) -> u16 {
     (pt * 2.0).round().max(1.0) as u16
 }
@@ -4440,5 +4455,42 @@ mod tests {
         assert_eq!(frep.patched_paras, vec![0, 1, 2]);
         assert!(!full.contains(r#"w:ascii="Arial""#));
         assert!(full.contains("<m:t>−x</m:t>"));
+    }
+
+    #[test]
+    fn issue_352_parse_space_pt_accepts_tw_and_applies_to_para() {
+        assert!((parse_space_pt("160tw").unwrap() - 8.0).abs() < 1e-6);
+        assert!((parse_space_pt("240tw").unwrap() - 12.0).abs() < 1e-6);
+        assert!((parse_space_pt("240twips").unwrap() - 12.0).abs() < 1e-6);
+        assert!((parse_space_pt("160 TW").unwrap() - 8.0).abs() < 1e-6);
+        assert!((parse_space_pt("0tw").unwrap() - 0.0).abs() < 1e-6);
+        assert!((parse_space_pt("12pt").unwrap() - 12.0).abs() < 1e-6);
+        assert!((parse_space_pt("6").unwrap() - 6.0).abs() < 1e-6);
+        assert!((parse_space_pt("0.5in").unwrap() - 36.0).abs() < 1e-6);
+
+        for bad in ["-10tw", "NaNtw", "12px", "-1", ""] {
+            assert!(parse_space_pt(bad).is_err(), "expected error for '{bad}'");
+        }
+
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Target paragraph.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (updated, rep) = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                space_before_pt: Some(parse_space_pt("160tw").unwrap()),
+                space_after_pt: Some(parse_space_pt("240tw").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+        assert!(updated.contains(r#"w:before="160""#), "{updated}");
+        assert!(updated.contains(r#"w:after="240""#), "{updated}");
     }
 }

@@ -15,10 +15,13 @@ use crate::bib_sync::PreviewCiteStyle;
 use crate::zotero_db::{candidate_csl_styles_dirs, discover_zotero_styles_dir};
 
 const MAX_REMOTE_CSL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REMOTE_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_ZOTERO_REPO_URL: &str = "https://www.zotero.org/styles/{slug}";
 const DEFAULT_ZOTERO_INDEX_URL: &str = "https://www.zotero.org/styles-files/styles.json";
 const DEFAULT_CSL_CN_REPO_URL: &str =
     "https://raw.githubusercontent.com/zotero-chinese/styles/main/src/{slug}/{slug}.csl";
+const DEFAULT_CSL_CN_INDEX_URL: &str =
+    "https://api.github.com/repos/zotero-chinese/styles/contents/src";
 
 fn strip_verbatim_drive_prefix(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -1322,12 +1325,12 @@ fn validate_safe_csl_slug(raw_slug: &str) -> Result<String, CiteError> {
         || clean.contains('/')
         || clean.contains('\\')
         || clean.contains("..")
-        || !clean
+        || clean
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
     {
         return Err(CiteError::BibParse(format!(
-            "unsafe CSL style slug '{raw_slug}' (must contain only ASCII letters, digits, '-', '_', or '.')"
+            "unsafe CSL style slug '{raw_slug}' (cannot be empty, '.', '..', start with '.', or contain path separators or control/reserved characters)"
         )));
     }
     Ok(clean.to_string())
@@ -1524,8 +1527,9 @@ fn validate_remote_url(raw_url: &str, allow_http: bool) -> Result<String, CiteEr
     )))
 }
 
-fn curl_fetch_bytes(url: &str, allow_http: bool) -> Result<Vec<u8>, CiteError> {
+fn curl_fetch_bytes(url: &str, allow_http: bool, max_bytes: usize) -> Result<Vec<u8>, CiteError> {
     let checked_url = validate_remote_url(url, allow_http)?;
+    let max_filesize_arg = max_bytes.to_string();
 
     #[cfg(windows)]
     const CURL_BIN: &str = "curl.exe";
@@ -1547,7 +1551,7 @@ fn curl_fetch_bytes(url: &str, allow_http: bool) -> Result<Vec<u8>, CiteError> {
         "--max-time",
         "20",
         "--max-filesize",
-        "2097152",
+        &max_filesize_arg,
         &checked_url,
     ]);
 
@@ -1567,10 +1571,10 @@ fn curl_fetch_bytes(url: &str, allow_http: bool) -> Result<Vec<u8>, CiteError> {
             "remote CSL fetch failed for '{checked_url}': {detail}"
         )));
     }
-    if output.stdout.len() > MAX_REMOTE_CSL_BYTES {
+    if output.stdout.len() > max_bytes {
         return Err(CiteError::BibParse(format!(
             "remote payload from '{checked_url}' exceeds {} byte limit",
-            MAX_REMOTE_CSL_BYTES
+            max_bytes
         )));
     }
     if output.stdout.is_empty() {
@@ -1616,7 +1620,10 @@ pub(crate) fn resolve_source_endpoints(
             Some(DEFAULT_ZOTERO_REPO_URL.to_string()),
             Some(DEFAULT_ZOTERO_INDEX_URL.to_string()),
         ),
-        "csl-cn" => (Some(DEFAULT_CSL_CN_REPO_URL.to_string()), None),
+        "csl-cn" => (
+            Some(DEFAULT_CSL_CN_REPO_URL.to_string()),
+            Some(DEFAULT_CSL_CN_INDEX_URL.to_string()),
+        ),
         _ => (None, None),
     };
 
@@ -1644,12 +1651,26 @@ pub(crate) fn resolve_source_endpoints(
     Ok((source_name, resolved_repo, resolved_index))
 }
 
+fn percent_encode_url_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            _ => encoded.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    encoded
+}
+
 fn expand_repo_url_template(template: &str, slug: &str) -> String {
+    let encoded_slug = percent_encode_url_segment(slug);
     let trimmed = template.trim();
     if trimmed.contains("{slug}") {
-        trimmed.replace("{slug}", slug)
+        trimmed.replace("{slug}", &encoded_slug)
     } else {
-        format!("{}/{slug}.csl", trimmed.trim_end_matches('/'))
+        format!("{}/{encoded_slug}.csl", trimmed.trim_end_matches('/'))
     }
 }
 
@@ -1761,7 +1782,7 @@ pub(crate) fn fetch_csl_style_with_env(
         )
     })?;
 
-    let bytes = curl_fetch_bytes(&fetch_url, opts.allow_http)?;
+    let bytes = curl_fetch_bytes(&fetch_url, opts.allow_http, MAX_REMOTE_CSL_BYTES)?;
     let mut style = parse_csl_style_header_from_reader(Cursor::new(&bytes), None)?;
     let install_slug = derive_safe_installed_slug(&style.slug, fallback_slug_hint.as_deref())?;
     style.slug = install_slug.clone();
@@ -1818,7 +1839,24 @@ fn parse_remote_styles_json(
         .map(|s| (s.slug.to_ascii_lowercase(), s))
         .collect();
 
-    let total_index_entries = arr.len();
+    let is_non_dir_github_entry = |obj: &serde_json::Map<String, Value>| -> bool {
+        obj.get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|t| {
+                !t.eq_ignore_ascii_case("dir")
+                    && !obj.contains_key("title")
+                    && !obj.contains_key("href")
+            })
+    };
+
+    let total_index_entries = arr
+        .iter()
+        .filter(|item| {
+            item.as_object()
+                .is_some_and(|obj| !is_non_dir_github_entry(obj))
+        })
+        .count();
     let effective_limit = if limit == 0 { 50 } else { limit };
     let mut matches = Vec::new();
 
@@ -1826,20 +1864,37 @@ fn parse_remote_styles_json(
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let title = obj
+        if is_non_dir_github_entry(obj) {
+            continue;
+        }
+        let is_github_dir = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("dir"));
+        let explicit_title = obj
             .get("title")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let href = obj
-            .get("href")
-            .or_else(|| obj.get("id"))
-            .or_else(|| obj.get("url"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let href = if is_github_dir {
+            obj.get("href")
+                .or_else(|| obj.get("id"))
+                .or_else(|| obj.get("html_url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            obj.get("href")
+                .or_else(|| obj.get("id"))
+                .or_else(|| obj.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
         let raw_slug = obj
             .get("name")
             .or_else(|| obj.get("slug"))
@@ -1850,6 +1905,13 @@ fn parse_remote_styles_json(
             .or_else(|| href.as_deref().map(|h| slug_from_id_or_path(h, None)));
         let Some(slug) = raw_slug.filter(|s| !s.is_empty()) else {
             continue;
+        };
+        let title = if !explicit_title.is_empty() {
+            explicit_title
+        } else if is_github_dir {
+            slug.clone()
+        } else {
+            String::new()
         };
 
         let categories: Vec<String> = obj
@@ -1974,7 +2036,7 @@ pub(crate) fn search_remote_csl_styles_with_env(
     let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
     let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
 
-    let bytes = curl_fetch_bytes(&index_url, opts.allow_http)?;
+    let bytes = curl_fetch_bytes(&index_url, opts.allow_http, MAX_REMOTE_INDEX_BYTES)?;
     let (total_index_entries, matches) =
         parse_remote_styles_json(&bytes, &tokens, &q_low, &installed, opts.limit)?;
 
@@ -2638,7 +2700,197 @@ mod tests {
             resolve_source_endpoints(Some("csl-cn"), None, None, None, None, &cfg).unwrap();
         assert_eq!(src, "csl-cn");
         assert_eq!(repo.as_deref(), Some(DEFAULT_CSL_CN_REPO_URL));
-        assert!(idx.is_none());
+        assert_eq!(idx.as_deref(), Some(DEFAULT_CSL_CN_INDEX_URL));
+    }
+
+    #[test]
+    fn issue_352_remote_large_zotero_index_csl_cn_github_index_and_slug_encoding() {
+        assert_eq!(MAX_REMOTE_CSL_BYTES, 2 * 1024 * 1024);
+        assert_eq!(MAX_REMOTE_INDEX_BYTES, 16 * 1024 * 1024);
+
+        let dir = temp_test_dir("issue_352_remote");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        // Verify percent-encoding of CJK/special slugs when building fetch URLs.
+        assert_eq!(
+            percent_encode_url_segment("nature-1_0.~test"),
+            "nature-1_0.~test"
+        );
+        let cjk_slug = "清华大学 (2024)";
+        let encoded_cjk = percent_encode_url_segment(cjk_slug);
+        assert_eq!(
+            encoded_cjk,
+            "%E6%B8%85%E5%8D%8E%E5%A4%A7%E5%AD%A6%20%282024%29"
+        );
+        let expanded_csl_cn = expand_repo_url_template(DEFAULT_CSL_CN_REPO_URL, cjk_slug);
+        assert_eq!(
+            expanded_csl_cn,
+            "https://raw.githubusercontent.com/zotero-chinese/styles/main/src/%E6%B8%85%E5%8D%8E%E5%A4%A7%E5%AD%A6%20%282024%29/%E6%B8%85%E5%8D%8E%E5%A4%A7%E5%AD%A6%20%282024%29.csl"
+        );
+
+        // Build > 2 MiB Zotero-style index JSON (simulating ~2.99 MiB styles.json).
+        let filler_desc = "x".repeat(2048);
+        let mut large_entries = Vec::with_capacity(1100);
+        for i in 0..1080 {
+            large_entries.push(serde_json::json!({
+                "title": format!("Filler Style {i} {filler_desc}"),
+                "name": format!("filler-style-{i}"),
+                "href": format!("https://example.org/styles/filler-style-{i}"),
+                "categories": ["generic-base"]
+            }));
+        }
+        large_entries.push(serde_json::json!({
+            "title": "Large Index Target Style",
+            "name": "large-index-target",
+            "href": "https://example.org/styles/large-index-target",
+            "categories": ["numeric", "science"]
+        }));
+        let large_index_bytes = serde_json::to_vec(&large_entries).unwrap();
+        assert!(
+            large_index_bytes.len() > MAX_REMOTE_CSL_BYTES,
+            "expected > 2 MiB index JSON, got {} bytes",
+            large_index_bytes.len()
+        );
+
+        let oversized_csl = vec![b' '; MAX_REMOTE_CSL_BYTES + 1];
+
+        let github_cn_index = serde_json::json!([
+            {
+                "name": "README.md",
+                "path": "src/README.md",
+                "type": "file",
+                "url": "https://api.github.com/repos/zotero-chinese/styles/contents/src/README.md"
+            },
+            {
+                "name": "gb-t-7714-2015-numerical",
+                "path": "src/gb-t-7714-2015-numerical",
+                "type": "dir"
+            },
+            {
+                "name": cjk_slug,
+                "path": format!("src/{cjk_slug}"),
+                "type": "dir",
+                "html_url": format!("https://github.com/zotero-chinese/styles/tree/main/src/{encoded_cjk}"),
+                "url": format!("https://api.github.com/repos/zotero-chinese/styles/contents/src/{encoded_cjk}")
+            }
+        ])
+        .to_string()
+        .into_bytes();
+
+        let cjk_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="zh-CN">"#,
+            r#"<info><title>清华大学 (2024)</title><id>https://zotero-chinese.com/styles/清华大学 (2024)</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        )
+        .as_bytes()
+        .to_vec();
+
+        let cjk_route = "/src/%E6%B8%85%E5%8D%8E%E5%A4%A7%E5%AD%A6%20%282024%29/%E6%B8%85%E5%8D%8E%E5%A4%A7%E5%AD%A6%20%282024%29.csl";
+
+        // 5 expected HTTP requests:
+        // 1. > 2 MiB Zotero index search
+        // 2. > 2 MiB .csl rejection
+        // 3. csl-cn GitHub Contents API search (CJK query)
+        // 4. csl-cn GitHub Contents API search (ASCII query)
+        // 5. csl-cn percent-encoded CJK slug fetch
+        let (port, handle) = spawn_mock_http_server(
+            vec![
+                ("/large-styles.json", "200 OK", large_index_bytes),
+                ("/oversized.csl", "200 OK", oversized_csl),
+                ("/gh-cn-src", "200 OK", github_cn_index),
+                (cjk_route, "200 OK", cjk_csl),
+            ],
+            5,
+        );
+
+        // 1. Large (> 2 MiB) Zotero index JSON succeeds
+        let large_rep = search_remote_csl_styles(
+            "large-index-target",
+            Some(&styles_dir),
+            &CslRemoteSearchOptions {
+                source: Some("zotero".to_string()),
+                index_url: Some(format!("http://127.0.0.1:{port}/large-styles.json")),
+                allow_http: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(large_rep.total_index_entries, 1081);
+        assert_eq!(large_rep.total_matches, 1);
+        assert_eq!(large_rep.matches[0].slug, "large-index-target");
+
+        // 2. .csl file download still enforces MAX_REMOTE_CSL_BYTES (2 MiB)
+        let oversized_err = fetch_csl_style(
+            &format!("http://127.0.0.1:{port}/oversized.csl"),
+            Some(&styles_dir),
+            &CslFetchOptions {
+                allow_http: true,
+                ..Default::default()
+            },
+        );
+        assert!(oversized_err.is_err());
+
+        // 3. csl-cn GitHub Contents API parsing (CJK dir entry, skips type=="file")
+        let cn_cjk_rep = search_remote_csl_styles(
+            "清华",
+            Some(&styles_dir),
+            &CslRemoteSearchOptions {
+                source: Some("csl-cn".to_string()),
+                index_url: Some(format!("http://127.0.0.1:{port}/gh-cn-src")),
+                allow_http: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cn_cjk_rep.source, "csl-cn");
+        assert_eq!(cn_cjk_rep.total_index_entries, 2);
+        assert_eq!(cn_cjk_rep.total_matches, 1);
+        assert_eq!(cn_cjk_rep.matches[0].slug, cjk_slug);
+        assert_eq!(cn_cjk_rep.matches[0].title, cjk_slug);
+
+        // 4. csl-cn GitHub Contents API parsing (ASCII dir entry without html_url)
+        let cn_ascii_rep = search_remote_csl_styles(
+            "gb-t-7714",
+            Some(&styles_dir),
+            &CslRemoteSearchOptions {
+                source: Some("csl-cn".to_string()),
+                index_url: Some(format!("http://127.0.0.1:{port}/gh-cn-src")),
+                allow_http: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cn_ascii_rep.total_matches, 1);
+        assert_eq!(cn_ascii_rep.matches[0].slug, "gb-t-7714-2015-numerical");
+        assert_eq!(cn_ascii_rep.matches[0].title, "gb-t-7714-2015-numerical");
+        assert!(cn_ascii_rep.matches[0].href.is_none());
+
+        // 5. Fetch CJK/special slug encodes URL path segment and installs cleanly
+        let cjk_fetch = fetch_csl_style(
+            cjk_slug,
+            Some(&styles_dir),
+            &CslFetchOptions {
+                source: Some("csl-cn".to_string()),
+                repo_url: Some(format!("http://127.0.0.1:{port}/src/{{slug}}/{{slug}}.csl")),
+                allow_http: true,
+                dry_run: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cjk_fetch.fetched_url,
+            format!("http://127.0.0.1:{port}/src/{encoded_cjk}/{encoded_cjk}.csl")
+        );
+        assert_eq!(cjk_fetch.style.slug, cjk_slug);
+        assert!(styles_dir.join(format!("{cjk_slug}.csl")).is_file());
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

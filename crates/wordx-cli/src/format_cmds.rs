@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
-use wordx_review::format::resolve_scope;
+use wordx_review::format::{parse_space_pt, resolve_scope};
 use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_review::{
     AlignKind, BibParaHardeningOptions, BibParaHardeningReport, CleanOutlineReport,
@@ -22,10 +22,10 @@ use wordx_review::{
     format_text, harden_bibliography_paragraphs_with_opts, harden_bibliography_styles,
     harden_toc_styles, insert_or_refresh_toc_field_with_opts, insert_section_break,
     inspect_formatting, list_headers_footers, list_sections, list_styles, normalize_color,
-    parse_font_size_pt, parse_length_twips, parse_pt_value, parse_toc_level_range,
-    replace_font_in_font_table, replace_font_in_xml, resolve_style_id, set_header_footer,
-    set_page_border, set_section_page_numbers, sync_line_number_character_style,
-    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
+    parse_font_size_pt, parse_length_twips, parse_toc_level_range, replace_font_in_font_table,
+    replace_font_in_xml, resolve_style_id, set_header_footer, set_page_border,
+    set_section_page_numbers, sync_line_number_character_style, unlink_header_footer,
+    update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 use wordx_span::settings::{parse_compatibility_mode, upgrade_compatibility_mode_in_settings};
@@ -804,11 +804,11 @@ pub fn cmd_format_para_with_scope(
             .transpose()
             .map_err(|e| e.to_string())?,
         space_before_pt: space_before
-            .map(parse_pt_value)
+            .map(parse_space_pt)
             .transpose()
             .map_err(|e| e.to_string())?,
         space_after_pt: space_after
-            .map(parse_pt_value)
+            .map(parse_space_pt)
             .transpose()
             .map_err(|e| e.to_string())?,
         first_line: first_line
@@ -4043,5 +4043,140 @@ mod tests {
         let full2 = apply_format_bib_style_full(&mut pkg2, &opts).unwrap();
         assert_eq!(full2.total_changes(), 0, "{full2:?}");
         assert!(pkg2.modified_part_names().is_empty());
+    }
+
+    #[test]
+    fn issue_352_format_para_tw_spacing_and_bib_style_no_backup() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_352_test");
+        let dir = _dir_guard.path();
+        let para_path = dir.join("para352.docx");
+        crate::commands::apply_new(
+            &para_path,
+            "blank",
+            "a4",
+            Some("Para352"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        let mut para_pkg = DocxPackage::open(&para_path).unwrap();
+        para_pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Hello spacing.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut para_pkg,
+            &para_path,
+            &para_path,
+            false,
+            CommitOptions {
+                session_backup: false,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+
+        cmd_format_para_with_scope(
+            &para_path,
+            None,
+            true,
+            false,
+            None,
+            None,
+            &ScopeQuery::default(),
+            None,
+            None,
+            Some("160tw"),
+            Some("240tw"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            CommitOptions {
+                session_backup: false,
+                ..CommitOptions::default()
+            },
+            false,
+        )
+        .unwrap();
+        let doc_xml = DocxPackage::open(&para_path)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(doc_xml.contains(r#"w:before="160""#), "{doc_xml}");
+        assert!(doc_xml.contains(r#"w:after="240""#), "{doc_xml}");
+
+        let bib_path = dir.join("bib352.docx");
+        crate::commands::apply_new(
+            &bib_path,
+            "blank",
+            "a4",
+            Some("Bib352"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        let backup_path = wordx_pkg::session_backup_path(&bib_path);
+        assert!(!backup_path.exists());
+
+        let bib_opts = FormatBibStyleOptions {
+            latin_font: Some("Times New Roman".to_string()),
+            cjk_font: Some("SimSun".to_string()),
+            create_zotero_bibliography: true,
+            ..Default::default()
+        };
+        cmd_format_bib_style(
+            &bib_path,
+            None,
+            &bib_opts,
+            CommitOptions {
+                session_backup: false,
+                ..CommitOptions::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(
+            !backup_path.exists(),
+            "session_backup=false must not create backup"
+        );
+
+        let bib_opts2 = FormatBibStyleOptions {
+            latin_font: Some("Arial".to_string()),
+            cjk_font: Some("SimSun".to_string()),
+            ..Default::default()
+        };
+        cmd_format_bib_style(
+            &bib_path,
+            None,
+            &bib_opts2,
+            CommitOptions {
+                session_backup: true,
+                ..CommitOptions::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(
+            backup_path.is_file(),
+            "session_backup=true must create backup"
+        );
     }
 }
