@@ -630,6 +630,7 @@ fn rewrite_doc_note_refs(
     let mut in_run = false;
     let mut run_rstyle_span: Option<ByteSpan> = None;
     let mut run_converted = false;
+    let mut rstyle_start: Option<usize> = None;
     let mut ref_start: Option<usize> = None;
     let mut pending_ref_replacement: Option<String> = None;
 
@@ -663,7 +664,7 @@ fn rewrite_doc_note_refs(
                     run_converted = false;
                 }
                 "w:rStyle" if in_run && attr_matches(e, "w:val", from_ref_style) => {
-                    ref_start = Some(ev_start);
+                    rstyle_start = Some(ev_start);
                 }
                 t if t == from_ref_tag => {
                     if let Some(old_id) = attr_u64(e, "w:id") {
@@ -705,7 +706,7 @@ fn rewrite_doc_note_refs(
             },
             Event::End(ref e) => match e.name().as_ref() {
                 "w:rStyle" if in_run => {
-                    if let Some(s) = ref_start.take() {
+                    if let Some(s) = rstyle_start.take() {
                         run_rstyle_span = Some(ByteSpan {
                             start: s,
                             end: ev_end,
@@ -733,6 +734,7 @@ fn rewrite_doc_note_refs(
                     in_run = false;
                     run_rstyle_span = None;
                     run_converted = false;
+                    rstyle_start = None;
                 }
                 _ => {}
             },
@@ -1181,6 +1183,24 @@ fn delete_note_body(
     Ok((patches.apply(notes_xml)?, true))
 }
 
+fn is_other_run_content(name: &str) -> bool {
+    matches!(
+        name,
+        "w:t"
+            | "w:delText"
+            | "w:fldChar"
+            | "w:instrText"
+            | "w:drawing"
+            | "w:sym"
+            | "w:tab"
+            | "w:br"
+            | "w:cr"
+            | "w:commentReference"
+            | "w:footnoteReference"
+            | "w:endnoteReference"
+    )
+}
+
 fn delete_note_refs_in_doc(
     doc_xml: &str,
     id_str: &str,
@@ -1195,7 +1215,8 @@ fn delete_note_refs_in_doc(
     let mut run_start = 0usize;
     let mut run_has_target_ref = false;
     let mut run_has_other_content = false;
-    let mut target_ref_span: Option<ByteSpan> = None;
+    let mut target_ref_spans: Vec<ByteSpan> = Vec::new();
+    let mut pending_target_ref: Option<(usize, bool)> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1212,40 +1233,20 @@ fn delete_note_refs_in_doc(
                     run_start = ev_start;
                     run_has_target_ref = false;
                     run_has_other_content = false;
-                    target_ref_span = None;
+                    target_ref_spans.clear();
+                    pending_target_ref = None;
                 }
                 t if t == ref_tag => {
                     if attr_matches(e, "w:id", id_str) {
                         if in_run {
                             run_has_target_ref = true;
-                            target_ref_span = Some(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
-                        } else {
-                            patches.delete(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
                         }
+                        pending_target_ref = Some((ev_start, in_run));
                     } else if in_run {
                         run_has_other_content = true;
                     }
                 }
-                "w:t"
-                | "w:delText"
-                | "w:fldChar"
-                | "w:instrText"
-                | "w:drawing"
-                | "w:sym"
-                | "w:tab"
-                | "w:br"
-                | "w:cr"
-                | "w:commentReference"
-                | "w:footnoteReference"
-                | "w:endnoteReference"
-                    if in_run =>
-                {
+                name if in_run && is_other_run_content(name) => {
                     run_has_other_content = true;
                 }
                 _ => {}
@@ -1253,52 +1254,55 @@ fn delete_note_refs_in_doc(
             Event::Empty(ref e) => match e.name().as_ref() {
                 t if t == ref_tag => {
                     if attr_matches(e, "w:id", id_str) {
+                        let span = ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        };
                         if in_run {
                             run_has_target_ref = true;
-                            target_ref_span = Some(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
+                            target_ref_spans.push(span);
                         } else {
-                            patches.delete(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
+                            patches.delete(span);
                         }
                     } else if in_run {
                         run_has_other_content = true;
                     }
                 }
-                "w:t"
-                | "w:delText"
-                | "w:fldChar"
-                | "w:drawing"
-                | "w:sym"
-                | "w:tab"
-                | "w:br"
-                | "w:cr"
-                | "w:commentReference"
-                | "w:footnoteReference"
-                | "w:endnoteReference"
-                    if in_run =>
-                {
+                name if in_run && is_other_run_content(name) => {
                     run_has_other_content = true;
                 }
                 _ => {}
             },
-            Event::End(ref e) if e.name().as_ref() == "w:r" => {
-                if in_run && run_has_target_ref {
-                    if !run_has_other_content {
-                        patches.delete(ByteSpan {
-                            start: run_start,
-                            end: ev_end,
-                        });
-                    } else if let Some(sp) = target_ref_span {
-                        patches.delete(sp);
+            Event::End(ref e) => match e.name().as_ref() {
+                t if t == ref_tag => {
+                    if let Some((start, was_in_run)) = pending_target_ref.take() {
+                        let span = ByteSpan { start, end: ev_end };
+                        if was_in_run {
+                            target_ref_spans.push(span);
+                        } else {
+                            patches.delete(span);
+                        }
                     }
                 }
-                in_run = false;
-            }
+                "w:r" => {
+                    if in_run && run_has_target_ref {
+                        if !run_has_other_content {
+                            patches.delete(ByteSpan {
+                                start: run_start,
+                                end: ev_end,
+                            });
+                        } else {
+                            for sp in target_ref_spans.drain(..) {
+                                patches.delete(sp);
+                            }
+                        }
+                    }
+                    in_run = false;
+                    target_ref_spans.clear();
+                    pending_target_ref = None;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -1630,5 +1634,52 @@ mod tests {
         assert!(!res.updated_notes_xml.contains('\r'));
         assert!(res.updated_notes_xml.contains(" First line</w:t>"));
         assert!(res.updated_notes_xml.contains("<w:t>Second line</w:t>"));
+    }
+
+    #[test]
+    fn delete_note_removes_paired_reference_elements_cleanly() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Keep me</w:t><w:footnoteReference w:id="1"></w:footnoteReference></w:r>"#,
+            r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"></w:rStyle></w:rPr><w:footnoteReference w:id="2"></w:footnoteReference></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Endnote</w:t><w:endnoteReference w:id="1"></w:endnoteReference></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let footnotes = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:footnote w:id="1"><w:p><w:r><w:t>One</w:t></w:r></w:p></w:footnote>"#,
+            r#"<w:footnote w:id="2"><w:p><w:r><w:t>Two</w:t></w:r></w:p></w:footnote>"#,
+            r#"</w:footnotes>"#
+        );
+        let endnotes = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:endnote w:id="1"><w:p><w:r><w:t>End One</w:t></w:r></w:p></w:endnote>"#,
+            r#"</w:endnotes>"#
+        );
+
+        let (doc1, fn1) = delete_note(doc, footnotes, 1, NoteKind::Footnote).unwrap();
+        verify_well_formed_xml(&doc1).unwrap();
+        verify_well_formed_xml(&fn1).unwrap();
+        assert_eq!(doc1.matches("</w:footnoteReference>").count(), 1);
+        assert!(!doc1.contains(r#"<w:footnoteReference w:id="1""#));
+        assert!(doc1.contains("<w:t>Keep me</w:t>"));
+        assert!(doc1.contains(r#"<w:footnoteReference w:id="2"></w:footnoteReference>"#));
+        assert!(doc1.contains(r#"<w:endnoteReference w:id="1"></w:endnoteReference>"#));
+
+        let (doc2, fn2) = delete_note(&doc1, &fn1, 2, NoteKind::Footnote).unwrap();
+        verify_well_formed_xml(&doc2).unwrap();
+        verify_well_formed_xml(&fn2).unwrap();
+        assert!(!doc2.contains("w:footnoteReference"));
+        assert!(!doc2.contains("</w:footnoteReference>"));
+
+        let (doc3, en1) = delete_note(&doc2, endnotes, 1, NoteKind::Endnote).unwrap();
+        verify_well_formed_xml(&doc3).unwrap();
+        verify_well_formed_xml(&en1).unwrap();
+        assert!(!doc3.contains("w:endnoteReference"));
+        assert!(!doc3.contains("</w:endnoteReference>"));
+        assert!(doc3.contains("<w:t>Endnote</w:t>"));
     }
 }
