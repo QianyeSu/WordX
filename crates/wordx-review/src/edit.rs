@@ -4,15 +4,16 @@ use serde::{Deserialize, Serialize};
 use wordx_cite::detect_citations;
 use wordx_span::{
     BarrierKind, ByteSpan, DocumentIndex, EditableCluster, EditableRun, InsWrapperInfo,
-    ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle, escape_xml_text,
-    extract_editable_clusters, extract_editable_clusters_with_opts, extract_para_style_template,
-    extract_protected_barriers_with_opts, inject_ppr_revision_marker, space_preserve_attr,
+    ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle, extract_editable_clusters,
+    extract_editable_clusters_with_opts, extract_para_style_template,
+    extract_protected_barriers_with_opts, inject_ppr_revision_marker,
 };
 
 use crate::diff::{DiffSpan, diff_token_slices, token_offsets, tokenize_for_diff};
 use crate::rich::{
     InlinePiece, RichMode, compile_inline_xml, compile_omml_piece, parse_inline_markup,
 };
+use crate::track::{build_run_with_rpr_xml as build_run_with_rpr, emit_cluster_slice};
 use crate::{ReviewError, TrackChangeBuilder};
 
 /// Selects a target paragraph by index (`p12` or `12`), stable `w14:paraId` (`id:HEX`),
@@ -185,43 +186,6 @@ pub fn resolve_paragraph<'a>(
             }
         }
     }
-}
-
-fn build_run_with_rpr(rpr_xml: Option<&str>, text: &str, is_del: bool) -> String {
-    let rpr = rpr_xml.unwrap_or("");
-    let tag = if is_del { "w:delText" } else { "w:t" };
-    let space_attr = space_preserve_attr(text);
-    let escaped = escape_xml_text(text);
-    format!("<w:r>{rpr}<{tag}{space_attr}>{escaped}</{tag}></w:r>")
-}
-
-fn emit_cluster_slice(
-    cluster: &EditableCluster,
-    run_offsets: &[(usize, usize)],
-    start: usize,
-    end: usize,
-    is_del: bool,
-) -> String {
-    let mut out = String::new();
-    if start >= end {
-        return out;
-    }
-    for (idx, r) in cluster.runs.iter().enumerate() {
-        let (rs, re) = run_offsets[idx];
-        if re <= start || rs >= end {
-            continue;
-        }
-        let slice_s = start.saturating_sub(rs);
-        let slice_e = end.min(re) - rs;
-        if slice_s < slice_e {
-            out.push_str(&build_run_with_rpr(
-                r.rpr_xml.as_deref(),
-                &r.text[slice_s..slice_e],
-                is_del,
-            ));
-        }
-    }
-    out
 }
 
 fn find_rpr_at_cluster_offset<'a>(
@@ -1462,10 +1426,12 @@ pub(crate) fn replace_in_para_span(
     mut tb: Option<&mut TrackChangeBuilder>,
     patches: &mut PatchSet,
 ) -> Result<usize, ReviewError> {
+    let para_xml = para_span.slice(doc_xml);
     let clusters = extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?;
-    let tpl = extract_para_style_template(para_span.slice(doc_xml));
+    let tpl = extract_para_style_template(para_xml);
     let mut count = 0usize;
     let has_barrier_token = contains_barrier_token(old_text);
+    let mut fallback_next_id: Option<u64> = None;
 
     if !has_barrier_token {
         'cluster_loop: for cluster in &clusters {
@@ -1504,6 +1470,8 @@ pub(crate) fn replace_in_para_span(
             if match_ranges.len() == 1 {
                 let (m_start, m_end) = match_ranges[0];
                 let (span, replacement) = build_single_cluster_replacement(
+                    doc_xml,
+                    para_xml,
                     cluster,
                     &run_offsets,
                     cluster_baseline_rpr.as_deref(),
@@ -1514,14 +1482,13 @@ pub(crate) fn replace_in_para_span(
                     mode,
                     word_diff,
                     tb.as_deref_mut(),
+                    &mut fallback_next_id,
                 )?;
                 patches.replace(span, replacement);
                 count += 1;
             } else {
                 // Multiple matches inside the same cluster: rebuild across the cluster's runs,
                 // preserving each run's individual <w:rPr>.
-                let first_run = &cluster.runs[0];
-                let last_run = cluster.runs.last().unwrap();
                 let mut rebuilt = String::new();
                 let mut cursor = 0usize;
 
@@ -1530,94 +1497,68 @@ pub(crate) fn replace_in_para_span(
                     let needs_ins_split =
                         tb.is_some() || replacement_contains_math(new_text, mode)?;
                     if needs_ins_split {
-                        let at_ins_start = match_ranges[0].0 == 0
-                            && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-                        let at_ins_end = match_ranges.last().unwrap().1 == hay.len()
-                            && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-                        let patch_start = if at_ins_start {
-                            ins.ins_span.start
+                        let mut seeded_id = if tb.is_none() {
+                            crate::track::alloc_rev_id_or_seed(
+                                None,
+                                &mut fallback_next_id,
+                                doc_xml,
+                                para_xml,
+                            )
                         } else {
-                            first_run.run_span.start
+                            0
                         };
-                        let patch_end = if at_ins_end {
-                            ins.ins_span.end
-                        } else {
-                            last_run.run_span.end
-                        };
-                        let mut ins_open = !at_ins_start;
-
-                        for (m_start, m_end) in &match_ranges {
-                            let seg_before =
-                                emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
-                            if !seg_before.is_empty() {
-                                if !ins_open {
-                                    rebuilt.push_str(&ins.open_tag);
-                                    ins_open = true;
-                                }
-                                rebuilt.push_str(&seg_before);
-                            }
-                            if ins_open {
-                                rebuilt.push_str("</w:ins>");
-                                ins_open = false;
-                            }
-                            let match_rpr = resolve_match_base_rpr(
-                                cluster
-                                    .runs
-                                    .iter()
-                                    .zip(run_offsets.iter())
-                                    .map(|(r, &(rs, re))| (r, rs, re)),
-                                *m_start,
-                                *m_end,
-                                cluster_baseline_rpr.as_deref(),
-                            );
-                            if let Some(tb_ref) = tb.as_deref_mut() {
-                                let del_inner = emit_cluster_slice(
-                                    cluster,
-                                    &run_offsets,
-                                    *m_start,
-                                    *m_end,
-                                    true,
+                        crate::track::patch_multi_split_in_ins(
+                            cluster,
+                            &run_offsets,
+                            ins,
+                            0,
+                            cluster.runs.len() - 1,
+                            &match_ranges,
+                            tb.as_deref_mut(),
+                            &mut seeded_id,
+                            |_, (m_start, m_end), tb_opt| {
+                                let match_rpr = resolve_match_base_rpr(
+                                    cluster
+                                        .runs
+                                        .iter()
+                                        .zip(run_offsets.iter())
+                                        .map(|(r, &(rs, re))| (r, rs, re)),
+                                    m_start,
+                                    m_end,
+                                    cluster_baseline_rpr.as_deref(),
                                 );
-                                rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
-                                rebuilt.push_str(&compile_inline_with_rpr(
-                                    new_text,
-                                    match_rpr.as_deref(),
-                                    &tpl.run_style,
-                                    mode,
-                                    Some(tb_ref),
-                                )?);
-                            } else {
-                                rebuilt.push_str(&compile_inline_with_rpr(
-                                    new_text,
-                                    match_rpr.as_deref(),
-                                    &tpl.run_style,
-                                    mode,
-                                    None,
-                                )?);
-                            }
-                            cursor = *m_end;
-                        }
-                        let tail =
-                            emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
-                        if !tail.is_empty() {
-                            if !ins_open {
-                                rebuilt.push_str(&ins.open_tag);
-                                ins_open = true;
-                            }
-                            rebuilt.push_str(&tail);
-                        }
-                        if !at_ins_end && !ins_open {
-                            rebuilt.push_str(&ins.open_tag);
-                        } else if at_ins_end && ins_open {
-                            rebuilt.push_str("</w:ins>");
-                        }
-                        patches.replace(
-                            ByteSpan {
-                                start: patch_start,
-                                end: patch_end,
+                                if let Some(tb_ref) = tb_opt {
+                                    let del_inner = emit_cluster_slice(
+                                        cluster,
+                                        &run_offsets,
+                                        m_start,
+                                        m_end,
+                                        true,
+                                    );
+                                    let mut rep = tb_ref.wrap_deletion(&del_inner)?;
+                                    rep.push_str(&compile_inline_with_rpr(
+                                        new_text,
+                                        match_rpr.as_deref(),
+                                        &tpl.run_style,
+                                        mode,
+                                        Some(tb_ref),
+                                    )?);
+                                    Ok(rep)
+                                } else {
+                                    compile_inline_with_rpr(
+                                        new_text,
+                                        match_rpr.as_deref(),
+                                        &tpl.run_style,
+                                        mode,
+                                        None,
+                                    )
+                                }
                             },
-                            rebuilt,
-                        );
+                            patches,
+                        )?;
+                        if tb.is_none() {
+                            fallback_next_id = Some(seeded_id);
+                        }
                         count += match_ranges.len();
                         continue 'cluster_loop;
                     }
@@ -1716,13 +1657,7 @@ pub(crate) fn replace_in_para_span(
                 if !tail.is_empty() {
                     rebuilt.push_str(&tail);
                 }
-                patches.replace(
-                    ByteSpan {
-                        start: first_run.run_span.start,
-                        end: last_run.run_span.end,
-                    },
-                    rebuilt,
-                );
+                patches.replace(crate::track::cluster_byte_span(cluster), rebuilt);
                 count += match_ranges.len();
             }
 
@@ -1737,6 +1672,7 @@ pub(crate) fn replace_in_para_span(
     if !has_barrier_token && count == 0 && clusters.len() > 1 {
         count = apply_cross_cluster_replace(
             doc_xml,
+            para_xml,
             &clusters,
             old_text,
             new_text,
@@ -1745,6 +1681,7 @@ pub(crate) fn replace_in_para_span(
             mode,
             word_diff,
             tb.as_deref_mut(),
+            &mut fallback_next_id,
             patches,
         )?;
     }
@@ -1763,6 +1700,7 @@ pub(crate) fn replace_in_para_span(
             mode,
             word_diff,
             tb,
+            &mut fallback_next_id,
             patches,
         )?;
     }
@@ -1772,6 +1710,8 @@ pub(crate) fn replace_in_para_span(
 
 #[allow(clippy::too_many_arguments)]
 fn build_single_cluster_replacement(
+    doc_xml: &str,
+    para_xml: &str,
     cluster: &EditableCluster,
     run_offsets: &[(usize, usize)],
     cluster_baseline_rpr: Option<&str>,
@@ -1782,6 +1722,7 @@ fn build_single_cluster_replacement(
     mode: RichMode,
     word_diff: bool,
     mut track: Option<&mut TrackChangeBuilder>,
+    fallback_next_id: &mut Option<u64>,
 ) -> Result<(ByteSpan, String), ReviewError> {
     let first_idx = run_offsets
         .iter()
@@ -1890,39 +1831,15 @@ fn build_single_cluster_replacement(
         )?;
 
         if let Some(ins) = &cluster.ins_wrapper {
-            let at_ins_start = prefix.is_empty()
-                && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-            let at_ins_end =
-                suffix.is_empty() && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-
-            let patch_start = if at_ins_start {
-                ins.ins_span.start
-            } else {
-                first_run.run_span.start
-            };
-            let patch_end = if at_ins_end {
-                ins.ins_span.end
-            } else {
-                last_run.run_span.end
-            };
-
-            let mut out = String::new();
-            if !at_ins_start {
-                out.push_str(&prefix_xml);
-                out.push_str("</w:ins>");
-            }
-            out.push_str(&del_xml);
-            out.push_str(&ins_xml);
-            if !at_ins_end {
-                out.push_str(&ins.open_tag);
-                out.push_str(&suffix_xml);
-            }
-            return Ok((
-                ByteSpan {
-                    start: patch_start,
-                    end: patch_end,
-                },
-                out,
+            let middle_xml = format!("{del_xml}{ins_xml}");
+            return Ok(crate::track::wrap_split_ins_single_replacement(
+                ins,
+                first_run.run_span.start,
+                last_run.run_span.end,
+                &prefix_xml,
+                &middle_xml,
+                &suffix_xml,
+                || tb.alloc_id(),
             ));
         }
 
@@ -1952,36 +1869,14 @@ fn build_single_cluster_replacement(
     if let Some(ins) = &cluster.ins_wrapper
         && mid_xml.contains("<m:oMath")
     {
-        let at_ins_start = prefix.is_empty()
-            && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-        let at_ins_end =
-            suffix.is_empty() && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-        let patch_start = if at_ins_start {
-            ins.ins_span.start
-        } else {
-            first_run.run_span.start
-        };
-        let patch_end = if at_ins_end {
-            ins.ins_span.end
-        } else {
-            last_run.run_span.end
-        };
-        let mut out = String::new();
-        if !at_ins_start {
-            out.push_str(&prefix_xml);
-            out.push_str("</w:ins>");
-        }
-        out.push_str(&mid_xml);
-        if !at_ins_end {
-            out.push_str(&ins.open_tag);
-            out.push_str(&suffix_xml);
-        }
-        return Ok((
-            ByteSpan {
-                start: patch_start,
-                end: patch_end,
-            },
-            out,
+        return Ok(crate::track::wrap_split_ins_single_replacement(
+            ins,
+            first_run.run_span.start,
+            last_run.run_span.end,
+            &prefix_xml,
+            &mid_xml,
+            &suffix_xml,
+            || crate::track::alloc_rev_id_or_seed(None, fallback_next_id, doc_xml, para_xml),
         ));
     }
 
@@ -2065,12 +1960,15 @@ fn build_editable_segments<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_segment_replacements(
+    doc_xml: &str,
+    para_xml: &str,
     segment: &EditableSegment<'_>,
     edits: &[(usize, usize, String)],
     default_style: &RunStyle,
     mode: RichMode,
     word_diff: bool,
     mut track: Option<&mut TrackChangeBuilder>,
+    fallback_next_id: &mut Option<u64>,
     patches: &mut PatchSet,
 ) -> Result<(), ReviewError> {
     if edits.is_empty() {
@@ -2086,6 +1984,8 @@ fn apply_segment_replacements(
             .collect();
         let (ms, me, ref rep_text) = edits[0];
         let (span, replacement) = build_single_cluster_replacement(
+            doc_xml,
+            para_xml,
             cluster,
             &run_offsets,
             segment.baseline_rpr.as_deref(),
@@ -2096,6 +1996,7 @@ fn apply_segment_replacements(
             mode,
             word_diff,
             track,
+            fallback_next_id,
         )?;
         patches.replace(span, replacement);
         return Ok(());
@@ -2168,6 +2069,10 @@ fn apply_segment_replacements(
             &mut open_ins,
             cursor,
             *ms,
+            track.as_deref_mut(),
+            fallback_next_id,
+            doc_xml,
+            para_xml,
         );
         if !keep_single_ins_intact && open_ins.is_some() {
             out.push_str("</w:ins>");
@@ -2290,6 +2195,10 @@ fn apply_segment_replacements(
         &mut open_ins,
         cursor,
         l_e,
+        track.as_deref_mut(),
+        fallback_next_id,
+        doc_xml,
+        para_xml,
     );
 
     if !keep_single_ins_intact {
@@ -2298,7 +2207,13 @@ fn apply_segment_replacements(
             if let Some(ins) = last_ins
                 && open_ins.is_none()
             {
-                out.push_str(&ins.open_tag);
+                let new_id = crate::track::alloc_rev_id_or_seed(
+                    track.as_deref_mut(),
+                    fallback_next_id,
+                    doc_xml,
+                    para_xml,
+                );
+                out.push_str(&crate::track::reopen_ins_tag_with_id(&ins.open_tag, new_id));
             }
         } else if open_ins.is_some() {
             out.push_str("</w:ins>");
@@ -2318,6 +2233,7 @@ fn apply_segment_replacements(
 #[allow(clippy::too_many_arguments)]
 fn apply_cross_cluster_replace(
     doc_xml: &str,
+    para_xml: &str,
     clusters: &[EditableCluster],
     old_text: &str,
     new_text: &str,
@@ -2326,6 +2242,7 @@ fn apply_cross_cluster_replace(
     mode: RichMode,
     word_diff: bool,
     mut track: Option<&mut TrackChangeBuilder>,
+    fallback_next_id: &mut Option<u64>,
     patches: &mut PatchSet,
 ) -> Result<usize, ReviewError> {
     let segments = build_editable_segments(doc_xml, clusters);
@@ -2349,12 +2266,15 @@ fn apply_cross_cluster_replace(
             continue;
         }
         apply_segment_replacements(
+            doc_xml,
+            para_xml,
             seg,
             &edits,
             default_style,
             mode,
             word_diff,
             track.as_deref_mut(),
+            fallback_next_id,
             patches,
         )?;
         total_count += edits.len();
@@ -2545,11 +2465,17 @@ fn interleave_segments_and_barriers(
     items
 }
 
+enum EnclosingInsPlacement {
+    AtStart(usize),
+    AtEnd(usize),
+    Interior(String),
+}
+
 fn find_enclosing_ins_at_offset(
     doc_xml: &str,
     para_span: ByteSpan,
     abs_offset: usize,
-) -> Result<Option<String>, ReviewError> {
+) -> Result<Option<EnclosingInsPlacement>, ReviewError> {
     use quick_xml::Reader;
     use quick_xml::events::Event;
 
@@ -2562,25 +2488,36 @@ fn find_enclosing_ins_at_offset(
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
     let mut fallback_depth = 0usize;
-    let mut ins_stack: Vec<String> = Vec::new();
+    let mut ins_stack: Vec<(usize, String)> = Vec::new();
+
+    let classify = |stack: &[(usize, String)]| -> Option<EnclosingInsPlacement> {
+        let (open_rel_start, open_tag) = stack.last()?;
+        if rel_target == open_rel_start + open_tag.len() {
+            Some(EnclosingInsPlacement::AtStart(base + open_rel_start))
+        } else if para_xml[rel_target..].starts_with("</w:ins>") {
+            Some(EnclosingInsPlacement::AtEnd(abs_offset + "</w:ins>".len()))
+        } else {
+            Some(EnclosingInsPlacement::Interior(open_tag.clone()))
+        }
+    };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
         if ev_start >= rel_target {
-            return Ok(ins_stack.last().cloned());
+            return Ok(classify(&ins_stack));
         }
         let ev = reader
             .read_event()
             .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
         match ev {
-            Event::Eof => return Ok(ins_stack.last().cloned()),
+            Event::Eof => return Ok(classify(&ins_stack)),
             Event::Start(ref e) => {
                 let qn = e.name();
                 if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                 } else if fallback_depth == 0 && qn.as_ref() == "w:ins" {
-                    ins_stack.push(para_xml[ev_start..ev_end].to_string());
+                    ins_stack.push((ev_start, para_xml[ev_start..ev_end].to_string()));
                 }
             }
             Event::End(ref e) => {
@@ -2864,6 +2801,7 @@ fn apply_barrier_aware_replace(
     mode: RichMode,
     word_diff: bool,
     mut track: Option<&mut TrackChangeBuilder>,
+    fallback_next_id: &mut Option<u64>,
     patches: &mut PatchSet,
 ) -> Result<usize, ReviewError> {
     let barriers = extract_protected_barriers_with_opts(doc_xml, para_span, include_sdt)?;
@@ -3265,20 +3203,25 @@ fn apply_barrier_aware_replace(
     }
 
     // Emit merged non-overlapping segment edits.
+    let para_xml = para_span.slice(doc_xml);
     for (seg_idx, mut edits) in plan.seg_edits {
         edits.sort_by_key(|(s, e, _)| (*s, *e));
         apply_segment_replacements(
+            doc_xml,
+            para_xml,
             &segments[seg_idx],
             &edits,
             default_style,
             mode,
             word_diff,
             track.as_deref_mut(),
+            fallback_next_id,
             patches,
         )?;
     }
 
     // Emit merged boundary insertions (at most one PatchOp per unique byte offset).
+    let mut merged_boundary_inserts: BTreeMap<usize, String> = BTreeMap::new();
     for (offset, insertions) in plan.boundary_inserts {
         let mut compiled = String::new();
         for (txt, rpr) in insertions {
@@ -3291,21 +3234,41 @@ fn apply_barrier_aware_replace(
             )?);
         }
         if !compiled.is_empty() {
-            let final_xml = if let Some(outer_ins_open) =
-                find_enclosing_ins_at_offset(doc_xml, para_span, offset)?
-                && (compiled.contains("<w:ins") || compiled.contains("<m:oMath"))
-            {
-                format!("</w:ins>{compiled}{outer_ins_open}")
+            let needs_ins_escape = compiled.contains("<w:ins") || compiled.contains("<m:oMath");
+            let (norm_offset, final_xml) = if needs_ins_escape {
+                match find_enclosing_ins_at_offset(doc_xml, para_span, offset)? {
+                    Some(EnclosingInsPlacement::AtStart(ins_start)) => (ins_start, compiled),
+                    Some(EnclosingInsPlacement::AtEnd(ins_end)) => (ins_end, compiled),
+                    Some(EnclosingInsPlacement::Interior(outer_ins_open)) => {
+                        let new_id = crate::track::alloc_rev_id_or_seed(
+                            track.as_deref_mut(),
+                            fallback_next_id,
+                            doc_xml,
+                            para_xml,
+                        );
+                        let reopened =
+                            crate::track::reopen_ins_tag_with_id(&outer_ins_open, new_id);
+                        (offset, format!("</w:ins>{compiled}{reopened}"))
+                    }
+                    None => (offset, compiled),
+                }
             } else {
-                compiled
+                (offset, compiled)
             };
-            patches.insert_at(offset, final_xml);
+            merged_boundary_inserts
+                .entry(norm_offset)
+                .or_default()
+                .push_str(&final_xml);
         }
+    }
+    for (norm_offset, xml) in merged_boundary_inserts {
+        patches.insert_at(norm_offset, xml);
     }
 
     Ok(plan.match_count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_flat_slice<'a>(
     slice_runs: &[(
         &'a EditableRun,
@@ -3317,6 +3280,10 @@ fn emit_flat_slice<'a>(
     open_ins: &mut Option<&'a wordx_span::InsWrapperInfo>,
     s: usize,
     e: usize,
+    mut tb: Option<&mut TrackChangeBuilder>,
+    fallback_next_id: &mut Option<u64>,
+    doc_xml: &str,
+    para_xml: &str,
 ) {
     if s >= e {
         return;
@@ -3335,7 +3302,16 @@ fn emit_flat_slice<'a>(
                 out.push_str("</w:ins>");
             }
             if let Some(new_i) = r_ins {
-                out.push_str(&new_i.open_tag);
+                let new_id = crate::track::alloc_rev_id_or_seed(
+                    tb.as_deref_mut(),
+                    fallback_next_id,
+                    doc_xml,
+                    para_xml,
+                );
+                out.push_str(&crate::track::reopen_ins_tag_with_id(
+                    &new_i.open_tag,
+                    new_id,
+                ));
             }
             *open_ins = r_ins;
         }
@@ -3526,53 +3502,7 @@ pub fn edit_delete_paragraph(
 
     let clusters = extract_editable_clusters(doc_xml, para.span)?;
     for cluster in &clusters {
-        if let Some(ins) = &cluster.ins_wrapper {
-            // Deleting newly inserted text removes the <w:ins> or marks it deleted.
-            // Wrap outer replacement as deleted text and remove the wrapper cleanly.
-            let mut del_runs = String::new();
-            for r in &cluster.runs {
-                del_runs.push_str(&build_run_with_rpr(r.rpr_xml.as_deref(), &r.text, true));
-            }
-            let del_xml = tb.wrap_deletion(&del_runs)?;
-            let first = cluster.runs.first().unwrap();
-            let last = cluster.runs.last().unwrap();
-            let at_start = first.run_span.start == ins.ins_span.start + ins.open_tag.len();
-            let at_end = last.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-            let s = if at_start {
-                ins.ins_span.start
-            } else {
-                first.run_span.start
-            };
-            let e = if at_end {
-                ins.ins_span.end
-            } else {
-                last.run_span.end
-            };
-            let mut repl = String::new();
-            if !at_start {
-                repl.push_str("</w:ins>");
-            }
-            repl.push_str(&del_xml);
-            if !at_end {
-                repl.push_str(&ins.open_tag);
-            }
-            patches.replace(ByteSpan { start: s, end: e }, repl);
-        } else {
-            let mut del_runs = String::new();
-            for r in &cluster.runs {
-                del_runs.push_str(&build_run_with_rpr(r.rpr_xml.as_deref(), &r.text, true));
-            }
-            let del_xml = tb.wrap_deletion(&del_runs)?;
-            let first = cluster.runs.first().unwrap();
-            let last = cluster.runs.last().unwrap();
-            patches.replace(
-                ByteSpan {
-                    start: first.run_span.start,
-                    end: last.run_span.end,
-                },
-                del_xml,
-            );
-        }
+        crate::track::patch_cluster_deletion(cluster, &mut patches, &mut tb)?;
     }
 
     let updated = patches.apply(doc_xml)?;
@@ -5577,5 +5507,137 @@ mod tests {
             DocumentIndex::parse(&acc_im).unwrap().paragraphs[2].final_text,
             "Start  end."
         );
+    }
+
+    #[test]
+    fn splitting_ins_across_edit_paths_produces_well_formed_xml_and_unique_rev_ids() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            // p0: single and multi-match inside <w:ins>
+            r#"<w:p><w:ins w:id="5" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>pre foo mid foo post</w:t></w:r></w:ins></w:p>"#,
+            // p1: cross-cluster (<w:r> + <w:ins>) with multiple runs inside <w:ins>
+            r#"<w:p><w:r><w:t>alpha </w:t></w:r><w:ins w:id="6" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>beta gamma beta tail</w:t></w:r></w:ins></w:p>"#,
+            // p2: <w:ins> containing only <m:oMath> for boundary inserts
+            r#"<w:p><w:ins w:id="7" w:author="Alice" w:date="2026-11-01T00:00:00Z"><m:oMath><m:r><m:t>z</m:t></m:r></m:oMath></w:ins></w:p>"#,
+            // p3: <w:ins> containing two <m:oMath> blocks for interior boundary insert
+            r#"<w:p><w:ins w:id="8" w:author="Alice" w:date="2026-11-01T00:00:00Z"><m:oMath><m:r><m:t>a</m:t></m:r></m:oMath><m:oMath><m:r><m:t>b</m:t></m:r></m:oMath></w:ins></w:p>"#,
+            // p4: partial <w:ins> clusters around <m:oMath> for edit_delete_paragraph
+            r#"<w:p><w:ins w:id="9" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>one</w:t></w:r><m:oMath><m:r><m:t>q</m:t></m:r></m:oMath><w:r><w:t>two</w:t></w:r></w:ins></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-06T00:00:00Z".to_string()),
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+        let opts_untracked_math = EditOptions {
+            track_changes: false,
+            ..opts_tracked.clone()
+        };
+
+        let assert_clean = crate::track::assert_clean_ins_xml;
+
+        // Multi-match tracked replace_all inside <w:ins>
+        let idx0 = DocumentIndex::parse(doc).unwrap();
+        let (u_multi, _) = edit_replace_text(
+            doc,
+            &idx0,
+            &ParaSelector::Index(0),
+            "foo",
+            "bar",
+            true,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_clean(&u_multi, "multi_tracked");
+
+        // Multi-match untracked rich math replace_all inside <w:ins>
+        let (u_multi_math, _) = edit_replace_text(
+            doc,
+            &idx0,
+            &ParaSelector::Index(0),
+            "foo",
+            "$x$",
+            true,
+            &opts_untracked_math,
+        )
+        .unwrap();
+        let idx_mm = assert_clean(&u_multi_math, "multi_untracked_math");
+        assert!(
+            idx_mm
+                .math_spans
+                .iter()
+                .filter(|m| m.para_idx == Some(0))
+                .all(|m| !m.wrapped_in_revision)
+        );
+
+        // Single-match untracked rich math inside <w:ins>
+        let (u_single_math, _) = edit_replace_text(
+            doc,
+            &idx0,
+            &ParaSelector::Index(0),
+            "foo",
+            "$x$",
+            false,
+            &opts_untracked_math,
+        )
+        .unwrap();
+        let idx_sm = assert_clean(&u_single_math, "single_untracked_math");
+        assert!(
+            idx_sm
+                .math_spans
+                .iter()
+                .filter(|m| m.para_idx == Some(0))
+                .all(|m| !m.wrapped_in_revision)
+        );
+
+        // Cross-cluster tracked replacement leaving tail inside <w:ins>
+        let (u_cross, _) = edit_replace_text(
+            doc,
+            &idx0,
+            &ParaSelector::Index(1),
+            "alpha beta",
+            "omega",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_clean(&u_cross, "cross_cluster_tracked");
+
+        // Boundary insert right at start & end of <w:ins><m:oMath/></w:ins>
+        let (u_bnd_edge, _) = edit_replace_text(
+            doc,
+            &idx0,
+            &ParaSelector::Index(2),
+            "{{MATH}}",
+            "Start {{MATH}} end.",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_clean(&u_bnd_edge, "boundary_edge");
+
+        // Boundary insert between two <m:oMath> inside <w:ins>
+        let (u_bnd_mid, _) = edit_replace_text(
+            doc,
+            &idx0,
+            &ParaSelector::Index(3),
+            "{{MATH}}{{MATH}}",
+            "{{MATH}} plus {{MATH}}",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_clean(&u_bnd_mid, "boundary_interior");
+
+        // Delete paragraph containing <w:ins> split by <m:oMath>
+        let (u_del_p, _) =
+            edit_delete_paragraph(doc, &idx0, &ParaSelector::Index(4), &opts_tracked).unwrap();
+        assert_clean(&u_del_p, "delete_para_partial_ins");
     }
 }

@@ -1348,8 +1348,8 @@ pub fn edit_split_paragraph(
         .unwrap_or_default();
 
     let date_iso = opts.resolved_date();
+    let mut tb = TrackChangeBuilder::new(&opts.author, &date_iso, index.revision_stats.max_id);
     let first_ppr = if opts.track_changes {
-        let mut tb = TrackChangeBuilder::new(&opts.author, &date_iso, index.revision_stats.max_id);
         let rev_id = tb.alloc_id();
         inject_first_para_ins_marker(&base_first_ppr, rev_id, &opts.author, &date_iso)
     } else {
@@ -1410,10 +1410,13 @@ pub fn edit_split_paragraph(
             let left_slice = &effective_para_xml[scan.content_start..rel_offset];
             let right_slice = &effective_para_xml[rel_offset..scan.close_start];
             match ins_wrapper {
-                Some((_, open_tag)) => (
-                    format!("{left_slice}</w:ins>"),
-                    format!("{open_tag}{right_slice}"),
-                ),
+                Some((_, open_tag)) => {
+                    let reopened = crate::track::reopen_ins_tag_with_id(&open_tag, tb.alloc_id());
+                    (
+                        format!("{left_slice}</w:ins>"),
+                        format!("{reopened}{right_slice}"),
+                    )
+                }
                 None => (left_slice.to_string(), right_slice.to_string()),
             }
         }
@@ -1442,10 +1445,13 @@ pub fn edit_split_paragraph(
             let prefix = &effective_para_xml[scan.content_start..run_rel_span.start];
             let suffix = &effective_para_xml[run_rel_span.end..scan.close_start];
             match ins_wrapper {
-                Some((_, open_tag)) => (
-                    format!("{prefix}{left_run}</w:ins>"),
-                    format!("{open_tag}{right_run}{suffix}"),
-                ),
+                Some((_, open_tag)) => {
+                    let reopened = crate::track::reopen_ins_tag_with_id(&open_tag, tb.alloc_id());
+                    (
+                        format!("{prefix}{left_run}</w:ins>"),
+                        format!("{reopened}{right_run}{suffix}"),
+                    )
+                }
                 None => (
                     format!("{prefix}{left_run}"),
                     format!("{right_run}{suffix}"),
@@ -1641,7 +1647,8 @@ mod tests {
         assert!(!p1_xml.contains("keepNext"));
         assert!(!p1_xml.contains("outlineLvl"));
         assert!(p0_xml.contains("</w:ins>"));
-        assert!(p1_xml.contains(r#"<w:ins w:id="9" w:author="Alice""#));
+        assert!(p1_xml.contains(r#"<w:ins w:id="11" w:author="Alice""#));
+        assert!(idx2.revision_stats.duplicate_rev_ids.is_empty());
     }
 
     #[test]
@@ -1715,5 +1722,48 @@ mod tests {
         let idx2 = DocumentIndex::parse(&updated).unwrap();
         assert!(validate_citations(&updated, &idx2).is_ok());
         assert!(validate_bookmarks(&updated).is_empty());
+    }
+
+    #[test]
+    fn split_inside_ins_mid_run_and_boundary_allocate_unique_rev_ids() {
+        let doc = wrap_doc(
+            r#"<w:p><w:ins w:id="9" w:author="Alice" w:date="2026-10-01T00:00:00Z"><w:r><w:t>HelloWorld</w:t></w:r></w:ins></w:p>"#,
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let (mid_updated, mid_rep) = edit_split_paragraph(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            &SplitParaOptions {
+                anchor: Some("World".to_string()),
+                before: true,
+                track_changes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mid_idx = crate::track::assert_clean_ins_xml(&mid_updated, "split_mid_run");
+        assert_eq!(mid_rep.first_para_text, "Hello");
+        assert_eq!(mid_rep.second_para_text, "World");
+        assert_eq!(mid_idx.revision_stats.ins_count, 2);
+
+        let doc_boundary = wrap_doc(
+            r#"<w:p><w:ins w:id="9" w:author="Alice" w:date="2026-10-01T00:00:00Z"><w:r><w:t>First </w:t></w:r><w:r><w:t>Second</w:t></w:r></w:ins></w:p>"#,
+        );
+        let idx_b = DocumentIndex::parse(&doc_boundary).unwrap();
+        let (bnd_updated, _) = edit_split_paragraph(
+            &doc_boundary,
+            &idx_b,
+            &ParaSelector::Index(0),
+            &SplitParaOptions {
+                anchor: Some("Second".to_string()),
+                before: true,
+                track_changes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bnd_idx = crate::track::assert_clean_ins_xml(&bnd_updated, "split_boundary");
+        assert_eq!(bnd_idx.revision_stats.ins_count, 2);
     }
 }
