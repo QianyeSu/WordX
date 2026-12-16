@@ -555,10 +555,117 @@ pub fn repair_citations_in_parts_with_options(
     })
 }
 
+/// Returns `true` when `rest_from_next` starts with an RTF control word from `words`
+/// bounded by a non-alphabetic character (e.g. space, digit, `{`, `}`, `\`, `"`).
+fn starts_with_rtf_word(rest_from_next: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| {
+        rest_from_next
+            .strip_prefix(word)
+            .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphabetic()))
+    })
+}
+
+/// Returns `true` when `rest_from_next` looks like a decimal RTF `\uN` command
+/// (non-zero-padded 4+ decimal digits followed by an RTF replacement marker like `?` or `\'`).
+fn is_rtf_decimal_u_command(rest_from_next: &str) -> bool {
+    let Some(after_u) = rest_from_next.strip_prefix('u') else {
+        return false;
+    };
+    let digit_count = after_u.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_count < 4 || after_u.starts_with('0') {
+        return false;
+    }
+    let after_digits = &after_u[digit_count..];
+    after_digits.starts_with('?')
+        || after_digits.starts_with(r"\'")
+        || after_digits.starts_with(" ?")
+}
+
 /// Sanitizes unescaped RTF control backslashes (such as `\super`, `\nosupersub`,
-/// `\i`, `\scaps`, `\ul`) inside JSON string literals without double-escaping
-/// already valid `\\super` sequences.
+/// `\i`, `\scaps`, `\ul`, `\b`, `\f0`, `\rquote`, `\tab`, decimal `\u8217?`) inside
+/// JSON string literals without double-escaping already valid `\\super` sequences.
 pub fn sanitize_zotero_json_rtf_escapes(raw: &str) -> (String, usize) {
+    const RTF_N_WORDS: &[&str] = &[
+        "nosupersub",
+        "nowidctlpar",
+        "nowrap",
+        "noline",
+        "noproof",
+        "nonshppict",
+        "nocwrap",
+        "noextrasprl",
+        "nofchars",
+        "nofcharsws",
+        "nofpages",
+        "nofwords",
+        "nogrowautofit",
+        "noindlist",
+        "nolnhtadjtbl",
+        "nonesttables",
+        "nosnap",
+        "nospaceforul",
+        "notabind",
+        "nouicompat",
+        "noultrlspc",
+        "noxlattoyen",
+    ];
+    const RTF_R_WORDS: &[&str] = &[
+        "rquote",
+        "rdblquote",
+        "ri",
+        "row",
+        "rtlch",
+        "rtlpar",
+        "rtlrow",
+        "rtldoc",
+        "rtlsect",
+        "rtlgutter",
+        "rtlmark",
+        "revauth",
+        "revdttm",
+        "revised",
+        "revprop",
+        "revtbl",
+        "rbrace",
+        "red",
+        "reset",
+        "renum",
+        "rin",
+        "rmargin",
+    ];
+    const RTF_T_WORDS: &[&str] = &[
+        "tab",
+        "tx",
+        "tqdec",
+        "tqr",
+        "tqc",
+        "tldot",
+        "tlhyph",
+        "tlmdot",
+        "tlth",
+        "tlul",
+        "trowd",
+        "trleft",
+        "trgaph",
+        "trrh",
+        "trhdr",
+        "trkeep",
+        "trqc",
+        "trql",
+        "trqr",
+        "trpadd",
+        "trsp",
+        "trwWidth",
+        "trftsWidth",
+        "tc",
+        "tcn",
+        "tcf",
+        "tcl",
+        "tcelld",
+        "toc",
+        "themedata",
+    ];
+
     let mut out = String::with_capacity(raw.len() + 16);
     let mut fixed = 0usize;
     let mut in_string = false;
@@ -597,11 +704,17 @@ pub fn sanitize_zotero_json_rtf_escapes(raw: &str) -> (String, usize) {
             let rest_from_next = &raw[i + 1..];
 
             let valid_json_escape = match next {
-                '\\' | '"' | '/' | 'b' | 'f' | 'r' | 't' => true,
-                'n' => !rest_from_next.starts_with("nosupersub"),
+                '\\' | '"' | '/' => true,
+                // Reject \b (0x08 BS) and \f (0x0C FF): illegal XML 1.0 control chars
+                // and in Zotero JSON they represent single-backslash RTF commands (\b, \b0, \f0).
+                'b' | 'f' => false,
+                'n' => !starts_with_rtf_word(rest_from_next, RTF_N_WORDS),
+                'r' => !starts_with_rtf_word(rest_from_next, RTF_R_WORDS),
+                't' => !starts_with_rtf_word(rest_from_next, RTF_T_WORDS),
                 'u' => {
                     bytes.len() >= i + 6
                         && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+                        && !is_rtf_decimal_u_command(rest_from_next)
                 }
                 _ => false,
             };
@@ -847,29 +960,114 @@ fn collect_all_zotero_pref_props(xml: &str) -> Result<(Vec<PrefPropChunk>, i64),
     Ok((out, max_other_pid))
 }
 
+fn find_style_start_tag_span(pref_xml: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0usize;
+    while let Some(rel) = pref_xml[search_from..].find("<style") {
+        let start = search_from + rel;
+        let after = &pref_xml[start + "<style".len()..];
+        let valid_boundary = after.starts_with(|c: char| c.is_ascii_whitespace())
+            || after.starts_with("/>")
+            || after.starts_with('>');
+        if !valid_boundary {
+            search_from = start + "<style".len();
+            continue;
+        }
+        let bytes = pref_xml.as_bytes();
+        let mut i = start + "<style".len();
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => return Some((start, i + 1)),
+                None => {}
+            }
+            i += 1;
+        }
+        return None;
+    }
+    None
+}
+
+fn find_attr_value_span_in_tag(tag: &str, attr_name: &str) -> Option<(usize, usize)> {
+    let bytes = tag.as_bytes();
+    let mut i = "<style".len();
+    let end_limit = if tag.ends_with("/>") {
+        bytes.len() - 2
+    } else {
+        bytes.len() - 1
+    };
+    while i < end_limit {
+        while i < end_limit && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end_limit {
+            break;
+        }
+        let name_start = i;
+        while i < end_limit && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < end_limit && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < end_limit && bytes[i] == b'=' {
+            i += 1;
+            while i < end_limit && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < end_limit && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < end_limit && bytes[i] != quote {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < end_limit {
+                    i += 1;
+                }
+                if name == attr_name {
+                    return Some((val_start, val_end));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn sync_has_bibliography_attr(pref_xml: &str, has_bib: bool) -> (String, bool) {
     let desired = if has_bib { "1" } else { "0" };
-    let opposite = if has_bib { "0" } else { "1" };
-    let desired_attr = format!(r#"hasBibliography="{desired}""#);
-    let opposite_attr = format!(r#"hasBibliography="{opposite}""#);
-
-    if pref_xml.contains(&desired_attr) {
-        return (pref_xml.to_string(), false);
-    }
-    if pref_xml.contains(&opposite_attr) {
-        return (pref_xml.replacen(&opposite_attr, &desired_attr, 1), true);
-    }
-    if has_bib {
-        if let Some(pos) = pref_xml.find("<style ") {
-            let rest = &pref_xml[pos..];
-            if let Some(rel_end) = rest.find("/>").or_else(|| rest.find('>')) {
-                let ins = pos + rel_end;
-                let mut out = String::with_capacity(pref_xml.len() + 24);
-                out.push_str(&pref_xml[..ins]);
-                out.push_str(r#" hasBibliography="1""#);
-                out.push_str(&pref_xml[ins..]);
-                return (out, true);
+    if let Some((tag_start, tag_end)) = find_style_start_tag_span(pref_xml) {
+        let tag = &pref_xml[tag_start..tag_end];
+        if let Some((rel_val_start, rel_val_end)) =
+            find_attr_value_span_in_tag(tag, "hasBibliography")
+        {
+            let abs_start = tag_start + rel_val_start;
+            let abs_end = tag_start + rel_val_end;
+            if &pref_xml[abs_start..abs_end] == desired {
+                return (pref_xml.to_string(), false);
             }
+            let mut out = String::with_capacity(pref_xml.len());
+            out.push_str(&pref_xml[..abs_start]);
+            out.push_str(desired);
+            out.push_str(&pref_xml[abs_end..]);
+            return (out, true);
+        }
+        if has_bib {
+            let ins = if tag.ends_with("/>") {
+                tag_end - 2
+            } else {
+                tag_end - 1
+            };
+            let mut out = String::with_capacity(pref_xml.len() + 24);
+            out.push_str(&pref_xml[..ins]);
+            out.push_str(r#" hasBibliography="1""#);
+            out.push_str(&pref_xml[ins..]);
+            return (out, true);
         }
     }
     (pref_xml.to_string(), false)
@@ -1609,8 +1807,23 @@ fn unwrap_zotero_track_hazards_in_part(
 
     let mut patches = PatchSet::new();
     let mut unwrapped_field_indices: HashSet<usize> = HashSet::new();
+    let mut unwrapped_ins = vec![false; ins_elems.len()];
 
-    for ins in &ins_elems {
+    for (ins_idx, ins) in ins_elems.iter().enumerate() {
+        if ins.depth > 0 {
+            let all_enclosing_unwrapped =
+                ins_elems[..ins_idx].iter().enumerate().all(|(p_idx, p)| {
+                    p.is_empty
+                        || p.depth >= ins.depth
+                        || !(p.outer_span.start <= ins.outer_span.start
+                            && ins.outer_span.end <= p.outer_span.end)
+                        || unwrapped_ins[p_idx]
+                });
+            if !all_enclosing_unwrapped {
+                continue;
+            }
+        }
+
         if blocked_spans
             .iter()
             .any(|&b| spans_overlap(ins.outer_span, b))
@@ -1636,6 +1849,7 @@ fn unwrap_zotero_track_hazards_in_part(
                 for f in &overlapping {
                     unwrapped_field_indices.insert(f.field_index);
                 }
+                unwrapped_ins[ins_idx] = true;
             }
             continue;
         }
@@ -1647,6 +1861,7 @@ fn unwrap_zotero_track_hazards_in_part(
                 patches.delete(ins.open_span);
                 patches.delete(ins.close_span);
                 unwrapped_field_indices.insert(f.field_index);
+                unwrapped_ins[ins_idx] = true;
                 continue;
             }
         }
@@ -1657,12 +1872,13 @@ fn unwrap_zotero_track_hazards_in_part(
         });
         if all_enclosed {
             if ins.depth > 0 {
-                // Nested <w:ins> inside an outer <w:ins> that will also be split: strip inner wrapper.
+                // Nested <w:ins> inside an outer <w:ins> that was already unwrapped/split: strip inner wrapper.
                 patches.delete(ins.open_span);
                 patches.delete(ins.close_span);
                 for f in &overlapping {
                     unwrapped_field_indices.insert(f.field_index);
                 }
+                unwrapped_ins[ins_idx] = true;
                 continue;
             }
 
@@ -1688,6 +1904,7 @@ fn unwrap_zotero_track_hazards_in_part(
             } else {
                 patches.insert_at(cursor, &ins.open_tag);
             }
+            unwrapped_ins[ins_idx] = true;
             continue;
         }
 
@@ -1707,6 +1924,7 @@ fn unwrap_zotero_track_hazards_in_part(
                     }
                     patches.delete(ins.close_span);
                     unwrapped_field_indices.insert(f.field_index);
+                    unwrapped_ins[ins_idx] = true;
                     continue;
                 }
                 if f.full_span.start <= ins.inner_span.start
@@ -1721,6 +1939,7 @@ fn unwrap_zotero_track_hazards_in_part(
                         patches.insert_at(f.full_span.end, &ins.open_tag);
                     }
                     unwrapped_field_indices.insert(f.field_index);
+                    unwrapped_ins[ins_idx] = true;
                     continue;
                 }
             }
@@ -2375,5 +2594,183 @@ mod tests {
                 "missing preserved marker {expected_marker} in {repaired_doc}"
             );
         }
+    }
+
+    #[test]
+    fn sanitizes_single_backslash_rtf_commands_without_xml_control_chars() {
+        let broken = concat!(
+            r#"{"citationID":"cidRtf1","properties":{"formattedCitation":"#,
+            r#""{\b Bold\b0{} \f0\fs24 Smith\rquote s\tab\u8217?\u24352?\nosupersub{}}""#,
+            r#"},"citationItems":[]}"#,
+        );
+        let (sanitized, fixed) = sanitize_zotero_json_rtf_escapes(broken);
+        assert!(
+            fixed >= 8,
+            "expected all RTF escapes fixed, got {fixed}: {sanitized}"
+        );
+
+        let parsed: Value = serde_json::from_str(&sanitized).unwrap();
+        let fmt = parsed["properties"]["formattedCitation"].as_str().unwrap();
+        assert!(!fmt.contains('\x08'), "0x08 control char leaked: {fmt:?}");
+        assert!(!fmt.contains('\x0c'), "0x0C control char leaked: {fmt:?}");
+        assert!(!fmt.contains('\r'), "raw CR leaked from \\rquote: {fmt:?}");
+        assert!(!fmt.contains('\t'), "raw TAB leaked from \\tab: {fmt:?}");
+        assert!(
+            !fmt.contains('\u{8217}'),
+            "U+8217 leaked from decimal \\u8217?: {fmt:?}"
+        );
+        assert_eq!(
+            fmt,
+            r"{\b Bold\b0{} \f0\fs24 Smith\rquote s\tab\u8217?\u24352?\nosupersub{}}"
+        );
+
+        // Valid JSON escapes and already-escaped RTF sequences must stay untouched.
+        let valid = concat!(
+            r#"{"a":"line1\nnext\r\n\tcol\"q\"\\b\/x\u00e9\u2019 1\u20133","#,
+            r#""b":"\\b bold\\b0 \\f0 \\rquote \\tab \\u8217?"}"#,
+        );
+        let (valid_out, valid_fixed) = sanitize_zotero_json_rtf_escapes(valid);
+        assert_eq!(valid_fixed, 0);
+        assert_eq!(valid_out, valid);
+        let valid_parsed: Value = serde_json::from_str(&valid_out).unwrap();
+        assert_eq!(
+            valid_parsed["a"].as_str().unwrap(),
+            "line1\nnext\r\n\tcol\"q\"\\b/x\u{00e9}\u{2019} 1\u{2013}3"
+        );
+
+        // End-to-end XML repair must not emit 0x08/0x0C into <w:t> or <w:instrText>.
+        let broken_instr = format!(
+            r#" ADDIN ZOTERO_ITEM CSL_CITATION {} "#,
+            escape_xml_text(broken)
+        );
+        let doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{instr}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t></w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            instr = broken_instr
+        ));
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_rtf_ctrl").unwrap();
+        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        assert_eq!(res.report.rtf_escapes_repaired.len(), 1);
+        let repaired_doc = &res.updated_parts[0].1;
+        assert!(!repaired_doc.contains('\x08'));
+        assert!(!repaired_doc.contains('\x0c'));
+        verify_well_formed_xml(repaired_doc).unwrap();
+        let idx_after = DocumentIndex::parse(repaired_doc).unwrap();
+        assert!(validate_citations(repaired_doc, &idx_after).is_ok());
+    }
+
+    #[test]
+    fn skips_nested_ins_when_enclosing_outer_ins_is_blocked_or_unsplit() {
+        let e1 = sample_entry("K1", "Smith", "2020");
+        let e2 = sample_entry("K2", "Lee", "2021");
+        let f_good =
+            ZoteroLiveBuilder::build_field_xml("cidGood1", &[e1], "(Smith, 2020)", false).unwrap();
+        let f_del =
+            ZoteroLiveBuilder::build_field_xml("cidDel2", &[e2], "(Lee, 2021)", false).unwrap();
+
+        // Case A: outer <w:ins> wraps both a <w:del> citation (blocked) and a nested <w:ins> around f_good.
+        let doc_blocked = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:ins w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">"#,
+                r#"<w:ins w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f_good}</w:ins>"#,
+                r#"<w:del w:id="3" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f_del}</w:del>"#,
+                r#"</w:ins></w:p>"#,
+            ),
+            f_good = f_good,
+            f_del = f_del,
+        ));
+        let res_blocked = unwrap_zotero_track_hazards(&doc_blocked).unwrap();
+        assert!(!res_blocked.modified);
+        assert_eq!(res_blocked.updated_doc_xml, doc_blocked);
+        assert!(res_blocked.report.unwrapped.is_empty());
+
+        // Case B: outer <w:ins> encloses nested <w:ins>{f_good}</w:ins> AND straddles a multi-paragraph field.
+        let multi_para = format!(
+            concat!(
+                r#"<w:p><w:ins w:id="10" w:author="Ed" w:date="2026-01-01T00:00:00Z">"#,
+                r#"<w:ins w:id="11" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f_good}</w:ins>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {{"citationID":"cidMulti","citationItems":[]}} </w:instrText></w:r>"#,
+                r#"</w:ins></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Multi)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            f_good = f_good,
+        );
+        let doc_unsplit = wrap_doc(&multi_para);
+        let res_unsplit = unwrap_zotero_track_hazards(&doc_unsplit).unwrap();
+        assert!(!res_unsplit.modified);
+        assert_eq!(res_unsplit.updated_doc_xml, doc_unsplit);
+        assert!(res_unsplit.report.unwrapped.is_empty());
+
+        // Case C: when enclosing outer <w:ins> IS cleanly split, nested <w:ins> IS unwrapped.
+        let doc_clean = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:ins w:id="20" w:author="Ed" w:date="2026-01-01T00:00:00Z">"#,
+                r#"<w:r><w:t xml:space="preserve">Lead </w:t></w:r>"#,
+                r#"<w:ins w:id="21" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f_good}</w:ins>"#,
+                r#"<w:r><w:t xml:space="preserve"> tail</w:t></w:r>"#,
+                r#"</w:ins></w:p>"#,
+            ),
+            f_good = f_good,
+        ));
+        let res_clean = unwrap_zotero_track_hazards(&doc_clean).unwrap();
+        assert!(res_clean.modified);
+        assert_eq!(res_clean.report.unwrapped.len(), 1);
+        let idx_clean = DocumentIndex::parse(&res_clean.updated_doc_xml).unwrap();
+        assert!(idx_clean.fields.iter().all(|f| !f.in_revision));
+        assert!(validate_citations(&res_clean.updated_doc_xml, &idx_clean).is_ok());
+    }
+
+    #[test]
+    fn syncs_single_quoted_has_bibliography_attr_without_duplication() {
+        let single_zero = "<data data-version='3' zotero-version='7.0'><session id='s1'/><style id='http://www.zotero.org/styles/nature' hasBibliography='0'/></data>";
+        let (to_one, changed1) = sync_has_bibliography_attr(single_zero, true);
+        assert!(changed1);
+        assert_eq!(to_one.matches("hasBibliography").count(), 1);
+        assert!(to_one.contains("hasBibliography='1'"));
+        verify_well_formed_xml(&to_one).unwrap();
+
+        let (still_one, changed2) = sync_has_bibliography_attr(&to_one, true);
+        assert!(!changed2);
+        assert_eq!(still_one, to_one);
+
+        let (back_to_zero, changed3) = sync_has_bibliography_attr(&to_one, false);
+        assert!(changed3);
+        assert_eq!(back_to_zero.matches("hasBibliography").count(), 1);
+        assert!(back_to_zero.contains("hasBibliography='0'"));
+        verify_well_formed_xml(&back_to_zero).unwrap();
+
+        // End-to-end via repair_citations_in_parts with single-quoted ZOTERO_PREF_1
+        let e1 = sample_entry("K1", "Smith", "2020");
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidSingleQ", &[e1], "1", false).unwrap();
+        let bib = build_zotero_bib_field_xml(&RunStyle::default());
+        let doc = wrap_doc(&format!("<w:p>{f1}</w:p><w:p>{bib}</w:p>"));
+        let custom = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">"#,
+                r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>{}</vt:lpwstr></property>"#,
+                r#"</Properties>"#,
+            ),
+            escape_xml_text(single_zero)
+        );
+        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        let new_custom = res.updated_custom_xml.as_deref().unwrap();
+        let parsed = read_zotero_prefs(Some(new_custom)).unwrap().unwrap();
+        assert_eq!(parsed.has_bibliography, Some(true));
+        assert_eq!(
+            res.report
+                .prefs_repaired
+                .as_ref()
+                .unwrap()
+                .has_bibliography_updated,
+            Some((false, true))
+        );
+        assert!(!new_custom.contains("hasBibliography='0'"));
     }
 }

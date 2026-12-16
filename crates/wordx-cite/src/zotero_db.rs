@@ -1565,8 +1565,9 @@ impl ZoteroSqliteBackend {
     }
 
     /// Looks up and hydrates ONLY non-deleted citable entries matching `keys` (item keys
-    /// or `extra` `Citation Key:`) OR `dois` (case/prefix-normalized against `DOI` and
-    /// `extra` `DOI:` fields), avoiding full-library N+1 hydration.
+    /// or `extra` `Citation Key:` / `Citation-Key:` / `citation_key:` / `tex.citekey:`)
+    /// OR `dois` (case/prefix-normalized against `DOI` and `extra` `DOI:` fields),
+    /// avoiding full-library N+1 hydration.
     pub fn lookup_entries_by_keys_and_dois(
         &self,
         keys: &[String],
@@ -1657,7 +1658,12 @@ impl ZoteroSqliteBackend {
                  WHERE di.itemID IS NULL
                    AND it.typeName NOT IN ('attachment', 'note', 'annotation')
                    AND fc.fieldName = 'extra'
-                   AND INSTR(LOWER(CAST(v.value AS TEXT)), 'citation key:') > 0",
+                   AND (
+                       INSTR(LOWER(CAST(v.value AS TEXT)), 'citation key:') > 0
+                       OR INSTR(LOWER(CAST(v.value AS TEXT)), 'citation-key:') > 0
+                       OR INSTR(LOWER(CAST(v.value AS TEXT)), 'citation_key:') > 0
+                       OR INSTR(LOWER(CAST(v.value AS TEXT)), 'tex.citekey:') > 0
+                   )",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -4277,5 +4283,55 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             authors[2],
             json!({ "literal": "World Health Organization" })
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_entries_by_keys_and_dois_matches_all_extra_citation_key_variants() {
+        let dir = make_temp_dir("extra_citekey_variants");
+        let db_file = dir.join("zotero.sqlite");
+        create_sample_zotero_db(&db_file);
+        {
+            let conn = crate::open_test_sqlite_db(&db_file);
+            conn.execute_batch(
+                "INSERT INTO items VALUES
+                     (40, 1, '2025-04-01', '2026-04-01', 'EXTKEY40'),
+                     (41, 1, '2025-04-01', '2026-04-01', 'EXTKEY41'),
+                     (42, 1, '2025-04-01', '2026-04-01', 'EXTKEY42');
+                 INSERT INTO fieldsCombined VALUES (8, 'extra');
+                 INSERT INTO itemDataValues VALUES
+                     (401, 'Tex Citekey Paper'),
+                     (402, 'tex.citekey: TexKey2024\nDOI: 10.1000/tex'),
+                     (411, 'Hyphen Citekey Paper'),
+                     (412, 'Citation-Key: HyphenKey2024'),
+                     (421, 'Snake Citekey Paper'),
+                     (422, 'citation_key: SnakeKey2024');
+                 INSERT INTO itemData VALUES
+                     (40, 1, 401), (40, 8, 402),
+                     (41, 1, 411), (41, 8, 412),
+                     (42, 1, 421), (42, 8, 422);",
+            )
+            .unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "test").unwrap();
+        let matched = backend
+            .lookup_entries_by_keys_and_dois(
+                &[
+                    "@TexKey2024".to_string(),
+                    "HyphenKey2024".to_string(),
+                    "SnakeKey2024".to_string(),
+                ],
+                &[],
+            )
+            .unwrap();
+        let keys: HashSet<&str> = matched.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(matched.len(), 3);
+        assert!(keys.contains("EXTKEY40"));
+        assert!(keys.contains("EXTKEY41"));
+        assert!(keys.contains("EXTKEY42"));
+
+        drop(backend);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
