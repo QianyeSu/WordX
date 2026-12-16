@@ -300,6 +300,43 @@ impl ActiveStreamPara {
         self.has_citations = false;
         self.has_drawings = false;
     }
+
+    #[inline]
+    fn push_inline_char(&mut self, ch: char, ins_depth: usize, del_depth: usize) {
+        if del_depth == 0 {
+            self.final_text.push(ch);
+        }
+        if ins_depth == 0 {
+            self.original_text.push(ch);
+        }
+    }
+}
+
+#[inline]
+fn handle_stream_inline_char_tag(
+    qname: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    p_stack: &mut [ActiveStreamPara],
+    ins_depth: usize,
+    del_depth: usize,
+) -> bool {
+    match qname {
+        "w:noBreakHyphen" => {
+            if let Some(p) = p_stack.last_mut() {
+                p.push_inline_char('\u{2011}', ins_depth, del_depth);
+            }
+            true
+        }
+        "w:sym" => {
+            if let Some(ch) = crate::index::decode_w_sym_elem(e)
+                && let Some(p) = p_stack.last_mut()
+            {
+                p.push_inline_char(ch, ins_depth, del_depth);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Streams `<w:p>` elements over `xml_bytes` in a single zero-copy pass (skipping `<mc:Fallback>`),
@@ -393,7 +430,9 @@ where
                             p.has_drawings = true;
                         }
                     }
-                    _ => {}
+                    _ => {
+                        handle_stream_inline_char_tag(qname, e, &mut p_stack, ins_depth, del_depth);
+                    }
                 }
             }
             Event::Empty(ref e) => {
@@ -428,6 +467,11 @@ where
                                     }
                                 }
                             }
+                        }
+                    }
+                    "w:fldSimple" => {
+                        if let Some(p) = p_stack.last_mut() {
+                            p.has_citations = true;
                         }
                     }
                     "w:fldChar" => {
@@ -478,7 +522,9 @@ where
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        handle_stream_inline_char_tag(qname, e, &mut p_stack, ins_depth, del_depth);
+                    }
                 }
             }
             Event::Text(_) | Event::GeneralRef(_)
@@ -651,5 +697,41 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].para_idx, 4);
         assert_eq!(hits[0].text, "Box");
+    }
+
+    #[test]
+    fn scan_paragraphs_streaming_decodes_inline_symbols_and_empty_fld_simple() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>非</w:t><w:noBreakHyphen/><w:t>断行</w:t><w:sym w:font="Symbol" w:char="F061"/><w:t> </w:t><w:sym w:font="Symbol" w:char="F0B1"></w:sym><w:t> 1</w:t></w:r><w:ins w:id="1" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F044"/><w:noBreakHyphen/><w:t>T</w:t></w:r></w:ins><w:del w:id="2" w:author="Ed"><w:r><w:t>old</w:t><w:noBreakHyphen/><w:sym w:font="Symbol" w:char="F061"/></w:r></w:del></w:p>"#,
+            r#"<w:p><w:r><w:t>Empty field </w:t></w:r><w:fldSimple w:instr=" PAGE "/></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let mut streamed = Vec::new();
+        scan_paragraphs_streaming(doc.as_bytes(), |p| {
+            streamed.push((
+                p.index,
+                p.final_text.to_string(),
+                p.original_text.to_string(),
+                p.has_citations,
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(streamed.len(), idx.paragraphs.len());
+        for (sp, dp) in streamed.iter().zip(idx.paragraphs.iter()) {
+            assert_eq!(sp.0, dp.index);
+            assert_eq!(sp.1, dp.final_text);
+            assert_eq!(sp.2, dp.original_text);
+            assert_eq!(sp.3, dp.has_citations);
+        }
+        assert!(streamed[0].1.contains('\u{2011}'));
+        assert!(streamed[0].1.contains('\u{03B1}'));
+        assert!(streamed[0].1.contains('\u{00B1}'));
+        assert!(streamed[0].1.contains('\u{0394}'));
+        assert!(streamed[1].3);
     }
 }

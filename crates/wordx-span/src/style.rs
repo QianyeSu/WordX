@@ -99,7 +99,8 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
     let mut ppr_start = 0usize;
 
     let mut in_run = false;
-    let mut in_rpr = false;
+    let mut rpr_depth = 0usize;
+    let mut rpr_change_depth = 0usize;
     let mut run_is_special = false;
     let mut run_is_super = false;
     let mut has_wt = false;
@@ -128,13 +129,19 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                     match qn.as_ref() {
                         "w:r" if found_run_style.is_none() => {
                             in_run = true;
-                            in_rpr = false;
+                            rpr_depth = 0;
+                            rpr_change_depth = 0;
                             run_is_special = false;
                             run_is_super = false;
                             has_wt = false;
                             candidate_style = RunStyle::default();
                         }
-                        "w:rPr" if in_run => in_rpr = true,
+                        "w:rPrChange" if in_run => {
+                            rpr_change_depth += 1;
+                        }
+                        "w:rPr" if in_run && rpr_change_depth == 0 => {
+                            rpr_depth += 1;
+                        }
                         "w:t" if in_run => has_wt = true,
                         "w:fldChar" | "w:instrText" | "w:drawing" | "w:commentReference"
                             if in_run =>
@@ -147,7 +154,7 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if ppr_depth == 0 && in_run && in_rpr {
+                if ppr_depth == 0 && in_run && rpr_depth > 0 && rpr_change_depth == 0 {
                     match qn.as_ref() {
                         "w:rFonts" => {
                             let mut ea = None;
@@ -219,10 +226,14 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                         let raw = &para_xml[ppr_start..ev_end];
                         p_pr_xml = strip_ppr_revisions(raw).unwrap_or_else(|_| raw.to_string());
                     }
-                } else if qn.as_ref() == "w:rPr" && in_run {
-                    in_rpr = false;
+                } else if qn.as_ref() == "w:rPrChange" && in_run {
+                    rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                } else if qn.as_ref() == "w:rPr" && in_run && rpr_change_depth == 0 {
+                    rpr_depth = rpr_depth.saturating_sub(1);
                 } else if qn.as_ref() == "w:r" && in_run {
                     in_run = false;
+                    rpr_depth = 0;
+                    rpr_change_depth = 0;
                     if has_wt && !run_is_special && !run_is_super && found_run_style.is_none() {
                         found_run_style = Some(candidate_style.clone());
                     }
@@ -274,4 +285,31 @@ pub fn inject_ppr_revision_marker(
         );
     }
     format!("<w:pPr><w:rPr>{marker}</w:rPr></w:pPr>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_para_style_template_ignores_nested_rpr_inside_rpr_change() {
+        let para_xml = concat!(
+            r#"<w:p>"#,
+            r#"<w:pPr><w:pStyle w:val="BodyText"/></w:pPr>"#,
+            r#"<w:r><w:rPr>"#,
+            r#"<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体"/>"#,
+            r#"<w:rPrChange w:id="7" w:author="Editor" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="微软雅黑"/><w:sz w:val="18"/><w:color w:val="FF0000"/><w:vertAlign w:val="superscript"/></w:rPr>"#,
+            r#"</w:rPrChange>"#,
+            r#"<w:sz w:val="24"/>"#,
+            r#"</w:rPr><w:t>Body text</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+
+        let tpl = extract_para_style_template(para_xml);
+        assert_eq!(tpl.run_style.font, "Times New Roman");
+        assert_eq!(tpl.run_style.east_asia_font.as_deref(), Some("宋体"));
+        assert_eq!(tpl.run_style.size_half_pt, 24);
+        assert_eq!(tpl.run_style.color, None);
+    }
 }

@@ -249,6 +249,7 @@ pub fn upgrade_compatibility_mode_in_settings(
     let mut fallback_depth = 0usize;
 
     let mut compat_setting_span: Option<ByteSpan> = None;
+    let mut compat_setting_start: Option<(usize, usize)> = None;
     let mut compat_empty_span: Option<ByteSpan> = None;
     let mut compat_close_pos: Option<usize> = None;
     let mut in_compat = false;
@@ -285,11 +286,9 @@ pub fn upgrade_compatibility_mode_in_settings(
                         if e.local_name().as_ref() == "compatSetting"
                             && is_compat_mode_setting(e)
                             && compat_setting_span.is_none()
+                            && compat_setting_start.is_none()
                         {
-                            compat_setting_span = Some(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
+                            compat_setting_start = Some((ev_start, compat_depth));
                         }
                         compat_depth += 1;
                     } else if depth == 0
@@ -344,6 +343,16 @@ pub fn upgrade_compatibility_mode_in_settings(
                 }
                 if in_compat {
                     compat_depth = compat_depth.saturating_sub(1);
+                    if let Some((cs_start, cs_depth)) = compat_setting_start
+                        && compat_depth == cs_depth
+                        && e.local_name().as_ref() == "compatSetting"
+                    {
+                        compat_setting_span = Some(ByteSpan {
+                            start: cs_start,
+                            end: ev_end,
+                        });
+                        compat_setting_start = None;
+                    }
                     if compat_depth == 0 {
                         in_compat = false;
                         if compat_close_pos.is_none() {
@@ -363,9 +372,16 @@ pub fn upgrade_compatibility_mode_in_settings(
         }
     }
 
+    if let Some((cs_start, _)) = compat_setting_start {
+        return Err(SpanError::XmlParse {
+            offset: cs_start,
+            detail: "unclosed <w:compatSetting> element".to_string(),
+        });
+    }
+
     let mut patches = PatchSet::new();
     if let Some(span) = compat_setting_span {
-        let patched_tag = patch_compat_setting_tag(&xml[span.start..span.end], target_mode);
+        let patched_tag = patch_compat_setting_tag(&xml[span.start..span.end], target_mode)?;
         patches.replace(span, patched_tag);
     } else if let Some(pos) = compat_close_pos {
         patches.insert_at(pos, compat_setting_xml);
@@ -406,7 +422,8 @@ pub fn upgrade_compatibility_mode_in_settings(
 
     let updated = patches.apply(xml)?;
     crate::verify_well_formed_xml(&updated)?;
-    Ok((updated, previous_mode, true))
+    let changed = updated != xml;
+    Ok((updated, previous_mode, changed))
 }
 
 fn is_compat_mode_setting(e: &quick_xml::events::BytesStart<'_>) -> bool {
@@ -416,7 +433,7 @@ fn is_compat_mode_setting(e: &quick_xml::events::BytesStart<'_>) -> bool {
 }
 
 #[inline]
-fn for_each_xml_attr<F>(tag: &str, mut f: F)
+fn for_each_xml_attr<F>(tag: &str, mut f: F) -> usize
 where
     F: FnMut(usize, &str, usize, usize, usize),
 {
@@ -436,7 +453,7 @@ where
             i += 1;
         }
         if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
-            break;
+            return i;
         }
         let name_start = i;
         while i < len
@@ -459,7 +476,7 @@ where
             i += 1;
         }
         if i >= len {
-            break;
+            return ws_start;
         }
         let quote = bytes[i];
         if quote != b'"' && quote != b'\'' {
@@ -474,20 +491,21 @@ where
             i += 1;
         }
         if i >= len {
-            break;
+            return len;
         }
         let val_end = i;
         i += 1;
         f(ws_start, attr_name, val_start, val_end, i);
     }
+    len
 }
 
-fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
+fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> Result<String, SpanError> {
     let mut val_span: Option<(usize, usize)> = None;
     let mut has_uri = false;
     let mut uri_span: Option<(usize, usize, bool)> = None;
 
-    for_each_xml_attr(
+    let open_close_pos = for_each_xml_attr(
         tag,
         |_ws_start, attr_name, val_start, val_end, _attr_end| {
             let local = attr_name
@@ -506,7 +524,9 @@ fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
 
     let mut patches = PatchSet::new();
     let mode_str = target_mode.to_string();
-    if let Some((vs, ve)) = val_span {
+    if let Some((vs, ve)) = val_span
+        && &tag[vs..ve] != mode_str
+    {
         patches.replace(ByteSpan { start: vs, end: ve }, mode_str.clone());
     }
     if let Some((us, ue, is_empty)) = uri_span
@@ -523,17 +543,13 @@ fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
         insert_extra.push_str(&format!(r#" w:val="{mode_str}""#));
     }
     if !insert_extra.is_empty() {
-        let close_pos = tag
-            .rfind("/>")
-            .or_else(|| tag.rfind('>'))
-            .unwrap_or(tag.len());
-        patches.insert_at(close_pos, insert_extra);
+        patches.insert_at(open_close_pos, insert_extra);
     }
 
     if patches.is_empty() {
-        tag.to_string()
+        Ok(tag.to_string())
     } else {
-        patches.apply(tag).unwrap_or_else(|_| tag.to_string())
+        patches.apply(tag)
     }
 }
 
@@ -543,7 +559,7 @@ fn patch_compat_setting_tag(tag: &str, target_mode: u32) -> String {
 pub fn ensure_track_revisions(settings_xml: &str) -> Result<Option<String>, SpanError> {
     ensure_setting_element(
         settings_xml,
-        "<w:trackRevisions",
+        "trackRevisions",
         "<w:trackRevisions/>",
         POST_TRACK_REVISIONS,
     )
@@ -555,7 +571,7 @@ pub fn ensure_track_revisions(settings_xml: &str) -> Result<Option<String>, Span
 pub fn ensure_update_fields(settings_xml: &str) -> Result<Option<String>, SpanError> {
     ensure_setting_element(
         settings_xml,
-        "<w:updateFields",
+        "updateFields",
         r#"<w:updateFields w:val="true"/>"#,
         POST_UPDATE_FIELDS,
     )
@@ -567,27 +583,36 @@ pub fn ensure_update_fields(settings_xml: &str) -> Result<Option<String>, SpanEr
 pub fn ensure_even_and_odd_headers(settings_xml: &str) -> Result<Option<String>, SpanError> {
     ensure_setting_element(
         settings_xml,
-        "<w:evenAndOddHeaders",
+        "evenAndOddHeaders",
         "<w:evenAndOddHeaders/>",
         POST_EVEN_AND_ODD_HEADERS,
     )
 }
 
+fn is_ct_on_off_truthy(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == "val" {
+            let v = attr.value.trim();
+            return v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on");
+        }
+    }
+    true
+}
+
 fn ensure_setting_element(
     settings_xml: &str,
-    marker: &str,
+    local_name: &str,
     element_xml: &str,
     post_elements: &[&str],
 ) -> Result<Option<String>, SpanError> {
-    if settings_xml.contains(marker) {
-        return Ok(None);
-    }
-
     let mut reader = Reader::from_str(settings_xml);
     reader.config_mut().trim_text(false);
     let mut patch: Option<(ByteSpan, String)> = None;
     let mut in_settings = false;
     let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut insert_pos: Option<usize> = None;
+    let mut existing_start: Option<(usize, usize)> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -599,25 +624,36 @@ fn ensure_setting_element(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if !in_settings && e.name().as_ref() == "w:settings" {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
                     in_settings = true;
                     depth = 0;
                 } else if in_settings {
-                    if depth == 0 && post_elements.contains(&e.local_name().as_ref()) {
-                        patch = Some((
-                            ByteSpan {
-                                start: ev_start,
-                                end: ev_start,
-                            },
-                            element_xml.to_string(),
-                        ));
-                        break;
+                    if depth == 0 && e.local_name().as_ref() == local_name {
+                        if is_ct_on_off_truthy(e) {
+                            return Ok(None);
+                        }
+                        existing_start = Some((ev_start, depth));
+                    } else if depth == 0
+                        && insert_pos.is_none()
+                        && post_elements.contains(&e.local_name().as_ref())
+                    {
+                        insert_pos = Some(ev_start);
                     }
                     depth += 1;
                 }
             }
             Event::Empty(ref e) => {
-                if !in_settings && e.name().as_ref() == "w:settings" {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
                     let tag = &settings_xml[ev_start..ev_end];
                     let open_prefix = tag
                         .strip_suffix("/>")
@@ -634,35 +670,66 @@ fn ensure_setting_element(
                         format!("{open_prefix}>{element_xml}</w:settings>"),
                     ));
                     break;
-                } else if in_settings
-                    && depth == 0
-                    && post_elements.contains(&e.local_name().as_ref())
-                {
-                    patch = Some((
-                        ByteSpan {
-                            start: ev_start,
-                            end: ev_start,
-                        },
-                        element_xml.to_string(),
-                    ));
-                    break;
+                } else if in_settings && depth == 0 {
+                    if e.local_name().as_ref() == local_name {
+                        if is_ct_on_off_truthy(e) {
+                            return Ok(None);
+                        }
+                        patch = Some((
+                            ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            },
+                            element_xml.to_string(),
+                        ));
+                        break;
+                    } else if insert_pos.is_none()
+                        && post_elements.contains(&e.local_name().as_ref())
+                    {
+                        insert_pos = Some(ev_start);
+                    }
                 }
             }
-            Event::End(ref e) if in_settings => {
-                if depth == 0 && e.name().as_ref() == "w:settings" {
-                    patch = Some((
-                        ByteSpan {
-                            start: ev_start,
-                            end: ev_start,
-                        },
-                        element_xml.to_string(),
-                    ));
+            Event::End(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 || !in_settings {
+                    continue;
+                }
+                if depth == 0 && e.local_name().as_ref() == "settings" {
+                    if patch.is_none() {
+                        let pos = insert_pos.unwrap_or(ev_start);
+                        patch = Some((
+                            ByteSpan {
+                                start: pos,
+                                end: pos,
+                            },
+                            element_xml.to_string(),
+                        ));
+                    }
                     break;
                 }
                 depth = depth.saturating_sub(1);
+                if let Some((start, open_depth)) = existing_start
+                    && depth == open_depth
+                    && e.local_name().as_ref() == local_name
+                {
+                    existing_start = None;
+                    patch = Some((ByteSpan { start, end: ev_end }, element_xml.to_string()));
+                    break;
+                }
             }
             _ => {}
         }
+    }
+
+    if let Some((start, _)) = existing_start {
+        return Err(SpanError::XmlParse {
+            offset: start,
+            detail: format!("unclosed <w:{local_name}> element"),
+        });
     }
 
     let Some((span, replacement)) = patch else {
@@ -979,5 +1046,70 @@ mod tests {
         assert_eq!(prev_none, None);
         assert!(ch_none);
         assert_eq!(parse_compatibility_mode(&created), Some(15));
+    }
+
+    #[test]
+    fn paired_compat_setting_upgrades_cleanly_and_reports_changed_accurately() {
+        let paired_with_uri = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="12"></w:compatSetting></w:compat></w:settings>"#;
+        let (up1, prev1, ch1) =
+            upgrade_compatibility_mode_in_settings(Some(paired_with_uri), 15).unwrap();
+        verify_well_formed_xml(&up1).unwrap();
+        assert_eq!(prev1, Some(12));
+        assert!(ch1);
+        assert_eq!(parse_compatibility_mode(&up1), Some(15));
+        assert!(up1.contains(r#"w:val="15"></w:compatSetting>"#));
+
+        let (up1_idem, prev1_idem, ch1_idem) =
+            upgrade_compatibility_mode_in_settings(Some(&up1), 15).unwrap();
+        assert_eq!(prev1_idem, Some(15));
+        assert!(!ch1_idem);
+        assert_eq!(up1_idem, up1);
+
+        let paired_missing_uri = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:val="12"></w:compatSetting></w:compat></w:settings>"#;
+        let (up2, prev2, ch2) =
+            upgrade_compatibility_mode_in_settings(Some(paired_missing_uri), 15).unwrap();
+        verify_well_formed_xml(&up2).unwrap();
+        assert_eq!(prev2, Some(12));
+        assert!(ch2);
+        assert_eq!(parse_compatibility_mode(&up2), Some(15));
+        assert!(
+            up2.contains(r#"w:uri="http://schemas.microsoft.com/office/word"></w:compatSetting>"#)
+        );
+    }
+
+    #[test]
+    fn ensure_setting_element_ignores_comments_and_enables_false_or_zero() {
+        let commented = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><!-- <w:trackRevisions/><w:evenAndOddHeaders/><w:updateFields w:val="true"/> --><w:compat/></w:settings>"#;
+        let with_tr = ensure_track_revisions(commented).unwrap().unwrap();
+        verify_well_formed_xml(&with_tr).unwrap();
+        assert!(with_tr.contains("--><w:trackRevisions/><w:compat/>"));
+        assert!(ensure_track_revisions(&with_tr).unwrap().is_none());
+
+        let with_uf = ensure_update_fields(&with_tr).unwrap().unwrap();
+        verify_well_formed_xml(&with_uf).unwrap();
+        assert!(with_uf.contains(r#"<w:updateFields w:val="true"/><w:compat/>"#));
+        assert!(ensure_update_fields(&with_uf).unwrap().is_none());
+
+        let with_eo = ensure_even_and_odd_headers(&with_uf).unwrap().unwrap();
+        verify_well_formed_xml(&with_eo).unwrap();
+        assert!(with_eo.contains("<w:evenAndOddHeaders/><w:updateFields"));
+        assert!(ensure_even_and_odd_headers(&with_eo).unwrap().is_none());
+
+        let disabled = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:trackRevisions w:val="false"></w:trackRevisions><w:evenAndOddHeaders w:val="0"/><w:updateFields w:val="0"/></w:settings>"#;
+        let fixed1 = ensure_track_revisions(disabled).unwrap().unwrap();
+        let fixed2 = ensure_even_and_odd_headers(&fixed1).unwrap().unwrap();
+        let fixed3 = ensure_update_fields(&fixed2).unwrap().unwrap();
+        verify_well_formed_xml(&fixed3).unwrap();
+        assert_eq!(
+            fixed3,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:trackRevisions/><w:evenAndOddHeaders/><w:updateFields w:val="true"/></w:settings>"#
+        );
+        assert!(ensure_track_revisions(&fixed3).unwrap().is_none());
+        assert!(ensure_even_and_odd_headers(&fixed3).unwrap().is_none());
+        assert!(ensure_update_fields(&fixed3).unwrap().is_none());
+
+        let truthy_implicit = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:trackRevisions/><w:updateFields w:val="1"/></w:settings>"#;
+        assert!(ensure_track_revisions(truthy_implicit).unwrap().is_none());
+        assert!(ensure_update_fields(truthy_implicit).unwrap().is_none());
     }
 }
