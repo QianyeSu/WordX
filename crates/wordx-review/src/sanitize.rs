@@ -1821,7 +1821,8 @@ pub fn strip_security_refs_in_xml(
 
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) => {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_start = matches!(ev, Event::Start(_));
                 let lname = e.local_name();
                 if lname.as_ref() == "hyperlink" {
                     let unwrap = e.attributes().flatten().any(|a| {
@@ -1835,57 +1836,24 @@ pub fn strip_security_refs_in_xml(
                         });
                         other_refs_stripped += 1;
                     }
-                    hyperlink_unwrap_stack.push(unwrap);
+                    if is_start {
+                        hyperlink_unwrap_stack.push(unwrap);
+                    }
                 } else if lname.as_ref() == "control" && !control_rids.is_empty() {
                     let matches_control = e
                         .attributes()
                         .flatten()
                         .any(|a| a.key.as_ref() == "r:id" && control_rids.contains(a.value.trim()));
                     if matches_control {
-                        pending_control_start = Some(ev_start);
-                    }
-                } else if matches!(lname.as_ref(), "blip" | "imagedata") {
-                    let tag = &xml[ev_start..ev_end];
-                    for attr in scan_tag_attributes(tag) {
-                        let val = &tag[attr.val_start..attr.val_end];
-                        let remove = (strip_r_link && attr.name == "r:link")
-                            || (matches!(attr.name, "r:embed" | "r:id" | "o:relid")
-                                && tracking_rids.contains(val.trim()));
-                        if remove {
+                        if is_start {
+                            pending_control_start = Some(ev_start);
+                        } else {
                             patches.delete(ByteSpan {
-                                start: ev_start + attr.ws_start,
-                                end: ev_start + attr.attr_end,
+                                start: ev_start,
+                                end: ev_end,
                             });
-                            tracking_refs_stripped += 1;
+                            other_refs_stripped += 1;
                         }
-                    }
-                }
-            }
-            Event::Empty(ref e) => {
-                let lname = e.local_name();
-                if lname.as_ref() == "hyperlink" {
-                    let matches_bad = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == "r:id"
-                            && dangerous_hyperlink_rids.contains(a.value.trim())
-                    });
-                    if matches_bad {
-                        patches.delete(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                        other_refs_stripped += 1;
-                    }
-                } else if lname.as_ref() == "control" && !control_rids.is_empty() {
-                    let matches_control = e
-                        .attributes()
-                        .flatten()
-                        .any(|a| a.key.as_ref() == "r:id" && control_rids.contains(a.value.trim()));
-                    if matches_control {
-                        patches.delete(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                        other_refs_stripped += 1;
                     }
                 } else if matches!(lname.as_ref(), "blip" | "imagedata") {
                     let tag = &xml[ev_start..ev_end];
@@ -1939,6 +1907,8 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
     let mut changed = 0usize;
+    let mut depth = 0usize;
+    let mut pending_delete: Option<(usize, &'static str, usize)> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1950,10 +1920,19 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
         match ev {
             Event::Eof => break,
             Event::Empty(ref e) | Event::Start(ref e) => {
-                let lname = e.local_name();
-                if !matches!(lname.as_ref(), "Override" | "Default") {
+                let is_start = matches!(ev, Event::Start(_));
+                if is_start {
+                    depth += 1;
+                }
+                if pending_delete.is_some() {
                     continue;
                 }
+                let lname = e.local_name();
+                let target_tag = match lname.as_ref() {
+                    "Override" => "Override",
+                    "Default" => "Default",
+                    _ => continue,
+                };
                 let tag = &ct_xml[ev_start..ev_end];
                 for attr in scan_tag_attributes(tag) {
                     if attr.name != "ContentType" {
@@ -1962,11 +1941,15 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
                     let val = &tag[attr.val_start..attr.val_end];
                     let lower = val.to_ascii_lowercase();
                     if lower.contains("vbaproject") || lower.contains("activex") {
-                        patches.delete(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                        changed += 1;
+                        if is_start {
+                            pending_delete = Some((ev_start, target_tag, depth));
+                        } else {
+                            patches.delete(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                            changed += 1;
+                        }
                         break;
                     } else if val.eq_ignore_ascii_case(
                         "application/vnd.ms-word.document.macroEnabled.main+xml",
@@ -1992,6 +1975,19 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
                         changed += 1;
                     }
                 }
+            }
+            Event::End(ref e) => {
+                if let Some((del_start, tag_name, del_depth)) = pending_delete {
+                    if depth == del_depth && e.local_name().as_ref() == tag_name {
+                        patches.delete(ByteSpan {
+                            start: del_start,
+                            end: ev_end,
+                        });
+                        changed += 1;
+                        pending_delete = None;
+                    }
+                }
+                depth = depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -2485,5 +2481,32 @@ mod tests {
         assert!(cleaned.contains(r#"<w:fldChar w:fldCharType="begin"/>"#));
         let idx = wordx_span::DocumentIndex::parse(&cleaned).unwrap();
         assert!(idx.paragraphs.iter().all(|p| !p.has_hidden_text));
+    }
+
+    #[test]
+    fn normalize_macro_enabled_content_types_handles_paired_override_and_default_elements() {
+        let ct_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"></Override>"#,
+            r#"<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"></Override>"#,
+            r#"<Override PartName="/word/activeX/activeX1.xml" ContentType="application/vnd.ms-office.activeX+xml"></Override>"#,
+            r#"<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"></Default>"#,
+            r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"></Override>"#,
+            r#"</Types>"#,
+        );
+
+        let (clean_ct, changes) = normalize_macro_enabled_content_types(ct_xml).unwrap();
+        wordx_span::verify_well_formed_xml(&clean_ct).unwrap();
+        assert_eq!(changes, 4);
+        assert!(!clean_ct.contains("vbaProject"));
+        assert!(!clean_ct.contains("activeX"));
+        assert!(!clean_ct.contains("macroEnabled"));
+        assert!(clean_ct.contains(
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"></Override>"#
+        ));
+        assert!(clean_ct.contains(
+            r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"></Override>"#
+        ));
     }
 }

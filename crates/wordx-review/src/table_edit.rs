@@ -3658,6 +3658,10 @@ fn parse_tbl_grid_col_widths(doc_xml: &str, tbl_span: ByteSpan) -> Vec<u32> {
                     tbl_depth += 1;
                 } else if tbl_depth == 1 && e.name().as_ref() == "w:tblGrid" {
                     in_grid = true;
+                } else if tbl_depth == 1 && in_grid && e.name().as_ref() == "w:gridCol" {
+                    if let Some(w) = read_attr_str(e, "w:w").and_then(|v| v.parse::<u32>().ok()) {
+                        widths.push(w);
+                    }
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -3906,6 +3910,7 @@ pub fn table_set_col_widths(
     let mut tbl_open_end: Option<usize> = None;
     let mut tbl_pr_end: Option<usize> = None;
     let mut in_tbl_pr = false;
+    let mut tbl_w_start: Option<usize> = None;
     let mut tbl_w_span: Option<ByteSpan> = None;
     let mut tbl_grid_span: Option<ByteSpan> = None;
     let mut grid_start = 0usize;
@@ -3932,11 +3937,8 @@ pub fn table_set_col_widths(
                 }
                 match e.name().as_ref() {
                     "w:tblPr" if tbl_pr_end.is_none() => in_tbl_pr = true,
-                    "w:tblW" if in_tbl_pr => {
-                        tbl_w_span = Some(ByteSpan {
-                            start: base + ev_start,
-                            end: base + ev_end,
-                        });
+                    "w:tblW" if in_tbl_pr && tbl_w_span.is_none() => {
+                        tbl_w_start = Some(base + ev_start);
                     }
                     "w:tblGrid" if tbl_grid_span.is_none() => {
                         grid_start = base + ev_start;
@@ -3953,7 +3955,7 @@ pub fn table_set_col_widths(
                     "w:tblPr" if tbl_pr_end.is_none() => {
                         tbl_pr_end = Some(base + ev_end);
                     }
-                    "w:tblW" if in_tbl_pr => {
+                    "w:tblW" if in_tbl_pr && tbl_w_span.is_none() => {
                         tbl_w_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
@@ -3980,6 +3982,14 @@ pub fn table_set_col_widths(
                     "w:tblPr" if in_tbl_pr => {
                         in_tbl_pr = false;
                         tbl_pr_end = Some(base + ev_end);
+                    }
+                    "w:tblW" if in_tbl_pr => {
+                        if let Some(start) = tbl_w_start.take() {
+                            tbl_w_span = Some(ByteSpan {
+                                start,
+                                end: base + ev_end,
+                            });
+                        }
                     }
                     "w:tblGrid" if tbl_grid_span.is_none() => {
                         tbl_grid_span = Some(ByteSpan {
@@ -5288,5 +5298,35 @@ mod tests {
         assert!(insert_out.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
         assert!(insert_out.contains("<m:oMath>"));
         wordx_span::verify_well_formed_part_xml(&insert_out).unwrap();
+    }
+
+    #[test]
+    fn table_set_col_widths_handles_paired_tbl_w_and_grid_col_elements() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tblPr><w:tblW w:w="5000" w:type="dxa"></w:tblW></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="2500"></w:gridCol><w:gridCol w:w="2500"></w:gridCol></w:tblGrid>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="2500" w:type="dxa"></w:tcW></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="2500" w:type="dxa"></w:tcW></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+
+        let updated = table_set_col_widths(doc, 0, &[3000, 5000], false, 0).unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+        wordx_span::verify_well_formed_part_xml(&updated).unwrap();
+        assert!(!updated.contains("</w:tblW>"));
+        assert!(!updated.contains("</w:gridCol>"));
+        assert!(!updated.contains("</w:tcW>"));
+        assert!(updated.contains(r#"<w:tblW w:w="8000" w:type="dxa"/>"#));
+        assert!(updated.contains(r#"<w:gridCol w:w="3000"/><w:gridCol w:w="5000"/>"#));
+        assert!(updated.contains(r#"<w:tcW w:w="3000" w:type="dxa"/>"#));
+        assert!(updated.contains(r#"<w:tcW w:w="5000" w:type="dxa"/>"#));
+
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(
+            parse_tbl_grid_col_widths(&updated, idx.tables[0].span),
+            vec![3000, 5000]
+        );
     }
 }
