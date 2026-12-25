@@ -1791,8 +1791,6 @@ mod tests {
         );
         assert!(report.dry_run);
         assert!(report.session_ids.is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1905,8 +1903,6 @@ mod tests {
         let upd1: Value = serde_json::from_str(&update_reqs[0].body).unwrap();
         assert_eq!(upd1["target"], "C7");
         assert_eq!(upd1["tags"], json!(["dataset-a", "adaptive"]));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1959,8 +1955,6 @@ mod tests {
             redact_home_with(r"C:\Users\bob\Zotero\zotero.sqlite", Some(r"C:\Users\bob")),
             r"~\Zotero\zotero.sqlite"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2153,8 +2147,6 @@ mod tests {
             );
             assert!(inst.get("firstName").is_none());
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2510,8 +2502,6 @@ mod tests {
             body["items"][0]["tags"],
             json!([{ "tag": "hist-tag" }, { "tag": "botany" }])
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2571,8 +2561,6 @@ mod tests {
         assert!(err.contains("/connector/saveItems"), "err was: {err}");
         assert!(err.contains(sent_session_id), "err was: {err}");
         assert!(err.contains("--skip-duplicates false"), "err was: {err}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

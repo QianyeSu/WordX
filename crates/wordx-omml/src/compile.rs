@@ -783,17 +783,20 @@ impl<'a> Parser<'a> {
                     parts.push(next_part);
                 }
                 Some(_) => {
-                    let last = parts.last_mut().unwrap();
-                    let extra = Expr::Run {
-                        text: mid,
-                        style: self.active_style.unwrap_or(MathRunStyle::Plain),
-                    };
-                    let merged = collapse_seq(vec![
-                        std::mem::replace(last, Expr::Seq(Vec::new())),
-                        extra,
-                        next_part,
-                    ]);
-                    *last = merged;
+                    if let Some(last) = parts.last_mut() {
+                        let extra = Expr::Run {
+                            text: mid,
+                            style: self.active_style.unwrap_or(MathRunStyle::Plain),
+                        };
+                        let merged = collapse_seq(vec![
+                            std::mem::replace(last, Expr::Seq(Vec::new())),
+                            extra,
+                            next_part,
+                        ]);
+                        *last = merged;
+                    } else {
+                        parts.push(next_part);
+                    }
                 }
             }
         }
@@ -862,24 +865,28 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_substack_cmd(&mut self) -> Result<Expr, OmmlError> {
         let mut lines = self.parse_substack_lines()?;
-        Ok(match lines.len() {
-            0 => Expr::Seq(Vec::new()),
-            1 => lines.remove(0),
-            2 => {
-                let den = lines.pop().unwrap();
-                let num = lines.pop().unwrap();
-                Expr::Frac {
+        if lines.is_empty() {
+            return Ok(Expr::Seq(Vec::new()));
+        }
+        if lines.len() == 1 {
+            return Ok(lines.pop().unwrap_or_else(|| Expr::Seq(Vec::new())));
+        }
+        if lines.len() == 2 {
+            let mut it = lines.into_iter();
+            if let (Some(num), Some(den)) = (it.next(), it.next()) {
+                return Ok(Expr::Frac {
                     num: Box::new(num),
                     den: Box::new(den),
                     no_bar: true,
-                }
+                });
             }
-            _ => Expr::Matrix(Box::new(MatrixExpr {
-                rows: lines.into_iter().map(|line| vec![line]).collect(),
-                default_align: "center",
-                col_aligns: Vec::new(),
-            })),
-        })
+            return Ok(Expr::Seq(Vec::new()));
+        }
+        Ok(Expr::Matrix(Box::new(MatrixExpr {
+            rows: lines.into_iter().map(|line| vec![line]).collect(),
+            default_align: "center",
+            col_aligns: Vec::new(),
+        })))
     }
 
     #[inline(never)]
@@ -1195,15 +1202,16 @@ impl<'a> Parser<'a> {
 }
 
 fn collapse_seq(items: Vec<Expr>) -> Expr {
-    let non_empty: Vec<Expr> = items
+    let mut non_empty: Vec<Expr> = items
         .into_iter()
         .filter(|e| !matches!(e, Expr::Seq(v) if v.is_empty()))
         .collect();
-    if non_empty.len() == 1 {
-        non_empty.into_iter().next().unwrap()
-    } else {
-        Expr::Seq(non_empty)
+    if non_empty.len() == 1
+        && let Some(single) = non_empty.pop()
+    {
+        return single;
     }
+    Expr::Seq(non_empty)
 }
 
 fn is_empty_expr(expr: &Expr) -> bool {

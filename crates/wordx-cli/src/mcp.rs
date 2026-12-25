@@ -1197,8 +1197,9 @@ impl McpDocCache {
             .entries
             .iter()
             .position(|e| e.doc.canonical_path == canon)?;
-        if self.entries[pos].doc.fingerprint == fp {
-            let entry = self.entries.remove(pos).unwrap();
+        if self.entries[pos].doc.fingerprint == fp
+            && let Some(entry) = self.entries.remove(pos)
+        {
             let doc = Arc::clone(&entry.doc);
             self.entries.push_back(entry);
             self.hits += 1;
@@ -1217,8 +1218,9 @@ impl McpDocCache {
             .iter()
             .position(|e| e.doc.canonical_path == canon)
         {
-            if self.entries[pos].doc.fingerprint == fp {
-                let entry = self.entries.remove(pos).unwrap();
+            if self.entries[pos].doc.fingerprint == fp
+                && let Some(entry) = self.entries.remove(pos)
+            {
                 let doc = Arc::clone(&entry.doc);
                 self.entries.push_back(entry);
                 self.hits += 1;
@@ -2655,8 +2657,8 @@ fn dispatch_tool_with_hashes(
                 || opt_str(args, "textbox_anchor").is_some();
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let cached = doc_cache.get_or_load(&file)?;
-            let owned_xml: Option<String>;
-            let owned_idx: Option<DocumentIndex>;
+            let mut owned_xml: Option<String> = None;
+            let mut owned_idx: Option<DocumentIndex> = None;
             let (doc_xml, idx): (&str, &DocumentIndex) = if part_path == "word/document.xml" {
                 (&cached.doc_xml, &cached.doc_index)
             } else {
@@ -2665,9 +2667,10 @@ fn dispatch_tool_with_hashes(
                     .read_part_string(&part_path)
                     .map_err(|e| e.to_string())?;
                 let parsed = DocumentIndex::parse(&part_xml).map_err(|e| e.to_string())?;
-                owned_xml = Some(part_xml);
-                owned_idx = Some(parsed);
-                (owned_xml.as_deref().unwrap(), owned_idx.as_ref().unwrap())
+                (
+                    owned_xml.insert(part_xml).as_str(),
+                    owned_idx.insert(parsed),
+                )
             };
             if let Some(mode) = textbox_mode {
                 match mode {
@@ -9619,8 +9622,6 @@ mod tests {
                 assert!(!p.to_string_lossy().starts_with(r"\\?\"));
             }
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9691,8 +9692,6 @@ mod tests {
         let long_tail = "a".repeat(260);
         let long_verb = PathBuf::from(format!(r"\\?\D:\synthetic\{long_tail}.docx"));
         assert_eq!(normalize_canonical_path(long_verb.clone()), long_verb);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9765,8 +9764,6 @@ mod tests {
                 .unwrap()
                 .contains("outside allowed MCP sandbox")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9862,8 +9859,6 @@ mod tests {
         assert!(stats_text.starts_with("<untrusted_docx_content>\n"));
         assert!(stats_text.ends_with("\n</untrusted_docx_content>"));
         assert!(stats_text.contains("\"en_words\":3"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10003,8 +9998,6 @@ mod tests {
         assert_eq!(rev_page["offset"], 2);
         assert_eq!(rev_page["returned"], 3);
         assert_eq!(rev_page["next_offset"], 5);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10094,8 +10087,6 @@ mod tests {
         assert_eq!(list_val["sections"].as_array().unwrap().len(), 2);
         assert_eq!(list_val["sections"][0]["headers"][0]["shared"], false);
         assert_eq!(list_val["sections"][1]["headers"][0]["shared"], false);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10226,8 +10217,6 @@ mod tests {
             serde_json::from_str(r7["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(val_out["ok"], true);
         assert!(val_out["bookmark_errors"].as_array().unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10362,8 +10351,6 @@ mod tests {
             serde_json::from_str(r8["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(lrest["new_num_id"], 2);
         assert_eq!(lrest["paragraphs_updated"], 2);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10559,8 +10546,6 @@ mod tests {
         let val_out: Value =
             serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(val_out["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10697,8 +10682,6 @@ mod tests {
         assert!(r1_text.contains("doc one"));
         let r4_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(r4_text.contains("doc updated"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10888,8 +10871,6 @@ mod tests {
             .unwrap();
         let fp_blob_tail = DocFingerprint::from_path(&blob_path).unwrap();
         assert_ne!(fp_blob_base.head_tail_sha256, fp_blob_tail.head_tail_sha256);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11080,8 +11061,6 @@ mod tests {
                 .map(|e| e.tracked_bytes)
                 .sum::<usize>()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11275,8 +11254,6 @@ mod tests {
         let val_out: Value =
             serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(val_out["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11387,8 +11364,6 @@ mod tests {
             serde_json::from_str(l4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(insp["paragraphs"][0]["page_break_before"], true);
         assert_eq!(insp["paragraphs"][0]["widow_control"], false);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11445,8 +11420,6 @@ mod tests {
         assert_eq!(val["ok"], true);
         let r4: Value = serde_json::from_str(lines[3]).unwrap();
         assert_eq!(r4["result"]["isError"], false);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11593,8 +11566,6 @@ mod tests {
         assert_eq!(audit["stale_items"][0]["key"], "smith2020");
         assert_eq!(audit["uncited_items"].as_array().unwrap().len(), 1);
         assert_eq!(audit["uncited_items"][0]["key"], "lee2022");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11736,8 +11707,6 @@ mod tests {
             assert!(!text.contains("<untrusted_docx_content>"));
             let _: Value = serde_json::from_str(text).unwrap();
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11897,7 +11866,6 @@ mod tests {
         }
 
         let _ = fs::remove_file(&outside_file);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12099,8 +12067,6 @@ mod tests {
             a2["is_clean"], true,
             "expected clean audit after repair: {a2}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12168,8 +12134,6 @@ mod tests {
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12269,8 +12233,6 @@ mod tests {
         assert_eq!(r4_json["text"], "Final Box");
         assert_eq!(r4_json["fallback_text"], "Final Box");
         assert_eq!(r4_json["choice_fallback_in_sync"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12374,8 +12336,6 @@ mod tests {
                 .unwrap()
                 .contains("Zotero SQLite")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12463,8 +12423,6 @@ mod tests {
         assert_eq!(cold_search["items"], warm_search["items"]);
         assert_eq!(cold_search["items"][0]["para_idx"], 1);
         assert_eq!(cold_search["items"][0]["in_table"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12573,8 +12531,6 @@ mod tests {
             resps[3]["result"]["structuredContent"]["code"],
             "CONFLICT_SHA256"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12676,8 +12632,6 @@ mod tests {
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12763,8 +12717,6 @@ mod tests {
         assert_eq!(r2["report"]["minus_fixed"], 1);
         assert_eq!(r2["report"]["ascii_minus_remaining"], 0);
         assert!(r2["report"]["warnings"].as_array().unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12872,8 +12824,6 @@ mod tests {
                 "{var_tok} should stay italic: {doc_after}"
             );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12984,8 +12934,6 @@ mod tests {
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13210,8 +13158,6 @@ mod tests {
 
         // 8: delete_row with allow_citation_delete=true succeeds
         assert_eq!(resps[7]["result"]["isError"], false, "{}", resps[7]);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13342,8 +13288,6 @@ mod tests {
                 .unwrap();
         assert_eq!(val["ok"], true);
         assert_eq!(val["security_audit"]["is_clean"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13436,8 +13380,6 @@ mod tests {
                 .any(|i| i["code"].as_str().unwrap_or("").starts_with("SUB")),
             "expected zero SUB* issues after sanitize, got {after:?}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13618,8 +13560,6 @@ mod tests {
         let doc_xml = final_pkg.read_part_string("word/document.xml").unwrap();
         assert!(doc_xml.contains("Smith, J. (2024a). Arctic Feedback."));
         assert!(doc_xml.contains("Smith, J. (2024b). Zonal Winds."));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13726,8 +13666,6 @@ mod tests {
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13889,8 +13827,6 @@ mod tests {
 
         let back_ris = wordx_cite::BibFileBackend::open(&out_ris).unwrap();
         assert_eq!(back_ris.entries().len(), 2);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14012,8 +13948,6 @@ mod tests {
             .unwrap();
         let val: Value = serde_json::from_str(val_json_str).unwrap();
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14143,8 +14077,6 @@ mod tests {
                     .unwrap()
                     .contains("updateFields")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14245,8 +14177,6 @@ mod tests {
         let final_doc = final_pkg.read_part_string("word/document.xml").unwrap();
         assert!(final_doc.contains(r#"<w:endnoteReference w:id="1"/>"#));
         assert!(final_doc.contains(r#"<w:numRestart w:val="eachSect"/>"#));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14462,7 +14392,6 @@ mod tests {
         assert!(doc_xml.contains("Mock BBT Discovery"));
 
         let _ = closed_handle.join();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14535,8 +14464,6 @@ mod tests {
         let items = lint_val["items"].as_array().unwrap();
         assert!(items.iter().any(|i| i["code"] == "XREF001"), "{lint_val:?}");
         assert!(items.iter().any(|i| i["code"] == "XREF002"), "{lint_val:?}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14621,8 +14548,6 @@ mod tests {
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14769,8 +14694,6 @@ mod tests {
             .unwrap();
         let val: Value = serde_json::from_str(val_json_str).unwrap();
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14919,8 +14842,6 @@ mod tests {
         assert!(!unl_doc.contains("ADDIN ZOTERO_ITEM"));
         assert!(unl_doc.contains("(Zephyr, 2020)"));
         assert!(unl_doc.contains("(Quasar, 2023)"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14995,8 +14916,6 @@ mod tests {
                 .unwrap()
                 .contains("<w:pgBorders")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15085,8 +15004,6 @@ mod tests {
                 .unwrap();
         assert_eq!(info_v["installed"], true);
         assert_eq!(info_v["citation_format"], "numeric");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15241,7 +15158,6 @@ mod tests {
         assert!(!styles_dir.join("mcp-mock.csl").exists());
 
         handle.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15451,8 +15367,6 @@ mod tests {
         assert_eq!(live_rep["skipped_count"], 1);
         assert_eq!(live_rep["session_ids"].as_array().unwrap().len(), 1);
         assert_eq!(rw_resps[1]["result"]["isError"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15572,8 +15486,6 @@ mod tests {
                 val.part_errors
             );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15748,8 +15660,6 @@ mod tests {
                 .unwrap()
                 .contains("# Revision Summary")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15910,8 +15820,6 @@ mod tests {
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true, "{}", val);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16037,8 +15945,6 @@ mod tests {
         assert!(doc_xml.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
         let settings_xml = after.read_part_string("word/settings.xml").unwrap();
         assert!(settings_xml.contains(r#"<w:updateFields w:val="true"/>"#));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16226,8 +16132,6 @@ mod tests {
             .collect();
         assert_eq!(ro_resps[0]["result"]["isError"], false);
         assert_eq!(ro_resps[1]["result"]["isError"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16418,8 +16322,6 @@ mod tests {
                 .unwrap();
         assert_eq!(opt_rep["settings_created"], true);
         assert_eq!(opt_rep["update_fields_enabled"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16552,8 +16454,6 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "FONT002" && i.message.contains("UnembeddedFancy"))
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16660,7 +16560,6 @@ mod tests {
             &cfg,
         )
         .unwrap();
-        let _ = fs::remove_dir_all(&outside_dir);
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -16692,8 +16591,6 @@ mod tests {
             );
             assert_eq!(wordx_cite::redact_home_path(&sample), "~/figures/fig4.png");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16806,8 +16703,6 @@ mod tests {
         assert!(p0_xml.contains(r#"<w:t xml:space="preserve">Here we </w:t>"#));
         assert!(p1_xml.contains("<w:delText>Here we analyze weak trends</w:delText>"));
         assert!(p1_xml.contains("<w:t>Here we quantify weak trends</w:t>"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16884,8 +16779,6 @@ mod tests {
         let items = lint["items"].as_array().unwrap();
         assert!(items.iter().any(|i| i["code"] == "CITE_NAKED_SUPERSCRIPT"));
         assert!(items.iter().any(|i| i["code"] == "FMT_SUPERSCRIPT_LEAK"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17053,8 +16946,6 @@ mod tests {
             serde_json::from_str(resps[5]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true, "{}", val);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17129,8 +17020,6 @@ mod tests {
         assert!(items.iter().any(|i| i["code"] == "ACR001"), "{items:?}");
         assert!(items.iter().any(|i| i["code"] == "ACR002"), "{items:?}");
         assert!(items.iter().any(|i| i["code"] == "SYM001"), "{items:?}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17338,8 +17227,6 @@ mod tests {
                 .unwrap();
         assert_eq!(r5["merged_paragraphs"], 0);
         assert_eq!(r5["comments_imported"], 1);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17526,8 +17413,6 @@ mod tests {
         assert!(ed_xml_after.contains("Main Fig. 1"));
         assert!(ed_xml_after.contains("Figs. 2–3") || ed_xml_after.contains("Figs. 2\u{2013}3"));
         assert!(ed_xml_after.contains("Extended Data Fig. 1"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17701,8 +17586,6 @@ mod tests {
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true, "{val}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17767,8 +17650,6 @@ mod tests {
         .unwrap();
         let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
         assert_eq!(resp["result"]["isError"], false, "{resp}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -17877,8 +17758,6 @@ mod tests {
             .unwrap();
         assert!(!converted_xml.contains("<w:tbl"));
         assert!(converted_xml.contains("Alpha") && converted_xml.contains("Beta"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18048,8 +17927,6 @@ mod tests {
                 .unwrap()
                 .contains("Hidden note")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn encode_utf16_le_with_bom(text: &str) -> Vec<u8> {
@@ -18223,8 +18100,6 @@ mod tests {
                 .unwrap()
                 .contains("Stale cached marker")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18337,8 +18212,6 @@ mod tests {
         }
         let read_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(read_txt.contains("Ada Lovelace"), "{read_txt}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18514,8 +18387,6 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), src_before);
         assert_eq!(resps3[1]["result"]["isError"], false, "{}", resps3[1]);
         assert!(exported_md.exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18799,8 +18670,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(val_payload["ok"], true, "{val_payload}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -19204,8 +19073,6 @@ mod tests {
                 .unwrap()
                 .contains("updateFields")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -19440,8 +19307,6 @@ mod tests {
                     .unwrap()
                     .contains("updateFields")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -19699,8 +19564,6 @@ mod tests {
             serde_json::from_str(resps2[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(v_val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -19794,8 +19657,6 @@ mod tests {
         assert!(!xml.contains("<w:w w:val="));
         assert!(xml.contains(r#"w:before="0""#));
         assert!(xml.contains(r#"w:after="120""#));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -20292,8 +20153,6 @@ mod tests {
             rw_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
             "{rw_resp}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -20551,9 +20410,6 @@ mod tests {
             &json!({ "action": "split", "file": &doc_s, "out_dir": split_dir.display().to_string() }),
         );
         assert_eq!(cache.cache_stats().entries, 0);
-
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&outside_dir);
     }
 
     #[test]
@@ -20824,8 +20680,6 @@ mod tests {
                 "{r}"
             );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -21743,7 +21597,6 @@ mod tests {
         assert_eq!(tool_definitions().len(), 50);
 
         let _ = fs::remove_file(&outside_existing);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -21914,8 +21767,6 @@ mod tests {
         let pkg4 = DocxPackage::open(&out_batch).unwrap();
         let xml4 = pkg4.read_part_string("word/document.xml").unwrap();
         assert!(xml4.contains(r#"<w:vertAlign w:val="superscript"/>"#));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -22040,7 +21891,5 @@ mod tests {
 
         let val = parse_body(6);
         assert_eq!(val["ok"], true);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

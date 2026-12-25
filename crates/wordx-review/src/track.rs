@@ -374,8 +374,10 @@ where
     let last_run = &cluster.runs[last_idx];
     let span_start_offset = run_offsets[first_idx].0;
     let span_end_offset = run_offsets[last_idx].1.min(cluster.combined_text.len());
-    let first_m_start = ranges.first().unwrap().0;
-    let last_m_end = ranges.last().unwrap().1;
+    let (Some(&(first_m_start, _)), Some(&(_, last_m_end))) = (ranges.first(), ranges.last())
+    else {
+        return Ok(());
+    };
 
     let at_ins_start = first_m_start == span_start_offset
         && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
@@ -498,9 +500,13 @@ pub(crate) fn build_split_ins_marker_patch(
 
 #[inline]
 pub(crate) fn cluster_byte_span(cluster: &EditableCluster) -> ByteSpan {
-    ByteSpan {
-        start: cluster.runs.first().unwrap().run_span.start,
-        end: cluster.runs.last().unwrap().run_span.end,
+    if let (Some(first), Some(last)) = (cluster.runs.first(), cluster.runs.last()) {
+        ByteSpan {
+            start: first.run_span.start,
+            end: last.run_span.end,
+        }
+    } else {
+        ByteSpan { start: 0, end: 0 }
     }
 }
 
@@ -684,8 +690,9 @@ pub(crate) fn patch_cluster_deletion(
     }
     let del_xml = tb.wrap_deletion(&del_runs)?;
 
-    let first = cluster.runs.first().unwrap();
-    let last = cluster.runs.last().unwrap();
+    let (Some(first), Some(last)) = (cluster.runs.first(), cluster.runs.last()) else {
+        return Ok(false);
+    };
     if let Some(ins) = &cluster.ins_wrapper {
         let (span, repl) = wrap_split_ins_single_replacement(
             ins,

@@ -87,6 +87,10 @@ pub fn install_broken_pipe_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         if is_broken_pipe_panic_payload(info.payload()) {
             #[cfg(panic = "abort")]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "exit 0 cleanly on stdout BrokenPipe under panic=abort where catch_unwind cannot run"
+            )]
             std::process::exit(0);
             #[cfg(not(panic = "abort"))]
             return;
@@ -447,9 +451,8 @@ mod tests {
     fn write_hashes_attach_preserves_existing_keys_and_handles_dry_run() {
         use std::path::PathBuf;
 
-        let dir =
-            std::env::temp_dir().join(format!("wordx_output_hash_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_output_hash_test");
+        let dir = _dir_guard.path();
         let file = dir.join("sample.docx");
         std::fs::write(&file, b"dummy docx payload").unwrap();
         let disk_hash = sha256_file_hex(&file).unwrap();
@@ -488,7 +491,5 @@ mod tests {
         let dry_merged = attach_write_hashes(&payload, &dry).unwrap();
         assert_eq!(dry_merged["sha256_before"], disk_hash);
         assert!(dry_merged["sha256_after"].is_null());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

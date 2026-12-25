@@ -1005,7 +1005,10 @@ pub fn merge_zotero_citation_fields_in_parts(
                     let mut run = vec![indices[i]];
                     let mut j = i + 1;
                     while j < indices.len() {
-                        let prev_f = &part.zotero_fields[*run.last().unwrap()].field;
+                        let Some(&last_run_idx) = run.last() else {
+                            break;
+                        };
+                        let prev_f = &part.zotero_fields[last_run_idx].field;
                         let next_f = &part.zotero_fields[indices[j]].field;
                         // Ensure no non-Zotero field sits between prev_f and next_f.
                         let interleaved_other_field = part.index.fields.iter().any(|f| {
@@ -1626,8 +1629,9 @@ fn sync_zotero_citation_previews_in_parts_internal(
                 .map(|s| s.to_string());
             let run_style = extract_field_run_style(field_slice);
             update_payload_properties(&mut pf.payload, &new_label, superscript);
-            if let Some(disp_region) = disp_region_opt {
-                let sep_span = pf.field.separate_run_span.expect("checked Some above");
+            if let (Some(disp_region), Some(sep_span)) =
+                (disp_region_opt, pf.field.separate_run_span)
+            {
                 let instr_region = ByteSpan {
                     start: pf.field.begin_run_span.end,
                     end: sep_span.start,
@@ -4419,10 +4423,11 @@ fn decode_csl_html_entities(segment: &str) -> String {
             }
             out.push('&');
             i += 1;
-        } else {
-            let ch = segment[i..].chars().next().unwrap();
+        } else if let Some(ch) = segment[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
+        } else {
+            break;
         }
     }
     out
@@ -4474,9 +4479,10 @@ fn parse_csl_inline_segments(text: &str, base: CslStyleState) -> Vec<CslStyledSe
                 continue;
             }
             pos += 1;
-        } else {
-            let ch = text[pos..].chars().next().unwrap();
+        } else if let Some(ch) = text[pos..].chars().next() {
             pos += ch.len_utf8();
+        } else {
+            break;
         }
     }
 

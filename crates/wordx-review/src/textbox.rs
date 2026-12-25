@@ -45,11 +45,11 @@ impl TextboxSelector {
             count += 1;
         }
 
-        match count {
-            0 => Err(ReviewError::Edit(
+        match (count, chosen) {
+            (1, Some(sel)) => Ok(sel),
+            (0, _) => Err(ReviewError::Edit(
                 "must specify one textbox selector: --idx, --id, --name, or --anchor".into(),
             )),
-            1 => Ok(chosen.unwrap()),
             _ => Err(ReviewError::Edit(
                 "specify only one textbox selector (--idx, --id, --name, or --anchor)".into(),
             )),

@@ -109,7 +109,7 @@ pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
 
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
-    while i < raw.len() {
+    while let Some(ch) = raw[i..].chars().next() {
         let prev_ok = is_home_boundary(raw[..i].chars().next_back());
         if prev_ok {
             if let Some(matched_len) = match_windows_home_at(&raw[i..], trimmed) {
@@ -118,7 +118,6 @@ pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
                 continue;
             }
         }
-        let ch = raw[i..].chars().next().expect("valid char boundary");
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -2221,8 +2220,6 @@ mod tests {
                 assert!(!redacted.contains(trimmed));
             }
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2388,8 +2385,6 @@ mod tests {
             "china-national-standard-gb-t-7714-2015-author-date"
         );
         assert_eq!(r_ay.preview_style, PreviewCiteStyle::Gbt7714AuthorYear);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2461,8 +2456,6 @@ mod tests {
         let merged = scan_installed_csl_styles_in_dirs(&[zotero_styles, fallback_styles]).unwrap();
         let slugs: Vec<&str> = merged.iter().map(|s| s.slug.as_str()).collect();
         assert_eq!(slugs, vec!["ieee", "nature"]);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2629,7 +2622,6 @@ mod tests {
         assert!(remove_csl_style("custom-hydro", Some(&styles_dir), false).is_err());
 
         handle.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2890,7 +2882,6 @@ mod tests {
         assert!(styles_dir.join(format!("{cjk_slug}.csl")).is_file());
 
         handle.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -2913,7 +2904,5 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(outside_file.is_file());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

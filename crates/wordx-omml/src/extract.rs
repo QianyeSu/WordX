@@ -354,7 +354,9 @@ fn render_plain_run_into(run_text: &str, out: &mut String) {
     let mut i = 0usize;
     let n = run_text.len();
     while i < n {
-        let ch = run_text[i..].chars().next().unwrap();
+        let Some(ch) = run_text[i..].chars().next() else {
+            break;
+        };
         if !is_mathrm_letter(ch) {
             out.push(ch);
             i += ch.len_utf8();
@@ -366,7 +368,9 @@ fn render_plain_run_into(run_text: &str, out: &mut String) {
         let mut prev_ch = ch;
         while end < n {
             let rest = &run_text[end..];
-            let nc = rest.chars().next().unwrap();
+            let Some(nc) = rest.chars().next() else {
+                break;
+            };
             if is_mathrm_letter(nc) || nc.is_ascii_digit() {
                 end += nc.len_utf8();
                 prev_ch = nc;

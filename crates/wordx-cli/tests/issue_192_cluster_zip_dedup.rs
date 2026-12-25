@@ -160,6 +160,4 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
         .output()
         .unwrap();
     assert_eq!(out_val.status.code(), Some(0));
-
-    let _ = fs::remove_dir_all(&dir);
 }

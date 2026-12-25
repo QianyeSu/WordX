@@ -397,18 +397,9 @@ pub fn repair_citations_in_parts_with_options(
             ));
             continue;
         }
-        if pf.separate_run_span.is_none() || pf.end_run_span.is_none() || is_simple {
-            let final_disp = target_display_opt
-                .clone()
-                .unwrap_or_else(|| pf.display_text.clone());
-            let rebuilt =
-                build_field_xml_from_payload(&pf.payload, &final_disp, superscript, &run_style)?;
-            let replacement = preserve_markers_around_field(field_slice, rebuilt);
-            part_patches[pf.part_idx].replace(pf.full_span, replacement);
-            patched_this_field = true;
-        } else {
-            let sep_span = pf.separate_run_span.expect("checked Some above");
-            let end_span = pf.end_run_span.expect("checked Some above");
+        if let (Some(sep_span), Some(end_span)) = (pf.separate_run_span, pf.end_run_span)
+            && !is_simple
+        {
             if pf.begin_run_span.end > sep_span.start || sep_span.end > end_span.start {
                 report.warnings.push(format!(
                     "{}: field {} has overlapping field spans; skipped",
@@ -475,6 +466,15 @@ pub fn repair_citations_in_parts_with_options(
                     patched_this_field = true;
                 }
             }
+        } else {
+            let final_disp = target_display_opt
+                .clone()
+                .unwrap_or_else(|| pf.display_text.clone());
+            let rebuilt =
+                build_field_xml_from_payload(&pf.payload, &final_disp, superscript, &run_style)?;
+            let replacement = preserve_markers_around_field(field_slice, rebuilt);
+            part_patches[pf.part_idx].replace(pf.full_span, replacement);
+            patched_this_field = true;
         }
 
         if !patched_this_field {
@@ -672,8 +672,7 @@ pub fn sanitize_zotero_json_rtf_escapes(raw: &str) -> (String, usize) {
     let mut i = 0usize;
     let bytes = raw.as_bytes();
 
-    while i < raw.len() {
-        let ch = raw[i..].chars().next().expect("valid utf8 boundary");
+    while let Some(ch) = raw[i..].chars().next() {
         let ch_len = ch.len_utf8();
 
         if !in_string {
@@ -699,7 +698,9 @@ pub fn sanitize_zotero_json_rtf_escapes(raw: &str) -> (String, usize) {
                 i += 1;
                 continue;
             }
-            let next = raw[i + 1..].chars().next().expect("valid utf8 boundary");
+            let Some(next) = raw[i + 1..].chars().next() else {
+                break;
+            };
             let next_len = next.len_utf8();
             let rest_from_next = &raw[i + 1..];
 

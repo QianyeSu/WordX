@@ -2369,21 +2369,20 @@ impl DocumentIndex {
                             }
                         }
                         "m:oMath" => {
-                            if let Some(last) = math_stack.last() {
-                                if !last.is_display {
-                                    let m = math_stack.pop().unwrap();
-                                    math_spans.push(MathSpan {
-                                        index: m.index,
-                                        span: ByteSpan {
-                                            start: m.start,
-                                            end: ev_end,
-                                        },
-                                        is_display: false,
-                                        para_idx: m.para_idx,
-                                        wrapped_in_revision: m.wrapped_in_revision,
-                                        contains_slash_text: m.contains_slash_text,
-                                    });
-                                }
+                            if math_stack.last().is_some_and(|last| !last.is_display)
+                                && let Some(m) = math_stack.pop()
+                            {
+                                math_spans.push(MathSpan {
+                                    index: m.index,
+                                    span: ByteSpan {
+                                        start: m.start,
+                                        end: ev_end,
+                                    },
+                                    is_display: false,
+                                    para_idx: m.para_idx,
+                                    wrapped_in_revision: m.wrapped_in_revision,
+                                    contains_slash_text: m.contains_slash_text,
+                                });
                             }
                         }
                         "w:p" => {

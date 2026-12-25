@@ -72,9 +72,12 @@ fn patch_cell_paragraphs_preserving_nested_tables(
     offset_base: usize,
     rebuilt_paras: String,
 ) {
-    if cell.has_nested_table && !cell.nested_table_spans.is_empty() {
-        let first_nested = cell.nested_table_spans[0];
-        let last_nested = *cell.nested_table_spans.last().unwrap();
+    if cell.has_nested_table
+        && let (Some(&first_nested), Some(&last_nested)) = (
+            cell.nested_table_spans.first(),
+            cell.nested_table_spans.last(),
+        )
+    {
         let leading: Vec<&ByteSpan> = cell
             .paragraph_spans
             .iter()
@@ -443,9 +446,10 @@ pub fn table_insert_row(
 
     let (template_row, insert_offset) = if before_row < rows.len() {
         (&rows[before_row], rows[before_row].span.start)
-    } else {
-        let last = rows.last().unwrap();
+    } else if let Some(last) = rows.last() {
         (last, last.span.end)
+    } else {
+        return Err(ReviewError::Edit(format!("table {table_idx} has 0 rows")));
     };
 
     if cells.len() != template_row.cells.len() {
@@ -1203,12 +1207,14 @@ pub fn table_style_preset(
                         in_tr_pr = true;
                         cur_tr_pr_start = base + ev_start;
                     }
-                    "w:tc" if cur_row_idx.is_some() => {
-                        cur_cell = Some(CellBorderSlot {
-                            row_idx: cur_row_idx.unwrap(),
-                            tc_open_end: base + ev_end,
-                            tc_pr: None,
-                        });
+                    "w:tc" => {
+                        if let Some(row_idx) = cur_row_idx {
+                            cur_cell = Some(CellBorderSlot {
+                                row_idx,
+                                tc_open_end: base + ev_end,
+                                tc_pr: None,
+                            });
+                        }
                     }
                     "w:tcPr" if cur_cell.is_some() => {
                         if let Some(ref mut cell) = cur_cell {
@@ -4149,7 +4155,11 @@ pub fn toggle_checkbox(
 
     let p_idx = matches[0];
     let text = &index.paragraphs[p_idx].final_text;
-    let label_pos = text.find(label).unwrap();
+    let Some(label_pos) = text.find(label) else {
+        return Err(ReviewError::Edit(format!(
+            "label '{label}' not found in paragraph p{p_idx}"
+        )));
+    };
     let before = &text[..label_pos];
 
     let target_box = if checked { '□' } else { '☑' };

@@ -27,6 +27,13 @@ VOLUMES_NON_RAMDISK_RE = re.compile(re.escape(VOLUMES_PREFIX) + r"(?!\$\{VOLUME_
 
 PRIVACY_SCAN_ROOTS = ("crates", "docs", "npm", "tools", ".github")
 UNCONDITIONAL_DEAD_CODE_RE = re.compile(r"#!?\[\s*allow\([^)]*\bdead_code\b")
+ALLOW_SAFETY_CLIPPY_RE = re.compile(
+    r"\ballow\([^)]*clippy::(?:"
+    r"panic|panic_in_result_fn|unwrap_used|expect_used|"
+    r"undocumented_unsafe_blocks|checked_conversions|"
+    r"disallowed_methods|todo|unimplemented"
+    r")\b"
+)
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit|round)(?:[_\d]|\b)")
 OVERSIZED_FILE_LINE_THRESHOLD = 3000
 
@@ -109,6 +116,12 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> list[str]:
         if UNCONDITIONAL_DEAD_CODE_RE.search(code):
             errors.append(
                 f"new unconditional #[allow(dead_code)] in PR diff: {path_str}:{lineno}: {line.strip()}"
+            )
+        if ALLOW_SAFETY_CLIPPY_RE.search(code):
+            errors.append(
+                f"new bare #[allow(clippy::...)] safety suppression in PR diff "
+                f"(fix the site or use #[expect(clippy::..., reason = \"...\")]): "
+                f"{path_str}:{lineno}: {line.strip()}"
             )
         if RUST_MILESTONE_TEST_RE.search(code):
             errors.append(
@@ -770,6 +783,32 @@ def run_self_test() -> None:
             "crates/wordx-cli/src/mcp.rs",
             "12",
             "    // Do not use #[allow(dead_code)] here",
+        )
+        == []
+    )
+    for bad_allow in (
+        "    #[allow(clippy::unwrap_used)]",
+        "#[allow(clippy::panic, clippy::expect_used)]",
+        "#![allow(clippy::undocumented_unsafe_blocks)]",
+        "#[allow(clippy::checked_conversions)]",
+        "#[allow(clippy::disallowed_methods)]",
+        "#[allow(clippy::panic_in_result_fn)]",
+    ):
+        errs = check_diff_added_line("crates/wordx-pkg/src/atomic.rs", "42", bad_allow)
+        assert errs, f"expected bare safety Clippy allow rejection for {bad_allow}"
+    assert (
+        check_diff_added_line(
+            "crates/wordx-pkg/src/atomic.rs",
+            "43",
+            '#[expect(clippy::disallowed_methods, reason = "test fixture cleanup")]',
+        )
+        == []
+    )
+    assert (
+        check_diff_added_line(
+            "crates/wordx-pkg/src/atomic.rs",
+            "44",
+            "    // Do not use #[allow(clippy::unwrap_used)] here",
         )
         == []
     )

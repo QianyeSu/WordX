@@ -2550,8 +2550,8 @@ fn build_bib_ind_xml(existing: Option<&str>, hanging_twips: u32) -> (String, boo
             }
         }
     }
-    if already_matches {
-        return (existing.unwrap().to_string(), false);
+    if already_matches && let Some(existing_str) = existing {
+        return (existing_str.to_string(), false);
     }
     attrs.insert("w:left".to_string(), target_str.clone());
     attrs.insert("w:hanging".to_string(), target_str);

@@ -739,6 +739,10 @@ impl TempSnapshotDir {
 }
 
 impl Drop for TempSnapshotDir {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Drop cleanup of TempSnapshotDir's own private snapshot directory"
+    )]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -3032,8 +3036,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         .unwrap();
         assert_eq!(found.db_path, db_file);
         assert!(found.source.starts_with("prefs.js"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3063,7 +3065,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert_eq!(exact[0].first_author, "Frierson");
 
         drop(backend);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3216,7 +3217,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert_eq!(bulk_hit[0].key, "BULK1777");
 
         drop(backend);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3276,7 +3276,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert!(err.to_string().contains("not found"));
 
         drop(backend);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3496,7 +3495,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             perms.set_mode(0o644);
             let _ = fs::set_permissions(&db_file, perms);
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3690,7 +3688,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert_eq!(rep_fast.stale_items.len(), 1);
 
         drop(backend);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3772,7 +3769,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         );
 
         drop(backend);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4283,7 +4279,6 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             authors[2],
             json!({ "literal": "World Health Organization" })
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4332,6 +4327,5 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert!(keys.contains("EXTKEY42"));
 
         drop(backend);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

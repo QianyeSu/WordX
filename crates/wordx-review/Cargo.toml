@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "Comments parser, Track Changes builders, surgical editors, accept-all, and academic linter for wordx"
 
+[lints]
+workspace = true
+
 [dependencies]
 quick-xml.workspace = true
 regex.workspace = true

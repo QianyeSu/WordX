@@ -221,8 +221,6 @@ fn cli_sync_preview_apa7_disambiguates_teams_and_collapses_same_author() {
     assert!(updated_doc_xml.contains("(Smith, Jones, et al., 2024; Smith, Brown, et al., 2024)"));
     assert!(updated_doc_xml.contains("(Taylor, 2024a, 2024b)"));
     assert!(updated_doc_xml.contains("(Adams, 2020, 2021)"));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -351,8 +349,6 @@ fn cli_sync_preview_numeric_preserves_prefix_label_locator_and_suffix() {
     assert!(read_text.contains("[1, p. 42]"));
     assert!(read_text.contains("[see 2, sec. 3]"));
     assert!(read_text.contains("[1–3]"));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -498,6 +494,4 @@ fn zotero_free_e2e_bib_inject_bib_init_csl_sync_preview_validate_and_unlink() {
     assert!(!final_xml.contains("ADDIN ZOTERO_BIBL"));
     assert!(final_xml.contains("Smith, A. &amp; Doe, B."));
     assert!(final_xml.contains("100\u{2013}8"));
-
-    let _ = fs::remove_dir_all(&dir);
 }

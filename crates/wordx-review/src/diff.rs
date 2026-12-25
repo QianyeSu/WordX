@@ -1193,8 +1193,10 @@ fn patch_cluster_diff(
         }
     }
 
-    let first_run = old_cluster.runs.first().unwrap();
-    let last_run = old_cluster.runs.last().unwrap();
+    let (Some(first_run), Some(last_run)) = (old_cluster.runs.first(), old_cluster.runs.last())
+    else {
+        return Ok(());
+    };
 
     if let Some(ins) = ins_wrapper {
         let at_start = first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();

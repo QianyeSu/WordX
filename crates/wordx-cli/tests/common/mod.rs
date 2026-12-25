@@ -17,7 +17,6 @@ impl TempDirGuard {
             nanos,
             seq
         ));
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -37,6 +36,10 @@ impl AsRef<Path> for TempDirGuard {
 }
 
 impl Drop for TempDirGuard {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture directory cleanup on drop"
+    )]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }

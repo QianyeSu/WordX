@@ -1256,8 +1256,8 @@ pub fn search_docx_parts_with_scope(
         } else {
             None
         };
-        let owned_xml: Option<String>;
-        let owned_idx: Option<DocumentIndex>;
+        let mut owned_xml: Option<String> = None;
+        let mut owned_idx: Option<DocumentIndex> = None;
         let (doc_xml, doc_idx): (&str, &DocumentIndex) = if target == "word/document.xml"
             && let Some((cached_xml, cached_idx)) = cached_doc
         {
@@ -1265,9 +1265,7 @@ pub fn search_docx_parts_with_scope(
         } else {
             let xml = pkg.read_part_string(&target).map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
-            owned_xml = Some(xml);
-            owned_idx = Some(idx);
-            (owned_xml.as_deref().unwrap(), owned_idx.as_ref().unwrap())
+            (owned_xml.insert(xml).as_str(), owned_idx.insert(idx))
         };
 
         let mut indices = scope
@@ -5334,12 +5332,11 @@ pub fn cmd_locate_with_scope_and_bridge(
     json_out: bool,
     test_bridge: Option<&dyn WordBridge>,
 ) -> Result<(), String> {
-    let owned_bridge = if test_bridge.is_none() {
-        Some(select_bridge(true))
-    } else {
-        None
+    let mut owned_bridge: Option<Box<dyn WordBridge>> = None;
+    let bridge: &dyn WordBridge = match test_bridge {
+        Some(b) => b,
+        None => &**owned_bridge.insert(select_bridge(true)),
     };
-    let bridge: &dyn WordBridge = test_bridge.or(owned_bridge.as_deref()).unwrap();
 
     if let Some(q) = query {
         if q.trim().is_empty() {
@@ -6115,7 +6112,6 @@ mod tests {
         .unwrap();
 
         let rep = build_validate_report(&p).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(!rep.ok);
         let joined = rep.part_errors.join("\n");
         assert!(joined.contains("invalid .rels ContentType"), "{joined}");
@@ -6320,7 +6316,6 @@ mod tests {
         std::fs::write(&bad_path, &raw_bytes).unwrap();
 
         let bad_rep = build_validate_report(&bad_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(!bad_rep.ok);
         assert_eq!(
             bad_rep.duplicate_zip_entries,
@@ -6386,7 +6381,6 @@ mod tests {
         .unwrap();
 
         let out = build_validate_report(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(!out.ok);
         assert!(
             out.bookmark_errors
@@ -6481,7 +6475,6 @@ mod tests {
 
         let reloaded = DocxPackage::open(&path).unwrap();
         let app = reloaded.read_part_string("docProps/app.xml").unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(app.contains("<Words>9</Words>"));
         assert!(app.contains("<Paragraphs>2</Paragraphs>"));
     }
@@ -6523,7 +6516,6 @@ mod tests {
         .unwrap();
 
         let rep = build_validate_report(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(!rep.ok);
         let joined = rep.part_errors.join("\n");
         assert!(joined.contains("../../../secret.txt"), "{joined}");
@@ -6570,8 +6562,6 @@ mod tests {
                 "unexpected academic lint issues for {preset}: {issues:?}"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6644,8 +6634,6 @@ mod tests {
         assert_eq!(idx2.textboxes[0].fallback_text.as_deref(), Some("New Note"));
         let settings2 = pkg2.read_part_string("word/settings.xml").unwrap();
         assert!(settings2.contains("<w:trackRevisions"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6788,8 +6776,6 @@ mod tests {
                 assert_eq!(s.text, e.text);
             }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6852,8 +6838,6 @@ mod tests {
         let outline = build_outline_report(&reopened, None).unwrap();
         assert_eq!(outline.headings.len(), 1);
         assert_eq!(outline.headings[0].text, "1. Intro");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6909,8 +6893,6 @@ mod tests {
             !after.iter().any(|i| i.code.starts_with("SUB")),
             "expected no SUB* issues after sanitize, got {after:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6968,8 +6950,6 @@ mod tests {
         assert_eq!(audit.naked_superscripts.len(), 1);
         assert_eq!(audit.naked_superscripts[0].text, "12");
         assert!(!audit.is_clean);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7038,8 +7018,6 @@ mod tests {
                 "{profile:?}: {issues:?}"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7165,8 +7143,6 @@ mod tests {
         assert_eq!(deep_err.total_files, 2);
         assert_eq!(deep_err.passed_files, 2);
         assert_eq!(deep_err.failed_files, 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7244,8 +7220,6 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].cells[0].text, "A");
         assert_eq!(rows[2].cells[1].text, "2");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7299,8 +7273,6 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "XREF002" && i.message.contains("Figure 1"))
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7358,8 +7330,6 @@ mod tests {
                 }
             }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7513,8 +7483,6 @@ mod tests {
             find_first_existing_binary(temp_only),
             Some(redact_home_path(&pf_soffice.display().to_string()))
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7661,8 +7629,6 @@ mod tests {
             bad_doc_err.contains("truncated UTF-16"),
             "unexpected doc error: {bad_doc_err}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7735,7 +7701,6 @@ mod tests {
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_commit_bridge");
         let dir = _dir_guard.path().to_path_buf();
         let sub_dir = dir.join("sub");
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&sub_dir).unwrap();
 
         let doc_path = dir.join("paper.docx");
@@ -7913,8 +7878,6 @@ mod tests {
         let disk_xml = disk_after.read_part_string("word/document.xml").unwrap();
         assert!(disk_xml.contains("Flushed Word Edit"), "{disk_xml}");
         assert!(!disk_xml.contains("CLI Stale Overwrite"), "{disk_xml}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8014,8 +7977,6 @@ mod tests {
             );
             assert_eq!(std::fs::read(&doc_path).unwrap(), baseline_bytes);
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8168,8 +8129,6 @@ mod tests {
             "expected security finding from extra XML part with TargetMode=External: {:?}",
             ext_rep.security_audit.findings
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8327,8 +8286,6 @@ mod tests {
                 }
             }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8616,8 +8573,6 @@ mod tests {
             "expected valid multi-part docx to pass: part_errors={:?}, broken_hyperlinks={:?}, bookmark_errors={:?}",
             good_rep.part_errors, good_rep.broken_hyperlinks, good_rep.bookmark_errors
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8724,8 +8679,6 @@ mod tests {
             1,
             "{lint_issues:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8810,8 +8763,6 @@ mod tests {
             let val = build_validate_report(&out_path).unwrap();
             assert!(val.ok, "{tag} failed validate: {:?}", val.part_errors);
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

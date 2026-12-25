@@ -590,9 +590,10 @@ pub fn lint_document(xml: &str, index: &DocumentIndex, profile: LintProfile) -> 
     lint_document_with_styles(xml, None, index, profile)
 }
 
-fn year_hyphen_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(1\d{3}|20\d{2})-(1\d{3}|20\d{2})\b").unwrap())
+fn year_hyphen_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(1\d{3}|20\d{2})-(1\d{3}|20\d{2})\b").ok())
+        .as_ref()
 }
 
 fn is_horizontal_ws(c: char) -> bool {
@@ -629,129 +630,146 @@ fn is_preceded_by_page_range_marker(prefix: &str) -> bool {
     had_ws && (ends_with_word_ci(trimmed, "pages") || ends_with_word_ci(trimmed, "page"))
 }
 
-fn ascii_neg_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9_−–-])(-\d+(?:\.\d+)?)").unwrap())
+fn ascii_neg_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9_−–-])(-\d+(?:\.\d+)?)").ok())
+        .as_ref()
 }
 
-fn upper_p_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\bP\s*[<=]\s*0\.\d+").unwrap())
+fn upper_p_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bP\s*[<=]\s*0\.\d+").ok())
+        .as_ref()
 }
 
-fn paren_acronym_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(([A-Z][A-Z0-9-]{1,10})s?\)").unwrap())
+fn paren_acronym_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\(([A-Z][A-Z0-9-]{1,10})s?\)").ok())
+        .as_ref()
 }
 
-fn bureaucratic_plural_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b([A-Za-z]{3,})\((?:e?s)\)").unwrap())
+fn bureaucratic_plural_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b([A-Za-z]{3,})\((?:e?s)\)").ok())
+        .as_ref()
 }
 
-fn paren_symbol_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(([^()\r\n]{1,24})\)").unwrap())
+fn paren_symbol_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\(([^()\r\n]{1,24})\)").ok())
+        .as_ref()
 }
 
-fn caption_prefix_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn caption_prefix_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)|^(?:附?[图表])\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn section_num_prefix_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)\s+\S+").unwrap())
+fn section_num_prefix_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)\s+\S+").ok())
+        .as_ref()
 }
 
-fn leading_section_number_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn leading_section_number_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.|[A-Z]\.|第[一二三四五六七八九十\d]+[章节部分])\s+",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn appendix_or_supp_section_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn appendix_or_supp_section_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"^(?:appendix|appendices|supplementary\s+(?:note|section|method|discussion|text|information|material)s?|supporting\s+information|extended\s+data)\b(?:\s+[a-z0-9]+)?(?:\s*[:.–—-].*)?$|^附录\s*[a-z0-9一二三四五六七八九十]+(?:\s*[:：.–—-].*)?$",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn bracketed_ref_prefix_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\[\d{1,4}\]\s*").unwrap())
+fn bracketed_ref_prefix_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[\d{1,4}\]\s*").ok())
+        .as_ref()
 }
 
-fn numbered_ref_prefix_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{1,4}[.)]\s+").unwrap())
+fn numbered_ref_prefix_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d{1,4}[.)]\s+").ok())
+        .as_ref()
 }
 
-fn comma_initial_author_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn comma_initial_author_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"^(?:(?i:van|von|de|del|della|da|di|le|la|du|den|der|ter|ten|st\.?)\s+)*\p{Lu}[\p{L}'’–-]{1,30},\s+(?:\p{Lu}\.|\p{Lu}{1,3}[,;:]|\p{Lu}\s+\p{Lu}\b|\p{Lu}[-–]\p{Lu}\b)",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn any_comma_initial_author_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\p{Lu}[\p{L}'’–-]{1,30},\s+\p{Lu}\.").unwrap())
+fn any_comma_initial_author_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\p{Lu}[\p{L}'’–-]{1,30},\s+\p{Lu}\.").ok())
+        .as_ref()
 }
 
-fn ref_amp_author_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:,\s*(?:&|and)\s+|\s+&\s+)\p{Lu}[\p{L}'’–-]{1,30}").unwrap())
+fn ref_amp_author_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:,\s*(?:&|and)\s+|\s+&\s+)\p{Lu}[\p{L}'’–-]{1,30}").ok())
+        .as_ref()
 }
 
-fn vancouver_author_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn vancouver_author_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"^(?:(?i:van|von|de|del|della|da|di|le|la|du|den|der|ter|ten)\s+)*\p{Lu}[\p{L}'’–-]{1,30}\s+\p{Lu}{1,3},",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn ref_pub_year_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn ref_pub_year_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"\((?:18|19|20)\d{2}[a-z]?\)|(?:[.,;]\s*(?:18|19|20)\d{2}[a-z]?(?:[.,;:]|\s|$))",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn ref_strong_bib_marker_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn ref_strong_bib_marker_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"(?i)(?:\bdoi\s*:|https?://(?:dx\.)?doi\.org/|\b10\.\d{4,9}/\S+|\barxiv:\s*\d{4}\.\d+)|\[(?:J|M|C|D|R|S|P|N|EB/OL|J/OL|M/OL|DB/OL)\]|\b(?:18|19|20)\d{2}[a-z]?;\s*\d+|\b\d{1,4}\s*(?:\(\d{1,4}\))?\s*[,:]\s*(?:pp?\.\s*)?\d{1,6}\s*[–-]\s*\d{1,6}\b|\bpp\.\s*\d{1,6}\s*[–-]\s*\d{1,6}\b",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn ref_et_al_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\bet\s+al\.").unwrap())
+fn ref_et_al_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bet\s+al\.").ok()).as_ref()
 }
 
 /// Runs deterministic structural, citation, math, spacing, cross-platform font drift
@@ -1104,7 +1122,8 @@ pub fn lint_document_with_settings(
                 let is_bib_para = bib_field_paras.contains(&p.index)
                     || is_reference_or_bibliography_style_para(p, &styles_info);
                 if !is_bib_para
-                    && let Some(m) = re_year_hyphen
+                    && let Some(re) = re_year_hyphen
+                    && let Some(m) = re
                         .find_iter(text)
                         .find(|m| !is_preceded_by_page_range_marker(&text[..m.start()]))
                 {
@@ -1117,7 +1136,9 @@ pub fn lint_document_with_settings(
                         snippet: m.as_str().to_string(),
                     });
                 }
-                if let Some(cap) = re_ascii_neg.captures(text) {
+                if let Some(re) = re_ascii_neg
+                    && let Some(cap) = re.captures(text)
+                {
                     if let Some(m) = cap.get(1) {
                         issues.push(LintIssue {
                             code: "W005".to_string(),
@@ -1131,18 +1152,19 @@ pub fn lint_document_with_settings(
             }
 
             // W006: Uppercase P < 0.05 / P = 0.01 statistical p-value.
-            if text.contains('P') {
-                if let Some(m) = re_upper_p.find(text) {
-                    issues.push(LintIssue {
-                        code: "W006".to_string(),
-                        severity: LintSeverity::Warning,
-                        para_idx: Some(p.index),
-                        message:
-                            "uppercase 'P' used in probability expression; use lowercase italic 'p'"
-                                .to_string(),
-                        snippet: m.as_str().to_string(),
-                    });
-                }
+            if text.contains('P')
+                && let Some(re) = re_upper_p
+                && let Some(m) = re.find(text)
+            {
+                issues.push(LintIssue {
+                    code: "W006".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: Some(p.index),
+                    message:
+                        "uppercase 'P' used in probability expression; use lowercase italic 'p'"
+                            .to_string(),
+                    snippet: m.as_str().to_string(),
+                });
             }
         }
 
@@ -2376,8 +2398,10 @@ fn check_academic_nomenclature_rules(
 
         // ACR002: bureaucratic parenthetical plurals `(s)` / `(es)` in prose (math excluded via final_text).
         let raw_prose = p.final_text.trim();
-        if !raw_prose.is_empty() {
-            for cap in bureaucratic_plural_regex().captures_iter(raw_prose) {
+        if !raw_prose.is_empty()
+            && let Some(re_bup) = bureaucratic_plural_regex()
+        {
+            for cap in re_bup.captures_iter(raw_prose) {
                 let Some(full) = cap.get(0) else {
                     continue;
                 };
@@ -2449,76 +2473,80 @@ fn check_academic_nomenclature_rules(
         }
 
         // Record new acronym declarations in this body paragraph.
-        for cap in paren_acronym_regex().captures_iter(text) {
-            let Some(full_m) = cap.get(0) else {
-                continue;
-            };
-            let Some(acr_m) = cap.get(1) else {
-                continue;
-            };
-            let acr = acr_m.as_str();
-            if is_roman_numeral(acr) || seen_acrs.contains(acr) {
-                continue;
-            }
-            let before = &text[..full_m.start()];
-            if let Some((phrase, words_lower)) = extract_acronym_full_phrase(before, acr) {
-                let decl_idx = declared_acronyms.len();
-                if let Some(first_word) = words_lower.first().cloned() {
-                    acr_by_first_word
-                        .entry(first_word)
-                        .or_default()
-                        .push(decl_idx);
-                    seen_acrs.insert(acr.to_string());
-                    declared_acronyms.push(DeclaredAcronym {
-                        acr: acr.to_string(),
-                        phrase,
-                        words_lower,
-                        para_idx: p.index,
-                    });
+        if let Some(re_acr) = paren_acronym_regex() {
+            for cap in re_acr.captures_iter(text) {
+                let Some(full_m) = cap.get(0) else {
+                    continue;
+                };
+                let Some(acr_m) = cap.get(1) else {
+                    continue;
+                };
+                let acr = acr_m.as_str();
+                if is_roman_numeral(acr) || seen_acrs.contains(acr) {
+                    continue;
+                }
+                let before = &text[..full_m.start()];
+                if let Some((phrase, words_lower)) = extract_acronym_full_phrase(before, acr) {
+                    let decl_idx = declared_acronyms.len();
+                    if let Some(first_word) = words_lower.first().cloned() {
+                        acr_by_first_word
+                            .entry(first_word)
+                            .or_default()
+                            .push(decl_idx);
+                        seen_acrs.insert(acr.to_string());
+                        declared_acronyms.push(DeclaredAcronym {
+                            acr: acr.to_string(),
+                            phrase,
+                            words_lower,
+                            para_idx: p.index,
+                        });
+                    }
                 }
             }
         }
 
         // SYM001: detect duplicate parenthetical symbol re-definitions `<term> (<symbol>)`.
         let mut flagged_sym_in_para: BTreeSet<(String, String)> = BTreeSet::new();
-        for cap in paren_symbol_regex().captures_iter(text) {
-            let Some(full_m) = cap.get(0) else {
-                continue;
-            };
-            let Some(sym_m) = cap.get(1) else {
-                continue;
-            };
-            let before = &text[..full_m.start()];
-            if !before.ends_with(char::is_whitespace) {
-                continue;
-            }
-            let sym = sym_m.as_str().trim();
-            if !is_math_or_physics_symbol(sym) {
-                continue;
-            }
-            let Some((term_display, term_key)) = extract_preceding_symbol_term(before) else {
-                continue;
-            };
-            let key = (term_key, sym.to_string());
-            if let Some(&prev_para) = declared_symbols.get(&key) {
-                if p.index > prev_para && flagged_sym_in_para.insert(key) {
-                    issues.push(LintIssue {
-                        code: "SYM001".to_string(),
-                        severity: LintSeverity::Warning,
-                        para_idx: Some(p.index),
-                        message: format!(
-                            "duplicate parenthetical symbol definition '{} ({})' (already introduced in paragraph {}); refer directly to '{} {}' without parentheses",
-                            term_display,
-                            sym,
-                            prev_para + 1,
-                            term_display,
-                            sym
-                        ),
-                        snippet: text.chars().take(100).collect(),
-                    });
+        if let Some(re_sym) = paren_symbol_regex() {
+            for cap in re_sym.captures_iter(text) {
+                let Some(full_m) = cap.get(0) else {
+                    continue;
+                };
+                let Some(sym_m) = cap.get(1) else {
+                    continue;
+                };
+                let before = &text[..full_m.start()];
+                if !before.ends_with(char::is_whitespace) {
+                    continue;
                 }
-            } else {
-                declared_symbols.insert(key, p.index);
+                let sym = sym_m.as_str().trim();
+                if !is_math_or_physics_symbol(sym) {
+                    continue;
+                }
+                let Some((term_display, term_key)) = extract_preceding_symbol_term(before) else {
+                    continue;
+                };
+                let key = (term_key, sym.to_string());
+                if let Some(&prev_para) = declared_symbols.get(&key) {
+                    if p.index > prev_para && flagged_sym_in_para.insert(key) {
+                        issues.push(LintIssue {
+                            code: "SYM001".to_string(),
+                            severity: LintSeverity::Warning,
+                            para_idx: Some(p.index),
+                            message: format!(
+                                "duplicate parenthetical symbol definition '{} ({})' (already introduced in paragraph {}); refer directly to '{} {}' without parentheses",
+                                term_display,
+                                sym,
+                                prev_para + 1,
+                                term_display,
+                                sym
+                            ),
+                            snippet: text.chars().take(100).collect(),
+                        });
+                    }
+                } else {
+                    declared_symbols.insert(key, p.index);
+                }
             }
         }
     }
@@ -2803,12 +2831,13 @@ fn is_reference_or_bibliography_style_para(
 }
 
 fn normalize_section_heading_title(trimmed: &str, allow_trailing_period: bool) -> String {
-    let without_num = if let Some(m) = leading_section_number_regex().find(trimmed) {
-        let rest = trimmed[m.end()..].trim();
-        if rest.is_empty() { trimmed } else { rest }
-    } else {
-        trimmed
-    };
+    let without_num =
+        if let Some(m) = leading_section_number_regex().and_then(|re| re.find(trimmed)) {
+            let rest = trimmed[m.end()..].trim();
+            if rest.is_empty() { trimmed } else { rest }
+        } else {
+            trimmed
+        };
     let mut s = without_num.trim().trim_end_matches([':', '：']);
     if allow_trailing_period {
         s = s.trim_end_matches(['.', '。']);
@@ -2910,7 +2939,7 @@ fn is_known_non_reference_section_title(normalized: &str) -> bool {
     ) {
         return true;
     }
-    appendix_or_supp_section_regex().is_match(normalized)
+    appendix_or_supp_section_regex().is_some_and(|re| re.is_match(normalized))
 }
 
 fn is_non_reference_section_reset_para(
@@ -2946,7 +2975,8 @@ fn is_non_reference_section_reset_para(
 }
 
 fn has_ref_pub_signal(rest: &str) -> bool {
-    ref_pub_year_regex().is_match(rest) || ref_strong_bib_marker_regex().is_match(rest)
+    ref_pub_year_regex().is_some_and(|re| re.is_match(rest))
+        || ref_strong_bib_marker_regex().is_some_and(|re| re.is_match(rest))
 }
 
 fn has_ref_second_author(rest: &str) -> bool {
@@ -2955,36 +2985,37 @@ fn has_ref_second_author(rest: &str) -> bool {
         .nth(160)
         .map_or(rest.len(), |(idx, _)| idx);
     let prefix = &rest[..prefix_end];
-    ref_amp_author_regex().is_match(prefix)
-        || any_comma_initial_author_regex().find_iter(prefix).count() >= 2
+    ref_amp_author_regex().is_some_and(|re| re.is_match(prefix))
+        || any_comma_initial_author_regex().is_some_and(|re| re.find_iter(prefix).count() >= 2)
 }
 
 pub(crate) fn is_standalone_reference_entry(trimmed: &str, p_xml: &str) -> bool {
-    if let Some(m) = bracketed_ref_prefix_regex().find(trimmed) {
+    if let Some(m) = bracketed_ref_prefix_regex().and_then(|re| re.find(trimmed)) {
         let rest = trimmed[m.end()..].trim_start();
         if rest.is_empty() {
             return false;
         }
-        return comma_initial_author_regex().is_match(rest)
-            || vancouver_author_regex().is_match(rest)
-            || ref_et_al_regex().is_match(rest)
+        return comma_initial_author_regex().is_some_and(|re| re.is_match(rest))
+            || vancouver_author_regex().is_some_and(|re| re.is_match(rest))
+            || ref_et_al_regex().is_some_and(|re| re.is_match(rest))
             || has_ref_pub_signal(rest);
     }
 
-    if let Some(m) = numbered_ref_prefix_regex().find(trimmed) {
+    if let Some(m) = numbered_ref_prefix_regex().and_then(|re| re.find(trimmed)) {
         let rest = trimmed[m.end()..].trim_start();
         if rest.is_empty() {
             return false;
         }
-        if ref_strong_bib_marker_regex().is_match(rest) {
+        if ref_strong_bib_marker_regex().is_some_and(|re| re.is_match(rest)) {
             return true;
         }
-        if comma_initial_author_regex().is_match(rest) {
+        if comma_initial_author_regex().is_some_and(|re| re.is_match(rest)) {
             return has_ref_pub_signal(rest)
-                || ref_et_al_regex().is_match(rest)
+                || ref_et_al_regex().is_some_and(|re| re.is_match(rest))
                 || has_ref_second_author(rest);
         }
-        if vancouver_author_regex().is_match(rest) && has_ref_pub_signal(rest) {
+        if vancouver_author_regex().is_some_and(|re| re.is_match(rest)) && has_ref_pub_signal(rest)
+        {
             return true;
         }
         return false;
@@ -2992,7 +3023,7 @@ pub(crate) fn is_standalone_reference_entry(trimmed: &str, p_xml: &str) -> bool 
 
     // Word auto-numbered (<w:numPr>) reference entry without literal `1. ` prefix in text.
     if p_xml.contains("<w:numPr")
-        && comma_initial_author_regex().is_match(trimmed)
+        && comma_initial_author_regex().is_some_and(|re| re.is_match(trimmed))
         && has_ref_pub_signal(trimmed)
     {
         return true;
@@ -3077,7 +3108,7 @@ pub(crate) fn is_standalone_caption_text(trimmed: &str) -> bool {
     let clean = trimmed
         .trim_start_matches(['\u{FEFF}', '\u{200B}'])
         .trim_start();
-    let Some(m) = caption_prefix_regex().find(clean) else {
+    let Some(m) = caption_prefix_regex().and_then(|re| re.find(clean)) else {
         return false;
     };
     let rest = &clean[m.end()..];
@@ -3127,19 +3158,19 @@ fn is_standalone_section_header(trimmed: &str) -> bool {
     if trimmed.split_whitespace().count() > 10 {
         return false;
     }
-    if section_num_prefix_regex().is_match(trimmed) {
+    if section_num_prefix_regex().is_some_and(|re| re.is_match(trimmed)) {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
     is_references_heading_title(&lower) || is_known_non_reference_section_title(&lower)
 }
 
-fn list_fragment_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn list_fragment_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:\(\d+\)|\([A-Za-z]\)|\[\d+\]|\d+\)|[A-Za-z]\)|[•·▪◦●○■□◆◇✓✗\-*]\s+)")
-            .unwrap()
+        Regex::new(r"^(?:\(\d+\)|\([A-Za-z]\)|\[\d+\]|\d+\)|[A-Za-z]\)|[•·▪◦●○■□◆◇✓✗\-*]\s+)").ok()
     })
+    .as_ref()
 }
 
 pub(crate) fn is_list_fragment_text(trimmed: &str) -> bool {
@@ -3149,21 +3180,22 @@ pub(crate) fn is_list_fragment_text(trimmed: &str) -> bool {
     if clean.is_empty() {
         return false;
     }
-    list_fragment_regex().is_match(clean)
+    list_fragment_regex().is_some_and(|re| re.is_match(clean))
         || clean
             .chars()
             .next()
             .is_some_and(|c| ('\u{2460}'..='\u{2473}').contains(&c))
 }
 
-fn explicit_heading_prefix_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn explicit_heading_prefix_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"^(?:\d+(?:[.．]\d+)+\.?\s+\S|\d+(?:[.．]\d+)*[.．、]\s*[\p{Lu}\u{4E00}-\u{9FFF}]|(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)\.\s+[\p{Lu}\u{4E00}-\u{9FFF}]|第[一二三四五六七八九十百千\d]+[章节部分篇](?:\s*\S|\s+\S)|[一二三四五六七八九十百千]+、\s*\S|[（(][一二三四五六七八九十百千]+[）)]\s*\S|(?i:chapter|section|appendix)\s+(?:\d+(?:\.\d+)*|[A-Z])(?:\s*[:：\-–—]\s*|\s+)\S)",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
 pub(crate) fn is_explicit_numbered_heading_text(trimmed: &str) -> bool {
@@ -3181,7 +3213,7 @@ pub(crate) fn is_explicit_numbered_heading_text(trimmed: &str) -> bool {
     if clean.ends_with(['.', '。', '!', '！', '?', '？', ';', '；', ',', '，']) {
         return false;
     }
-    let Some(m) = explicit_heading_prefix_regex().find(clean) else {
+    let Some(m) = explicit_heading_prefix_regex().and_then(|re| re.find(clean)) else {
         return false;
     };
     let rest = &clean[m.end()..];
@@ -3610,14 +3642,15 @@ fn extract_preceding_symbol_term(before: &str) -> Option<(String, String)> {
     Some((clean.to_string(), lower))
 }
 
-fn hidden_caps_unit_panel_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn hidden_caps_unit_panel_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"\([a-z]\)|\bpanels?\s+[a-z]\b|\b(?:m/s|m\s*s(?:-|−)?1|s(?:-|−)1|kg|Td|hPa|kPa|Pa|km|mm|cm|nm|µm|um|yr|mol|kJ|MW|GW|ppmv|ppb|psu|dB)\b|\bp\s*[<>=]\s*0\.\d+",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
 fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
@@ -4492,7 +4525,7 @@ fn check_format_numbering_and_layout_rules(
                     continue;
                 }
                 let eff_caps = r.caps.unwrap_or(style_caps);
-                if eff_caps && re_caps.is_match(&r.text) {
+                if eff_caps && re_caps.is_some_and(|re| re.is_match(&r.text)) {
                     matched_run_snippet = Some(r.text.chars().take(100).collect());
                     break;
                 }

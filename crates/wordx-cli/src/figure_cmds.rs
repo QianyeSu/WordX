@@ -195,29 +195,29 @@ pub fn apply_figure_replace(
         .and_then(|t| Path::new(t).extension().and_then(|e| e.to_str()))
         .is_some_and(|e| e.eq_ignore_ascii_case(info.format.ext()));
 
-    let (media_path, used_rid, updated_doc_after_rid, rels_latest) =
-        if rid_use_count == 1 && same_ext && fig.media_target.is_some() && fig.blip_rid.is_some() {
-            let mpath = fig.media_target.clone().unwrap();
-            let rid = fig.blip_rid.clone().unwrap();
-            pkg.set_part_bytes(&mpath, image_bytes);
-            (mpath, rid, doc_xml, rels_xml)
-        } else {
-            let names = pkg.part_names();
-            let (mpath, rel_target) = next_media_paths(&names, info.format.ext());
-            pkg.set_part_bytes(&mpath, image_bytes);
-            let (rels2, new_rid) =
-                append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
-            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+    let (media_path, used_rid, updated_doc_after_rid, rels_latest) = if rid_use_count == 1
+        && same_ext
+        && let (Some(mpath), Some(rid)) = (fig.media_target.clone(), fig.blip_rid.clone())
+    {
+        pkg.set_part_bytes(&mpath, image_bytes);
+        (mpath, rid, doc_xml, rels_xml)
+    } else {
+        let names = pkg.part_names();
+        let (mpath, rel_target) = next_media_paths(&names, info.format.ext());
+        pkg.set_part_bytes(&mpath, image_bytes);
+        let (rels2, new_rid) =
+            append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
+        pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
 
-            let updated_doc = replace_figure_media_in_drawing(
-                &doc_xml,
-                fig,
-                &new_rid,
-                info.format == ImageFormat::Svg,
-            )
-            .map_err(|e| e.to_string())?;
-            (mpath, new_rid, updated_doc, rels2)
-        };
+        let updated_doc = replace_figure_media_in_drawing(
+            &doc_xml,
+            fig,
+            &new_rid,
+            info.format == ImageFormat::Svg,
+        )
+        .map_err(|e| e.to_string())?;
+        (mpath, new_rid, updated_doc, rels2)
+    };
 
     // Re-locate figure using already-loaded/updated rels XML to update extents without re-opening ZIP
     let figs_after =
@@ -1851,7 +1851,6 @@ mod tests {
 
         // Replace PNG anchor with SVG -> must preserve <wp:anchor>, wrapSquare, align right!
         let rep = apply_figure_replace(&mut pkg, 0, &svg_path, None, None).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(rep.is_floating);
         let doc_after_rep = pkg.read_part_string("word/document.xml").unwrap();
         assert!(doc_after_rep.contains("<wp:anchor "));
@@ -1955,8 +1954,6 @@ mod tests {
             sha256_hex,
         )
         .unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(batch_report, per_part_report);
         assert_eq!(batch_report.total_figures, 5);
