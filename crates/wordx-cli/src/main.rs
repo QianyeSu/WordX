@@ -2252,106 +2252,7 @@ enum CiteCmd {
         json: bool,
     },
     /// Inject a live Zotero CSL field, yellow placeholder, or EndNote temporary citation
-    Inject {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Target OOXML part: body (default), footnotes, or endnotes
-        #[arg(long)]
-        part: Option<String>,
-        /// Target note w:id when `--part` is footnotes or endnotes
-        #[arg(long)]
-        note_id: Option<u64>,
-        /// Target table index (0-based) for table cell injection
-        #[arg(long)]
-        table: Option<usize>,
-        /// Target row index (0-based) for table cell injection
-        #[arg(long)]
-        row: Option<usize>,
-        /// Target column index (0-based) for table cell injection
-        #[arg(long)]
-        col: Option<usize>,
-        /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
-        #[arg(long)]
-        para: Option<String>,
-        /// Target paragraph by unique substring
-        #[arg(long)]
-        anchor: Option<String>,
-        /// Insert citation immediately after this substring inside the paragraph
-        #[arg(long)]
-        after: Option<String>,
-        /// Zotero item key(s), Better BibTeX citekey(s), or BibTeX key(s) (comma-separated or repeated)
-        #[arg(long, value_delimiter = ',')]
-        keys: Vec<String>,
-        /// Legacy alias for `--display` (or locator label when `--locator` is set)
-        #[arg(long)]
-        label: Option<String>,
-        /// Initial visible citation display text (e.g. `[1]` or `(Smith, 2020)`)
-        #[arg(long)]
-        display: Option<String>,
-        /// Locator value (e.g. `42`, `12-18`, or `Fig. 2`)
-        #[arg(long)]
-        locator: Option<String>,
-        /// CSL locator label (`page`, `chapter`, `figure`, `section`, etc.)
-        #[arg(long)]
-        locator_label: Option<String>,
-        /// Text prefix placed before the cited item inside the citation
-        #[arg(long)]
-        prefix: Option<String>,
-        /// Text suffix placed after the cited item inside the citation
-        #[arg(long)]
-        suffix: Option<String>,
-        /// Suppress author name in the formatted citation
-        #[arg(long)]
-        suppress_author: bool,
-        /// JSON array of per-item `{ key, locator, label, prefix, suffix, suppress_author }` specs
-        #[arg(long)]
-        item_specs: Option<String>,
-        /// Citation insertion mode (`live`, `placeholder`, or `endnote`)
-        #[arg(long)]
-        mode: Option<String>,
-        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
-        #[arg(long)]
-        db: Option<PathBuf>,
-        /// External `.bib` or `.ris` file to resolve `--keys` from
-        #[arg(long)]
-        bib: Option<PathBuf>,
-        /// Resolve `--keys` via running Better BibTeX JSON-RPC
-        #[arg(long)]
-        bbt: bool,
-        /// Custom Better BibTeX JSON-RPC URL
-        #[arg(long)]
-        bbt_url: Option<String>,
-        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
-        #[arg(long, alias = "group")]
-        library: Option<String>,
-        /// CSL style slug or URI stored in `ZOTERO_PREF_*` if initializing preferences
-        #[arg(long)]
-        style: Option<String>,
-        /// Format visible citation display run as superscript (`true` or `false`; default `true`)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        superscript: bool,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    Inject(Box<CiteInjectArgs>),
     /// Pre-insert an offline ADDIN ZOTERO_BIBL field and mark hasBibliography="1"
     BibInit {
         /// Path to `.docx` file
@@ -5003,6 +4904,159 @@ enum TemplateCmd {
     },
 }
 
+#[derive(clap::Args)]
+struct CiteInjectArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Target OOXML part: body (default), footnotes, or endnotes
+    #[arg(long)]
+    part: Option<String>,
+    /// Target note w:id when `--part` is footnotes or endnotes
+    #[arg(long)]
+    note_id: Option<u64>,
+    /// Target table index (0-based) for table cell injection
+    #[arg(long)]
+    table: Option<usize>,
+    /// Target row index (0-based) for table cell injection
+    #[arg(long)]
+    row: Option<usize>,
+    /// Target column index (0-based) for table cell injection
+    #[arg(long)]
+    col: Option<usize>,
+    /// Target paragraph selector (`p3`, `id:<paraId>`, or `bm:<name>`)
+    #[arg(long)]
+    para: Option<String>,
+    /// Target paragraph by unique substring
+    #[arg(long)]
+    anchor: Option<String>,
+    /// Insert citation immediately after this substring inside the paragraph
+    #[arg(long)]
+    after: Option<String>,
+    /// Zotero item key(s), Better BibTeX citekey(s), or BibTeX key(s) (comma-separated or repeated)
+    #[arg(long, value_delimiter = ',')]
+    keys: Vec<String>,
+    /// Legacy alias for `--display` (or locator label when `--locator` is set)
+    #[arg(long)]
+    label: Option<String>,
+    /// Initial visible citation display text (e.g. `[1]` or `(Smith, 2020)`)
+    #[arg(long)]
+    display: Option<String>,
+    /// Locator value (e.g. `42`, `12-18`, or `Fig. 2`)
+    #[arg(long)]
+    locator: Option<String>,
+    /// CSL locator label (`page`, `chapter`, `figure`, `section`, etc.)
+    #[arg(long)]
+    locator_label: Option<String>,
+    /// Text prefix placed before the cited item inside the citation
+    #[arg(long)]
+    prefix: Option<String>,
+    /// Text suffix placed after the cited item inside the citation
+    #[arg(long)]
+    suffix: Option<String>,
+    /// Suppress author name in the formatted citation
+    #[arg(long)]
+    suppress_author: bool,
+    /// JSON array of per-item `{ key, locator, label, prefix, suffix, suppress_author }` specs
+    #[arg(long)]
+    item_specs: Option<String>,
+    /// Citation insertion mode (`live`, `placeholder`, or `endnote`)
+    #[arg(long)]
+    mode: Option<String>,
+    /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// External `.bib` or `.ris` file to resolve `--keys` from
+    #[arg(long)]
+    bib: Option<PathBuf>,
+    /// Resolve `--keys` via running Better BibTeX JSON-RPC
+    #[arg(long)]
+    bbt: bool,
+    /// Custom Better BibTeX JSON-RPC URL
+    #[arg(long)]
+    bbt_url: Option<String>,
+    /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
+    #[arg(long, alias = "group")]
+    library: Option<String>,
+    /// CSL style slug or URI stored in `ZOTERO_PREF_*` if initializing preferences
+    #[arg(long)]
+    style: Option<String>,
+    /// Format visible citation display run as superscript (`true` or `false`; default `true`)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    superscript: bool,
+    /// Write modified `.docx` to a separate output path instead of overwriting the input file
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
+    #[arg(long)]
+    track: bool,
+    /// Author name recorded on Track Changes elements (defaults to configured wordx author)
+    #[arg(long)]
+    author: Option<String>,
+    /// Simulate edits and emit the report without writing any changes to disk
+    #[arg(long)]
+    dry_run: bool,
+    /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
+    #[arg(long)]
+    word_sync: bool,
+    /// Require the destination file's current SHA-256 hex digest to match before writing
+    #[arg(long)]
+    if_match: Option<String>,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct MetaSetArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Document title (`dc:title` in `docProps/core.xml`)
+    #[arg(long)]
+    title: Option<String>,
+    /// Primary author/creator (`dc:creator` in `docProps/core.xml`)
+    #[arg(long)]
+    creator: Option<String>,
+    /// Document subject (`dc:subject` in `docProps/core.xml`)
+    #[arg(long)]
+    subject: Option<String>,
+    /// Document description/abstract (`dc:description` in `docProps/core.xml`)
+    #[arg(long)]
+    description: Option<String>,
+    /// Comma-separated keywords (`cp:keywords` in `docProps/core.xml`)
+    #[arg(long)]
+    keywords: Option<String>,
+    /// Document category (`cp:category` in `docProps/core.xml`)
+    #[arg(long)]
+    category: Option<String>,
+    /// Last modified by (`cp:lastModifiedBy` in `docProps/core.xml`)
+    #[arg(long = "last-modified-by")]
+    last_modified_by: Option<String>,
+    /// Company/organization (`Company` in `docProps/app.xml`)
+    #[arg(long)]
+    company: Option<String>,
+    /// Manager name (`Manager` in `docProps/app.xml`)
+    #[arg(long)]
+    manager: Option<String>,
+    /// Custom property `KEY=VALUE` in `docProps/custom.xml` (repeatable; preserves `ZOTERO_PREF_*`)
+    #[arg(long = "custom")]
+    custom: Vec<String>,
+    /// Write modified `.docx` to a separate output path instead of overwriting the input file
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Simulate edits and emit the report without writing any changes to disk
+    #[arg(long)]
+    dry_run: bool,
+    /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
+    #[arg(long)]
+    word_sync: bool,
+    /// Require the destination file's current SHA-256 hex digest to match before writing
+    #[arg(long)]
+    if_match: Option<String>,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum MetaCmd {
     /// Read core.xml, app.xml, and non-Zotero custom.xml properties
@@ -5014,55 +5068,7 @@ enum MetaCmd {
         json: bool,
     },
     /// Update core.xml, app.xml, and non-Zotero custom.xml properties (preserving ZOTERO_PREF_*)
-    Set {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Document title (`dc:title` in `docProps/core.xml`)
-        #[arg(long)]
-        title: Option<String>,
-        /// Primary author/creator (`dc:creator` in `docProps/core.xml`)
-        #[arg(long)]
-        creator: Option<String>,
-        /// Document subject (`dc:subject` in `docProps/core.xml`)
-        #[arg(long)]
-        subject: Option<String>,
-        /// Document description/abstract (`dc:description` in `docProps/core.xml`)
-        #[arg(long)]
-        description: Option<String>,
-        /// Comma-separated keywords (`cp:keywords` in `docProps/core.xml`)
-        #[arg(long)]
-        keywords: Option<String>,
-        /// Document category (`cp:category` in `docProps/core.xml`)
-        #[arg(long)]
-        category: Option<String>,
-        /// Last modified by (`cp:lastModifiedBy` in `docProps/core.xml`)
-        #[arg(long = "last-modified-by")]
-        last_modified_by: Option<String>,
-        /// Company/organization (`Company` in `docProps/app.xml`)
-        #[arg(long)]
-        company: Option<String>,
-        /// Manager name (`Manager` in `docProps/app.xml`)
-        #[arg(long)]
-        manager: Option<String>,
-        /// Custom property `KEY=VALUE` in `docProps/custom.xml` (repeatable; preserves `ZOTERO_PREF_*`)
-        #[arg(long = "custom")]
-        custom: Vec<String>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    Set(Box<MetaSetArgs>),
 }
 
 #[derive(Subcommand)]
@@ -6899,41 +6905,42 @@ fn run_main() -> u8 {
                 list_libraries,
                 json,
             ),
-            CiteCmd::Inject {
-                file,
-                part,
-                note_id,
-                table,
-                row,
-                col,
-                para,
-                anchor,
-                after,
-                keys,
-                label,
-                display,
-                locator,
-                locator_label,
-                prefix,
-                suffix,
-                suppress_author,
-                item_specs,
-                mode,
-                db,
-                bib,
-                bbt,
-                bbt_url,
-                library,
-                style,
-                superscript,
-                output,
-                track,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => {
+            CiteCmd::Inject(args) => {
+                let CiteInjectArgs {
+                    file,
+                    part,
+                    note_id,
+                    table,
+                    row,
+                    col,
+                    para,
+                    anchor,
+                    after,
+                    keys,
+                    label,
+                    display,
+                    locator,
+                    locator_label,
+                    prefix,
+                    suffix,
+                    suppress_author,
+                    item_specs,
+                    mode,
+                    db,
+                    bib,
+                    bbt,
+                    bbt_url,
+                    library,
+                    style,
+                    superscript,
+                    output,
+                    track,
+                    author,
+                    dry_run,
+                    word_sync,
+                    if_match,
+                    json,
+                } = *args;
                 let parsed_mode = match mode.as_deref() {
                     Some(m) => parse_citation_mode(m),
                     None => Ok(cfg.citation_mode),
@@ -8263,24 +8270,25 @@ fn run_main() -> u8 {
         },
         Commands::Meta { action } => match action {
             MetaCmd::Get { file, json } => cmd_meta_get(&file, json),
-            MetaCmd::Set {
-                file,
-                title,
-                creator,
-                subject,
-                description,
-                keywords,
-                category,
-                last_modified_by,
-                company,
-                manager,
-                custom,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => {
+            MetaCmd::Set(args) => {
+                let MetaSetArgs {
+                    file,
+                    title,
+                    creator,
+                    subject,
+                    description,
+                    keywords,
+                    category,
+                    last_modified_by,
+                    company,
+                    manager,
+                    custom,
+                    output,
+                    dry_run,
+                    word_sync,
+                    if_match,
+                    json,
+                } = *args;
                 let parsed_custom = parse_custom_kv_args(&custom);
                 match parsed_custom {
                     Ok(pairs) => cmd_meta_set(

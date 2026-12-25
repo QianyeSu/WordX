@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "Unified pure-Rust CLI for surgical OOXML editing, Zotero/EndNote protection, OMML math, and academic linting"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "wordx"
 path = "src/main.rs"

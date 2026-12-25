@@ -821,14 +821,14 @@ fn ensure_doc_cache<'a>(
     pkg: &DocxPackage,
     cache: &'a mut Option<(String, DocumentIndex)>,
 ) -> Result<&'a (String, DocumentIndex), String> {
-    if cache.is_none() {
-        let doc_xml = pkg
-            .read_part_string("word/document.xml")
-            .map_err(|e| e.to_string())?;
-        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-        *cache = Some((doc_xml, idx));
+    if let Some(ref cached) = *cache {
+        return Ok(cached);
     }
-    Ok(cache.as_ref().unwrap())
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    Ok(cache.insert((doc_xml, idx)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2168,8 +2168,6 @@ mod tests {
         let hdr_idx =
             DocumentIndex::parse(&pkg.read_part_string("word/header1.xml").unwrap()).unwrap();
         assert_eq!(hdr_idx.paragraphs[0].final_text, "Final Header");
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2229,8 +2227,6 @@ mod tests {
             DocumentIndex::parse(&out_pkg.read_part_string("word/document.xml").unwrap()).unwrap();
         assert_eq!(doc_idx.paragraphs.len(), 2);
         assert_eq!(doc_idx.paragraphs[1].final_text, "Added via BOM");
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

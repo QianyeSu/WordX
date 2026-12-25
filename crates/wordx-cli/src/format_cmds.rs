@@ -3602,15 +3602,12 @@ mod tests {
             let settings_xml = pkg.read_part_string("word/settings.xml").unwrap();
             assert!(settings_xml.contains(r#"<w:updateFields w:val="true"/>"#));
         }
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn format_bib_style_hardens_and_is_zero_touch_when_unchanged() {
-        let dir = std::env::temp_dir().join(format!("wordx_bib_style_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_bib_style_test");
+        let dir = _dir_guard.path();
         let path = dir.join("bib.docx");
 
         crate::commands::apply_new(
@@ -3658,8 +3655,6 @@ mod tests {
             assert_eq!(rep2.styles_created, 0);
             assert!(pkg2.modified_part_names().is_empty());
         }
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

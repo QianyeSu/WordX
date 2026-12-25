@@ -4542,8 +4542,6 @@ mod tests {
             val_after.part_errors, val_after.security_audit
         );
         assert!(val_after.security_audit.is_clean);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4588,8 +4586,6 @@ mod tests {
         commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
         let val = crate::commands::build_validate_report(&path).unwrap();
         assert!(val.ok, "validation errors: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4708,8 +4704,6 @@ mod tests {
         assert!(after.has_part("word/theme/theme1.xml"));
         let val = crate::commands::build_validate_report(&target_path).unwrap();
         assert!(val.ok, "validation errors: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4877,8 +4871,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("CONFLICT_SHA256"), "unexpected error: {err}");
         assert!(!out_if_match_bad.exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4957,8 +4949,6 @@ mod tests {
         );
         let doc_xml = after.read_part_string("word/document.xml").unwrap();
         assert!(doc_xml.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5121,8 +5111,6 @@ mod tests {
         assert!(sheet1.contains(r#"<c r="B1" t="inlineStr"><is><t>Updated Series</t></is></c>"#));
         assert!(sheet1.contains(r#"<c r="A4" t="inlineStr"><is><t>C</t></is></c>"#));
         assert!(sheet1.contains(r#"<c r="B4"><v>33</v></c>"#));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5234,8 +5222,6 @@ mod tests {
                 .unwrap()
                 .contains("settings.xml")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5324,8 +5310,6 @@ mod tests {
             rep_dry.word_refresh_status.as_deref(),
             Some("skipped_dry_run")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5567,8 +5551,6 @@ mod tests {
             vec!["save_and_close", "reopen"]
         );
         assert!(sync_only_rep.word_refresh_status.is_none());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5688,8 +5670,6 @@ mod tests {
         )
         .unwrap();
         assert!(recheck.all_in_sync);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5817,8 +5797,6 @@ mod tests {
             assert_eq!(fs::read(media_dir.join(fname)).unwrap(), item.bytes);
         }
         assert!(!media_dir.join("unused.png").exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5997,8 +5975,6 @@ mod tests {
             Some("https://example.org/new-note")
         );
         assert_eq!(fn_items[0].text, "https://example.org/new-note");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6106,8 +6082,6 @@ mod tests {
         assert!(!rep2.update_fields_cleared);
         assert_eq!(rep2.dirty_fields_cleared, 0);
         assert!(pkg2.modified_part_names().is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6404,7 +6378,6 @@ mod tests {
         let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
         assert!(doc_xml.contains("<m:oMath"));
         assert!(!doc_xml.contains("<m:t>$$"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6486,8 +6459,6 @@ mod tests {
         assert_eq!(entries_after_del.len(), 1);
         let val = crate::commands::build_validate_report(&path).unwrap();
         assert!(val.ok, "validate failed: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6624,8 +6595,6 @@ mod tests {
         .unwrap();
         let val = crate::commands::build_validate_report(&path).unwrap();
         assert!(val.ok, "validate failed: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6711,7 +6680,5 @@ mod tests {
 
         let val = crate::commands::build_validate_report(&path).unwrap();
         assert!(val.ok, "validate failed: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

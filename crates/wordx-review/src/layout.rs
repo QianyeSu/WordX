@@ -592,7 +592,7 @@ pub fn section_usable_width_twips_at_offset(doc_xml: &str, byte_offset: usize) -
                 .rev()
                 .find(|(_, s)| s.is_body_trailing)
         })
-        .or_else(|| slots.iter().enumerate().last());
+        .or_else(|| slots.iter().enumerate().next_back());
     let Some((idx, slot)) = chosen else {
         return DEFAULT_USABLE_WIDTH_TWIPS;
     };
@@ -762,9 +762,11 @@ pub fn insert_section_break(
         return Ok(patches.apply(doc_xml)?);
     }
 
-    let sect_type_val = kind
-        .as_ooxml_sect_type()
-        .expect("non-page/non-column break always maps to OOXML w:type");
+    let Some(sect_type_val) = kind.as_ooxml_sect_type() else {
+        return Err(ReviewError::Edit(
+            "non-page/non-column section break must map to OOXML w:type".into(),
+        ));
+    };
     let after_offset = if let Some(t_idx) = para.table_idx {
         index
             .tables
@@ -1908,10 +1910,10 @@ pub fn unlink_header_footer(
     if let Some(ref er) = existing_ref {
         if !er.shared {
             if let Some(ref pp) = er.part_path {
-                let existing_xml = part_contents
-                    .get(pp)
-                    .cloned()
-                    .unwrap_or_else(|| wrap_new_header_footer_xml(slot, "<w:p/>").unwrap());
+                let existing_xml = match part_contents.get(pp) {
+                    Some(xml) => xml.clone(),
+                    None => wrap_new_header_footer_xml(slot, "<w:p/>")?,
+                };
                 return Ok(UnlinkHeaderFooterResult {
                     section_idx,
                     slot,
@@ -2892,7 +2894,9 @@ pub fn apply_watermark(
             continue;
         }
 
-        let wm = wm_para_xml.as_deref().expect("checked non-clear");
+        let Some(wm) = wm_para_xml.as_deref() else {
+            continue;
+        };
         let mut target_kinds = vec![HeaderFooterKind::Default];
         if sect_has_title_pg(&children)
             || find_sect_header_rid(&children, HeaderFooterKind::First).is_some()

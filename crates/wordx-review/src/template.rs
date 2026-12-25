@@ -837,11 +837,11 @@ fn patch_cluster_segments(
         let first_idx = run_offsets
             .iter()
             .position(|(s, e)| *e > seg.m_start && *s < seg.m_end)
-            .unwrap();
+            .ok_or_else(|| ReviewError::Edit("internal placeholder run offset mismatch".into()))?;
         let last_idx = run_offsets
             .iter()
             .rposition(|(s, e)| *e > seg.m_start && *s < seg.m_end)
-            .unwrap();
+            .ok_or_else(|| ReviewError::Edit("internal placeholder run offset mismatch".into()))?;
         let first_run = &cluster.runs[first_idx];
         let last_run = &cluster.runs[last_idx];
         let prefix = &first_run.text[..(seg.m_start - run_offsets[first_idx].0)];
@@ -935,15 +935,17 @@ fn patch_cluster_segments(
 
     // Multiple placeholders inside the same cluster: rebuild contiguous span [first_run .. last_run]
     let first_seg = &segments[0];
-    let last_seg = segments.last().unwrap();
+    let Some(last_seg) = segments.last() else {
+        return Ok(0);
+    };
     let first_idx = run_offsets
         .iter()
         .position(|(s, e)| *e > first_seg.m_start && *s < first_seg.m_end)
-        .unwrap();
+        .ok_or_else(|| ReviewError::Edit("internal placeholder run offset mismatch".into()))?;
     let last_idx = run_offsets
         .iter()
         .rposition(|(s, e)| *e > last_seg.m_start && *s < last_seg.m_end)
-        .unwrap();
+        .ok_or_else(|| ReviewError::Edit("internal placeholder run offset mismatch".into()))?;
     let first_run = &cluster.runs[first_idx];
     let last_run = &cluster.runs[last_idx];
     let span_start_offset = run_offsets[first_idx].0;
@@ -963,7 +965,9 @@ fn patch_cluster_segments(
             tb,
             fallback_next_id,
             |seg_idx, (m_start, m_end), tb_opt| {
-                let tb_ref = tb_opt.unwrap();
+                let tb_ref = tb_opt.ok_or_else(|| {
+                    ReviewError::Edit("missing TrackChangeBuilder for split ins".into())
+                })?;
                 let seg = &segments[seg_idx];
                 let del_inner = emit_cluster_slice(cluster, &run_offsets, m_start, m_end, true);
                 let mut rep = tb_ref.wrap_deletion(&del_inner)?;

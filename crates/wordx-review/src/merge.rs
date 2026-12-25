@@ -642,9 +642,10 @@ fn strip_orphan_comment_markers(xml: &str) -> Result<String, ReviewError> {
                     }
                     continue;
                 }
-                if let Some(cur) = run_stack.last_mut() {
-                    if cur.child_depth == 0 && e.name().as_ref() == "w:r" {
-                        let finished = run_stack.pop().expect("run_stack non-empty");
+                if run_stack.last().is_some_and(|cur| cur.child_depth == 0)
+                    && e.name().as_ref() == "w:r"
+                {
+                    if let Some(finished) = run_stack.pop() {
                         if !finished.marker_spans.is_empty() {
                             if !finished.has_other_content {
                                 patches.delete(ByteSpan {
@@ -660,9 +661,9 @@ fn strip_orphan_comment_markers(xml: &str) -> Result<String, ReviewError> {
                         if let Some(parent) = run_stack.last_mut() {
                             parent.child_depth = parent.child_depth.saturating_sub(1);
                         }
-                    } else {
-                        cur.child_depth = cur.child_depth.saturating_sub(1);
                     }
+                } else if let Some(cur) = run_stack.last_mut() {
+                    cur.child_depth = cur.child_depth.saturating_sub(1);
                 }
             }
             _ => {}

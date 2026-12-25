@@ -127,6 +127,10 @@ impl AsRef<std::path::Path> for TempDirGuard {
 
 #[cfg(test)]
 impl Drop for TempDirGuard {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture directory cleanup on drop"
+    )]
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }

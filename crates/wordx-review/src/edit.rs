@@ -2553,11 +2553,11 @@ fn build_single_cluster_replacement(
     let first_idx = run_offsets
         .iter()
         .position(|(s, e)| *e > m_start && *s < m_end)
-        .unwrap();
+        .ok_or_else(|| ReviewError::Edit("internal run offset mismatch".to_string()))?;
     let last_idx = run_offsets
         .iter()
         .rposition(|(s, e)| *e > m_start && *s < m_end)
-        .unwrap();
+        .ok_or_else(|| ReviewError::Edit("internal run offset mismatch".to_string()))?;
 
     let first_run: &EditableRun = &cluster.runs[first_idx];
     let last_run: &EditableRun = &cluster.runs[last_idx];
@@ -2749,15 +2749,18 @@ fn apply_segment_replacements(
     let flat_runs = &segment.flat_runs;
     let combined = &segment.combined_text;
     let first_ms = edits[0].0;
-    let last_me = edits.last().unwrap().1;
+    let last_me = edits
+        .last()
+        .ok_or_else(|| ReviewError::Edit("empty segment edit batch".to_string()))?
+        .1;
     let first_idx = flat_runs
         .iter()
         .position(|(_, _, s, e)| *e > first_ms && *s < last_me)
-        .unwrap();
+        .ok_or_else(|| ReviewError::Edit("internal flat_runs offset mismatch".to_string()))?;
     let last_idx = flat_runs
         .iter()
         .rposition(|(_, _, s, e)| *e > first_ms && *s < last_me)
-        .unwrap();
+        .ok_or_else(|| ReviewError::Edit("internal flat_runs offset mismatch".to_string()))?;
 
     let (first_run, first_ins, f_s, _) = flat_runs[first_idx];
     let (last_run, last_ins, _, l_e) = flat_runs[last_idx];
@@ -3359,7 +3362,9 @@ fn align_barriers_in_new_text(
     for j in (0..k).rev() {
         positions[j] = all_occs[j][cur_idx];
         if j > 0 {
-            cur_idx = dp[j][cur_idx].2.unwrap();
+            cur_idx = dp[j][cur_idx].2.ok_or_else(|| {
+                ReviewError::Edit("internal barrier DP backtrack missing predecessor".to_string())
+            })?;
         }
     }
     Ok(positions)
@@ -3402,13 +3407,14 @@ impl BarrierReplacePlan {
         // Piece 0 (leading flank before B_0).
         if o_pieces[0] != n_pieces[0] {
             if !o_pieces[0].is_empty() {
-                let s_idx = left_seg.unwrap();
-                let s_len = segments[s_idx].combined_text.len();
-                self.seg_edits.entry(s_idx).or_default().push((
-                    left_start_in_seg,
-                    s_len,
-                    n_pieces[0].to_string(),
-                ));
+                if let Some(s_idx) = left_seg {
+                    let s_len = segments[s_idx].combined_text.len();
+                    self.seg_edits.entry(s_idx).or_default().push((
+                        left_start_in_seg,
+                        s_len,
+                        n_pieces[0].to_string(),
+                    ));
+                }
             } else if !n_pieces[0].is_empty() {
                 let offset = barriers[matched_barrier_indices[0]].span.start;
                 let rpr = left_seg
@@ -3425,13 +3431,14 @@ impl BarrierReplacePlan {
         for j in 1..k {
             if o_pieces[j] != n_pieces[j] {
                 if !o_pieces[j].is_empty() {
-                    let s_idx = mid_segs[j - 1].unwrap();
-                    let s_len = segments[s_idx].combined_text.len();
-                    self.seg_edits.entry(s_idx).or_default().push((
-                        0,
-                        s_len,
-                        n_pieces[j].to_string(),
-                    ));
+                    if let Some(s_idx) = mid_segs[j - 1] {
+                        let s_len = segments[s_idx].combined_text.len();
+                        self.seg_edits.entry(s_idx).or_default().push((
+                            0,
+                            s_len,
+                            n_pieces[j].to_string(),
+                        ));
+                    }
                 } else if !n_pieces[j].is_empty() {
                     let offset = barriers[matched_barrier_indices[j - 1]].span.end;
                     let rpr = mid_segs[j - 1]
@@ -3448,12 +3455,13 @@ impl BarrierReplacePlan {
         // Piece k (trailing flank after B_{k-1}).
         if o_pieces[k] != n_pieces[k] {
             if !o_pieces[k].is_empty() {
-                let s_idx = right_seg.unwrap();
-                self.seg_edits.entry(s_idx).or_default().push((
-                    0,
-                    right_end_in_seg,
-                    n_pieces[k].to_string(),
-                ));
+                if let Some(s_idx) = right_seg {
+                    self.seg_edits.entry(s_idx).or_default().push((
+                        0,
+                        right_end_in_seg,
+                        n_pieces[k].to_string(),
+                    ));
+                }
             } else if !n_pieces[k].is_empty() {
                 let offset = barriers[matched_barrier_indices[k - 1]].span.end;
                 let rpr = right_seg
@@ -3518,7 +3526,7 @@ fn apply_barrier_aware_replace(
         let mut next_item = 0usize;
 
         while next_item < items.len() {
-            let mut matched = false;
+            let mut matched_next: Option<usize> = None;
             for start_item in next_item..items.len() {
                 let ParaItem::Barrier(b0_idx) = items[start_item] else {
                     continue;
@@ -3671,11 +3679,14 @@ fn apply_barrier_aware_replace(
                 if let Some(rs) = right_seg {
                     seg_cursors[rs] = right_end_in_seg;
                 }
-                next_item = next_after_match;
-                matched = true;
+                matched_next = Some(next_after_match);
                 break;
             }
-            if !matched || !replace_all {
+            let Some(next) = matched_next else {
+                break;
+            };
+            next_item = next;
+            if !replace_all {
                 break;
             }
         }

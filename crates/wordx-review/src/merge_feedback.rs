@@ -87,12 +87,11 @@ where
         }
     }
     for p in &from_idx.paragraphs {
-        if !from_to_into_para.contains_key(&p.index) {
-            if let Some(pid) = norm_para_id(p.para_id.as_deref()) {
-                if let Some(i_idx) = into_by_pid.remove(&pid) {
-                    from_to_into_para.insert(p.index, i_idx);
-                }
-            }
+        if let std::collections::hash_map::Entry::Vacant(e) = from_to_into_para.entry(p.index)
+            && let Some(pid) = norm_para_id(p.para_id.as_deref())
+            && let Some(i_idx) = into_by_pid.remove(&pid)
+        {
+            e.insert(i_idx);
         }
     }
 

@@ -213,6 +213,4 @@ fn cli_review_multipart_and_deleted_para_break_and_clean_comments() {
     assert!(!clean_doc.contains("commentReference"));
     assert!(!clean_doc.contains("commentRange"));
     assert!(clean_doc.contains("First "));
-
-    let _ = fs::remove_dir_all(&dir);
 }

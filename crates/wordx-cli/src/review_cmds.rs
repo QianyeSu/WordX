@@ -1142,7 +1142,6 @@ pub fn cmd_review_export_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use wordx_cite::ZoteroLiveBuilder;
     use wordx_review::LineNumberStyleSpec;
 
@@ -1326,8 +1325,6 @@ mod tests {
         assert!(styles_out.contains(r#"w:styleId="LineNumber""#));
         assert!(styles_out.contains(r#"w:sz w:val="18""#));
         assert!(styles_out.contains(r#"w:color w:val="666666""#));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1466,8 +1463,6 @@ mod tests {
             assert!(!xml.contains("commentReference"), "{p} still has ref");
             assert!(!xml.contains("commentRange"), "{p} still has range");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1488,6 +1483,5 @@ mod tests {
         if resolved.to_string_lossy().len() < 260 {
             assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 }

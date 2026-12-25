@@ -1,4 +1,3 @@
-use std::fs;
 use std::process::Command;
 
 use wordx_pkg::{DocxPackage, NewDocOptions, SaveOptions, create_new_docx};
@@ -113,6 +112,4 @@ fn cli_math_render_and_read_roundtrip_extended_omml_constructs() {
         "missing script styles in: {md}"
     );
     assert!(md.contains(r"\sin x"), "missing m:func in: {md}");
-
-    let _ = fs::remove_dir_all(&dir);
 }

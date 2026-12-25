@@ -139,7 +139,6 @@ fn rejects_zip_bomb_ratios_and_size_limits() {
         !output.status.success(),
         "CLI validate must fail cleanly on ZIP bomb"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -249,8 +248,6 @@ fn detects_unbalanced_word_fields_without_panic() {
             .unwrap()
             .is_empty()
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -335,8 +332,6 @@ fn flags_invalid_and_non_hex_para_id_via_validate_cli() {
     assert!(errs.contains("00000000"), "errs: {errs}");
     assert!(errs.contains("A0000001"), "errs: {errs}");
     assert!(errs.contains("ZZZZ1234"), "errs: {errs}");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -386,8 +381,6 @@ fn flags_malformed_zotero_csl_json_gracefully() {
         val["citation_report"]["errors"].as_array().unwrap().len(),
         2
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

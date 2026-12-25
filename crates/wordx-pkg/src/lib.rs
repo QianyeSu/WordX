@@ -1438,8 +1438,6 @@ mod tests {
                 .unwrap(),
             b"v2"
         );
-
-        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
@@ -1495,8 +1493,6 @@ mod tests {
                 .unwrap(),
             b"v2"
         );
-
-        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
@@ -1593,8 +1589,6 @@ mod tests {
                 .unwrap(),
             large_bin
         );
-
-        let _ = fs::remove_dir_all(&base_dir);
     }
 
     #[test]
@@ -1783,7 +1777,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(relaxed.part_size("word/bomb.bin").unwrap(), 2 * 1024 * 1024);
-        let _ = fs::remove_dir_all(&base_dir);
 
         // 6. Deceptive ZIP claiming tiny declared size while decompressing past max_part_bytes
         //    is halted cleanly at max_part_bytes + 1 by bounded streaming read.
@@ -2076,7 +2069,6 @@ mod tests {
             disk_ar.by_name("word/document.xml").unwrap().compression(),
             CompressionMethod::Deflated
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2154,8 +2146,6 @@ mod tests {
             b"<w:settings/>"
         );
         assert!(!mem_batch.contains_key("word/missing.xml"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2264,7 +2254,6 @@ mod tests {
             disk_pkg.duplicate_zip_entries(),
             vec![("word/media/slash.png".to_string(), 2)]
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2295,7 +2284,6 @@ mod tests {
             disk_pkg.duplicate_zip_entries(),
             vec![("word/media/dup.png".to_string(), 2)]
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2330,7 +2318,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err_disk, PkgError::ZipBombLimitExceeded(_)));
-        let _ = fs::remove_dir_all(&dir);
 
         // 2. EOCD declared cd_size > max_cd_bytes_for_limits rejected by preflight.
         let mut excess_cd = base.clone();
@@ -2432,7 +2419,6 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         rw_perms.set_readonly(false);
         let _ = fs::set_permissions(&dest, rw_perms);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2499,8 +2485,6 @@ mod tests {
                 .duplicate_zip_entries()
                 .is_empty()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2641,7 +2625,5 @@ mod tests {
         assert_eq!(rep_edit.sha256_before.as_deref(), Some(pre_hash.as_str()));
         assert_eq!(rep_edit.sha256_after, post_hash);
         assert_ne!(rep_edit.sha256_after, pre_hash);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

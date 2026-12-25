@@ -53,6 +53,7 @@ fn try_clonefile_cow(src: &Path, dst: &Path) -> bool {
     ) else {
         return false;
     };
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C path strings.
     unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) == 0 }
 }
 
@@ -498,6 +499,7 @@ pub fn strip_quarantine(path: &Path) {
         let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
             return;
         };
+        // SAFETY: `path_c` and the C literal are valid NUL-terminated C strings; `removexattr` ignores missing attributes.
         let _ = unsafe { removexattr(path_c.as_ptr(), c"com.apple.quarantine".as_ptr(), 0) };
     }
     #[cfg(not(target_os = "macos"))]
@@ -914,6 +916,10 @@ impl TempDirGuard {
 
 #[cfg(test)]
 impl Drop for TempDirGuard {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture directory cleanup on drop"
+    )]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -937,6 +943,10 @@ mod tests {
     }
 
     impl TestDirGuard {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture directory reset before creation"
+        )]
         fn new(label: &str) -> Self {
             let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
@@ -955,6 +965,10 @@ mod tests {
     }
 
     impl Drop for TestDirGuard {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture directory cleanup on drop"
+        )]
         fn drop(&mut self) {
             if let Ok(entries) = fs::read_dir(&self.path) {
                 for entry in entries.flatten() {
@@ -962,6 +976,16 @@ mod tests {
                     if let Ok(meta) = fs::metadata(&p) {
                         let mut perms = meta.permissions();
                         if perms.readonly() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                perms.set_mode(0o644);
+                            }
+                            #[cfg(not(unix))]
+                            #[expect(
+                                clippy::permissions_set_readonly_false,
+                                reason = "clear Windows readonly bit in test fixture cleanup"
+                            )]
                             perms.set_readonly(false);
                             let _ = fs::set_permissions(&p, perms);
                         }
@@ -1315,6 +1339,7 @@ mod tests {
         fs::write(&target, b"docx").unwrap();
         let target_c = CString::new(target.as_os_str().as_bytes()).unwrap();
         let val = b"0081;00000000;Safari;";
+        // SAFETY: `target_c`, `c"com.apple.quarantine"`, and `val` are valid pointers with matching byte length.
         let rc = unsafe {
             setxattr(
                 target_c.as_ptr(),
@@ -1326,6 +1351,7 @@ mod tests {
             )
         };
         assert_eq!(rc, 0);
+        // SAFETY: `target_c` and `c"com.apple.quarantine"` are valid NUL-terminated C strings; null buffer queries length.
         let len_before = unsafe {
             getxattr(
                 target_c.as_ptr(),
@@ -1339,6 +1365,7 @@ mod tests {
         assert!(len_before > 0);
 
         super::strip_quarantine(&target);
+        // SAFETY: `target_c` and `c"com.apple.quarantine"` are valid NUL-terminated C strings; null buffer queries length.
         let len_after = unsafe {
             getxattr(
                 target_c.as_ptr(),

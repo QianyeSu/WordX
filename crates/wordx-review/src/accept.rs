@@ -954,10 +954,10 @@ fn build_working_paras(
 
     let mut prefix_deltas = Vec::with_capacity(merge_ops.len() + 1);
     prefix_deltas.push(0isize);
+    let mut running_delta = 0isize;
     for op in merge_ops {
-        let prev = *prefix_deltas.last().unwrap();
-        let delta = op.repl_len as isize - op.span.len() as isize;
-        prefix_deltas.push(prev + delta);
+        running_delta += op.repl_len as isize - op.span.len() as isize;
+        prefix_deltas.push(running_delta);
     }
 
     let mut working_paras: Vec<WorkingPara> = Vec::with_capacity(orig_idx.paragraphs.len());
@@ -1054,10 +1054,10 @@ fn finalize_post_para_origins(
 
     let mut prefix_deltas = Vec::with_capacity(ops.len() + 1);
     prefix_deltas.push(0isize);
+    let mut running_delta = 0isize;
     for op in ops {
-        let prev = *prefix_deltas.last().unwrap();
-        let delta = op.repl_len as isize - op.span.len() as isize;
-        prefix_deltas.push(prev + delta);
+        running_delta += op.repl_len as isize - op.span.len() as isize;
+        prefix_deltas.push(running_delta);
     }
 
     let mut result = HashMap::with_capacity(surviving.len());
@@ -1397,8 +1397,9 @@ fn merge_deleted_para_breaks_for_accept(
 
                 if let Some(frame) = container_stack.last_mut() {
                     if frame.container_depth == closing_depth && is_container(tag) {
-                        let done = container_stack.pop().unwrap();
-                        completed_containers.push(done.items);
+                        if let Some(done) = container_stack.pop() {
+                            completed_containers.push(done.items);
+                        }
                         continue;
                     }
                     if let Some(ref mut ap) = frame.active_para {
@@ -1445,25 +1446,26 @@ fn merge_deleted_para_breaks_for_accept(
                             continue;
                         }
                         if ap.para_depth == closing_depth && tag == "w:p" {
-                            let done_p = frame.active_para.take().unwrap();
-                            frame.items.push(ContainerItem::Para(ParaInfo {
-                                span: ByteSpan {
-                                    start: done_p.start,
-                                    end: ev_end,
-                                },
-                                is_empty: false,
-                                open_end: done_p.open_end,
-                                close_start: ev_start,
-                                ppr_span: done_p.ppr_span,
-                                ppr_close_start: done_p.ppr_close_start,
-                                ppr_change_start: done_p.ppr_change_start,
-                                ppr_has_sect_pr: done_p.ppr_has_sect_pr,
-                                ppr_sect_pr_xml: done_p.ppr_sect_pr_xml,
-                                rpr_in_ppr_span: done_p.rpr_span,
-                                rpr_in_ppr_other_children: done_p.rpr_other_children,
-                                matched_para_del: done_p.matched_del,
-                                unmatched_para_del_xml: done_p.unmatched_del_xml,
-                            }));
+                            if let Some(done_p) = frame.active_para.take() {
+                                frame.items.push(ContainerItem::Para(ParaInfo {
+                                    span: ByteSpan {
+                                        start: done_p.start,
+                                        end: ev_end,
+                                    },
+                                    is_empty: false,
+                                    open_end: done_p.open_end,
+                                    close_start: ev_start,
+                                    ppr_span: done_p.ppr_span,
+                                    ppr_close_start: done_p.ppr_close_start,
+                                    ppr_change_start: done_p.ppr_change_start,
+                                    ppr_has_sect_pr: done_p.ppr_has_sect_pr,
+                                    ppr_sect_pr_xml: done_p.ppr_sect_pr_xml,
+                                    rpr_in_ppr_span: done_p.rpr_span,
+                                    rpr_in_ppr_other_children: done_p.rpr_other_children,
+                                    matched_para_del: done_p.matched_del,
+                                    unmatched_para_del_xml: done_p.unmatched_del_xml,
+                                }));
+                            }
                         }
                     }
                 }
@@ -1505,10 +1507,13 @@ fn merge_deleted_para_breaks_for_accept(
                 continue;
             }
 
-            let del_span = if !first.rpr_in_ppr_other_children {
-                first.rpr_in_ppr_span.or(first.matched_para_del).unwrap()
+            let Some(del_span) = (if !first.rpr_in_ppr_other_children {
+                first.rpr_in_ppr_span.or(first.matched_para_del)
             } else {
-                first.matched_para_del.unwrap()
+                first.matched_para_del
+            }) else {
+                idx += 1;
+                continue;
             };
 
             let unmatched_del = if let ContainerItem::Para(last_p) = &items[end_idx] {
@@ -2101,8 +2106,9 @@ fn accept_revisions_impl(
                         continue;
                     }
                     if tr.tr_depth == closing_depth && qn.as_ref() == "w:tr" {
-                        let done_tr = tr_stack.pop().unwrap();
-                        if done_tr.matched_del {
+                        if let Some(done_tr) = tr_stack.pop()
+                            && done_tr.matched_del
+                        {
                             deleted_tr_spans.push(ByteSpan {
                                 start: done_tr.start,
                                 end: ev_end,
@@ -2684,8 +2690,9 @@ pub fn reject_revisions(
                         continue;
                     }
                     if tr.tr_depth == closing_depth && qn.as_ref() == "w:tr" {
-                        let done_tr = tr_stack.pop().unwrap();
-                        if done_tr.matched_ins {
+                        if let Some(done_tr) = tr_stack.pop()
+                            && done_tr.matched_ins
+                        {
                             deleted_tr_spans.push(ByteSpan {
                                 start: done_tr.start,
                                 end: ev_end,

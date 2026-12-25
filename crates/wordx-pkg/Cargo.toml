@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "ZIP raw-copy OOXML container, single rolling session backup, and atomic writer for wordx"
 
+[lints]
+workspace = true
+
 [dependencies]
 thiserror.workspace = true
 zip.workspace = true

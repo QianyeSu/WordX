@@ -311,7 +311,7 @@ pub struct CslLabel {
 /// Ordering child inside `<names>` (`<name>`, `<et-al>`, `<label>`).
 #[derive(Debug, Clone)]
 pub enum CslNamesChild {
-    Name(CslName),
+    Name(Box<CslName>),
     EtAl(CslEtAl),
     Label(CslLabel),
 }
@@ -1124,9 +1124,13 @@ fn parse_names_element(
             Ok(Event::Empty(ev)) => {
                 let tag = local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
-                    "name" => names.children.push(CslNamesChild::Name(parse_name_element(
-                        reader, &ev, true, warnings,
-                    )?)),
+                    "name" => {
+                        names
+                            .children
+                            .push(CslNamesChild::Name(Box::new(parse_name_element(
+                                reader, &ev, true, warnings,
+                            )?)))
+                    }
                     "et-al" => names
                         .children
                         .push(CslNamesChild::EtAl(parse_et_al(&ev, warnings))),
@@ -1140,9 +1144,13 @@ fn parse_names_element(
             Ok(Event::Start(ev)) => {
                 let tag = local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
-                    "name" => names.children.push(CslNamesChild::Name(parse_name_element(
-                        reader, &ev, false, warnings,
-                    )?)),
+                    "name" => {
+                        names
+                            .children
+                            .push(CslNamesChild::Name(Box::new(parse_name_element(
+                                reader, &ev, false, warnings,
+                            )?)))
+                    }
                     "et-al" => {
                         names
                             .children
@@ -4151,7 +4159,7 @@ impl<'a> EvalContext<'a> {
             .children
             .iter()
             .find_map(|c| match c {
-                CslNamesChild::Name(nc) => Some(nc.clone()),
+                CslNamesChild::Name(nc) => Some((**nc).clone()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -4682,7 +4690,7 @@ fn eval_sort_key_value(
             nm.inheritable.et_al_use_last = key.names_use_last;
             let n = CslNames {
                 variables: vec![var.clone()],
-                children: vec![CslNamesChild::Name(nm)],
+                children: vec![CslNamesChild::Name(Box::new(nm))],
                 ..Default::default()
             };
             ctx.eval_names(&n).text

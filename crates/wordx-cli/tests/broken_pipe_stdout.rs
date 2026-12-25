@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -216,6 +215,4 @@ fn piped_cli_commands_exit_zero_without_panic_on_stdout_broken_pipe() {
         .as_array()
         .expect("tools/list array");
     assert_eq!(tools.len(), 50, "expected exact 50 MCP tools");
-
-    let _ = fs::remove_dir_all(&dir);
 }

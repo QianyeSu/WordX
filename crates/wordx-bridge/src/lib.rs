@@ -119,6 +119,10 @@ impl TempDirGuard {
 }
 
 impl Drop for TempDirGuard {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Drop cleanup of TempDirGuard's own private staging directory"
+    )]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }

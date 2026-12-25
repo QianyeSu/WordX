@@ -102,14 +102,14 @@ jobs:
           if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
             export MACOSX_DEPLOYMENT_TARGET=11.0
           fi
-          cargo build --release --bin wordx --target "${{ matrix.target }}"
+          cargo build --profile dist --bin wordx --target "${{ matrix.target }}"
 
       - name: Verify built binary (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/wordx"
+          BIN="target/${{ matrix.target }}/dist/wordx"
           if [ "${{ matrix.cross }}" = "true" ]; then
             INFO=$(file "$BIN")
             echo "$INFO"
@@ -124,7 +124,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $bin = "target\${{ matrix.target }}\release\wordx.exe"
+          $bin = "target\${{ matrix.target }}\dist\wordx.exe"
           $ver = (& $bin --version).Trim()
           Write-Host "VER=$ver"
           if ($ver -ne "wordx ${{ needs.preflight.outputs.version }}") {
@@ -139,7 +139,7 @@ jobs:
           VERSION="${{ needs.preflight.outputs.version }}"
           STAGE="stage/wordx-v${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE" dist
-          cp "target/${{ matrix.target }}/release/wordx" "$STAGE/wordx"
+          cp "target/${{ matrix.target }}/dist/wordx" "$STAGE/wordx"
           chmod 755 "$STAGE/wordx"
           cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE/"
           tar -C "$STAGE" -czf "dist/wordx-v${VERSION}-${{ matrix.target }}.tar.gz" .
@@ -151,7 +151,7 @@ jobs:
           $version = "${{ needs.preflight.outputs.version }}"
           $stage = "stage\wordx-v$version-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\wordx.exe" "$stage\wordx.exe"
+          Copy-Item "target\${{ matrix.target }}\dist\wordx.exe" "$stage\wordx.exe"
           Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "README.md" $stage
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\wordx-v$version-${{ matrix.target }}.zip" -Force
 

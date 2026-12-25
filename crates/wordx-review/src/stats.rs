@@ -610,18 +610,18 @@ fn view_text(p: &ParagraphSpan, view: StatsView) -> &str {
     }
 }
 
-fn leading_section_num_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^(?:(?:\d+(?:\.\d+)*|[IVX]+|[A-Z])\.\s+|\d+(?:\.\d+)*\s+)").unwrap()
-    })
+fn leading_section_num_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:(?:\d+(?:\.\d+)*|[IVX]+|[A-Z])\.\s+|\d+(?:\.\d+)*\s+)").ok())
+        .as_ref()
 }
 
 fn normalize_section_heading(title: &str) -> String {
     let trimmed = title.trim();
-    let stripped = leading_section_num_regex()
-        .replace(trimmed, "")
-        .into_owned();
+    let stripped = match leading_section_num_regex() {
+        Some(re) => re.replace(trimmed, "").into_owned(),
+        None => trimmed.to_string(),
+    };
     stripped
         .trim()
         .trim_end_matches([':', '：', '.', '。', '-', '–', '—'])
@@ -722,32 +722,39 @@ fn is_non_main_body_section_title(title: &str) -> bool {
         return true;
     }
 
-    static APPENDIX_COMPACT_RE: OnceLock<Regex> = OnceLock::new();
-    let re = APPENDIX_COMPACT_RE.get_or_init(|| {
-        Regex::new(r"^(?:appendix\s*[a-z0-9]+|(?:附录|附錄)\s*[a-z0-9一二三四五六七八九十]+)\b")
-            .unwrap()
-    });
+    static APPENDIX_COMPACT_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = APPENDIX_COMPACT_RE
+        .get_or_init(|| {
+            Regex::new(r"^(?:appendix\s*[a-z0-9]+|(?:附录|附錄)\s*[a-z0-9一二三四五六七八九十]+)\b")
+                .ok()
+        })
+        .as_ref()
+    else {
+        return false;
+    };
     re.is_match(&norm)
 }
 
-fn caption_subfig_punct_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn caption_subfig_punct_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)[a-z]\s*[|.:：—–]",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
-fn caption_lead_prose_check_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn caption_lead_prose_check_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)\s+([a-zA-Z]+)\b",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
 fn is_caption_paragraph(p: &ParagraphSpan, text: &str, styles_meta: &StylesMeta) -> bool {
@@ -760,14 +767,14 @@ fn is_caption_paragraph(p: &ParagraphSpan, text: &str, styles_meta: &StylesMeta)
     if clean.is_empty() {
         return false;
     }
-    if caption_subfig_punct_regex().is_match(clean) {
+    if caption_subfig_punct_regex().is_some_and(|re| re.is_match(clean)) {
         return true;
     }
     if !crate::lint::is_standalone_caption_text(clean) {
         return false;
     }
     // Guard against uppercase prose starters such as "Figure 1 Shows ...".
-    if let Some(caps) = caption_lead_prose_check_regex().captures(clean)
+    if let Some(caps) = caption_lead_prose_check_regex().and_then(|re| re.captures(clean))
         && let Some(word) = caps.get(1)
         && crate::lint::is_caption_prose_starter(&word.as_str().to_ascii_lowercase())
     {

@@ -1102,8 +1102,6 @@ mod tests {
                 "unexpected clutter file: {name}"
             );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1257,8 +1255,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_vba.to_string().contains("vbaProject"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1354,8 +1350,6 @@ mod tests {
             rep2.sha256_after,
             crate::sha256_file_hex(&rep2.path).unwrap()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1387,7 +1381,5 @@ mod tests {
         .unwrap();
         assert_eq!(rep.sha256_after.len(), 64);
         assert_eq!(rep.sha256_after, crate::sha256_file_hex(&rep.path).unwrap());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -167,7 +167,12 @@ fn resolve_math_span<'a>(
                 .collect();
 
             if exact.len() == 1 {
-                return Ok(exact.into_iter().next().unwrap());
+                if let Some(hit) = exact.into_iter().next() {
+                    return Ok(hit);
+                }
+                return Err(ReviewError::Edit(format!(
+                    "no math span matching '{expr}' found"
+                )));
             }
             if exact.len() > 1 {
                 let ids: Vec<String> = exact.iter().map(|(m, _)| m.index.to_string()).collect();
@@ -184,7 +189,12 @@ fn resolve_math_span<'a>(
                 .collect();
 
             if partial.len() == 1 {
-                return Ok(partial.into_iter().next().unwrap());
+                if let Some(hit) = partial.into_iter().next() {
+                    return Ok(hit);
+                }
+                return Err(ReviewError::Edit(format!(
+                    "no math span matching '{expr}' found"
+                )));
             }
             if partial.len() > 1 {
                 let ids: Vec<String> = partial.iter().map(|(m, _)| m.index.to_string()).collect();

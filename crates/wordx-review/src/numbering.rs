@@ -994,7 +994,11 @@ pub fn restart_list_range(
             }
         }
     }
-    let abs_id = target_abs_id.unwrap();
+    let Some(abs_id) = target_abs_id else {
+        return Err(ReviewError::Edit(format!(
+            "range p{start_para}..p{end_para_inclusive} has no list paragraphs"
+        )));
+    };
 
     let (updated_numbering_xml, new_num_id) =
         append_num_override_in_numbering(numbering_xml, abs_id, start)?;
@@ -1443,17 +1447,16 @@ pub fn sync_heading_numbering_fonts(
                     "w:abstractNum" => {
                         cur_abs_id = read_attr_u64_unescaped(e, "w:abstractNumId");
                     }
-                    "w:lvl" if cur_abs_id.is_some() => {
-                        let abs_id = cur_abs_id.unwrap();
-                        if let Some(ilvl) =
-                            read_attr_u64_unescaped(e, "w:ilvl").and_then(|v| u8::try_from(v).ok())
+                    "w:lvl" => {
+                        if let Some(abs_id) = cur_abs_id
+                            && let Some(ilvl) = read_attr_u64_unescaped(e, "w:ilvl")
+                                .and_then(|v| u8::try_from(v).ok())
+                            && target_levels.contains(&(abs_id, ilvl))
                         {
-                            if target_levels.contains(&(abs_id, ilvl)) {
-                                cur_lvl_info = Some((abs_id, ilvl, ev_start));
-                                lvl_depth = 1;
-                                rpr_start = None;
-                                rpr_span = None;
-                            }
+                            cur_lvl_info = Some((abs_id, ilvl, ev_start));
+                            lvl_depth = 1;
+                            rpr_start = None;
+                            rpr_span = None;
                         }
                     }
                     _ => {}

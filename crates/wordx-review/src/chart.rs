@@ -1835,7 +1835,7 @@ fn rebuild_attrs_without(raw_open_tag: &str, skip_keys: &[&str]) -> Result<Strin
                 for attr in e.attributes().flatten() {
                     let key_str = attr.key.as_ref();
                     let ln = local_name(key_str);
-                    if skip_keys.iter().any(|k| *k == ln) {
+                    if skip_keys.contains(&ln) {
                         continue;
                     }
                     let val_str = attr.value.as_ref();
@@ -2169,7 +2169,7 @@ where
         }
         if let Some(ref t_block) = parsed.title {
             if let Some(ref str_ref) = t_block.str_ref {
-                let new_cache = build_str_cache_xml(c_pfx, &[new_title.clone()]);
+                let new_cache = build_str_cache_xml(c_pfx, std::slice::from_ref(new_title));
                 replace_cache_in_ref(&mut patches, c_pfx, str_ref, new_cache);
                 if let Some(ref f) = str_ref.formula {
                     if let Some(rng) = parse_excel_formula(f) {
@@ -2218,7 +2218,7 @@ where
         series_name_updated = true;
         if let Some(ref cache) = target_ser.tx_cache {
             if cache.kind == "strRef" {
-                let new_cache = build_str_cache_xml(c_pfx, &[new_name.clone()]);
+                let new_cache = build_str_cache_xml(c_pfx, std::slice::from_ref(new_name));
                 replace_cache_in_ref(&mut patches, c_pfx, cache, new_cache);
                 if let Some(ref f) = cache.formula {
                     if let Some(rng) = parse_excel_formula(f) {

@@ -1543,7 +1543,7 @@ fn looks_like_math_or_unit_superscript(before: &str, sup_trimmed: &str) -> bool 
     // Single-letter or unit abbreviations right before superscript (e.g. m^2, s^-1, km^2, x^2).
     if let Some(last_tok) = b
         .split(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ';'))
-        .last()
+        .next_back()
     {
         if matches!(
             last_tok,

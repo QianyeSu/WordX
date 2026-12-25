@@ -834,18 +834,19 @@ fn scan_paragraph_structure(para_xml: &str) -> Result<ParaScan, ReviewError> {
                     if qname == top.tag_name {
                         top.nesting -= 1;
                         if top.nesting == 0 {
-                            let finished = prot_stack.pop().unwrap();
-                            if finished.kind == ProtectedTopKind::Deletion {
-                                del_depth = del_depth.saturating_sub(1);
+                            if let Some(finished) = prot_stack.pop() {
+                                if finished.kind == ProtectedTopKind::Deletion {
+                                    del_depth = del_depth.saturating_sub(1);
+                                }
+                                protected_regions.push(ProtectedRegion {
+                                    rel_span: ByteSpan {
+                                        start: finished.rel_start,
+                                        end: ev_end,
+                                    },
+                                    kind: finished.kind.label(),
+                                    text: finished.text,
+                                });
                             }
-                            protected_regions.push(ProtectedRegion {
-                                rel_span: ByteSpan {
-                                    start: finished.rel_start,
-                                    end: ev_end,
-                                },
-                                kind: finished.kind.label(),
-                                text: finished.text,
-                            });
                             continue;
                         }
                     }

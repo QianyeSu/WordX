@@ -714,7 +714,7 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                     if let Some((idx, top_run)) = run_stack
                         .iter()
                         .enumerate()
-                        .last()
+                        .next_back()
                         .filter(|(_, r)| r.rpr_depth > 0 && depth > r.rpr_depth)
                     {
                         let _ = top_run;
@@ -796,8 +796,10 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                     ppr_depth -= 1;
                 }
 
-                if run_stack.last().is_some_and(|r| r.depth == depth) && qname.as_ref() == "w:r" {
-                    let run = run_stack.pop().unwrap();
+                if run_stack.last().is_some_and(|r| r.depth == depth)
+                    && qname.as_ref() == "w:r"
+                    && let Some(run) = run_stack.pop()
+                {
                     if !run.vanish_spans.is_empty() {
                         if !run.has_protected_child
                             && fallback_depth == 0

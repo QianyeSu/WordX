@@ -95,11 +95,11 @@ impl SdtSelector {
             count += 1;
         }
 
-        match count {
-            0 => Err(ReviewError::Edit(
+        match (count, chosen) {
+            (1, Some(sel)) => Ok(sel),
+            (0, _) => Err(ReviewError::Edit(
                 "must specify one SDT selector: --idx, --id, --tag, or --alias".into(),
             )),
-            1 => Ok(chosen.unwrap()),
             _ => Err(ReviewError::Edit(
                 "specify only one SDT selector (--idx, --id, --tag, or --alias)".into(),
             )),

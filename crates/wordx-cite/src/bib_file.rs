@@ -805,8 +805,16 @@ fn split_bibtex_person_name(name: &str) -> ParsedBibPerson {
                 non_dropping_particle: ndp,
             };
         }
-        let fam = tokens.last().unwrap().to_string();
-        let giv = tokens[..tokens.len() - 1].join(" ");
+        let Some((last, rest)) = tokens.split_last() else {
+            return ParsedBibPerson {
+                family: String::new(),
+                given: String::new(),
+                suffix: None,
+                non_dropping_particle: None,
+            };
+        };
+        let fam = (*last).to_string();
+        let giv = rest.join(" ");
         ParsedBibPerson {
             family: fam,
             given: giv,
@@ -1163,8 +1171,7 @@ fn unescape_latex_inner(
         return;
     }
     let mut i = 0usize;
-    while i < s.len() {
-        let ch = s[i..].chars().next().unwrap();
+    while let Some(ch) = s[i..].chars().next() {
         match ch {
             '{' => {
                 if let Some(rel_close) = find_matching_brace(&s[i..]) {
@@ -1195,10 +1202,9 @@ fn unescape_latex_inner(
             }
             '\\' => {
                 let rest = &s[i + 1..];
-                if rest.is_empty() {
+                let Some(next_ch) = rest.chars().next() else {
                     break;
-                }
-                let next_ch = rest.chars().next().unwrap();
+                };
                 match next_ch {
                     '&' | '%' | '$' | '#' | '_' | '{' | '}' => {
                         out.push(next_ch);
@@ -1408,7 +1414,9 @@ fn apply_latex_accent(cmd: char, after_cmd: &str) -> (String, usize) {
             return (compose_accent(cmd, 'j'), ws + 2);
         }
     }
-    let ch = trimmed.chars().next().unwrap();
+    let Some(ch) = trimmed.chars().next() else {
+        return (standalone_accent(cmd).to_string(), ws);
+    };
     (compose_accent(cmd, ch), ws + ch.len_utf8())
 }
 
@@ -2000,7 +2008,9 @@ fn wrap_token_if_unbraced(haystack: &str, tok: &str) -> String {
                 continue;
             }
         }
-        let ch = haystack[i..].chars().next().unwrap();
+        let Some(ch) = haystack[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -2641,8 +2651,6 @@ ER  -
             BibFileBackend::open(&json_le_path).unwrap().entries()[0].key,
             "BomJson2025"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

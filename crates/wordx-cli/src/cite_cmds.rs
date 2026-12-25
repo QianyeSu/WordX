@@ -1057,9 +1057,14 @@ pub fn apply_cite_inject_with_bbt_and_library(
                     break;
                 }
             }
-            matched.unwrap_or(*note_paras.last().expect("checked non-empty"))
+            let last_note = *note_paras
+                .last()
+                .ok_or_else(|| format!("note w:id='{nid}' contains no paragraphs"))?;
+            matched.unwrap_or(last_note)
         } else {
-            *note_paras.last().expect("checked non-empty")
+            *note_paras
+                .last()
+                .ok_or_else(|| format!("note w:id='{nid}' contains no paragraphs"))?
         };
         (found, Some(nid))
     } else {
@@ -1093,31 +1098,33 @@ pub fn apply_cite_inject_with_bbt_and_library(
             }
         });
 
-    let citation_id = if mode == CitationInsertMode::Live {
-        Some(generate_citation_id())
-    } else {
-        None
-    };
-
-    let raw_cite_xml = match mode {
-        CitationInsertMode::Live => ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
-            citation_id.as_deref().unwrap(),
-            &resolved_items,
-            &display_label,
-            superscript,
-            &tpl.run_style,
-            note_index,
-        )
-        .map_err(|e| e.to_string())?,
-        CitationInsertMode::Placeholder => ZoteroPlaceholderBackend::build_placeholder_xml_styled(
-            &entries,
-            &display_label,
-            &tpl.run_style,
-        ),
-        CitationInsertMode::EndnoteTemp => {
-            EndnoteTempBuilder::build_temp_xml_styled(&entries, &tpl.run_style)
-                .map_err(|e| e.to_string())?
+    let (citation_id, raw_cite_xml) = match mode {
+        CitationInsertMode::Live => {
+            let cid = generate_citation_id();
+            let xml = ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
+                &cid,
+                &resolved_items,
+                &display_label,
+                superscript,
+                &tpl.run_style,
+                note_index,
+            )
+            .map_err(|e| e.to_string())?;
+            (Some(cid), xml)
         }
+        CitationInsertMode::Placeholder => (
+            None,
+            ZoteroPlaceholderBackend::build_placeholder_xml_styled(
+                &entries,
+                &display_label,
+                &tpl.run_style,
+            ),
+        ),
+        CitationInsertMode::EndnoteTemp => (
+            None,
+            EndnoteTempBuilder::build_temp_xml_styled(&entries, &tpl.run_style)
+                .map_err(|e| e.to_string())?,
+        ),
     };
 
     let opts = EditOptions {
@@ -4777,8 +4784,6 @@ mod tests {
             }
         }
         assert!(lpwstr_count >= 1);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4840,8 +4845,6 @@ mod tests {
             Some("https://www.zotero.org/styles/custom-numeric-journal")
         );
         assert_eq!(prefs.locale.as_deref(), Some("en-GB"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5965,7 +5968,6 @@ mod tests {
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
 
         handle.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

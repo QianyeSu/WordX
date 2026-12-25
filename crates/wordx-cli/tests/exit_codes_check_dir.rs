@@ -177,6 +177,4 @@ fn cli_returns_semantic_exit_codes_0_1_2_3_and_check_dir_scans_bounded() {
     assert_eq!(cd_rec["total_files"], 2);
     assert_eq!(cd_rec["passed_files"], 1);
     assert_eq!(cd_rec["failed_files"], 1);
-
-    let _ = fs::remove_dir_all(&dir);
 }

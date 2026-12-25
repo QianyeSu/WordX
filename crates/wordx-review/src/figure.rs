@@ -1690,7 +1690,7 @@ pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "id"
                                 && let Ok(id) = attr.value.parse::<u64>()
-                                && id <= u32::MAX as u64
+                                && u32::try_from(id).is_ok()
                             {
                                 max_id = max_id.max(id);
                             }
@@ -2096,11 +2096,11 @@ impl FigureSelector {
             count += 1;
         }
 
-        match count {
-            0 => Err(ReviewError::Edit(
+        match (count, chosen) {
+            (1, Some(sel)) => Ok(sel),
+            (0, _) => Err(ReviewError::Edit(
                 "must specify one figure selector: index, rId, or caption".into(),
             )),
-            1 => Ok(chosen.unwrap()),
             _ => Err(ReviewError::Edit(
                 "specify only one figure selector (index, rId, or caption)".into(),
             )),
@@ -3659,14 +3659,15 @@ pub struct RenumberReport {
     pub changes: Vec<RenumberChange>,
 }
 
-fn figure_renumber_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn figure_renumber_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?((?i:Figures?|Figs?\.?)|图)(\s*)([Ss]?)(\d+)([a-zA-Z]?)",
         )
-        .unwrap()
+        .ok()
     })
+    .as_ref()
 }
 
 /// Safely renumbers `Figure N` / `Fig. N` citations across editable prose & captions
@@ -3684,7 +3685,8 @@ pub fn renumber_figures(
         opts.resolved_date(),
         index.revision_stats.max_id,
     );
-    let fig_re = figure_renumber_regex();
+    let fig_re = figure_renumber_regex()
+        .ok_or_else(|| ReviewError::Edit("failed to compile figure renumber regex".into()))?;
 
     let mut patches = PatchSet::new();
     let mut changes = Vec::new();
@@ -3708,18 +3710,21 @@ pub fn renumber_figures(
             let hay = &cluster.combined_text;
             let mut local_edits: Vec<(usize, usize, String, String)> = Vec::new();
             for caps in fig_re.captures_iter(hay) {
-                let full = caps.get(0).unwrap();
+                let (Some(full), Some(prefix_m), Some(num_match)) =
+                    (caps.get(0), caps.get(2), caps.get(5))
+                else {
+                    continue;
+                };
                 let extra_prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let prefix = caps.get(2).unwrap().as_str();
-                let space = caps.get(3).unwrap().as_str();
+                let prefix = prefix_m.as_str();
+                let space = caps.get(3).map(|m| m.as_str()).unwrap_or("");
                 let s_marker = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let num_match = caps.get(5).unwrap();
                 let panel = caps.get(6).map(|m| m.as_str()).unwrap_or("");
 
                 if !extra_prefix.is_empty() || !s_marker.is_empty() {
                     continue;
                 }
-                if prefix.chars().any(|c| !c.is_ascii()) {
+                if !prefix.is_ascii() {
                     if let Some(prev) = hay[..full.start()].chars().next_back() {
                         if matches!(
                             prev,

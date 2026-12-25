@@ -285,6 +285,4 @@ fn cli_validate_and_mcp_readonly_guard_with_bom_and_utf16_parity() {
             .unwrap()
             .contains("Hidden note")
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }

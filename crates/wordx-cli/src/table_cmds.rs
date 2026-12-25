@@ -1450,8 +1450,6 @@ mod tests {
 
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1500,8 +1498,6 @@ mod tests {
 
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1570,8 +1566,6 @@ mod tests {
             "convert-to-text validate failed: {:?}",
             val_conv.part_errors
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1630,8 +1624,6 @@ mod tests {
         assert!(tbl_xml.contains("<w:t>Metric</w:t>"));
         assert!(tbl_xml.contains("<w:t>Line1</w:t>"));
         assert!(tbl_xml.contains("<w:t>Line2</w:t>"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1765,7 +1757,5 @@ mod tests {
 
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
