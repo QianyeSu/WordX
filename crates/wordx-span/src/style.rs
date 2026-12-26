@@ -1,7 +1,7 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::{PatchSet, SpanError, escape_xml_attr};
+use crate::{ByteSpan, PatchSet, SpanError, escape_xml_attr};
 
 /// Character-level style attributes extracted from a paragraph's runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,7 +338,9 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
     }
 }
 
-/// Injects `<w:ins .../>` (or `<w:del .../>`) inside `<w:pPr><w:rPr>...</w:rPr></w:pPr>`.
+/// Injects `<w:ins .../>` (or `<w:del .../>`) inside the top-level `<w:pPr><w:rPr>...</w:rPr></w:pPr>`
+/// using XML depth tracking so `<w:pPrChange>` / `<mc:Fallback>` snapshots are skipped and
+/// newly created `<w:rPr>` elements precede `<w:sectPr>` and `<w:pPrChange>` in `CT_PPr` order.
 pub fn inject_ppr_revision_marker(
     p_pr_xml: &str,
     tag: &str,
@@ -354,19 +356,140 @@ pub fn inject_ppr_revision_marker(
     if p_pr_xml.trim().is_empty() {
         return format!("<w:pPr><w:rPr>{marker}</w:rPr></w:pPr>");
     }
-    if let Some(pos) = p_pr_xml.find("<w:rPr>") {
-        let idx = pos + "<w:rPr>".len();
+
+    let mut reader = Reader::from_str(p_pr_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut elem_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
+    let mut saw_ppr_root = false;
+    let mut top_rpr_open_end: Option<usize> = None;
+    let mut top_rpr_empty_span: Option<ByteSpan> = None;
+    let mut first_tail_pos: Option<usize> = None;
+    let mut ppr_close_pos: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    elem_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    elem_depth += 1;
+                    continue;
+                }
+                if elem_depth == 0 {
+                    if qn.as_ref() == "w:pPr" {
+                        saw_ppr_root = true;
+                    }
+                    elem_depth = 1;
+                    continue;
+                }
+                if ppr_change_depth > 0 {
+                    if qn.as_ref() == "w:pPrChange" {
+                        ppr_change_depth += 1;
+                    }
+                    elem_depth += 1;
+                    continue;
+                }
+                if saw_ppr_root && elem_depth == 1 {
+                    match qn.as_ref() {
+                        "w:rPr" => {
+                            top_rpr_open_end.get_or_insert(ev_end);
+                        }
+                        "w:sectPr" => {
+                            first_tail_pos.get_or_insert(ev_start);
+                        }
+                        "w:pPrChange" => {
+                            first_tail_pos.get_or_insert(ev_start);
+                            ppr_change_depth = 1;
+                        }
+                        _ => {}
+                    }
+                }
+                elem_depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                if fallback_depth > 0 || ppr_change_depth > 0 {
+                    continue;
+                }
+                if elem_depth == 0 {
+                    if qn.as_ref() == "w:pPr" {
+                        let open = p_pr_xml[ev_start..ev_end.saturating_sub(2)].trim_end();
+                        return format!(
+                            "{}{open}><w:rPr>{marker}</w:rPr></w:pPr>{}",
+                            &p_pr_xml[..ev_start],
+                            &p_pr_xml[ev_end..]
+                        );
+                    }
+                    break;
+                }
+                if saw_ppr_root && elem_depth == 1 {
+                    match qn.as_ref() {
+                        "w:rPr" => {
+                            top_rpr_empty_span.get_or_insert(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                        }
+                        "w:sectPr" | "w:pPrChange" => {
+                            first_tail_pos.get_or_insert(ev_start);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if elem_depth == 0 {
+                    continue;
+                }
+                elem_depth -= 1;
+                if fallback_depth > 0 {
+                    if qn.as_ref() == "mc:Fallback" {
+                        fallback_depth -= 1;
+                    }
+                    continue;
+                }
+                if ppr_change_depth > 0 {
+                    if qn.as_ref() == "w:pPrChange" {
+                        ppr_change_depth -= 1;
+                    }
+                    continue;
+                }
+                if saw_ppr_root && elem_depth == 0 && qn.as_ref() == "w:pPr" {
+                    ppr_close_pos = Some(ev_start);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(idx) = top_rpr_open_end {
         return format!("{}{}{}", &p_pr_xml[..idx], marker, &p_pr_xml[idx..]);
     }
-    if let Some(pos) = p_pr_xml.find("<w:rPr/>") {
-        let end = pos + "<w:rPr/>".len();
+    if let Some(sp) = top_rpr_empty_span {
+        let open = p_pr_xml[sp.start..sp.end.saturating_sub(2)].trim_end();
         return format!(
-            "{}<w:rPr>{marker}</w:rPr>{}",
-            &p_pr_xml[..pos],
-            &p_pr_xml[end..]
+            "{}{open}>{marker}</w:rPr>{}",
+            &p_pr_xml[..sp.start],
+            &p_pr_xml[sp.end..]
         );
     }
-    if let Some(pos) = p_pr_xml.rfind("</w:pPr>") {
+    if let Some(pos) = first_tail_pos.or(ppr_close_pos) {
         return format!(
             "{}<w:rPr>{marker}</w:rPr>{}",
             &p_pr_xml[..pos],
@@ -441,5 +564,69 @@ mod tests {
         );
         assert!(preserved_for_del.contains("<w:sectPr>"));
         assert!(preserved_for_del.contains(r#"<w:pPrChange w:id="2""#));
+    }
+
+    #[test]
+    fn inject_ppr_revision_marker_enforces_depth_and_ct_ppr_order() {
+        // 1. Self-closing <w:pPr/> expands cleanly.
+        let from_self_closing =
+            inject_ppr_revision_marker("<w:pPr/>", "ins", 1, "Alice", "2026-01-01T00:00:00Z");
+        assert_eq!(
+            from_self_closing,
+            r#"<w:pPr><w:rPr><w:ins w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr>"#
+        );
+
+        // 2. Top-level <w:rPr/> precedes <w:pPrChange><w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:pPrChange>:
+        // must expand the top-level <w:rPr/> and leave the <w:pPrChange> snapshot untouched.
+        let with_empty_top_and_change = concat!(
+            r#"<w:pPr><w:rPr/>"#,
+            r#"<w:pPrChange w:id="9" w:author="Bob" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>"#,
+            r#"</w:pPrChange></w:pPr>"#,
+        );
+        let out_empty = inject_ppr_revision_marker(
+            with_empty_top_and_change,
+            "ins",
+            2,
+            "Alice",
+            "2026-01-02T00:00:00Z",
+        );
+        assert!(out_empty.starts_with(
+            r#"<w:pPr><w:rPr><w:ins w:id="2" w:author="Alice" w:date="2026-01-02T00:00:00Z"/></w:rPr><w:pPrChange"#
+        ));
+        assert!(out_empty.contains(r#"<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>"#));
+
+        // 3. No top-level <w:rPr>, both <w:sectPr> and <w:pPrChange> (with nested <w:rPr>) present:
+        // must insert <w:rPr> before <w:sectPr> and <w:pPrChange>, never inside <w:pPrChange>.
+        let with_sect_and_change = concat!(
+            r#"<w:pPr><w:pStyle w:val="Normal"/>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906"/></w:sectPr>"#,
+            r#"<w:pPrChange w:id="9" w:author="Bob" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>"#,
+            r#"</w:pPrChange></w:pPr>"#,
+        );
+        let out_sect = inject_ppr_revision_marker(
+            with_sect_and_change,
+            "del",
+            3,
+            "Alice",
+            "2026-01-02T00:00:00Z",
+        );
+        let rpr_pos = out_sect.find("<w:rPr><w:del ").unwrap();
+        let sect_pos = out_sect.find("<w:sectPr>").unwrap();
+        let change_pos = out_sect.find("<w:pPrChange").unwrap();
+        assert!(rpr_pos < sect_pos && sect_pos < change_pos, "{out_sect}");
+        assert!(out_sect.contains(r#"<w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:pPrChange>"#));
+
+        // 4. <mc:Fallback> containing <w:rPr> must be skipped.
+        let with_fallback = concat!(
+            r#"<w:pPr><mc:AlternateContent><mc:Choice Requires="w14"><w:pStyle w:val="Body"/></mc:Choice>"#,
+            r#"<mc:Fallback><w:rPr><w:i/></w:rPr></mc:Fallback></mc:AlternateContent>"#,
+            r#"<w:pPrChange w:id="4" w:author="Old" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr>"#,
+        );
+        let out_fb =
+            inject_ppr_revision_marker(with_fallback, "ins", 5, "Alice", "2026-01-02T00:00:00Z");
+        assert!(out_fb.contains(r#"<mc:Fallback><w:rPr><w:i/></w:rPr></mc:Fallback>"#));
+        assert!(out_fb.find("<w:rPr><w:ins ").unwrap() < out_fb.find("<w:pPrChange").unwrap());
     }
 }

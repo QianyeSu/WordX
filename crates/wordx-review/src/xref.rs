@@ -6624,25 +6624,270 @@ fn build_field_display_replacement(
         return None;
     }
     let old_slice = &doc_xml[sep.end..end.start];
-    let rpr = old_slice
-        .find("<w:rPr>")
-        .and_then(|s| {
-            old_slice[s..]
-                .find("</w:rPr>")
-                .map(|e| &old_slice[s..s + e + 8])
-        })
-        .unwrap_or("");
+
+    let mut reader = Reader::from_str(old_slice);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut in_run = false;
+    let mut run_start = 0usize;
+    let mut rpr_depth = 0usize;
+    let mut rpr_start = 0usize;
+    let mut rpr_change_depth = 0usize;
+    let mut cur_rpr: Option<&str> = None;
+    let mut cur_has_wt = false;
+    let mut cur_has_non_wt = false;
+    let mut cur_wt_spans: Vec<ByteSpan> = Vec::new();
+    let mut wt_start: Option<usize> = None;
+
+    let mut first_text_rpr: Option<&str> = None;
+    let mut first_any_rpr: Option<&str> = None;
+    let mut pure_text_runs: Vec<ByteSpan> = Vec::new();
+    let mut mixed_wt_spans: Vec<ByteSpan> = Vec::new();
+    let mut first_mixed_run_start: Option<usize> = None;
+    let mut last_start_marker_end: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if matches!(qname, "w:del" | "w:moveFrom") {
+                    del_depth += 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                if !in_run {
+                    if qname == "w:r" {
+                        in_run = true;
+                        run_start = ev_start;
+                        rpr_depth = 0;
+                        rpr_change_depth = 0;
+                        cur_rpr = None;
+                        cur_has_wt = false;
+                        cur_has_non_wt = false;
+                        cur_wt_spans.clear();
+                        wt_start = None;
+                    }
+                    continue;
+                }
+                if rpr_depth > 0 {
+                    if qname == "w:rPrChange" {
+                        rpr_change_depth += 1;
+                    } else if qname == "w:rPr" {
+                        rpr_depth += 1;
+                    }
+                    continue;
+                }
+                match qname {
+                    "w:rPrChange" => rpr_change_depth += 1,
+                    "w:rPr" if rpr_change_depth == 0 => {
+                        rpr_depth = 1;
+                        rpr_start = ev_start;
+                    }
+                    "w:t" if rpr_change_depth == 0 => {
+                        cur_has_wt = true;
+                        wt_start = Some(ev_start);
+                    }
+                    "w:fldChar"
+                    | "w:instrText"
+                    | "w:commentReference"
+                    | "w:drawing"
+                    | "w:pict"
+                    | "w:object"
+                    | "w:footnoteReference"
+                    | "w:endnoteReference"
+                        if rpr_change_depth == 0 =>
+                    {
+                        cur_has_non_wt = true;
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || del_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if !in_run {
+                    if matches!(qname, "w:commentRangeStart" | "w:bookmarkStart") {
+                        last_start_marker_end = Some(ev_end);
+                    }
+                    continue;
+                }
+                if rpr_depth == 0 && rpr_change_depth == 0 {
+                    match qname {
+                        "w:rPr" => {
+                            if cur_rpr.is_none() {
+                                cur_rpr = Some(&old_slice[ev_start..ev_end]);
+                            }
+                        }
+                        "w:t" => {
+                            cur_has_wt = true;
+                            cur_wt_spans.push(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                        }
+                        "w:fldChar"
+                        | "w:instrText"
+                        | "w:commentReference"
+                        | "w:drawing"
+                        | "w:pict"
+                        | "w:object"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference" => {
+                            cur_has_non_wt = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if matches!(qname, "w:del" | "w:moveFrom") {
+                    del_depth = del_depth.saturating_sub(1);
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                if !in_run {
+                    if matches!(qname, "w:commentRangeStart" | "w:bookmarkStart") {
+                        last_start_marker_end = Some(ev_end);
+                    }
+                    continue;
+                }
+                match qname {
+                    "w:rPrChange" => {
+                        rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                    }
+                    "w:rPr" if rpr_depth > 0 => {
+                        rpr_depth -= 1;
+                        if rpr_depth == 0 && cur_rpr.is_none() {
+                            cur_rpr = Some(&old_slice[rpr_start..ev_end]);
+                        }
+                    }
+                    "w:t" if rpr_depth == 0 && rpr_change_depth == 0 => {
+                        if let Some(s) = wt_start.take() {
+                            cur_wt_spans.push(ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            });
+                        }
+                    }
+                    "w:r" => {
+                        if cur_has_wt {
+                            if first_text_rpr.is_none() {
+                                first_text_rpr = cur_rpr;
+                            }
+                            if !cur_has_non_wt {
+                                pure_text_runs.push(ByteSpan {
+                                    start: run_start,
+                                    end: ev_end,
+                                });
+                            } else {
+                                if first_mixed_run_start.is_none() {
+                                    first_mixed_run_start = Some(run_start);
+                                }
+                                mixed_wt_spans.extend(cur_wt_spans.iter().copied());
+                            }
+                        } else if first_any_rpr.is_none() && !cur_has_non_wt {
+                            first_any_rpr = cur_rpr;
+                        }
+                        in_run = false;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let rpr = first_text_rpr.or(first_any_rpr).unwrap_or("");
     let run_xml = format!(
         "<w:r>{rpr}<w:t{}>{}</w:t></w:r>",
         space_preserve_attr(new_display),
         escape_xml_text(new_display)
     );
+
+    let mut ops: Vec<(ByteSpan, String)> = Vec::new();
+    if let Some(&first_pure) = pure_text_runs.first() {
+        ops.push((first_pure, run_xml));
+        for &extra in &pure_text_runs[1..] {
+            ops.push((extra, String::new()));
+        }
+        for &wt in &mixed_wt_spans {
+            ops.push((wt, String::new()));
+        }
+    } else if let Some(mixed_start) = first_mixed_run_start {
+        ops.push((
+            ByteSpan {
+                start: mixed_start,
+                end: mixed_start,
+            },
+            run_xml,
+        ));
+        for &wt in &mixed_wt_spans {
+            ops.push((wt, String::new()));
+        }
+    } else {
+        let pos = last_start_marker_end.unwrap_or(0);
+        ops.push((
+            ByteSpan {
+                start: pos,
+                end: pos,
+            },
+            run_xml,
+        ));
+    }
+
+    ops.sort_by_key(|(sp, _)| (sp.start, sp.end));
+    let mut rebuilt = String::with_capacity(old_slice.len() + 64);
+    let mut cursor = 0usize;
+    for (sp, repl) in ops {
+        if sp.start < cursor || sp.end > old_slice.len() {
+            return None;
+        }
+        rebuilt.push_str(&old_slice[cursor..sp.start]);
+        rebuilt.push_str(&repl);
+        cursor = sp.end;
+    }
+    rebuilt.push_str(&old_slice[cursor..]);
+
     Some((
         ByteSpan {
             start: sep.end,
             end: end.start,
         },
-        run_xml,
+        rebuilt,
     ))
 }
 
@@ -9653,5 +9898,61 @@ mod tests {
         assert!(linked_all.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> ref</w:t></w:r>"#));
         assert!(linked_all.contains(r#"<w:r><w:t xml:space="preserve"> | Balance </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>eq</w:t></w:r>"#));
         assert!(linked_all.contains(r#"<w:r><w:rPr><w:i/></w:rPr><w:t>p</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r>"#));
+    }
+
+    #[test]
+    fn build_field_display_replacement_preserves_rpr_change_and_interleaved_anchors() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> REF _Ref1 \h </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:commentRangeStart w:id="5"/>"#,
+            r#"<w:bookmarkStart w:id="9" w:name="KeepMe"/>"#,
+            r#"<w:r w:rsidR="00AA11BB"><w:rPr><w:b/><w:rPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>Fig. 1</w:t></w:r>"#,
+            r#"<w:bookmarkEnd w:id="9"/>"#,
+            r#"<w:commentRangeEnd w:id="5"/>"#,
+            r#"<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="5"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (span, repl) = build_field_display_replacement(doc, &idx.fields[0], "Fig. 2").unwrap();
+        let mut patches = PatchSet::new();
+        patches.replace(span, repl);
+        let updated = patches.apply(doc).unwrap();
+
+        assert!(updated.contains(r#"<w:commentRangeStart w:id="5"/>"#));
+        assert!(updated.contains(r#"<w:commentRangeEnd w:id="5"/>"#));
+        assert!(updated.contains(r#"<w:commentReference w:id="5"/>"#));
+        assert!(updated.contains(r#"<w:bookmarkStart w:id="9" w:name="KeepMe"/>"#));
+        assert!(updated.contains(r#"<w:bookmarkEnd w:id="9"/>"#));
+        assert!(updated.contains(
+            r#"<w:rPr><w:b/><w:rPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>Fig. 2</w:t>"#
+        ));
+
+        // Self-closing <w:rPr/> + <mc:Fallback> must not leak fallback <w:rPr>.
+        let doc_self = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> REF _Ref2 \h </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:rPr/><w:t>Table 1</w:t></w:r></mc:Choice>"#,
+            r#"<mc:Fallback><w:r><w:rPr><w:i/></w:rPr><w:t>Table 1</w:t></w:r></mc:Fallback></mc:AlternateContent>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let idx_self = DocumentIndex::parse(doc_self).unwrap();
+        let (sp_self, repl_self) =
+            build_field_display_replacement(doc_self, &idx_self.fields[0], "Table 3").unwrap();
+        let mut p_self = PatchSet::new();
+        p_self.replace(sp_self, repl_self);
+        let out_self = p_self.apply(doc_self).unwrap();
+        assert!(out_self.contains(
+            r#"<mc:Choice Requires="w14"><w:r><w:rPr/><w:t>Table 3</w:t></w:r></mc:Choice>"#
+        ));
+        assert!(out_self.contains(
+            r#"<mc:Fallback><w:r><w:rPr><w:i/></w:rPr><w:t>Table 1</w:t></w:r></mc:Fallback>"#
+        ));
     }
 }

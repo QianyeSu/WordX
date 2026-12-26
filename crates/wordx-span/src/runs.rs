@@ -169,7 +169,7 @@ impl RunBuilder {
         };
 
         format!(
-            r#"<w:rPr><w:rFonts w:ascii="{font}"{ea} w:hAnsi="{font}" w:cs="{font}"/>{b_tag}{i_tag}{sc_tag}{color_tag}{hl_tag}<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>{vert_tag}</w:rPr>"#,
+            r#"<w:rPr><w:rFonts w:ascii="{font}"{ea} w:hAnsi="{font}" w:cs="{font}"/>{b_tag}{i_tag}{sc_tag}{color_tag}<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>{hl_tag}{vert_tag}</w:rPr>"#,
             sz = self.size_half_pt
         )
     }
@@ -210,5 +210,23 @@ mod tests {
 
         let plain = RunBuilder::new("Plain").small_caps(false).build_xml();
         assert!(!plain.contains("<w:smallCaps/>"));
+    }
+
+    #[test]
+    fn run_builder_emits_highlight_after_sz_and_sz_cs_in_ct_rpr_order() {
+        let xml = RunBuilder::new("Highlighted")
+            .color("FF0000")
+            .size_pt(12)
+            .highlight("yellow")
+            .superscript(true)
+            .build_xml();
+        let color_pos = xml.find("<w:color ").unwrap();
+        let sz_pos = xml.find("<w:sz ").unwrap();
+        let sz_cs_pos = xml.find("<w:szCs ").unwrap();
+        let hl_pos = xml.find(r#"<w:highlight w:val="yellow"/>"#).unwrap();
+        let vert_pos = xml.find(r#"<w:vertAlign w:val="superscript"/>"#).unwrap();
+        assert!(
+            color_pos < sz_pos && sz_pos < sz_cs_pos && sz_cs_pos < hl_pos && hl_pos < vert_pos
+        );
     }
 }
