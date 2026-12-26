@@ -347,3 +347,179 @@ fn nested_citation_sdt_and_crossing_field_sdt_boundaries_preserve_barriers() {
     assert!(c2[0].ins_wrapper.is_none());
     assert!(c2[1].ins_wrapper.is_some());
 }
+
+fn assert_barriers_strict_and_disjoint(
+    doc: &str,
+    clusters: &[wordx_span::EditableCluster],
+    barriers: &[wordx_span::ProtectedBarrier],
+) {
+    for pair in barriers.windows(2) {
+        assert!(
+            pair[0].span.end <= pair[1].span.start,
+            "barriers out-of-order or overlapping: {:?} ({}) vs {:?} ({})",
+            pair[0].span,
+            pair[0].span.slice(doc),
+            pair[1].span,
+            pair[1].span.slice(doc),
+        );
+    }
+    for c in clusters {
+        for r in &c.runs {
+            for b in barriers {
+                assert!(
+                    r.run_span.end <= b.span.start || b.span.end <= r.run_span.start,
+                    "editable run {:?} ({}) overlaps barrier {:?} ({})",
+                    r.run_span,
+                    r.run_span.slice(doc),
+                    b.span,
+                    b.span.slice(doc),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn crossing_field_into_sdt_protects_trailing_runs_and_closes_editable_sdt() {
+    let doc = wrap_doc(concat!(
+        // p0: non-citation SDT with run after complex field ends inside SDT
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF </w:instrText></w:r><w:sdt><w:sdtPr><w:tag w:val="FieldBox"/></w:sdtPr><w:sdtContent><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig 3</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>AfterFieldInSdt</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t> ok</w:t></w:r></w:p>"#,
+        // p1: citation SDT with run after complex field ends inside SDT
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN ZOTERO </w:instrText></w:r><w:sdt><w:sdtPr><w:tag w:val="ZOTERO_CITATION"/></w:sdtPr><w:sdtContent><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Doe, 2021)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>TrailCit</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t> ok</w:t></w:r></w:p>"#,
+    ));
+    let idx = DocumentIndex::parse(&doc).unwrap();
+
+    // p0 with include_sdt = false: AfterFieldInSdt is NOT editable and MUST be covered by barriers.
+    let c0_false =
+        extract_editable_clusters_with_opts(&doc, idx.paragraphs[0].span, false).unwrap();
+    assert_eq!(
+        c0_false
+            .iter()
+            .map(|c| c.combined_text.as_str())
+            .collect::<Vec<_>>(),
+        vec![" ok"]
+    );
+    let b0_false =
+        extract_protected_barriers_with_opts(&doc, idx.paragraphs[0].span, false).unwrap();
+    assert_barriers_strict_and_disjoint(&doc, &c0_false, &b0_false);
+    assert!(
+        b0_false
+            .iter()
+            .any(|b| b.span.slice(&doc).contains("AfterFieldInSdt")),
+        "AfterFieldInSdt must be covered by a protected barrier when include_sdt=false, got {b0_false:?}"
+    );
+
+    // p0 with include_sdt = true: AfterFieldInSdt IS editable, separated from " ok" by </w:sdtContent></w:sdt>.
+    let c0_true = extract_editable_clusters_with_opts(&doc, idx.paragraphs[0].span, true).unwrap();
+    assert_eq!(
+        c0_true
+            .iter()
+            .map(|c| c.combined_text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["AfterFieldInSdt", " ok"]
+    );
+    let b0_true = extract_protected_barriers_with_opts(&doc, idx.paragraphs[0].span, true).unwrap();
+    assert_barriers_strict_and_disjoint(&doc, &c0_true, &b0_true);
+    assert!(
+        b0_true
+            .iter()
+            .any(|b| b.span.slice(&doc).contains("</w:sdt>")),
+        "closing </w:sdt> between AfterFieldInSdt and ok must emit a barrier when include_sdt=true, got {b0_true:?}"
+    );
+
+    // p1 with include_sdt = true: citation SDT trailing run TrailCit is NOT editable and MUST be protected.
+    let c1_true = extract_editable_clusters_with_opts(&doc, idx.paragraphs[1].span, true).unwrap();
+    assert_eq!(
+        c1_true
+            .iter()
+            .map(|c| c.combined_text.as_str())
+            .collect::<Vec<_>>(),
+        vec![" ok"]
+    );
+    let b1_true = extract_protected_barriers_with_opts(&doc, idx.paragraphs[1].span, true).unwrap();
+    assert_barriers_strict_and_disjoint(&doc, &c1_true, &b1_true);
+    assert!(
+        b1_true
+            .iter()
+            .any(|b| b.span.slice(&doc).contains("TrailCit")),
+        "TrailCit inside citation SDT must be protected when include_sdt=true, got {b1_true:?}"
+    );
+}
+
+#[test]
+fn crossing_field_from_blocking_sdt_out_protects_field_result() {
+    let doc = wrap_doc(
+        r#"<w:p><w:sdt><w:sdtPr><w:tag w:val="FieldBox"/></w:sdtPr><w:sdtContent><w:r><w:t>InSdt</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF </w:instrText></w:r></w:sdtContent></w:sdt><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig 4</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> ok</w:t></w:r></w:p>"#,
+    );
+    let idx = DocumentIndex::parse(&doc).unwrap();
+    let c = extract_editable_clusters_with_opts(&doc, idx.paragraphs[0].span, false).unwrap();
+    assert_eq!(
+        c.iter()
+            .map(|cl| cl.combined_text.as_str())
+            .collect::<Vec<_>>(),
+        vec![" ok"]
+    );
+    let b = extract_protected_barriers_with_opts(&doc, idx.paragraphs[0].span, false).unwrap();
+    assert_barriers_strict_and_disjoint(&doc, &c, &b);
+    let fig_barrier = b
+        .iter()
+        .find(|br| br.span.slice(&doc).contains("Fig 4"))
+        .expect("Fig 4 outside blocking SDT must be covered by a Field barrier");
+    assert_eq!(fig_barrier.kind, BarrierKind::Field);
+    assert_eq!(fig_barrier.visible_text, "Fig 4");
+}
+
+#[test]
+fn sdt_pr_elements_do_not_emit_overlapping_barriers_when_include_sdt_true() {
+    let doc = wrap_doc(
+        r#"<w:p><w:sdt><w:sdtPr><w:tag w:val="Box"/><w:tab/><w:del w:id="1" w:author="A"><w:r><w:delText>x</w:delText></w:r></w:del><w:r><w:t>a</w:t><w:t>b</w:t></w:r></w:sdtPr><w:sdtContent><w:r><w:t>ok</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+    );
+    let idx = DocumentIndex::parse(&doc).unwrap();
+    let c = extract_editable_clusters_with_opts(&doc, idx.paragraphs[0].span, true).unwrap();
+    assert_eq!(
+        c.iter()
+            .map(|cl| cl.combined_text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ok"]
+    );
+    let b = extract_protected_barriers_with_opts(&doc, idx.paragraphs[0].span, true).unwrap();
+    assert_barriers_strict_and_disjoint(&doc, &c, &b);
+    assert_eq!(b.len(), 2);
+}
+
+#[test]
+fn inline_del_and_sdt_inside_run_and_rpr_alternate_content_stay_consistent() {
+    let doc = wrap_doc(
+        r#"<w:p><w:r><w:t>a</w:t><w:del w:id="1" w:author="A"><w:delText>b</w:delText></w:del></w:r><w:r><w:t>c</w:t><w:sdt><w:sdtContent><w:r><w:t>d</w:t></w:r></w:sdtContent></w:sdt></w:r><w:r><w:rPr><mc:AlternateContent><mc:Choice Requires="w14"><w:b/></mc:Choice><mc:Fallback><w:i/></mc:Fallback></mc:AlternateContent></w:rPr><w:t>Styled</w:t></w:r></w:p>"#,
+    );
+    let idx = DocumentIndex::parse(&doc).unwrap();
+    let c = extract_editable_clusters_with_opts(&doc, idx.paragraphs[0].span, false).unwrap();
+    assert_eq!(
+        c.iter()
+            .map(|cl| cl.combined_text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Styled"]
+    );
+    let b = extract_protected_barriers_with_opts(&doc, idx.paragraphs[0].span, false).unwrap();
+    assert_barriers_strict_and_disjoint(&doc, &c, &b);
+    assert_eq!(b.len(), 2);
+}
+
+#[test]
+fn citation_tag_inside_deleted_nested_sdt_does_not_taint_outer_editable_sdt() {
+    let doc = wrap_doc(
+        r#"<w:p><w:sdt><w:sdtPr><w:tag w:val="Outer"/></w:sdtPr><w:sdtContent><w:r><w:t>Lead </w:t></w:r><w:del w:id="1" w:author="A"><w:sdt><w:sdtPr><w:tag w:val="ZOTERO_CITATION"/></w:sdtPr><w:sdtContent><w:r><w:delText>old</w:delText></w:r></w:sdtContent></w:sdt></w:del><w:r><w:t> Tail</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+    );
+    let idx = DocumentIndex::parse(&doc).unwrap();
+    let c = extract_editable_clusters_with_opts(&doc, idx.paragraphs[0].span, true).unwrap();
+    assert_eq!(
+        c.iter()
+            .map(|cl| cl.combined_text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Lead ", " Tail"]
+    );
+    let b = extract_protected_barriers_with_opts(&doc, idx.paragraphs[0].span, true).unwrap();
+    assert_barriers_strict_and_disjoint(&doc, &c, &b);
+    assert_eq!(b.len(), 3);
+    assert_eq!(b[1].kind, BarrierKind::Other);
+}

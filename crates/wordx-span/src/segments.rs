@@ -310,6 +310,7 @@ pub fn extract_editable_clusters_with_opts(
         rpr_start: Option<usize>,
         rpr_depth: usize,
         rpr_change_depth: usize,
+        nested_run_depth: usize,
         rpr_xml: Option<String>,
         text: String,
         has_wt: bool,
@@ -381,6 +382,7 @@ pub fn extract_editable_clusters_with_opts(
         })?;
         let ev_end = reader.buffer_position() as usize;
 
+        let in_rpr = active_run.as_ref().is_some_and(|r| r.rpr_depth > 0);
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
@@ -401,9 +403,15 @@ pub fn extract_editable_clusters_with_opts(
                         ppr_depth += 1;
                     }
                     "w:del" | "w:moveFrom"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
-                        if active_run.is_none() {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                         del_depth += 1;
@@ -414,7 +422,11 @@ pub fn extract_editable_clusters_with_opts(
                     | "w:customXml"
                     | "mc:AlternateContent"
                     | "mc:Choice"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
@@ -424,14 +436,26 @@ pub fn extract_editable_clusters_with_opts(
                         ins_stack.push(None);
                     }
                     "m:oMath" | "m:oMathPara"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
-                        if active_run.is_none() {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                         math_depth += 1;
                     }
-                    "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:sdt"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         } else {
@@ -445,7 +469,8 @@ pub fn extract_editable_clusters_with_opts(
                         if p_depth == 1
                             && ppr_depth == 0
                             && sdt_depth > 0
-                            && embedded_depth == 0 =>
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         sdt_pr_depth += 1;
                     }
@@ -456,13 +481,23 @@ pub fn extract_editable_clusters_with_opts(
                             *last = true;
                         }
                     }
-                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        if active_run.is_none() {
+                    "w:fldSimple"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                         fld_simple_depth += 1;
                     }
-                    "w:drawing" | "w:pict" | "w:object" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:drawing" | "w:pict" | "w:object"
+                        if p_depth == 1 && ppr_depth == 0 && sdt_pr_depth == 0 && !in_rpr =>
+                    {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         } else {
@@ -470,14 +505,22 @@ pub fn extract_editable_clusters_with_opts(
                         }
                         embedded_depth += 1;
                     }
-                    "w:ins" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:ins"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         let editable = active_run.is_none()
                             && del_depth == 0
                             && math_depth == 0
                             && sdt_allows_edit(sdt_depth, sdt_pr_depth, &sdt_citation_stack)
                             && fld_simple_depth == 0
                             && complex_field_depth == 0;
-                        if active_run.is_none() {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                         if editable {
@@ -499,17 +542,23 @@ pub fn extract_editable_clusters_with_opts(
                             && fld_simple_depth == 0
                             && embedded_depth == 0 =>
                     {
-                        active_run = Some(ActiveRun {
-                            abs_start: base + ev_start,
-                            rpr_start: None,
-                            rpr_depth: 0,
-                            rpr_change_depth: 0,
-                            rpr_xml: None,
-                            text: String::new(),
-                            has_wt: false,
-                            wt_count: 0,
-                            has_barrier: false,
-                        });
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                            r.nested_run_depth += 1;
+                        } else {
+                            active_run = Some(ActiveRun {
+                                abs_start: base + ev_start,
+                                rpr_start: None,
+                                rpr_depth: 0,
+                                rpr_change_depth: 0,
+                                nested_run_depth: 0,
+                                rpr_xml: None,
+                                text: String::new(),
+                                has_wt: false,
+                                wt_count: 0,
+                                has_barrier: false,
+                            });
+                        }
                     }
                     "w:rPrChange" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
                         if let Some(r) = active_run.as_mut() {
@@ -526,14 +575,26 @@ pub fn extract_editable_clusters_with_opts(
                             r.rpr_depth += 1;
                         }
                     }
-                    "w:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:t"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         if let Some(r) = active_run.as_mut() {
                             r.has_wt = true;
                             r.wt_count += 1;
                             in_wt = true;
                         }
                     }
-                    "w:fldChar" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:fldChar"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         handle_fld_char(
                             e,
                             del_depth == 0 && math_depth == 0 && fld_simple_depth == 0,
@@ -565,7 +626,11 @@ pub fn extract_editable_clusters_with_opts(
                     | "w:moveFromRangeEnd"
                     | "w:moveToRangeStart"
                     | "w:moveToRangeEnd"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
@@ -583,7 +648,7 @@ pub fn extract_editable_clusters_with_opts(
                 let qn = e.name();
                 if p_depth == 1 && ppr_depth == 0 {
                     match qn.as_ref() {
-                        "w:drawing" | "w:pict" | "w:object" => {
+                        "w:drawing" | "w:pict" | "w:object" if sdt_pr_depth == 0 && !in_rpr => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else {
@@ -606,13 +671,13 @@ pub fn extract_editable_clusters_with_opts(
                                 r.rpr_xml = Some(para_xml[ev_start..ev_end].to_string());
                             }
                         }
-                        "w:t" if embedded_depth == 0 => {
+                        "w:t" if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_wt = true;
                                 r.wt_count += 1;
                             }
                         }
-                        "w:fldChar" if embedded_depth == 0 => {
+                        "w:fldChar" if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr => {
                             handle_fld_char(
                                 e,
                                 del_depth == 0 && math_depth == 0 && fld_simple_depth == 0,
@@ -655,7 +720,7 @@ pub fn extract_editable_clusters_with_opts(
                         | "mc:Choice"
                         | "m:oMath"
                         | "m:oMathPara"
-                            if embedded_depth == 0 =>
+                            if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr =>
                         {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
@@ -668,7 +733,11 @@ pub fn extract_editable_clusters_with_opts(
                 }
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
-                if fallback_depth == 0 && p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                if fallback_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 0
+                    && sdt_pr_depth == 0
+                    && embedded_depth == 0 =>
             {
                 let needs_decode = in_wt || matches!(ev, Event::GeneralRef(_));
                 if needs_decode
@@ -699,7 +768,11 @@ pub fn extract_editable_clusters_with_opts(
                         ppr_depth = ppr_depth.saturating_sub(1);
                     }
                     "w:del" | "w:moveFrom"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         del_depth = del_depth.saturating_sub(1);
                     }
@@ -709,7 +782,11 @@ pub fn extract_editable_clusters_with_opts(
                     | "w:customXml"
                     | "mc:AlternateContent"
                     | "mc:Choice"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         if active_run.is_none() {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
@@ -717,7 +794,11 @@ pub fn extract_editable_clusters_with_opts(
                         ins_stack.pop();
                     }
                     "m:oMath" | "m:oMathPara"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         math_depth = math_depth.saturating_sub(1);
                     }
@@ -725,11 +806,18 @@ pub fn extract_editable_clusters_with_opts(
                         if p_depth == 1
                             && ppr_depth == 0
                             && sdt_depth > 0
-                            && embedded_depth == 0 =>
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
                     }
-                    "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:sdt"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         if active_run.is_none() {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
@@ -737,13 +825,27 @@ pub fn extract_editable_clusters_with_opts(
                         sdt_citation_stack.pop();
                         ins_stack.pop();
                     }
-                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:fldSimple"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         fld_simple_depth = fld_simple_depth.saturating_sub(1);
                     }
-                    "w:drawing" | "w:pict" | "w:object" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:drawing" | "w:pict" | "w:object"
+                        if p_depth == 1 && ppr_depth == 0 && sdt_pr_depth == 0 && !in_rpr =>
+                    {
                         embedded_depth = embedded_depth.saturating_sub(1);
                     }
-                    "w:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:t"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         in_wt = false;
                     }
                     "w:rPrChange" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
@@ -765,7 +867,11 @@ pub fn extract_editable_clusters_with_opts(
                         }
                     }
                     "w:r" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        if let Some(r) = active_run.take() {
+                        if let Some(r) = active_run.as_mut()
+                            && r.nested_run_depth > 0
+                        {
+                            r.nested_run_depth -= 1;
+                        } else if let Some(r) = active_run.take() {
                             if complex_field_depth == 0
                                 && !r.has_barrier
                                 && r.has_wt
@@ -785,7 +891,13 @@ pub fn extract_editable_clusters_with_opts(
                             }
                         }
                     }
-                    "w:ins" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:ins"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         if active_run.is_none() {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
@@ -827,7 +939,11 @@ pub fn extract_editable_clusters_with_opts(
                     | "w:moveFromRangeEnd"
                     | "w:moveToRangeStart"
                     | "w:moveToRangeEnd"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         if active_run.is_none() {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
@@ -873,7 +989,10 @@ pub fn extract_protected_barriers_with_opts(
     struct SdtFrame {
         abs_start: usize,
         is_citation: bool,
-        started_in_cf: bool,
+        in_cf: bool,
+        suppressed_by_run: bool,
+        tail_start: Option<usize>,
+        saw_content_after_cf: bool,
         saved_barriers_len: usize,
         content_started: bool,
         content_end_start: Option<usize>,
@@ -899,6 +1018,8 @@ pub fn extract_protected_barriers_with_opts(
 
     struct ActiveRun {
         abs_start: usize,
+        rpr_depth: usize,
+        nested_run_depth: usize,
         has_wt: bool,
         wt_count: usize,
         has_barrier: bool,
@@ -913,8 +1034,29 @@ pub fn extract_protected_barriers_with_opts(
     let sdt_blocks_edit = |sdt_stack: &[SdtFrame]| -> bool {
         sdt_stack
             .iter()
-            .any(|s| !s.started_in_cf && (!include_sdt || s.is_citation))
+            .any(|s| !s.in_cf && !s.suppressed_by_run && (!include_sdt || s.is_citation))
     };
+
+    let mark_sdt_tail_content = |sdt_stack: &mut [SdtFrame], cf_sep_stack: &[bool]| {
+        if cf_sep_stack.is_empty() {
+            for f in sdt_stack.iter_mut() {
+                if !f.in_cf && f.tail_start.is_some() {
+                    f.saw_content_after_cf = true;
+                }
+            }
+        }
+    };
+
+    let close_cf_for_sdt_stack =
+        |sdt_stack: &mut [SdtFrame], field_end_pos: usize, barriers_len: usize| {
+            for f in sdt_stack.iter_mut() {
+                if f.in_cf {
+                    f.in_cf = false;
+                    f.tail_start = Some(field_end_pos);
+                    f.saved_barriers_len = barriers_len;
+                }
+            }
+        };
 
     let push_display_char = |ch: char,
                              outer: &mut Option<OuterBarrier>,
@@ -932,7 +1074,7 @@ pub fn extract_protected_barriers_with_opts(
         }
         if let Some(frame) = sdt_stack
             .iter_mut()
-            .find(|s| !s.started_in_cf && (!include_sdt || s.is_citation))
+            .find(|s| !s.in_cf && !s.suppressed_by_run && (!include_sdt || s.is_citation))
         {
             frame.display_text.push(ch);
             return;
@@ -947,6 +1089,7 @@ pub fn extract_protected_barriers_with_opts(
          ev_start: usize,
          ev_end: usize,
          active_run: &mut Option<ActiveRun>,
+         sdt_stack: &mut Vec<SdtFrame>,
          cf_sep_stack: &mut Vec<bool>,
          cf_start: &mut Option<usize>,
          cf_last_end: &mut Option<usize>,
@@ -954,6 +1097,7 @@ pub fn extract_protected_barriers_with_opts(
          barriers: &mut Vec<ProtectedBarrier>| {
             let abs_ev_start = base + ev_start;
             let abs_ev_end = base + ev_end;
+            let blocked_by_sdt = sdt_blocks_edit(sdt_stack);
             if let Some(r) = active_run.as_mut() {
                 let had_prior_barrier = r.has_barrier;
                 r.has_barrier = true;
@@ -1009,6 +1153,39 @@ pub fn extract_protected_barriers_with_opts(
                     }
                     None => {}
                 }
+            } else if blocked_by_sdt {
+                match parse_fld_char_kind(e) {
+                    Some(FldCharKind::Begin) => {
+                        cf_sep_stack.push(false);
+                    }
+                    Some(FldCharKind::Separate) => {
+                        if let Some(top) = cf_sep_stack.last_mut() {
+                            *top = true;
+                        }
+                    }
+                    Some(FldCharKind::End) => {
+                        if cf_sep_stack.pop().is_some() && cf_sep_stack.is_empty() {
+                            if sdt_stack.iter().any(|f| f.in_cf) {
+                                let start = cf_start.take().unwrap_or(abs_ev_start);
+                                *cf_last_end = None;
+                                barriers.push(ProtectedBarrier {
+                                    span: ByteSpan {
+                                        start,
+                                        end: abs_ev_end,
+                                    },
+                                    kind: BarrierKind::Field,
+                                    visible_text: std::mem::take(cf_display),
+                                });
+                                close_cf_for_sdt_stack(sdt_stack, abs_ev_end, barriers.len());
+                            } else {
+                                *cf_start = None;
+                                *cf_last_end = None;
+                                cf_display.clear();
+                            }
+                        }
+                    }
+                    None => {}
+                }
             } else {
                 match parse_fld_char_kind(e) {
                     Some(FldCharKind::Begin) => {
@@ -1051,6 +1228,7 @@ pub fn extract_protected_barriers_with_opts(
                                     kind: BarrierKind::Field,
                                     visible_text: std::mem::take(cf_display),
                                 });
+                                close_cf_for_sdt_stack(sdt_stack, abs_ev_end, barriers.len());
                             } else {
                                 *cf_start = Some(start);
                                 *cf_last_end = Some(abs_ev_end);
@@ -1078,6 +1256,7 @@ pub fn extract_protected_barriers_with_opts(
             detail: e.to_string(),
         })?;
         let ev_end = reader.buffer_position() as usize;
+        let in_rpr = active_run.as_ref().is_some_and(|r| r.rpr_depth > 0);
 
         match ev {
             Event::Eof => break,
@@ -1099,11 +1278,23 @@ pub fn extract_protected_barriers_with_opts(
                     "w:pPr" if p_depth == 1 && embedded_depth == 0 => {
                         ppr_depth += 1;
                     }
+                    "w:rPr" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        if let Some(r) = active_run.as_mut() {
+                            r.rpr_depth += 1;
+                        }
+                    }
                     "w:del" | "w:moveFrom"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         del_depth += 1;
-                        if outer.is_none() && !sdt_blocks_edit(&sdt_stack) {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else if outer.is_none() && !sdt_blocks_edit(&sdt_stack) {
                             if cf_sep_stack.is_empty() {
                                 outer = Some(OuterBarrier::Del {
                                     start: base + ev_start,
@@ -1114,10 +1305,18 @@ pub fn extract_protected_barriers_with_opts(
                         }
                     }
                     "m:oMath" | "m:oMathPara"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         math_depth += 1;
-                        if outer.is_none() && del_depth == 0 && !sdt_blocks_edit(&sdt_stack) {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else if outer.is_none() && del_depth == 0 && !sdt_blocks_edit(&sdt_stack)
+                        {
                             if cf_sep_stack.is_empty() {
                                 outer = Some(OuterBarrier::Math {
                                     start: base + ev_start,
@@ -1128,12 +1327,27 @@ pub fn extract_protected_barriers_with_opts(
                             }
                         }
                     }
-                    "m:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "m:t"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         in_mt = true;
                     }
-                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:fldSimple"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         fld_simple_depth += 1;
-                        if outer.is_none()
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else if outer.is_none()
                             && del_depth == 0
                             && math_depth == 0
                             && !sdt_blocks_edit(&sdt_stack)
@@ -1148,43 +1362,62 @@ pub fn extract_protected_barriers_with_opts(
                             }
                         }
                     }
-                    "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:sdt"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         sdt_depth += 1;
-                        if outer.is_none() {
-                            let started_in_cf = !cf_sep_stack.is_empty();
-                            if started_in_cf && !sdt_blocks_edit(&sdt_stack) {
-                                cf_start.get_or_insert(base + ev_start);
-                            }
-                            sdt_stack.push(SdtFrame {
-                                abs_start: base + ev_start,
-                                is_citation: false,
-                                started_in_cf,
-                                saved_barriers_len: barriers.len(),
-                                content_started: false,
-                                content_end_start: None,
-                                display_text: String::new(),
-                            });
+                        let suppressed_by_run = if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                            true
+                        } else {
+                            outer.is_some()
+                        };
+                        let in_cf = !suppressed_by_run && !cf_sep_stack.is_empty();
+                        if in_cf && !sdt_blocks_edit(&sdt_stack) {
+                            cf_start.get_or_insert(base + ev_start);
                         }
+                        sdt_stack.push(SdtFrame {
+                            abs_start: base + ev_start,
+                            is_citation: false,
+                            in_cf,
+                            suppressed_by_run,
+                            tail_start: None,
+                            saw_content_after_cf: false,
+                            saved_barriers_len: barriers.len(),
+                            content_started: false,
+                            content_end_start: None,
+                            display_text: String::new(),
+                        });
                     }
                     "w:sdtPr" | "w:sdtEndPr"
                         if p_depth == 1
                             && ppr_depth == 0
                             && sdt_depth > 0
-                            && embedded_depth == 0 =>
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         sdt_pr_depth += 1;
                     }
                     "w:sdtContent"
                         if p_depth == 1
                             && ppr_depth == 0
+                            && sdt_pr_depth == 0
                             && sdt_depth > 0
-                            && embedded_depth == 0 =>
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         let allow_edit = include_sdt && !sdt_blocks_edit(&sdt_stack);
                         if let Some(frame) = sdt_stack.last_mut()
                             && allow_edit
-                            && !frame.started_in_cf
+                            && !frame.in_cf
+                            && !frame.suppressed_by_run
                             && !frame.content_started
+                            && frame.tail_start.is_none()
                             && outer.is_none()
                             && cf_sep_stack.is_empty()
                         {
@@ -1206,7 +1439,10 @@ pub fn extract_protected_barriers_with_opts(
                             last.is_citation = true;
                         }
                     }
-                    "w:drawing" | "w:pict" | "w:object" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:drawing" | "w:pict" | "w:object"
+                        if p_depth == 1 && ppr_depth == 0 && sdt_pr_depth == 0 && !in_rpr =>
+                    {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         embedded_depth += 1;
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
@@ -1221,8 +1457,13 @@ pub fn extract_protected_barriers_with_opts(
                         }
                     }
                     "w:hyperlink" | "w:moveTo" | "w:smartTag" | "w:customXml"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         } else if outer.is_none() && !sdt_blocks_edit(&sdt_stack) {
@@ -1241,7 +1482,11 @@ pub fn extract_protected_barriers_with_opts(
                         }
                     }
                     "mc:AlternateContent" | "mc:Choice"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
@@ -1255,8 +1500,13 @@ pub fn extract_protected_barriers_with_opts(
                     | "w:moveFromRangeEnd"
                     | "w:moveToRangeStart"
                     | "w:moveToRangeEnd"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         } else if outer.is_none() && !sdt_blocks_edit(&sdt_stack) {
@@ -1272,29 +1522,51 @@ pub fn extract_protected_barriers_with_opts(
                     "w:r"
                         if p_depth == 1
                             && ppr_depth == 0
+                            && sdt_pr_depth == 0
                             && embedded_depth == 0
-                            && outer.is_none()
+                            && !in_rpr =>
+                    {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                            r.nested_run_depth += 1;
+                        } else if outer.is_none()
                             && del_depth == 0
                             && math_depth == 0
                             && fld_simple_depth == 0
-                            && !sdt_blocks_edit(&sdt_stack) =>
-                    {
-                        active_run = Some(ActiveRun {
-                            abs_start: base + ev_start,
-                            has_wt: false,
-                            wt_count: 0,
-                            has_barrier: false,
-                            pending_open_barrier: None,
-                        });
+                            && !sdt_blocks_edit(&sdt_stack)
+                        {
+                            active_run = Some(ActiveRun {
+                                abs_start: base + ev_start,
+                                rpr_depth: 0,
+                                nested_run_depth: 0,
+                                has_wt: false,
+                                wt_count: 0,
+                                has_barrier: false,
+                                pending_open_barrier: None,
+                            });
+                        }
                     }
-                    "w:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:t"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         in_wt = true;
                         if let Some(r) = active_run.as_mut() {
                             r.has_wt = true;
                             r.wt_count += 1;
                         }
                     }
-                    "w:instrText" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:instrText"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         in_instr = true;
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
@@ -1303,18 +1575,20 @@ pub fn extract_protected_barriers_with_opts(
                     "w:fldChar"
                         if p_depth == 1
                             && ppr_depth == 0
+                            && sdt_pr_depth == 0
                             && embedded_depth == 0
                             && outer.is_none()
                             && del_depth == 0
                             && math_depth == 0
                             && fld_simple_depth == 0
-                            && !sdt_blocks_edit(&sdt_stack) =>
+                            && !in_rpr =>
                     {
                         handle_barrier_fld_char(
                             e,
                             ev_start,
                             ev_end,
                             &mut active_run,
+                            &mut sdt_stack,
                             &mut cf_sep_stack,
                             &mut cf_start,
                             &mut cf_last_end,
@@ -1334,8 +1608,13 @@ pub fn extract_protected_barriers_with_opts(
                     | "w:endnoteReference"
                     | "w:footnoteRef"
                     | "w:endnoteRef"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
+                        mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         } else if outer.is_none() && !sdt_blocks_edit(&sdt_stack) {
@@ -1382,7 +1661,8 @@ pub fn extract_protected_barriers_with_opts(
                 let qname = qn.as_ref();
                 if p_depth == 1 && ppr_depth == 0 {
                     match qname {
-                        "w:drawing" | "w:pict" | "w:object" => {
+                        "w:drawing" | "w:pict" | "w:object" if sdt_pr_depth == 0 && !in_rpr => {
+                            mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else if embedded_depth == 0
@@ -1412,25 +1692,27 @@ pub fn extract_protected_barriers_with_opts(
                             }
                         }
                         "w:proofErr" | "w:noProof" => {}
-                        "w:t" if embedded_depth == 0 => {
+                        "w:t" if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_wt = true;
                                 r.wt_count += 1;
                             }
                         }
                         "w:fldChar"
-                            if embedded_depth == 0
+                            if sdt_pr_depth == 0
+                                && embedded_depth == 0
                                 && outer.is_none()
                                 && del_depth == 0
                                 && math_depth == 0
                                 && fld_simple_depth == 0
-                                && !sdt_blocks_edit(&sdt_stack) =>
+                                && !in_rpr =>
                         {
                             handle_barrier_fld_char(
                                 e,
                                 ev_start,
                                 ev_end,
                                 &mut active_run,
+                                &mut sdt_stack,
                                 &mut cf_sep_stack,
                                 &mut cf_start,
                                 &mut cf_last_end,
@@ -1458,8 +1740,9 @@ pub fn extract_protected_barriers_with_opts(
                         | "w:moveFromRangeEnd"
                         | "w:moveToRangeStart"
                         | "w:moveToRangeEnd"
-                            if embedded_depth == 0 =>
+                            if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr =>
                         {
+                            mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else if outer.is_none() && !sdt_blocks_edit(&sdt_stack) {
@@ -1501,13 +1784,20 @@ pub fn extract_protected_barriers_with_opts(
                                 );
                             }
                         }
-                        "mc:AlternateContent" | "mc:Choice" if embedded_depth == 0 => {
+                        "mc:AlternateContent" | "mc:Choice"
+                            if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr =>
+                        {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             }
                         }
-                        "m:oMath" | "m:oMathPara" if embedded_depth == 0 => {
-                            if outer.is_none()
+                        "m:oMath" | "m:oMathPara"
+                            if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr =>
+                        {
+                            mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_barrier = true;
+                            } else if outer.is_none()
                                 && del_depth == 0
                                 && math_depth == 0
                                 && !sdt_blocks_edit(&sdt_stack)
@@ -1527,8 +1817,11 @@ pub fn extract_protected_barriers_with_opts(
                                 }
                             }
                         }
-                        "w:fldSimple" if embedded_depth == 0 => {
-                            if outer.is_none()
+                        "w:fldSimple" if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr => {
+                            mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_barrier = true;
+                            } else if outer.is_none()
                                 && del_depth == 0
                                 && math_depth == 0
                                 && fld_simple_depth == 0
@@ -1551,8 +1844,9 @@ pub fn extract_protected_barriers_with_opts(
                         }
                         "w:del" | "w:moveFrom" | "w:hyperlink" | "w:moveTo" | "w:sdt"
                         | "w:smartTag" | "w:customXml"
-                            if embedded_depth == 0 =>
+                            if sdt_pr_depth == 0 && embedded_depth == 0 && !in_rpr =>
                         {
+                            mark_sdt_tail_content(&mut sdt_stack, &cf_sep_stack);
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else if outer.is_none() && !sdt_blocks_edit(&sdt_stack) {
@@ -1576,7 +1870,11 @@ pub fn extract_protected_barriers_with_opts(
                 }
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
-                if fallback_depth == 0 && p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                if fallback_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 0
+                    && sdt_pr_depth == 0
+                    && embedded_depth == 0 =>
             {
                 if let Some(decoded) = decode_inline_text_event(&ev, base + ev_start)? {
                     let txt = decoded.as_ref();
@@ -1587,13 +1885,10 @@ pub fn extract_protected_barriers_with_opts(
                     } else if in_wt && del_depth == 0 && !in_instr {
                         if let Some(OuterBarrier::FldSimple { text, .. }) = outer.as_mut() {
                             text.push_str(txt);
-                        } else if let Some(frame) = sdt_stack
-                            .iter_mut()
-                            .find(|s| !s.started_in_cf && (!include_sdt || s.is_citation))
-                        {
-                            if sdt_pr_depth == 0 {
-                                frame.display_text.push_str(txt);
-                            }
+                        } else if let Some(frame) = sdt_stack.iter_mut().find(|s| {
+                            !s.in_cf && !s.suppressed_by_run && (!include_sdt || s.is_citation)
+                        }) {
+                            frame.display_text.push_str(txt);
                         } else if cf_sep_stack.first() == Some(&true) {
                             cf_display.push_str(txt);
                         }
@@ -1627,8 +1922,17 @@ pub fn extract_protected_barriers_with_opts(
                     "w:pPr" if p_depth == 1 && embedded_depth == 0 => {
                         ppr_depth = ppr_depth.saturating_sub(1);
                     }
+                    "w:rPr" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        if let Some(r) = active_run.as_mut() {
+                            r.rpr_depth = r.rpr_depth.saturating_sub(1);
+                        }
+                    }
                     "w:del" | "w:moveFrom"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         del_depth = del_depth.saturating_sub(1);
                         if del_depth == 0 {
@@ -1644,17 +1948,28 @@ pub fn extract_protected_barriers_with_opts(
                                 });
                             } else if !cf_sep_stack.is_empty()
                                 && outer.is_none()
+                                && active_run.is_none()
                                 && !sdt_blocks_edit(&sdt_stack)
                             {
                                 cf_last_end = Some(base + ev_end);
                             }
                         }
                     }
-                    "m:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "m:t"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         in_mt = false;
                     }
                     "m:oMath" | "m:oMathPara"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         math_depth = math_depth.saturating_sub(1);
                         if math_depth == 0 && matches!(outer, Some(OuterBarrier::Math { .. })) {
@@ -1671,13 +1986,20 @@ pub fn extract_protected_barriers_with_opts(
                         } else if math_depth == 0
                             && !cf_sep_stack.is_empty()
                             && outer.is_none()
+                            && active_run.is_none()
                             && del_depth == 0
                             && !sdt_blocks_edit(&sdt_stack)
                         {
                             cf_last_end = Some(base + ev_end);
                         }
                     }
-                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:fldSimple"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         fld_simple_depth = fld_simple_depth.saturating_sub(1);
                         if fld_simple_depth == 0
                             && matches!(outer, Some(OuterBarrier::FldSimple { .. }))
@@ -1695,6 +2017,7 @@ pub fn extract_protected_barriers_with_opts(
                         } else if fld_simple_depth == 0
                             && !cf_sep_stack.is_empty()
                             && outer.is_none()
+                            && active_run.is_none()
                             && del_depth == 0
                             && math_depth == 0
                             && !sdt_blocks_edit(&sdt_stack)
@@ -1706,21 +2029,25 @@ pub fn extract_protected_barriers_with_opts(
                         if p_depth == 1
                             && ppr_depth == 0
                             && sdt_depth > 0
-                            && embedded_depth == 0 =>
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
                     }
                     "w:sdtContent"
                         if p_depth == 1
                             && ppr_depth == 0
+                            && sdt_pr_depth == 0
                             && sdt_depth > 0
-                            && embedded_depth == 0 =>
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         let allow_edit = include_sdt && !sdt_blocks_edit(&sdt_stack);
                         if let Some(frame) = sdt_stack.last_mut()
                             && allow_edit
-                            && !frame.started_in_cf
-                            && frame.content_started
+                            && !frame.in_cf
+                            && !frame.suppressed_by_run
+                            && (frame.content_started || frame.tail_start.is_some())
                             && outer.is_none()
                             && cf_sep_stack.is_empty()
                             && frame.content_end_start.is_none()
@@ -1728,55 +2055,124 @@ pub fn extract_protected_barriers_with_opts(
                             frame.content_end_start = Some(base + ev_start);
                         }
                     }
-                    "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:sdt"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         sdt_depth = sdt_depth.saturating_sub(1);
-                        if outer.is_none()
-                            && let Some(frame) = sdt_stack.pop()
-                        {
-                            if !frame.started_in_cf && cf_sep_stack.is_empty() {
-                                if !include_sdt || frame.is_citation {
-                                    barriers.truncate(frame.saved_barriers_len);
-                                    barriers.push(ProtectedBarrier {
-                                        span: ByteSpan {
-                                            start: frame.abs_start,
-                                            end: base + ev_end,
-                                        },
-                                        kind: if frame.is_citation {
-                                            BarrierKind::Field
+                        if let Some(frame) = sdt_stack.pop() {
+                            if outer.is_some() || frame.suppressed_by_run {
+                                // Covered by enclosing outer barrier or active_run barrier.
+                            } else if !frame.in_cf && cf_sep_stack.is_empty() {
+                                if !sdt_blocks_edit(&sdt_stack) {
+                                    if !include_sdt || frame.is_citation {
+                                        if let Some(tail_start) = frame.tail_start {
+                                            if frame.saw_content_after_cf {
+                                                barriers.truncate(frame.saved_barriers_len);
+                                                barriers.push(ProtectedBarrier {
+                                                    span: ByteSpan {
+                                                        start: tail_start,
+                                                        end: base + ev_end,
+                                                    },
+                                                    kind: BarrierKind::Other,
+                                                    visible_text: String::new(),
+                                                });
+                                            }
                                         } else {
-                                            BarrierKind::Other
-                                        },
-                                        visible_text: if frame.is_citation {
-                                            frame.display_text
+                                            barriers.truncate(frame.saved_barriers_len);
+                                            barriers.push(ProtectedBarrier {
+                                                span: ByteSpan {
+                                                    start: frame.abs_start,
+                                                    end: base + ev_end,
+                                                },
+                                                kind: if frame.is_citation {
+                                                    BarrierKind::Field
+                                                } else {
+                                                    BarrierKind::Other
+                                                },
+                                                visible_text: if frame.is_citation {
+                                                    frame.display_text
+                                                } else {
+                                                    String::new()
+                                                },
+                                            });
+                                        }
+                                    } else if frame.tail_start.is_some() {
+                                        if frame.saw_content_after_cf {
+                                            let close_start =
+                                                frame.content_end_start.unwrap_or(base + ev_start);
+                                            barriers.push(ProtectedBarrier {
+                                                span: ByteSpan {
+                                                    start: close_start,
+                                                    end: base + ev_end,
+                                                },
+                                                kind: BarrierKind::Other,
+                                                visible_text: String::new(),
+                                            });
+                                        }
+                                    } else {
+                                        let close_start = if frame.content_started {
+                                            frame.content_end_start.unwrap_or(base + ev_start)
                                         } else {
-                                            String::new()
-                                        },
-                                    });
-                                } else {
-                                    let close_start = if frame.content_started {
-                                        frame.content_end_start.unwrap_or(base + ev_start)
+                                            barriers.truncate(frame.saved_barriers_len);
+                                            frame.abs_start
+                                        };
+                                        barriers.push(ProtectedBarrier {
+                                            span: ByteSpan {
+                                                start: close_start,
+                                                end: base + ev_end,
+                                            },
+                                            kind: BarrierKind::Other,
+                                            visible_text: String::new(),
+                                        });
+                                    }
+                                }
+                            } else if !cf_sep_stack.is_empty() && !sdt_blocks_edit(&sdt_stack) {
+                                if !frame.in_cf && (!include_sdt || frame.is_citation) {
+                                    if let Some(tail_start) = frame.tail_start {
+                                        barriers.truncate(frame.saved_barriers_len);
+                                        barriers.push(ProtectedBarrier {
+                                            span: ByteSpan {
+                                                start: tail_start,
+                                                end: base + ev_end,
+                                            },
+                                            kind: BarrierKind::Other,
+                                            visible_text: String::new(),
+                                        });
                                     } else {
                                         barriers.truncate(frame.saved_barriers_len);
-                                        frame.abs_start
-                                    };
-                                    barriers.push(ProtectedBarrier {
-                                        span: ByteSpan {
-                                            start: close_start,
-                                            end: base + ev_end,
-                                        },
-                                        kind: BarrierKind::Other,
-                                        visible_text: String::new(),
-                                    });
+                                        barriers.push(ProtectedBarrier {
+                                            span: ByteSpan {
+                                                start: frame.abs_start,
+                                                end: base + ev_end,
+                                            },
+                                            kind: if frame.is_citation {
+                                                BarrierKind::Field
+                                            } else {
+                                                BarrierKind::Other
+                                            },
+                                            visible_text: if frame.is_citation {
+                                                frame.display_text
+                                            } else {
+                                                String::new()
+                                            },
+                                        });
+                                    }
+                                    cf_start = Some(base + ev_end);
+                                    cf_last_end = Some(base + ev_end);
+                                    cf_display.clear();
+                                } else if sdt_depth == 0 {
+                                    cf_last_end = Some(base + ev_end);
                                 }
-                            } else if !cf_sep_stack.is_empty()
-                                && !sdt_blocks_edit(&sdt_stack)
-                                && sdt_depth == 0
-                            {
-                                cf_last_end = Some(base + ev_end);
                             }
                         }
                     }
-                    "w:drawing" | "w:pict" | "w:object" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:drawing" | "w:pict" | "w:object"
+                        if p_depth == 1 && ppr_depth == 0 && sdt_pr_depth == 0 && !in_rpr =>
+                    {
                         embedded_depth = embedded_depth.saturating_sub(1);
                         if embedded_depth == 0 {
                             if let Some(OuterBarrier::Embedded { start }) = outer {
@@ -1799,7 +2195,11 @@ pub fn extract_protected_barriers_with_opts(
                         }
                     }
                     "w:hyperlink" | "w:moveTo" | "w:smartTag" | "w:customXml"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         if outer.is_none() && active_run.is_none() && !sdt_blocks_edit(&sdt_stack) {
                             if cf_sep_stack.is_empty() {
@@ -1836,7 +2236,11 @@ pub fn extract_protected_barriers_with_opts(
                     | "w:endnoteReference"
                     | "w:footnoteRef"
                     | "w:endnoteRef"
-                        if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
                     {
                         if let Some(OuterBarrier::Marker { start }) = outer.take() {
                             barriers.push(ProtectedBarrier {
@@ -1855,14 +2259,35 @@ pub fn extract_protected_barriers_with_opts(
                             cf_last_end = Some(base + ev_end);
                         }
                     }
-                    "w:t" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:t"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         in_wt = false;
                     }
-                    "w:instrText" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                    "w:instrText"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0
+                            && !in_rpr =>
+                    {
                         in_instr = false;
                     }
-                    "w:r" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        if let Some(mut r) = active_run.take() {
+                    "w:r"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && sdt_pr_depth == 0
+                            && embedded_depth == 0 =>
+                    {
+                        if let Some(r) = active_run.as_mut()
+                            && r.nested_run_depth > 0
+                        {
+                            r.nested_run_depth -= 1;
+                        } else if let Some(mut r) = active_run.take() {
                             let run_end = base + ev_end;
                             if let Some((start, vis)) = r.pending_open_barrier.take() {
                                 barriers.push(ProtectedBarrier {
@@ -1873,6 +2298,9 @@ pub fn extract_protected_barriers_with_opts(
                                     kind: BarrierKind::Field,
                                     visible_text: vis,
                                 });
+                                if cf_sep_stack.is_empty() {
+                                    close_cf_for_sdt_stack(&mut sdt_stack, run_end, barriers.len());
+                                }
                             } else if !cf_sep_stack.is_empty() {
                                 cf_start.get_or_insert(r.abs_start);
                                 cf_last_end = Some(run_end);
