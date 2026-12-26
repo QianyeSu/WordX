@@ -13,19 +13,33 @@ enum Node {
     Text(String),
 }
 
+fn is_st_on_off_true(val: &str) -> bool {
+    !matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off"
+    )
+}
+
 fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> Result<bool, OmmlError> {
     for attr in e.attributes() {
         let a = attr.map_err(|err| OmmlError::XmlParse(err.to_string()))?;
         if a.key.as_ref() == "m:val" {
             let v = wordx_span::decode_attr_value(&a)
                 .map_err(|err| OmmlError::XmlParse(err.to_string()))?;
-            return Ok(!matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off"
-            ));
+            return Ok(is_st_on_off_true(&v));
         }
     }
     Ok(true)
+}
+
+fn is_omml_flag_on(parent: Option<&Node>, child_name: &str) -> bool {
+    let Some(flag) = parent.and_then(|p| find_child(p, child_name)) else {
+        return false;
+    };
+    match attr_val(flag, "m:val").or_else(|| attr_val(flag, "w:val")) {
+        Some(v) => is_st_on_off_true(v),
+        None => true,
+    }
 }
 
 fn decode_attrs(e: &quick_xml::events::BytesStart<'_>) -> Result<Vec<(String, String)>, OmmlError> {
@@ -258,6 +272,105 @@ fn push_script(marker: char, raw: &str, out: &mut String) {
     if !trimmed.is_empty() {
         out.push(marker);
         push_wrapped(trimmed, out);
+    }
+}
+
+fn is_ascii_primes(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c == '\'')
+}
+
+fn push_sup_script(raw: &str, out: &mut String) {
+    let trimmed = raw.trim();
+    if is_ascii_primes(trimmed) {
+        out.push_str(trimmed);
+    } else {
+        push_script('^', raw, out);
+    }
+}
+
+fn is_single_atom_rendered(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if chars.next().is_none() {
+        return !matches!(first, '^' | '_' | '\\' | '{' | '}');
+    }
+    if first != '\\' {
+        return false;
+    }
+    let rest = &s[1..];
+    let cmd_len = rest
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_alphabetic())
+        .map_or(rest.len(), |(idx, _)| idx);
+    if cmd_len == 0 {
+        return false;
+    }
+    let after_cmd = &rest[cmd_len..];
+    if after_cmd.is_empty() {
+        return true;
+    }
+    if !after_cmd.starts_with('{') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in after_cmd.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return idx + ch.len_utf8() == after_cmd.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn script_base_needs_braces(base_node: &Node, rendered: &str) -> bool {
+    let trimmed = rendered.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Node::Elem { children, .. } = base_node else {
+        return !is_single_atom_rendered(trimmed);
+    };
+    let non_empty: Vec<&Node> = children
+        .iter()
+        .filter(|c| !matches!(c, Node::Text(t) if t.is_empty()))
+        .collect();
+    if non_empty.len() != 1 {
+        return true;
+    }
+    match non_empty[0] {
+        Node::Elem { name, .. } => match name.as_str() {
+            "m:d" | "m:acc" | "m:bar" | "m:rad" | "m:borderBox" | "m:groupChr" | "m:m" => false,
+            "m:f" => frac_type(non_empty[0]) == Some("lin"),
+            "m:sSup" | "m:sSub" | "m:sSubSup" | "m:sPre" | "m:limLow" | "m:limUpp" | "m:nary"
+            | "m:func" => true,
+            _ => !is_single_atom_rendered(trimmed),
+        },
+        Node::Text(_) => !is_single_atom_rendered(trimmed),
+    }
+}
+
+fn render_script_base_into(base_node: &Node, out: &mut String) {
+    let rendered = render_node(base_node);
+    if script_base_needs_braces(base_node, &rendered) {
+        out.push('{');
+        out.push_str(&rendered);
+        out.push('}');
+    } else {
+        out.push_str(&rendered);
     }
 }
 
@@ -612,14 +725,8 @@ fn render_nary(node: &Node, out: &mut String) {
         "⋂" => r"\bigcap",
         other => other,
     };
-    let sub_hidden = npr
-        .and_then(|p| find_child(p, "m:subHide"))
-        .and_then(|c| attr_val(c, "m:val"))
-        == Some("1");
-    let sup_hidden = npr
-        .and_then(|p| find_child(p, "m:supHide"))
-        .and_then(|c| attr_val(c, "m:val"))
-        == Some("1");
+    let sub_hidden = is_omml_flag_on(npr, "m:subHide");
+    let sup_hidden = is_omml_flag_on(npr, "m:supHide");
     let sub = if sub_hidden {
         String::new()
     } else {
@@ -649,10 +756,7 @@ fn render_nary(node: &Node, out: &mut String) {
 
 #[inline(never)]
 fn render_rad(node: &Node, out: &mut String) {
-    let deg_hide = find_child(node, "m:radPr")
-        .and_then(|p| find_child(p, "m:degHide"))
-        .and_then(|c| attr_val(c, "m:val"))
-        == Some("1");
+    let deg_hide = is_omml_flag_on(find_child(node, "m:radPr"), "m:degHide");
     let deg = if deg_hide {
         String::new()
     } else {
@@ -811,20 +915,16 @@ fn render_into(node: &Node, out: &mut String) {
             },
             "m:sSup" => {
                 if let Some(base) = find_child(node, "m:e") {
-                    render_into(base, out);
+                    render_script_base_into(base, out);
                 }
                 let sup = find_child(node, "m:sup")
                     .map(render_node)
                     .unwrap_or_default();
-                if sup.trim() == "'" {
-                    out.push('\'');
-                } else {
-                    push_script('^', &sup, out);
-                }
+                push_sup_script(&sup, out);
             }
             "m:sSub" => {
                 if let Some(base) = find_child(node, "m:e") {
-                    render_into(base, out);
+                    render_script_base_into(base, out);
                 }
                 let sub = find_child(node, "m:sub")
                     .map(render_node)
@@ -833,7 +933,7 @@ fn render_into(node: &Node, out: &mut String) {
             }
             "m:sSubSup" => {
                 if let Some(base) = find_child(node, "m:e") {
-                    render_into(base, out);
+                    render_script_base_into(base, out);
                 }
                 let sub = find_child(node, "m:sub")
                     .map(render_node)
@@ -842,7 +942,7 @@ fn render_into(node: &Node, out: &mut String) {
                     .map(render_node)
                     .unwrap_or_default();
                 push_script('_', &sub, out);
-                push_script('^', &sup, out);
+                push_sup_script(&sup, out);
             }
             "m:sPre" => {
                 let sup = find_child(node, "m:sup")
@@ -1437,5 +1537,164 @@ mod tests {
             extract_readable_math(valid_groupings),
             r"\mathrm{CO2}+\mathrm{m/s}+\mathrm{PM2.5}"
         );
+    }
+
+    #[test]
+    fn extracts_compound_and_scripted_bases_with_braces() {
+        let sum_sq = compile_latex_to_omml(r"{a+b}^2", false).unwrap();
+        let sum_sq_ext = extract_readable_math(&sum_sq);
+        assert_eq!(sum_sq_ext, "{a+b}^2");
+        assert_eq!(compile_latex_to_omml(&sum_sq_ext, false).unwrap(), sum_sq);
+
+        let nested_sup = compile_latex_to_omml(r"{x^y}^z", false).unwrap();
+        let nested_sup_ext = extract_readable_math(&nested_sup);
+        assert_eq!(nested_sup_ext, "{x^y}^z");
+        assert_eq!(
+            compile_latex_to_omml(&nested_sup_ext, false).unwrap(),
+            nested_sup
+        );
+
+        let chained_sup = compile_latex_to_omml(r"a^b^c", false).unwrap();
+        let chained_sup_ext = extract_readable_math(&chained_sup);
+        assert_eq!(chained_sup_ext, "{a^b}^c");
+        assert_eq!(
+            compile_latex_to_omml(&chained_sup_ext, false).unwrap(),
+            chained_sup
+        );
+
+        let compound_sub_sup = compile_latex_to_omml(r"{a+b}_0^2", false).unwrap();
+        let compound_sub_sup_ext = extract_readable_math(&compound_sub_sup);
+        assert_eq!(compound_sub_sup_ext, "{a+b}_0^2");
+        assert_eq!(
+            compile_latex_to_omml(&compound_sub_sup_ext, false).unwrap(),
+            compound_sub_sup
+        );
+
+        let lin_base = concat!(
+            r#"<m:oMath><m:sSup><m:e>"#,
+            r#"<m:f><m:fPr><m:type m:val="lin"/></m:fPr><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>"#,
+            r#"</m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(lin_base), "{a/b}^2");
+    }
+
+    #[test]
+    fn extracts_multi_primes_sub_sup_primes_and_sqrt_nary_degree() {
+        let u_dprime = compile_latex_to_omml(r"u''", false).unwrap();
+        let u_dprime_ext = extract_readable_math(&u_dprime);
+        assert_eq!(u_dprime_ext, "u''");
+        assert_eq!(
+            compile_latex_to_omml(&u_dprime_ext, false).unwrap(),
+            u_dprime
+        );
+
+        let u_tprime = compile_latex_to_omml(r"u'''", false).unwrap();
+        let u_tprime_ext = extract_readable_math(&u_tprime);
+        assert_eq!(u_tprime_ext, "u'''");
+        assert_eq!(
+            compile_latex_to_omml(&u_tprime_ext, false).unwrap(),
+            u_tprime
+        );
+
+        let u_sub_prime = compile_latex_to_omml(r"u_1'", false).unwrap();
+        let u_sub_prime_ext = extract_readable_math(&u_sub_prime);
+        assert_eq!(u_sub_prime_ext, "u_1'");
+        assert_eq!(
+            compile_latex_to_omml(&u_sub_prime_ext, false).unwrap(),
+            u_sub_prime
+        );
+
+        let u_prime_sub = compile_latex_to_omml(r"u'_1", false).unwrap();
+        assert_eq!(extract_readable_math(&u_prime_sub), "u_1'");
+
+        let u_sub_dprime = compile_latex_to_omml(r"u_1''", false).unwrap();
+        let u_sub_dprime_ext = extract_readable_math(&u_sub_dprime);
+        assert_eq!(u_sub_dprime_ext, "u_1''");
+        assert_eq!(
+            compile_latex_to_omml(&u_sub_dprime_ext, false).unwrap(),
+            u_sub_dprime
+        );
+
+        let u_uni_sub_prime = compile_latex_to_omml("u_1′", false).unwrap();
+        let u_uni_sub_prime_ext = extract_readable_math(&u_uni_sub_prime);
+        assert_eq!(u_uni_sub_prime_ext, "u_1^′");
+        assert_eq!(
+            compile_latex_to_omml(&u_uni_sub_prime_ext, false).unwrap(),
+            u_uni_sub_prime
+        );
+
+        let u_uni_dprime = compile_latex_to_omml(r"u^{\prime\prime}", false).unwrap();
+        let u_uni_dprime_ext = extract_readable_math(&u_uni_dprime);
+        assert_eq!(u_uni_dprime_ext, "u^{′′}");
+        assert_eq!(
+            compile_latex_to_omml(&u_uni_dprime_ext, false).unwrap(),
+            u_uni_dprime
+        );
+
+        let u_dbl_prime_char = compile_latex_to_omml("u″", false).unwrap();
+        let u_dbl_prime_char_ext = extract_readable_math(&u_dbl_prime_char);
+        assert_eq!(u_dbl_prime_char_ext, "u^″");
+        assert_eq!(
+            compile_latex_to_omml(&u_dbl_prime_char_ext, false).unwrap(),
+            u_dbl_prime_char
+        );
+
+        let bare_nary_sup = concat!(
+            r#"<m:oMath><m:sSup><m:e>"#,
+            r#"<m:nary><m:naryPr><m:chr m:val="∑"/><m:subHide m:val="1"/><m:supHide m:val="1"/></m:naryPr><m:e/></m:nary>"#,
+            r#"</m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(bare_nary_sup), r"{\sum}^2");
+
+        let sqrt_sum = compile_latex_to_omml(r"\sqrt[\sum_{i=1}^n a_i]{x}", false).unwrap();
+        assert_eq!(
+            extract_readable_math(&sqrt_sum),
+            r"\sqrt[\sum_{i=1}^n a_i]{x}"
+        );
+    }
+
+    #[test]
+    fn respects_st_on_off_variants_on_subhide_suphide_and_deghide() {
+        let nary_implicit_and_true = concat!(
+            r#"<m:oMath><m:nary><m:naryPr><m:chr m:val="∑"/><m:subHide/><m:supHide m:val="true"/></m:naryPr>"#,
+            r#"<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>x</m:t></m:r></m:e>"#,
+            r#"</m:nary></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(nary_implicit_and_true), r"\sum x");
+
+        let nary_on_and_false = concat!(
+            r#"<m:oMath><m:nary><m:naryPr><m:chr m:val="∑"/><m:subHide m:val="on"/><m:supHide m:val="false"/></m:naryPr>"#,
+            r#"<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>x</m:t></m:r></m:e>"#,
+            r#"</m:nary></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(nary_on_and_false), r"\sum^n x");
+
+        let nary_zero_and_off = concat!(
+            r#"<m:oMath><m:nary><m:naryPr><m:chr m:val="∑"/><m:subHide m:val="0"/><m:supHide m:val="off"/></m:naryPr>"#,
+            r#"<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup><m:e><m:r><m:t>x</m:t></m:r></m:e>"#,
+            r#"</m:nary></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(nary_zero_and_off), r"\sum_{i=1}^n x");
+
+        let rad_implicit_hide = concat!(
+            r#"<m:oMath><m:rad><m:radPr><m:degHide/></m:radPr>"#,
+            r#"<m:deg><m:r><m:t>3</m:t></m:r></m:deg><m:e><m:r><m:t>x</m:t></m:r></m:e>"#,
+            r#"</m:rad></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(rad_implicit_hide), r"\sqrt{x}");
+
+        let rad_true_hide = concat!(
+            r#"<m:oMath><m:rad><m:radPr><m:degHide m:val="TRUE"/></m:radPr>"#,
+            r#"<m:deg><m:r><m:t>3</m:t></m:r></m:deg><m:e><m:r><m:t>x</m:t></m:r></m:e>"#,
+            r#"</m:rad></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(rad_true_hide), r"\sqrt{x}");
+
+        let rad_false_show = concat!(
+            r#"<m:oMath><m:rad><m:radPr><m:degHide m:val="false"/></m:radPr>"#,
+            r#"<m:deg><m:r><m:t>3</m:t></m:r></m:deg><m:e><m:r><m:t>x</m:t></m:r></m:e>"#,
+            r#"</m:rad></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(rad_false_show), r"\sqrt[3]{x}");
     }
 }
