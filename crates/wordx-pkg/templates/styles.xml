@@ -184,9 +184,9 @@
     <w:name w:val="Code Char"/>
     <w:rPr>
       <w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/>
-      <w:shd w:val="clear" w:color="auto" w:fill="F4F4F4"/>
       <w:sz w:val="20"/>
       <w:szCs w:val="20"/>
+      <w:shd w:val="clear" w:color="auto" w:fill="F4F4F4"/>
     </w:rPr>
   </w:style>
 </w:styles>

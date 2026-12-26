@@ -194,6 +194,35 @@ fn build_para(style: Option<&str>, text: &str, east_asia: Option<&str>) -> Strin
     }
 }
 
+fn render_template_tokens(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut pos = 0usize;
+    while pos < template.len() {
+        let rest = &template[pos..];
+        let next = replacements
+            .iter()
+            .filter_map(|&(token, val)| rest.find(token).map(|rel| (rel, token.len(), val)))
+            .min_by_key(|&(rel, _, _)| rel);
+        let Some((rel, tok_len, val)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..rel]);
+        out.push_str(val);
+        pos += rel + tok_len;
+    }
+    out
+}
+
+fn render_core_xml(title: Option<&str>, author: Option<&str>) -> String {
+    let title_esc = title.map(escape_xml).unwrap_or_default();
+    let author_esc = author.map(escape_xml).unwrap_or_default();
+    render_template_tokens(
+        CORE_TMPL,
+        &[("__TITLE__", &title_esc), ("__AUTHOR__", &author_esc)],
+    )
+}
+
 fn render_styles_xml(preset: NewDocPreset) -> String {
     let (east_asia, font_size, line_spacing, space_after) = match preset {
         NewDocPreset::Blank => ("SimSun", "22", "259", "160"),
@@ -201,11 +230,15 @@ fn render_styles_xml(preset: NewDocPreset) -> String {
         NewDocPreset::AcademicZh => ("宋体", "24", "360", "0"),
         NewDocPreset::CoverLetter => ("SimSun", "22", "276", "160"),
     };
-    STYLES_TMPL
-        .replace("__EAST_ASIA__", east_asia)
-        .replace("__FONT_SIZE__", font_size)
-        .replace("__LINE_SPACING__", line_spacing)
-        .replace("__SPACE_AFTER__", space_after)
+    render_template_tokens(
+        STYLES_TMPL,
+        &[
+            ("__EAST_ASIA__", east_asia),
+            ("__FONT_SIZE__", font_size),
+            ("__LINE_SPACING__", line_spacing),
+            ("__SPACE_AFTER__", space_after),
+        ],
+    )
 }
 
 fn render_document_xml_with_opts(opts: &NewDocOptions, no_trailing_empty_para: bool) -> String {
@@ -219,16 +252,8 @@ fn render_document_xml_with_opts(opts: &NewDocOptions, no_trailing_empty_para: b
         r#"<w:sectPr><w:pgSz w:w="{pg_w}" w:h="{pg_h}"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:space="720"/>{doc_grid}</w:sectPr>"#
     );
 
-    let title_opt = opts
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let author_opt = opts
-        .author
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let title_opt = non_empty_opt(&opts.title);
+    let author_opt = non_empty_opt(&opts.author);
 
     let mut body = String::new();
     match opts.preset {
@@ -320,9 +345,10 @@ fn render_document_xml_with_opts(opts: &NewDocOptions, no_trailing_empty_para: b
         }
     }
 
-    DOC_SHELL_TMPL
-        .replace("__BODY__", &body)
-        .replace("__SECT_PR__", &sect_pr)
+    render_template_tokens(
+        DOC_SHELL_TMPL,
+        &[("__BODY__", &body), ("__SECT_PR__", &sect_pr)],
+    )
 }
 
 fn non_empty_opt(v: &Option<String>) -> Option<&str> {
@@ -371,27 +397,72 @@ pub fn apply_core_metadata_to_pkg(
         return Ok(());
     }
 
-    let base_core = CORE_TMPL.replace("__TITLE__", "").replace("__AUTHOR__", "");
+    let base_core = render_core_xml(None, None);
     let updated_core = apply_core_metadata_to_xml(&base_core, core);
     pkg.set_part_string("docProps/core.xml", &updated_core);
 
     if pkg.has_part("[Content_Types].xml") {
         let ct = pkg.read_part_string("[Content_Types].xml")?;
-        if !ct.contains("/docProps/core.xml") {
-            let updated_ct = ct.replace(
-                "</Types>",
-                r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#,
+        let has_core_override = XmlTagIter::new(&ct).any(|t| {
+            t.name == "Override"
+                && t.kind != XmlTagKind::Close
+                && extract_attr_value(&ct[t.start..t.end], "PartName").is_some_and(|p| {
+                    let norm = p.trim();
+                    norm.eq_ignore_ascii_case("/docProps/core.xml")
+                        || norm.eq_ignore_ascii_case("docProps/core.xml")
+                })
+        });
+        if !has_core_override {
+            let updated_ct = append_child_to_root(
+                &ct,
+                "Types",
+                r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
             );
             pkg.set_part_string("[Content_Types].xml", &updated_ct);
         }
     }
     if pkg.has_part("_rels/.rels") {
         let rels = pkg.read_part_string("_rels/.rels")?;
-        if !rels.contains("docProps/core.xml") {
-            let updated_rels = rels.replace(
-                "</Relationships>",
-                r#"  <Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
+        let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut has_core_rel = false;
+        for t in XmlTagIter::new(&rels) {
+            if t.name == "Relationship" && t.kind != XmlTagKind::Close {
+                let tag_slice = &rels[t.start..t.end];
+                if let Some(id) = extract_attr_value(tag_slice, "Id") {
+                    used_ids.insert(id);
+                }
+                let is_core_target = extract_attr_value(tag_slice, "Target").is_some_and(|tgt| {
+                    tgt.trim()
+                        .trim_start_matches('/')
+                        .eq_ignore_ascii_case("docProps/core.xml")
+                });
+                let is_core_type = extract_attr_value(tag_slice, "Type").is_some_and(|ty| {
+                    ty.trim()
+                        .to_ascii_lowercase()
+                        .ends_with("/metadata/core-properties")
+                });
+                if is_core_target || is_core_type {
+                    has_core_rel = true;
+                }
+            }
+        }
+        if !has_core_rel {
+            let rid = if !used_ids.iter().any(|id| id.eq_ignore_ascii_case("rIdCore")) {
+                "rIdCore".to_string()
+            } else {
+                let mut idx = 2usize;
+                loop {
+                    let cand = format!("rIdCore{idx}");
+                    if !used_ids.iter().any(|id| id.eq_ignore_ascii_case(&cand)) {
+                        break cand;
+                    }
+                    idx += 1;
+                }
+            };
+            let rel_elem = format!(
+                r#"  <Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#
             );
+            let updated_rels = append_child_to_root(&rels, "Relationships", &rel_elem);
             pkg.set_part_string("_rels/.rels", &updated_rels);
         }
     }
@@ -401,11 +472,11 @@ pub fn apply_core_metadata_to_pkg(
 /// Trims a trailing empty placeholder paragraph (`<w:p/>` or `<w:p></w:p>`) immediately
 /// preceding `<w:sectPr` or `</w:body>` when preceded by at least one block element.
 pub fn trim_trailing_empty_para_xml(doc_xml: &str) -> String {
-    let Some(body_open) = doc_xml.find("<w:body>") else {
-        return doc_xml.to_string();
-    };
-    let body_start = body_open + "<w:body>".len();
-    let Some(body_end) = doc_xml.rfind("</w:body>") else {
+    let Ok(Some(BodyLocation::Span {
+        inner_start: body_start,
+        inner_end: body_end,
+    })) = find_body_bounds(doc_xml)
+    else {
         return doc_xml.to_string();
     };
     if body_end <= body_start {
@@ -420,16 +491,16 @@ pub fn trim_trailing_empty_para_xml(doc_xml: &str) -> String {
     }
     let cut_rel = cut_abs - body_start;
     let before_sect = &body[..cut_rel];
-    let trimmed = before_sect.trim_end();
-    let suffix_len = trimmed
-        .strip_suffix("<w:p/>")
-        .or_else(|| trimmed.strip_suffix("<w:p></w:p>"))
-        .map(|prefix| prefix.trim_end().len());
-    let Some(prefix_len) = suffix_len else {
+    let Some((empty_start, empty_end)) = find_trailing_empty_para_span(before_sect) else {
         return doc_xml.to_string();
     };
-    let prefix = &trimmed[..prefix_len];
-    if !prefix.contains("<w:p") && !prefix.contains("<w:tbl") {
+    if !before_sect[empty_end..].trim().is_empty() {
+        return doc_xml.to_string();
+    }
+    let prefix = before_sect[..empty_start].trim_end();
+    let has_prior_block = XmlTagIter::new(prefix)
+        .any(|t| t.kind != XmlTagKind::Close && matches!(t.name, "w:p" | "w:tbl" | "w:sdt"));
+    if !has_prior_block {
         return doc_xml.to_string();
     }
     let mut out = String::with_capacity(doc_xml.len());
@@ -453,45 +524,19 @@ pub fn build_scaffold_bytes_with_core(
     core: &NewDocCoreMetadata,
     no_trailing_empty_para: bool,
 ) -> Result<Vec<u8>, PkgError> {
-    let title_esc = core
-        .title
-        .as_deref()
-        .or(opts.title.as_deref())
-        .map(|s| escape_xml(s.trim()))
-        .unwrap_or_default();
-    let author_esc = core
-        .creator
-        .as_deref()
-        .or(opts.author.as_deref())
-        .map(|s| escape_xml(s.trim()))
-        .unwrap_or_default();
-    let mut core_xml = CORE_TMPL
-        .replace("__TITLE__", &title_esc)
-        .replace("__AUTHOR__", &author_esc);
-    if let Some(subject) = core
-        .subject
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        core_xml = upsert_core_elem(&core_xml, "dc:subject", subject);
-    }
-    if let Some(desc) = core
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        core_xml = upsert_core_elem(&core_xml, "dc:description", desc);
-    }
-    if let Some(kw) = core
-        .keywords
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        core_xml = upsert_core_elem(&core_xml, "cp:keywords", kw);
-    }
+    let title = non_empty_opt(&core.title).or_else(|| non_empty_opt(&opts.title));
+    let author = non_empty_opt(&core.creator).or_else(|| non_empty_opt(&opts.author));
+    let mut core_xml = render_core_xml(title, author);
+    core_xml = apply_core_metadata_to_xml(
+        &core_xml,
+        &NewDocCoreMetadata {
+            title: None,
+            creator: None,
+            subject: core.subject.clone(),
+            description: core.description.clone(),
+            keywords: core.keywords.clone(),
+        },
+    );
 
     let styles_xml = render_styles_xml(opts.preset);
     let doc_xml = render_document_xml_with_opts(opts, no_trailing_empty_para);
@@ -582,50 +627,211 @@ fn find_tag_close(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn extract_attr_value(tag_slice: &str, attr_name: &str) -> Option<String> {
-    let pos = tag_slice.find(attr_name)?;
-    let rest = &tag_slice[pos + attr_name.len()..];
-    let after_eq = rest.trim_start().strip_prefix('=')?.trim_start();
-    let quote = after_eq.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlTagKind {
+    Open,
+    Close,
+    Empty,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct XmlTag<'a> {
+    start: usize,
+    end: usize,
+    name: &'a str,
+    kind: XmlTagKind,
+}
+
+struct XmlTagIter<'a> {
+    xml: &'a str,
+    pos: usize,
+}
+
+impl<'a> XmlTagIter<'a> {
+    fn new(xml: &'a str) -> Self {
+        Self { xml, pos: 0 }
     }
-    let inner = &after_eq[1..];
-    let end = inner.find(quote)?;
-    Some(inner[..end].to_string())
+}
+
+impl<'a> Iterator for XmlTagIter<'a> {
+    type Item = XmlTag<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.xml.as_bytes();
+        while self.pos < bytes.len() {
+            let rel_lt = self.xml[self.pos..].find('<')?;
+            let start = self.pos + rel_lt;
+            let rest = &self.xml[start..];
+            if let Some(after_comment) = rest.strip_prefix("<!--") {
+                let end_c = after_comment.find("-->")?;
+                self.pos = start + 4 + end_c + 3;
+                continue;
+            }
+            if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+                let end_cd = after_cdata.find("]]>")?;
+                self.pos = start + 9 + end_cd + 3;
+                continue;
+            }
+            if let Some(after_pi) = rest.strip_prefix("<?") {
+                let end_pi = after_pi.find("?>")?;
+                self.pos = start + 2 + end_pi + 2;
+                continue;
+            }
+            if rest.starts_with("<!") {
+                let end = find_tag_close(bytes, start)?;
+                self.pos = end;
+                continue;
+            }
+            let end = find_tag_close(bytes, start)?;
+            self.pos = end;
+            let raw = &self.xml[start..end];
+            if let Some(inner) = raw.strip_prefix("</") {
+                let name = inner
+                    .strip_suffix('>')
+                    .unwrap_or(inner)
+                    .trim()
+                    .split(|c: char| c.is_ascii_whitespace())
+                    .next()
+                    .unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                return Some(XmlTag {
+                    start,
+                    end,
+                    name,
+                    kind: XmlTagKind::Close,
+                });
+            }
+            let inner = raw.get(1..raw.len().saturating_sub(1))?.trim_end();
+            let (kind, head) = match inner.strip_suffix('/') {
+                Some(h) => (XmlTagKind::Empty, h),
+                None => (XmlTagKind::Open, inner),
+            };
+            let name = head
+                .trim_start()
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            return Some(XmlTag {
+                start,
+                end,
+                name,
+                kind,
+            });
+        }
+        None
+    }
+}
+
+fn unescape_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_attr_value(tag_slice: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_slice.as_bytes();
+    let mut i = usize::from(bytes.first() == Some(&b'<'));
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || matches!(bytes[i], b'>' | b'/') {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let key = &tag_slice[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') {
+                i += 1;
+                let val_start = i;
+                let rel_end = tag_slice[val_start..].find(quote as char)?;
+                let val = &tag_slice[val_start..val_start + rel_end];
+                i = val_start + rel_end + 1;
+                if key == attr_name {
+                    return Some(unescape_xml_entities(val));
+                }
+            } else {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'>' | b'/')
+                {
+                    i += 1;
+                }
+            }
+        } else if i == key_start {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_matching_close_end<'a>(iter: &mut XmlTagIter<'a>, tag_name: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for inner in iter {
+        if inner.name == tag_name {
+            match inner.kind {
+                XmlTagKind::Open => depth += 1,
+                XmlTagKind::Close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(inner.end);
+                    }
+                }
+                XmlTagKind::Empty => {}
+            }
+        }
+    }
+    None
 }
 
 fn strip_element_by_name(xml: &str, tag_name: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(xml.len());
     let mut rids = Vec::new();
-    let open_prefix = format!("<{tag_name}");
-    let close_tag = format!("</{tag_name}>");
     let mut cursor = 0usize;
+    let mut iter = XmlTagIter::new(xml);
 
-    while let Some(rel) = xml[cursor..].find(&open_prefix) {
-        let start = cursor + rel;
-        let after_name = start + open_prefix.len();
-        let next_b = xml.as_bytes().get(after_name).copied();
-        if !matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
-            out.push_str(&xml[cursor..after_name]);
-            cursor = after_name;
+    while let Some(tag) = iter.next() {
+        if tag.name != tag_name || tag.kind == XmlTagKind::Close {
             continue;
         }
-        let Some(tag_end) = find_tag_close(xml.as_bytes(), start) else {
-            break;
-        };
-        out.push_str(&xml[cursor..start]);
-        let open_slice = &xml[start..tag_end];
-        if let Some(rid) = extract_attr_value(open_slice, "r:id") {
+        out.push_str(&xml[cursor..tag.start]);
+        if let Some(rid) = extract_attr_value(&xml[tag.start..tag.end], "r:id") {
             rids.push(rid);
         }
-        if open_slice.trim_end().ends_with("/>") {
-            cursor = tag_end;
-        } else if let Some(rel_close) = xml[tag_end..].find(&close_tag) {
-            cursor = tag_end + rel_close + close_tag.len();
-        } else {
-            cursor = tag_end;
-        }
+        cursor = match tag.kind {
+            XmlTagKind::Empty => tag.end,
+            XmlTagKind::Open => find_matching_close_end(&mut iter, tag_name).unwrap_or(tag.end),
+            XmlTagKind::Close => tag.end,
+        };
     }
     out.push_str(&xml[cursor..]);
     (out, rids)
@@ -634,151 +840,192 @@ fn strip_element_by_name(xml: &str, tag_name: &str) -> (String, Vec<String>) {
 fn strip_attached_template_rels(rels_xml: &str, removed_rids: &[String]) -> String {
     let mut out = String::with_capacity(rels_xml.len());
     let mut cursor = 0usize;
-    while let Some(rel) = rels_xml[cursor..].find("<Relationship") {
-        let start = cursor + rel;
-        let after_name = start + "<Relationship".len();
-        let next_b = rels_xml.as_bytes().get(after_name).copied();
-        if !matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
-            out.push_str(&rels_xml[cursor..after_name]);
-            cursor = after_name;
+    let mut iter = XmlTagIter::new(rels_xml);
+
+    while let Some(tag) = iter.next() {
+        if tag.name != "Relationship" || tag.kind == XmlTagKind::Close {
             continue;
         }
-        let Some(tag_end) = find_tag_close(rels_xml.as_bytes(), start) else {
-            break;
-        };
-        let end = if rels_xml[start..tag_end].trim_end().ends_with("/>") {
-            tag_end
-        } else if let Some(rel_close) = rels_xml[tag_end..].find("</Relationship>") {
-            tag_end + rel_close + "</Relationship>".len()
-        } else {
-            tag_end
-        };
-        let tag_slice = &rels_xml[start..tag_end];
-        let is_attached_type =
-            extract_attr_value(tag_slice, "Type").is_some_and(|t| t.ends_with("/attachedTemplate"));
+        let tag_slice = &rels_xml[tag.start..tag.end];
+        let is_attached_type = extract_attr_value(tag_slice, "Type")
+            .is_some_and(|t| t.trim().to_ascii_lowercase().ends_with("/attachedtemplate"));
         let is_removed_id = extract_attr_value(tag_slice, "Id")
             .is_some_and(|id| removed_rids.iter().any(|r| r == &id));
-        out.push_str(&rels_xml[cursor..start]);
         if !is_attached_type && !is_removed_id {
-            out.push_str(&rels_xml[start..end]);
+            continue;
         }
-        cursor = end;
+        out.push_str(&rels_xml[cursor..tag.start]);
+        cursor = match tag.kind {
+            XmlTagKind::Empty => tag.end,
+            XmlTagKind::Open => {
+                find_matching_close_end(&mut iter, "Relationship").unwrap_or(tag.end)
+            }
+            XmlTagKind::Close => tag.end,
+        };
     }
     out.push_str(&rels_xml[cursor..]);
     out
 }
 
-fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgError> {
-    let bytes = doc_xml.as_bytes();
-    let mut search_from = 0usize;
-    let mut body_open_end = None;
-    while let Some(rel) = doc_xml[search_from..].find("<w:body") {
-        let pos = search_from + rel;
-        let next_b = bytes.get(pos + "<w:body".len()).copied();
-        if matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
-            let end = find_tag_close(bytes, pos).ok_or_else(|| {
-                PkgError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "malformed <w:body> opening tag in template word/document.xml",
-                ))
-            })?;
-            if doc_xml[pos..end].trim_end().ends_with("/>") {
-                return Ok(doc_xml.replacen(&doc_xml[pos..end], "<w:body><w:p/></w:body>", 1));
-            }
-            body_open_end = Some(end);
-            break;
+enum BodyLocation {
+    Empty {
+        start: usize,
+        end: usize,
+    },
+    Span {
+        inner_start: usize,
+        inner_end: usize,
+    },
+}
+
+fn find_body_bounds(doc_xml: &str) -> Result<Option<BodyLocation>, PkgError> {
+    let mut iter = XmlTagIter::new(doc_xml);
+    while let Some(tag) = iter.next() {
+        if tag.name != "w:body" {
+            continue;
         }
-        search_from = pos + 7;
+        match tag.kind {
+            XmlTagKind::Empty => {
+                return Ok(Some(BodyLocation::Empty {
+                    start: tag.start,
+                    end: tag.end,
+                }));
+            }
+            XmlTagKind::Open => {
+                let inner_start = tag.end;
+                let mut depth = 1usize;
+                for inner in &mut iter {
+                    if inner.name == "w:body" {
+                        match inner.kind {
+                            XmlTagKind::Open => depth += 1,
+                            XmlTagKind::Close => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    if inner.start < inner_start {
+                                        return Err(PkgError::Io(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            "template word/document.xml has inverted <w:body> bounds",
+                                        )));
+                                    }
+                                    return Ok(Some(BodyLocation::Span {
+                                        inner_start,
+                                        inner_end: inner.start,
+                                    }));
+                                }
+                            }
+                            XmlTagKind::Empty => {}
+                        }
+                    }
+                }
+                return Err(PkgError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "template word/document.xml is missing </w:body>",
+                )));
+            }
+            XmlTagKind::Close => {}
+        }
     }
-    let body_start = body_open_end.ok_or_else(|| {
-        PkgError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "template word/document.xml is missing <w:body>",
-        ))
-    })?;
-    let body_end = doc_xml.rfind("</w:body>").ok_or_else(|| {
-        PkgError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "template word/document.xml is missing </w:body>",
-        ))
-    })?;
-    if body_end < body_start {
+    Ok(None)
+}
+
+fn find_trailing_empty_para_span(before_sect: &str) -> Option<(usize, usize)> {
+    let mut prev: Option<XmlTag<'_>> = None;
+    let mut last: Option<XmlTag<'_>> = None;
+    for tag in XmlTagIter::new(before_sect) {
+        prev = last;
+        last = Some(tag);
+    }
+    let last_tag = last?;
+    if last_tag.name != "w:p" {
+        return None;
+    }
+    match last_tag.kind {
+        XmlTagKind::Empty => {
+            let raw = &before_sect[last_tag.start..last_tag.end];
+            let inner = raw.get(1..raw.len().saturating_sub(1))?.trim_end();
+            if inner.strip_suffix('/')?.trim() == "w:p" {
+                Some((last_tag.start, last_tag.end))
+            } else {
+                None
+            }
+        }
+        XmlTagKind::Close => {
+            let open_tag = prev?;
+            if open_tag.name != "w:p" || open_tag.kind != XmlTagKind::Open {
+                return None;
+            }
+            let open_raw = &before_sect[open_tag.start..open_tag.end];
+            let open_inner = open_raw.get(1..open_raw.len().saturating_sub(1))?.trim();
+            if open_inner != "w:p" {
+                return None;
+            }
+            if before_sect[open_tag.end..last_tag.start].trim().is_empty() {
+                Some((open_tag.start, last_tag.end))
+            } else {
+                None
+            }
+        }
+        XmlTagKind::Open => None,
+    }
+}
+
+fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgError> {
+    let Some(loc) = find_body_bounds(doc_xml)? else {
         return Err(PkgError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "template word/document.xml has inverted <w:body> bounds",
+            "template word/document.xml is missing <w:body>",
         )));
-    }
+    };
+    let (body_start, body_end) = match loc {
+        BodyLocation::Empty { start, end } => {
+            let rel_slash = doc_xml[start..end].rfind('/').ok_or_else(|| {
+                PkgError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed <w:body/> tag in template word/document.xml",
+                ))
+            })?;
+            let slash = start + rel_slash;
+            let mut out = String::with_capacity(doc_xml.len() + 16);
+            out.push_str(doc_xml[..slash].trim_end());
+            out.push_str("><w:p/></w:body>");
+            out.push_str(&doc_xml[end..]);
+            return Ok(out);
+        }
+        BodyLocation::Span {
+            inner_start,
+            inner_end,
+        } => (inner_start, inner_end),
+    };
 
     let inner = &doc_xml[body_start..body_end];
-    let ibytes = inner.as_bytes();
-    let mut pos = 0usize;
     let mut depth = 0usize;
     let mut last_sect_start: Option<usize> = None;
     let mut last_sect_pr: Option<&str> = None;
 
-    while pos < ibytes.len() {
-        let Some(rel_lt) = inner[pos..].find('<') else {
-            break;
-        };
-        let tag_start = pos + rel_lt;
-        let rest = &inner[tag_start..];
-        if rest.starts_with("<!--") {
-            if let Some(end_c) = rest.find("-->") {
-                pos = tag_start + end_c + 3;
-                continue;
-            }
-            break;
-        }
-        if rest.starts_with("<![CDATA[") {
-            if let Some(end_cd) = rest.find("]]>") {
-                pos = tag_start + end_cd + 3;
-                continue;
-            }
-            break;
-        }
-        if rest.starts_with("<?") {
-            if let Some(end_pi) = rest.find("?>") {
-                pos = tag_start + end_pi + 2;
-                continue;
-            }
-            break;
-        }
-        let Some(tag_end) = find_tag_close(ibytes, tag_start) else {
-            break;
-        };
-        let tag = &inner[tag_start..tag_end];
-        if tag.starts_with("</") {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                if let Some(sect_s) = last_sect_start.take() {
-                    if tag == "</w:sectPr>" {
-                        last_sect_pr = Some(&inner[sect_s..tag_end]);
+    for tag in XmlTagIter::new(inner) {
+        match tag.kind {
+            XmlTagKind::Close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(sect_s) = last_sect_start.take() {
+                        if tag.name == "w:sectPr" {
+                            last_sect_pr = Some(&inner[sect_s..tag.end]);
+                        }
                     }
                 }
             }
-        } else if tag.trim_end().ends_with("/>") {
-            if depth == 0
-                && tag.starts_with("<w:sectPr")
-                && matches!(
-                    tag.as_bytes().get("<w:sectPr".len()).copied(),
-                    Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
-                )
-            {
-                last_sect_pr = Some(tag);
+            XmlTagKind::Empty => {
+                if depth == 0 && tag.name == "w:sectPr" {
+                    last_sect_pr = Some(&inner[tag.start..tag.end]);
+                }
             }
-        } else {
-            if depth == 0
-                && tag.starts_with("<w:sectPr")
-                && matches!(
-                    tag.as_bytes().get("<w:sectPr".len()).copied(),
-                    Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
-                )
-            {
-                last_sect_start = Some(tag_start);
+            XmlTagKind::Open => {
+                if depth == 0 && tag.name == "w:sectPr" {
+                    last_sect_start = Some(tag.start);
+                }
+                depth += 1;
             }
-            depth += 1;
         }
-        pos = tag_end;
     }
 
     let mut out = String::with_capacity(doc_xml.len());
@@ -791,46 +1038,88 @@ fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgErr
     Ok(out)
 }
 
-fn upsert_core_elem(core_xml: &str, tag: &str, value: &str) -> String {
-    let escaped = escape_xml(value.trim());
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    if let Some(start) = core_xml.find(&open) {
-        let next_b = core_xml.as_bytes().get(start + open.len()).copied();
-        if matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
-            if let Some(tag_end) = find_tag_close(core_xml.as_bytes(), start) {
-                if core_xml[start..tag_end].trim_end().ends_with("/>") {
-                    let mut out = String::with_capacity(core_xml.len() + escaped.len());
-                    out.push_str(&core_xml[..start]);
-                    out.push_str(&format!("<{tag}>{escaped}</{tag}>"));
-                    out.push_str(&core_xml[tag_end..]);
-                    return out;
-                }
-                if let Some(rel_close) = core_xml[tag_end..].find(&close) {
-                    let close_end = tag_end + rel_close + close.len();
-                    let mut out = String::with_capacity(core_xml.len() + escaped.len());
-                    out.push_str(&core_xml[..start]);
-                    out.push_str(&format!("<{tag}>{escaped}</{tag}>"));
-                    out.push_str(&core_xml[close_end..]);
+fn append_child_to_root(xml: &str, root_name: &str, child_xml: &str) -> String {
+    let mut depth = 0usize;
+    for tag in XmlTagIter::new(xml) {
+        if tag.name != root_name {
+            continue;
+        }
+        match tag.kind {
+            XmlTagKind::Empty if depth == 0 => {
+                if let Some(rel_slash) = xml[tag.start..tag.end].rfind('/') {
+                    let slash = tag.start + rel_slash;
+                    let mut out =
+                        String::with_capacity(xml.len() + child_xml.len() + root_name.len() + 4);
+                    out.push_str(xml[..slash].trim_end());
+                    out.push('>');
+                    out.push_str(child_xml);
+                    out.push_str("</");
+                    out.push_str(root_name);
+                    out.push('>');
+                    out.push_str(&xml[tag.end..]);
                     return out;
                 }
             }
+            XmlTagKind::Open => depth += 1,
+            XmlTagKind::Close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let mut out = String::with_capacity(xml.len() + child_xml.len());
+                    out.push_str(&xml[..tag.start]);
+                    out.push_str(child_xml);
+                    out.push_str(&xml[tag.start..]);
+                    return out;
+                }
+            }
+            XmlTagKind::Empty => {}
         }
     }
-    if let Some(close_root) = core_xml.rfind("</cp:coreProperties>") {
-        let mut out = String::with_capacity(core_xml.len() + escaped.len() + 32);
-        out.push_str(&core_xml[..close_root]);
-        out.push_str(&format!("  <{tag}>{escaped}</{tag}>\n"));
-        out.push_str(&core_xml[close_root..]);
-        return out;
+    xml.to_string()
+}
+
+fn upsert_core_elem(core_xml: &str, tag: &str, value: &str) -> String {
+    let escaped = escape_xml(value.trim());
+    let mut iter = XmlTagIter::new(core_xml);
+    while let Some(t) = iter.next() {
+        if t.name != tag {
+            continue;
+        }
+        let end = match t.kind {
+            XmlTagKind::Empty => Some(t.end),
+            XmlTagKind::Open => find_matching_close_end(&mut iter, tag),
+            XmlTagKind::Close => None,
+        };
+        if let Some(elem_end) = end {
+            let mut out = String::with_capacity(core_xml.len() + escaped.len());
+            out.push_str(&core_xml[..t.start]);
+            out.push('<');
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(&escaped);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+            out.push_str(&core_xml[elem_end..]);
+            return out;
+        }
     }
-    core_xml.to_string()
+    let new_elem = format!("  <{tag}>{escaped}</{tag}>\n");
+    append_child_to_root(core_xml, "cp:coreProperties", &new_elem)
 }
 
 fn detect_paper_from_doc_xml(doc_xml: &str) -> String {
-    if let Some(pos) = doc_xml.find("<w:pgSz") {
-        if let Some(end) = find_tag_close(doc_xml.as_bytes(), pos) {
-            if let Some(w) = extract_attr_value(&doc_xml[pos..end], "w:w") {
+    let mut skip_depth = 0usize;
+    for tag in XmlTagIter::new(doc_xml) {
+        if matches!(tag.name, "mc:Fallback" | "w:sectPrChange") {
+            match tag.kind {
+                XmlTagKind::Open => skip_depth += 1,
+                XmlTagKind::Close => skip_depth = skip_depth.saturating_sub(1),
+                XmlTagKind::Empty => {}
+            }
+            continue;
+        }
+        if skip_depth == 0 && tag.name == "w:pgSz" && tag.kind != XmlTagKind::Close {
+            if let Some(w) = extract_attr_value(&doc_xml[tag.start..tag.end], "w:w") {
                 if w == "12240" {
                     return "letter".to_string();
                 }
@@ -841,6 +1130,19 @@ fn detect_paper_from_doc_xml(doc_xml: &str) -> String {
         }
     }
     "template".to_string()
+}
+
+fn is_macro_or_activex_part_name(part_name: &str) -> bool {
+    let norm = crate::normalize_part_name(part_name).to_ascii_lowercase();
+    if norm.ends_with('/') {
+        return false;
+    }
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    base == "vbaproject.bin"
+        || base == "vbadata.xml"
+        || norm.starts_with("activex/")
+        || norm.contains("/activex/")
+        || base.starts_with("attachedtoolbars")
 }
 
 /// Instantiates a standalone `.docx` document from a `.dotx` Word template.
@@ -870,8 +1172,7 @@ pub fn instantiate_from_dotx(
 
     let mut pkg = crate::DocxPackage::open(dotx_path)?;
     for part in pkg.part_names() {
-        let lower = part.to_ascii_lowercase();
-        if lower.contains("vbaproject") || lower.contains("/activex") || lower.contains("vbadata") {
+        if is_macro_or_activex_part_name(&part) {
             return Err(PkgError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
@@ -888,7 +1189,7 @@ pub fn instantiate_from_dotx(
 
     if pkg.has_part("[Content_Types].xml") {
         let ct = pkg.read_part_string("[Content_Types].xml")?;
-        let mut updated_ct = ct
+        let updated_ct = ct
             .replace(
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
@@ -905,15 +1206,6 @@ pub fn instantiate_from_dotx(
                 "application/vnd.ms-word.template.macroEnabled.12",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
             );
-        if (opts.title.is_some() || opts.author.is_some())
-            && !pkg.has_part("docProps/core.xml")
-            && !updated_ct.contains("/docProps/core.xml")
-        {
-            updated_ct = updated_ct.replace(
-                "</Types>",
-                r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#,
-            );
-        }
         if updated_ct != ct {
             pkg.set_part_string("[Content_Types].xml", &updated_ct);
         }
@@ -942,44 +1234,14 @@ pub fn instantiate_from_dotx(
         pkg.set_part_string("word/document.xml", &cleared_doc);
     }
 
-    if opts.title.is_some() || opts.author.is_some() {
-        if pkg.has_part("docProps/core.xml") {
-            let mut core_xml = pkg.read_part_string("docProps/core.xml")?;
-            if let Some(ref title) = opts.title {
-                core_xml = upsert_core_elem(&core_xml, "dc:title", title);
-            }
-            if let Some(ref author) = opts.author {
-                core_xml = upsert_core_elem(&core_xml, "dc:creator", author);
-                core_xml = upsert_core_elem(&core_xml, "cp:lastModifiedBy", author);
-            }
-            pkg.set_part_string("docProps/core.xml", &core_xml);
-        } else {
-            let title_esc = opts
-                .title
-                .as_deref()
-                .map(|s| escape_xml(s.trim()))
-                .unwrap_or_default();
-            let author_esc = opts
-                .author
-                .as_deref()
-                .map(|s| escape_xml(s.trim()))
-                .unwrap_or_default();
-            let core_xml = CORE_TMPL
-                .replace("__TITLE__", &title_esc)
-                .replace("__AUTHOR__", &author_esc);
-            pkg.set_part_string("docProps/core.xml", &core_xml);
-            if pkg.has_part("_rels/.rels") {
-                let rels = pkg.read_part_string("_rels/.rels")?;
-                if !rels.contains("docProps/core.xml") {
-                    let updated_rels = rels.replace(
-                        "</Relationships>",
-                        r#"  <Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
-                    );
-                    pkg.set_part_string("_rels/.rels", &updated_rels);
-                }
-            }
-        }
-    }
+    apply_core_metadata_to_pkg(
+        &mut pkg,
+        &NewDocCoreMetadata {
+            title: opts.title.clone(),
+            creator: opts.author.clone(),
+            ..Default::default()
+        },
+    )?;
 
     let save_rep = pkg.save_atomic(
         out_path,
@@ -1420,5 +1682,253 @@ mod tests {
         .unwrap();
         assert_eq!(rep.sha256_after.len(), 64);
         assert_eq!(rep.sha256_after, crate::sha256_file_hex(&rep.path).unwrap());
+    }
+
+    #[test]
+    fn scaffold_prevents_chained_token_injection_and_whitespace_core_shadowing() {
+        let bytes = build_scaffold_bytes_with_core(
+            &NewDocOptions {
+                preset: NewDocPreset::AcademicEn,
+                paper: PaperPreset::A4,
+                title: Some("Study of __SECT_PR__ and __AUTHOR__ tokens".to_string()),
+                author: Some("Author __TITLE__ Name".to_string()),
+                force: true,
+            },
+            &NewDocCoreMetadata {
+                title: Some("   \t ".to_string()),
+                creator: Some(" \n  ".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let pkg = DocxPackage::from_bytes(bytes).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        wordx_span::verify_well_formed_xml(&doc_xml).unwrap();
+        assert!(doc_xml.contains("<w:t>Study of __SECT_PR__ and __AUTHOR__ tokens</w:t>"));
+        assert_eq!(doc_xml.matches("<w:sectPr>").count(), 1);
+
+        let core_xml = pkg.read_part_string("docProps/core.xml").unwrap();
+        wordx_span::verify_well_formed_xml(&core_xml).unwrap();
+        assert!(
+            core_xml.contains("<dc:title>Study of __SECT_PR__ and __AUTHOR__ tokens</dc:title>")
+        );
+        assert!(core_xml.contains("<dc:creator>Author __TITLE__ Name</dc:creator>"));
+        assert!(core_xml.contains("<cp:lastModifiedBy>Author __TITLE__ Name</cp:lastModifiedBy>"));
+
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_dotx_tokens");
+        let dir = _dir_guard.path().to_path_buf();
+        let base = build_scaffold_bytes(&NewDocOptions::default()).unwrap();
+        let mut tpkg = DocxPackage::from_bytes(base).unwrap();
+        tpkg.remove_part("docProps/core.xml");
+        let dotx_path = dir.join("no_core.dotx");
+        tpkg.save_atomic(&dotx_path, crate::SaveOptions::default())
+            .unwrap();
+
+        let out_path = dir.join("from_no_core.docx");
+        instantiate_from_dotx(
+            &dotx_path,
+            &out_path,
+            &DotxInstantiateOpts {
+                clear_body: false,
+                title: Some("Paper __AUTHOR__".to_string()),
+                author: Some("Bob __TITLE__".to_string()),
+            },
+        )
+        .unwrap();
+        let out_pkg = DocxPackage::open(&out_path).unwrap();
+        let out_core = out_pkg.read_part_string("docProps/core.xml").unwrap();
+        wordx_span::verify_well_formed_xml(&out_core).unwrap();
+        assert!(out_core.contains("<dc:title>Paper __AUTHOR__</dc:title>"));
+        assert!(out_core.contains("<dc:creator>Bob __TITLE__</dc:creator>"));
+    }
+
+    #[test]
+    fn xml_helpers_handle_comments_whitespace_closing_tags_and_self_closing_roots() {
+        let doc_with_comments = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<!-- <w:body><w:p><w:r><w:t>Fake</w:t></w:r></w:p></w:body> -->"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<!-- <w:pgSz w:w="12240"/> -->"#,
+            r#"<w:p><w:r><w:t>Body text</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr >"#,
+            r#"</w:body >"#,
+            r#"<!-- </w:body> -->"#,
+            r#"</w:document>"#,
+        );
+        assert_eq!(detect_paper_from_doc_xml(doc_with_comments), "a4");
+        let cleared = clear_body_preserving_root_and_sectpr(doc_with_comments).unwrap();
+        wordx_span::verify_well_formed_xml(&cleared).unwrap();
+        assert!(!cleared.contains("Body text"));
+        assert!(
+            cleared.contains("<!-- <w:body><w:p><w:r><w:t>Fake</w:t></w:r></w:p></w:body> -->")
+        );
+        assert!(cleared.contains(r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr >"#));
+
+        let trim_with_comments = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<!-- <w:body> -->"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t>Real</w:t></w:r></w:p><w:p ></w:p ><w:sectPr /></w:body >"#,
+            r#"<!-- </w:body> -->"#,
+            r#"</w:document>"#,
+        );
+        let trimmed = trim_trailing_empty_para_xml(trim_with_comments);
+        assert_eq!(
+            trimmed,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<!-- <w:body> -->"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Real</w:t></w:r></w:p><w:sectPr /></w:body >"#,
+                r#"<!-- </w:body> -->"#,
+                r#"</w:document>"#,
+            )
+        );
+
+        let only_comment_before_empty = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><!-- <w:p> --><w:p/><w:sectPr/></w:body></w:document>"#,
+        );
+        assert_eq!(
+            trim_trailing_empty_para_xml(only_comment_before_empty),
+            only_comment_before_empty
+        );
+
+        assert_eq!(
+            extract_attr_value(
+                r#"<Relationship customId="fake" Target="a?Id='x'" Id = 'rId9'/>"#,
+                "Id"
+            )
+            .as_deref(),
+            Some("rId9")
+        );
+
+        let settings = concat!(
+            r#"<w:settings>"#,
+            r#"<!-- <w:attachedTemplate r:id="rIdFake"/> -->"#,
+            r#"<w:attachedTemplate r:id="rId9">ignored</w:attachedTemplate >"#,
+            r#"<w:zoom w:percent="100"/>"#,
+            r#"</w:settings>"#,
+        );
+        let (stripped, rids) = strip_element_by_name(settings, "w:attachedTemplate");
+        assert_eq!(rids, vec!["rId9".to_string()]);
+        assert!(stripped.contains(r#"<!-- <w:attachedTemplate r:id="rIdFake"/> -->"#));
+        assert!(!stripped.contains(r#"rId9"#));
+
+        let self_closing_core = r#"<?xml version="1.0" encoding="UTF-8"?><!-- <dc:title>Fake</dc:title> --><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"/>"#;
+        let up_core = upsert_core_elem(self_closing_core, "dc:title", "Real Title");
+        wordx_span::verify_well_formed_xml(&up_core).unwrap();
+        assert!(up_core.contains("<!-- <dc:title>Fake</dc:title> -->"));
+        assert!(up_core.contains("<dc:title>Real Title</dc:title>"));
+
+        let core_with_prefix = r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:titleExtra>x</dc:titleExtra><dc:title>Old</dc:title ></cp:coreProperties>"#;
+        let up_core2 = upsert_core_elem(core_with_prefix, "dc:title", "New");
+        assert!(up_core2.contains("<dc:titleExtra>x</dc:titleExtra><dc:title>New</dc:title>"));
+
+        let base_bytes = build_scaffold_bytes(&NewDocOptions::default()).unwrap();
+        let mut pkg = DocxPackage::from_bytes(base_bytes).unwrap();
+        pkg.remove_part("docProps/core.xml");
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><!-- <Override PartName="/docProps/core.xml"/> --><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><!-- Target="docProps/core.xml" --><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="custom.xml"/></Relationships>"#,
+        );
+        apply_core_metadata_to_pkg(
+            &mut pkg,
+            &NewDocCoreMetadata {
+                title: Some("Self Closing Root".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        wordx_span::verify_well_formed_xml(&ct).unwrap();
+        assert!(ct.contains(r#"<Override PartName="/docProps/core.xml""#));
+
+        let rels = pkg.read_part_string("_rels/.rels").unwrap();
+        wordx_span::verify_well_formed_xml(&rels).unwrap();
+        assert_eq!(rels.matches(r#"Id="rIdCore""#).count(), 1);
+        assert!(rels.contains(r#"Target="docProps/core.xml""#));
+    }
+
+    #[test]
+    fn instantiate_from_dotx_macro_activex_guard_matches_part_segments() {
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_dotx_guard");
+        let dir = _dir_guard.path().to_path_buf();
+        let base_bytes = build_scaffold_bytes(&NewDocOptions::default()).unwrap();
+
+        // 1. Benign media asset & empty word/activeX/ directory entry should pass.
+        let benign_dotx = dir.join("benign_media_and_dir.dotx");
+        {
+            let base_pkg = DocxPackage::from_bytes(base_bytes.clone()).unwrap();
+            let mut buf = Cursor::new(Vec::new());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture ZIP containing an explicit directory entry"
+            )]
+            let mut writer = ZipWriter::new(&mut buf);
+            let zopts =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for part in base_pkg.part_names() {
+                let data = base_pkg.read_part_bytes(&part).unwrap();
+                writer.start_file(&part, zopts).unwrap();
+                writer.write_all(&data).unwrap();
+            }
+            writer.add_directory("word/activeX/", zopts).unwrap();
+            writer
+                .start_file("word/media/activex_diagram.png", zopts)
+                .unwrap();
+            writer.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+            writer.finish().unwrap();
+            fs::write(&benign_dotx, buf.into_inner()).unwrap();
+        }
+        let benign_out = dir.join("benign_out.docx");
+        instantiate_from_dotx(&benign_dotx, &benign_out, &DotxInstantiateOpts::default()).unwrap();
+        let out_pkg = DocxPackage::open(&benign_out).unwrap();
+        assert!(out_pkg.has_part("word/media/activex_diagram.png"));
+
+        // 2. word/attachedToolbars.bin and top-level activeX/ctrl1.xml must be rejected.
+        for (idx, bad_part) in ["word/attachedToolbars.bin", "activeX/ctrl1.xml"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut bad_pkg = DocxPackage::from_bytes(base_bytes.clone()).unwrap();
+            bad_pkg.set_part_bytes(bad_part, vec![1, 2, 3]);
+            let bad_dotx = dir.join(format!("bad_{idx}.dotx"));
+            bad_pkg
+                .save_atomic(&bad_dotx, crate::SaveOptions::default())
+                .unwrap();
+            let err = instantiate_from_dotx(
+                &bad_dotx,
+                &dir.join(format!("bad_out_{idx}.docx")),
+                &DotxInstantiateOpts::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("macro/ActiveX"),
+                "expected macro/ActiveX rejection for {bad_part}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn styles_template_code_char_follows_ct_rpr_order() {
+        let styles = render_styles_xml(NewDocPreset::Blank);
+        let start = styles.find(r#"w:styleId="CodeChar""#).unwrap();
+        let end = styles[start..].find("</w:style>").unwrap() + start;
+        let block = &styles[start..end];
+        let rfonts = block.find("<w:rFonts").unwrap();
+        let sz = block.find("<w:sz ").unwrap();
+        let sz_cs = block.find("<w:szCs ").unwrap();
+        let shd = block.find("<w:shd ").unwrap();
+        assert!(rfonts < sz && sz < sz_cs && sz_cs < shd);
     }
 }
