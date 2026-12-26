@@ -97,6 +97,9 @@ struct Cli {
     /// Print unified paragraph/XML diff preview on stdout (or stderr with --json) before committing or during --dry-run
     #[arg(long, global = true)]
     diff: bool,
+    /// Disable creating/updating the single rolling *.backup_session.docx backup for this write
+    #[arg(long, global = true)]
+    no_backup: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -120,8 +123,8 @@ impl From<CompletionShell> for Shell {
     }
 }
 
-/// Shared write-commit flags (`-o/--output`, `--dry-run`, `--no-backup`, `--word-sync`, `--if-match`;
-/// `--diff` is accepted globally across all subcommands).
+/// Shared write-commit flags (`-o/--output`, `--dry-run`, `--word-sync`, `--if-match`;
+/// `--diff` and `--no-backup` are accepted globally across all subcommands).
 #[derive(Debug, Clone, Default, Args)]
 struct CommitArgs {
     /// Write modified .docx to a separate output path instead of overwriting the input file
@@ -130,9 +133,6 @@ struct CommitArgs {
     /// Simulate edits and emit the report without writing any changes to disk
     #[arg(long)]
     dry_run: bool,
-    /// Disable creating/updating the single rolling *.backup_session.docx backup for this write
-    #[arg(long)]
-    no_backup: bool,
     /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
     #[arg(long)]
     word_sync: bool,
@@ -981,9 +981,6 @@ enum EditCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
-        /// Disable creating/updating the single rolling `*.backup_session.docx` backup for this write
-        #[arg(long)]
-        no_backup: bool,
         /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
@@ -3495,9 +3492,6 @@ enum LinkCmd {
         /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
-        /// Disable creating/updating the single rolling `*.backup_session.docx` backup for this write
-        #[arg(long)]
-        no_backup: bool,
     },
     /// Validate all hyperlinks against part .rels
     Check {
@@ -4264,9 +4258,6 @@ enum FormatCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
-        /// Disable creating/updating the single rolling `*.backup_session.docx` backup for this write
-        #[arg(long)]
-        no_backup: bool,
         /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
@@ -5169,6 +5160,7 @@ enum ChartCmd {
 }
 
 static CLI_DIFF_PREVIEW: AtomicBool = AtomicBool::new(false);
+static CLI_NO_BACKUP: AtomicBool = AtomicBool::new(false);
 
 fn make_commit(
     dry_run: bool,
@@ -5179,36 +5171,14 @@ fn make_commit(
     CommitOptions {
         dry_run,
         word_sync,
-        session_backup: cfg.session_backup,
-        expected_sha256: if_match,
-        diff: CLI_DIFF_PREVIEW.load(Ordering::Relaxed),
-    }
-}
-
-fn make_commit_with_backup(
-    dry_run: bool,
-    word_sync: bool,
-    no_backup: bool,
-    cfg: &WordxConfig,
-    if_match: Option<String>,
-) -> CommitOptions {
-    CommitOptions {
-        dry_run,
-        word_sync,
-        session_backup: !no_backup && cfg.session_backup,
+        session_backup: !CLI_NO_BACKUP.load(Ordering::Relaxed) && cfg.session_backup,
         expected_sha256: if_match,
         diff: CLI_DIFF_PREVIEW.load(Ordering::Relaxed),
     }
 }
 
 fn make_commit_args(args: &CommitArgs, cfg: &WordxConfig) -> CommitOptions {
-    CommitOptions {
-        dry_run: args.dry_run,
-        word_sync: args.word_sync,
-        session_backup: !args.no_backup && cfg.session_backup,
-        expected_sha256: args.if_match.clone(),
-        diff: CLI_DIFF_PREVIEW.load(Ordering::Relaxed),
-    }
+    make_commit(args.dry_run, args.word_sync, cfg, args.if_match.clone())
 }
 
 pub(crate) fn render_completions(shell: Shell) -> Vec<u8> {
@@ -5271,6 +5241,7 @@ fn run_main() -> u8 {
         }
     };
     CLI_DIFF_PREVIEW.store(cli.diff, Ordering::Relaxed);
+    CLI_NO_BACKUP.store(cli.no_backup, Ordering::Relaxed);
     let cfg = WordxConfig::load();
 
     let result = match cli.command {
@@ -5444,7 +5415,6 @@ fn run_main() -> u8 {
                 preserve_vert_align,
                 author,
                 dry_run,
-                no_backup,
                 word_sync,
                 if_match,
                 json,
@@ -5463,7 +5433,7 @@ fn run_main() -> u8 {
                 include_sdt,
                 preserve_vert_align,
                 author.as_deref().unwrap_or(&cfg.author),
-                make_commit_with_backup(dry_run, word_sync, no_backup, &cfg, if_match),
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             EditCmd::InsertAfter { args } => args.execute(false, &cfg),
@@ -5926,7 +5896,6 @@ fn run_main() -> u8 {
                 create_zotero_bib,
                 output,
                 dry_run,
-                no_backup,
                 word_sync,
                 if_match,
                 json,
@@ -5946,7 +5915,7 @@ fn run_main() -> u8 {
                     create_zotero_bibliography: create_zotero_bib,
                     dry_run,
                 },
-                make_commit_with_backup(dry_run, word_sync, no_backup, &cfg, if_match),
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FormatCmd::CleanOutline {
@@ -7995,25 +7964,18 @@ fn run_main() -> u8 {
                 dry_run,
                 json,
                 word_sync,
-                no_backup,
-            } => {
-                let mut commit = make_commit(dry_run, word_sync, &cfg, if_match);
-                if no_backup {
-                    commit.session_backup = false;
-                }
-                cmd_link_update(
-                    &file,
-                    output.as_deref(),
-                    old_url.as_deref(),
-                    r_id.as_deref(),
-                    &new_url,
-                    update_text,
-                    new_text.as_deref(),
-                    part.as_deref(),
-                    commit,
-                    json,
-                )
-            }
+            } => cmd_link_update(
+                &file,
+                output.as_deref(),
+                old_url.as_deref(),
+                r_id.as_deref(),
+                &new_url,
+                update_text,
+                new_text.as_deref(),
+                part.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
             LinkCmd::Check { file, part, json } => cmd_link_check(&file, part.as_deref(), json),
         },
         Commands::Export { action } => match action {
@@ -9107,16 +9069,15 @@ mod tests {
                     "--no-backup",
                 ])
                 .unwrap();
+                assert!(san_cli.no_backup);
                 match san_cli.command {
                     Commands::Sanitize {
                         keep_metadata,
                         strip_metadata,
-                        commit,
                         ..
                     } => {
                         assert!(keep_metadata);
                         assert!(!strip_metadata);
-                        assert!(commit.no_backup);
                     }
                     _ => panic!("expected Commands::Sanitize"),
                 }
@@ -9471,19 +9432,18 @@ mod tests {
                     "--preserve-vert-align",
                 ])
                 .unwrap();
+                assert!(!pres_cli.no_backup);
                 match pres_cli.command {
                     Commands::Edit {
                         action:
                             EditCmd::ReplaceText {
                                 plain,
                                 preserve_vert_align,
-                                no_backup,
                                 ..
                             },
                     } => {
                         assert!(plain);
                         assert!(preserve_vert_align);
-                        assert!(!no_backup);
                     }
                     _ => panic!("expected EditCmd::ReplaceText"),
                 }
@@ -9503,12 +9463,13 @@ mod tests {
                     "--no-backup",
                 ])
                 .unwrap();
-                match rep_nobak.command {
+                assert!(rep_nobak.no_backup);
+                assert!(matches!(
+                    rep_nobak.command,
                     Commands::Edit {
-                        action: EditCmd::ReplaceText { no_backup, .. },
-                    } => assert!(no_backup),
-                    _ => panic!("expected EditCmd::ReplaceText"),
-                }
+                        action: EditCmd::ReplaceText { .. },
+                    }
+                ));
 
                 let bib_nobak = Cli::try_parse_from([
                     "wordx",
@@ -9518,12 +9479,13 @@ mod tests {
                     "--no-backup",
                 ])
                 .unwrap();
-                match bib_nobak.command {
+                assert!(bib_nobak.no_backup);
+                assert!(matches!(
+                    bib_nobak.command,
                     Commands::Format {
-                        action: FormatCmd::BibStyle { no_backup, .. },
-                    } => assert!(no_backup),
-                    _ => panic!("expected FormatCmd::BibStyle"),
-                }
+                        action: FormatCmd::BibStyle { .. },
+                    }
+                ));
 
                 let para_tw = Cli::try_parse_from([
                     "wordx",
@@ -9632,6 +9594,174 @@ mod tests {
                         action: HeaderFooterCmd::Set { even_odd, .. },
                     } => assert_eq!(even_odd, Some(false)),
                     _ => panic!("expected Commands::Footer"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cli_parses_global_no_backup_across_subcommands() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                use clap::CommandFactory;
+
+                Cli::command().debug_assert();
+
+                let default_cli = Cli::try_parse_from([
+                    "wordx",
+                    "edit",
+                    "delete-para",
+                    "paper.docx",
+                    "--para",
+                    "p1",
+                ])
+                .unwrap();
+                assert!(!default_cli.no_backup);
+
+                let cases: &[&[&str]] = &[
+                    &[
+                        "wordx",
+                        "edit",
+                        "delete-para",
+                        "paper.docx",
+                        "--para",
+                        "p1",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "--no-backup",
+                        "edit",
+                        "delete-para",
+                        "paper.docx",
+                        "--para",
+                        "p1",
+                    ],
+                    &[
+                        "wordx",
+                        "edit",
+                        "insert-after",
+                        "paper.docx",
+                        "--para",
+                        "p0",
+                        "--text",
+                        "After",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "--no-backup",
+                        "edit",
+                        "insert-before",
+                        "paper.docx",
+                        "--para",
+                        "p0",
+                        "--text",
+                        "Before",
+                    ],
+                    &[
+                        "wordx",
+                        "batch",
+                        "paper.docx",
+                        "--script",
+                        "ops.json",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "--no-backup",
+                        "batch",
+                        "paper.docx",
+                        "--script",
+                        "ops.json",
+                    ],
+                    &[
+                        "wordx",
+                        "link",
+                        "update",
+                        "paper.docx",
+                        "--old-url",
+                        "https://a.test",
+                        "--new-url",
+                        "https://b.test",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "format",
+                        "para",
+                        "paper.docx",
+                        "--all",
+                        "--space-after",
+                        "120tw",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "table",
+                        "merge",
+                        "paper.docx",
+                        "--table",
+                        "0",
+                        "--r1",
+                        "0",
+                        "--c1",
+                        "0",
+                        "--r2",
+                        "0",
+                        "--c2",
+                        "1",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "figure",
+                        "insert",
+                        "paper.docx",
+                        "--image",
+                        "fig.png",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "review",
+                        "accept",
+                        "paper.docx",
+                        "--id",
+                        "r1",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "cite",
+                        "edit",
+                        "paper.docx",
+                        "--field",
+                        "0",
+                        "--remove-keys",
+                        "KEY1",
+                        "--no-backup",
+                    ],
+                    &[
+                        "wordx",
+                        "header",
+                        "set",
+                        "paper.docx",
+                        "--kind",
+                        "default",
+                        "--text",
+                        "Header",
+                        "--no-backup",
+                    ],
+                ];
+
+                for argv in cases {
+                    let parsed = Cli::try_parse_from(*argv)
+                        .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+                    assert!(parsed.no_backup, "expected no_backup=true for {argv:?}");
                 }
             })
             .unwrap()
