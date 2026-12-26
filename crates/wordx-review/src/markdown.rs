@@ -683,6 +683,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         reader.config_mut().trim_text(false);
 
         let mut ppr_depth = 0usize;
+        let mut ppr_change_depth = 0usize;
         let mut in_num_pr = false;
         let mut fallback_depth = 0usize;
         let mut txbx_depth = 0usize;
@@ -690,7 +691,8 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         let mut del_depth = 0usize;
 
         let mut in_run = false;
-        let mut in_rpr = false;
+        let mut rpr_depth = 0usize;
+        let mut rpr_change_depth = 0usize;
         let mut cur_rpr = RunProps::default();
         let mut in_wt = false;
         let mut in_del_text = false;
@@ -767,29 +769,30 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             has_non_code_rich_elems = true;
                         }
                         "w:pPr" if !in_run => ppr_depth += 1,
-                        "w:pStyle" if ppr_depth > 0 => {
+                        "w:pPrChange" if ppr_depth > 0 => ppr_change_depth += 1,
+                        "w:pStyle" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             style_id = read_attr_val(e, "w:val");
                         }
-                        "w:pBdr" if ppr_depth > 0 => in_pbdr = true,
-                        "w:left" if in_pbdr => {
+                        "w:pBdr" if ppr_depth == 1 && ppr_change_depth == 0 => in_pbdr = true,
+                        "w:left" if in_pbdr && ppr_change_depth == 0 => {
                             if read_attr_val(e, "w:val").is_none_or(|v| {
                                 !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("nil")
                             }) {
                                 p_bdr_left = true;
                             }
                         }
-                        "w:ind" if ppr_depth > 0 => {
+                        "w:ind" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             ind_left_twips =
                                 read_attr_val(e, "w:left").and_then(|s| s.parse().ok());
                         }
-                        "w:jc" if ppr_depth > 0 => {
+                        "w:jc" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             jc_val = read_attr_val(e, "w:val");
                         }
-                        "w:numPr" if ppr_depth > 0 => in_num_pr = true,
-                        "w:numId" if in_num_pr => {
+                        "w:numPr" if ppr_depth == 1 && ppr_change_depth == 0 => in_num_pr = true,
+                        "w:numId" if in_num_pr && ppr_change_depth == 0 => {
                             num_id = read_attr_val(e, "w:val").and_then(|s| s.parse().ok());
                         }
-                        "w:ilvl" if in_num_pr => {
+                        "w:ilvl" if in_num_pr && ppr_change_depth == 0 => {
                             ilvl = read_attr_val(e, "w:val")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
@@ -838,14 +841,17 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         }
                         "w:r" if ppr_depth == 0 => {
                             in_run = true;
+                            rpr_depth = 0;
+                            rpr_change_depth = 0;
                             cur_rpr = RunProps::default();
                             run_fld_begin = false;
                             run_fld_sep = false;
                             run_fld_end = false;
                         }
-                        "w:rPr" if in_run => in_rpr = true,
+                        "w:rPr" if in_run => rpr_depth += 1,
+                        "w:rPrChange" if in_run && rpr_depth > 0 => rpr_change_depth += 1,
                         "w:rStyle" | "w:b" | "w:i" | "w:strike" | "w:rFonts" | "w:vertAlign"
-                            if in_rpr =>
+                            if in_run && rpr_depth == 1 && rpr_change_depth == 0 =>
                         {
                             self.apply_rpr_tag_props(e.name().as_ref(), e, del_depth, &mut cur_rpr);
                         }
@@ -913,31 +919,33 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         continue;
                     }
                     match e.name().as_ref() {
-                        "w:pStyle" if ppr_depth > 0 => style_id = read_attr_val(e, "w:val"),
-                        "w:left" if in_pbdr => {
+                        "w:pStyle" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            style_id = read_attr_val(e, "w:val");
+                        }
+                        "w:left" if in_pbdr && ppr_change_depth == 0 => {
                             if read_attr_val(e, "w:val").is_none_or(|v| {
                                 !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("nil")
                             }) {
                                 p_bdr_left = true;
                             }
                         }
-                        "w:ind" if ppr_depth > 0 => {
+                        "w:ind" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             ind_left_twips =
                                 read_attr_val(e, "w:left").and_then(|s| s.parse().ok());
                         }
-                        "w:jc" if ppr_depth > 0 => {
+                        "w:jc" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             jc_val = read_attr_val(e, "w:val");
                         }
-                        "w:numId" if in_num_pr => {
+                        "w:numId" if in_num_pr && ppr_change_depth == 0 => {
                             num_id = read_attr_val(e, "w:val").and_then(|s| s.parse().ok());
                         }
-                        "w:ilvl" if in_num_pr => {
+                        "w:ilvl" if in_num_pr && ppr_change_depth == 0 => {
                             ilvl = read_attr_val(e, "w:val")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
                         }
                         "w:rStyle" | "w:b" | "w:i" | "w:strike" | "w:rFonts" | "w:vertAlign"
-                            if in_rpr =>
+                            if in_run && rpr_depth == 1 && rpr_change_depth == 0 =>
                         {
                             self.apply_rpr_tag_props(e.name().as_ref(), e, del_depth, &mut cur_rpr);
                         }
@@ -1124,13 +1132,16 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                     }
 
                     match qn.as_ref() {
+                        "w:pPrChange" if ppr_change_depth > 0 => ppr_change_depth -= 1,
                         "w:pPr" if !in_run => {
                             ppr_depth = ppr_depth.saturating_sub(1);
-                            in_num_pr = false;
-                            in_pbdr = false;
+                            if ppr_depth == 0 {
+                                in_num_pr = false;
+                                in_pbdr = false;
+                            }
                         }
-                        "w:pBdr" => in_pbdr = false,
-                        "w:numPr" => in_num_pr = false,
+                        "w:pBdr" if ppr_change_depth == 0 => in_pbdr = false,
+                        "w:numPr" if ppr_change_depth == 0 => in_num_pr = false,
                         "w:ins" if ppr_depth == 0 => {
                             if self.opts.view == MarkdownView::Markup && ins_depth == 1 {
                                 out.push_str("++");
@@ -1166,12 +1177,16 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 field_after_sep = false;
                             }
                             in_run = false;
-                            in_rpr = false;
+                            rpr_depth = 0;
+                            rpr_change_depth = 0;
                             in_wt = false;
                             in_del_text = false;
                             in_instr = false;
                         }
-                        "w:rPr" => in_rpr = false,
+                        "w:rPrChange" if in_run => {
+                            rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                        }
+                        "w:rPr" if in_run => rpr_depth = rpr_depth.saturating_sub(1),
                         "w:drawing" | "w:pict" if drawing_depth > 0 => {
                             drawing_depth -= 1;
                             if drawing_depth == 0 {
@@ -5088,5 +5103,60 @@ mod tests {
             assert!(!ins_t.contains("<w:pPrChange"), "{ins_t}");
             assert!(ins_t.contains("<w:ins "), "{ins_t}");
         }
+    }
+
+    #[test]
+    fn issue_398_export_md_ignores_ppr_change_and_rpr_change_snapshots() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:numId w:val="1"/><w:ilvl w:val="0"/></w:numPr><w:pBdr><w:left w:val="single"/></w:pBdr><w:ind w:left="720"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Plain prose</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:pPrChange w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Live heading</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="3" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:rPr><w:b w:val="0"/><w:rPrChange w:id="4" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:rPr><w:b/><w:i/><w:strike/><w:vertAlign w:val="superscript"/><w:rFonts w:ascii="Courier New"/><w:rStyle w:val="CodeChar"/></w:rPr></w:rPrChange><w:i/></w:rPr><w:t>Live italic</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="CodeChar"><w:name w:val="Code Char"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let numbering = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>"#,
+            r#"</w:numbering>"#,
+        );
+        let pkg = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str("word/styles.xml", styles)
+            .with_str("word/numbering.xml", numbering);
+
+        let exported = export_markdown(
+            &pkg,
+            &ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+        )
+        .unwrap();
+        let md = exported.markdown;
+        assert!(md.contains("Plain prose\n"), "{md}");
+        assert!(!md.contains("# Plain prose"), "{md}");
+        assert!(!md.contains("- Plain prose"), "{md}");
+        assert!(!md.contains("> Plain prose"), "{md}");
+        assert!(md.contains("## Live heading\n"), "{md}");
+        assert!(md.contains("| ---: |"), "{md}");
+        assert!(md.contains("*Live italic*"), "{md}");
+        assert!(!md.contains("**"), "{md}");
+        assert!(!md.contains("~~"), "{md}");
+        assert!(!md.contains("<sup>"), "{md}");
+        assert!(!md.contains('`'), "{md}");
     }
 }
