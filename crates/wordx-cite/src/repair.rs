@@ -10,10 +10,9 @@ use crate::CiteError;
 use crate::audit::detect_zotero_modified_lock;
 use crate::backend::generate_citation_id;
 use crate::bib_sync::{
-    FieldRunKind, build_chunked_instr_runs, build_field_xml_from_payload, contains_revision_tag,
-    csl_html_to_ooxml_runs, extract_field_run_style, format_author_year_items, is_simple_field,
-    patch_field_run_region, preserve_markers_around_field, strip_csl_inline_html,
-    update_payload_properties,
+    FieldRunKind, build_chunked_instr_runs, build_field_xml_from_payload, csl_html_to_ooxml_runs,
+    extract_field_run_style, format_author_year_items, is_simple_field, patch_field_run_region,
+    preserve_markers_around_field, strip_csl_inline_html, update_payload_properties,
 };
 use crate::custom_props::{
     chunk_zotero_pref, ensure_zotero_prefs, mark_zotero_has_bibliography, parse_zotero_pref_xml,
@@ -376,7 +375,7 @@ pub fn repair_citations_in_parts_with_options(
 
         let is_simple = is_simple_field(field_slice, pf.begin_run_span, pf.separate_run_span);
         if (pf.separate_run_span.is_none() || pf.end_run_span.is_none() || is_simple)
-            && (pf.in_revision || contains_revision_tag(field_slice))
+            && (pf.in_revision || contains_any_revision_tag(field_slice))
         {
             report.warnings.push(format!(
                 "{}: field {} overlaps Track Changes; skipped structural field rebuild",
@@ -405,7 +404,7 @@ pub fn repair_citations_in_parts_with_options(
             };
             let disp_slice = disp_span.slice(xml);
             let disp_blocked = target_display_opt.is_some()
-                && (pf.in_revision || contains_revision_tag(disp_slice));
+                && (pf.in_revision || contains_any_revision_tag(disp_slice));
             let do_backfill = props_need_backfill && !disp_blocked;
             if do_backfill {
                 if let Some(ref target_disp) = target_display_opt {
@@ -419,7 +418,7 @@ pub fn repair_citations_in_parts_with_options(
                     end: sep_span.start,
                 };
                 let instr_slice = instr_span.slice(xml);
-                if pf.in_revision || contains_revision_tag(instr_slice) {
+                if pf.in_revision || contains_any_revision_tag(instr_slice) {
                     report.warnings.push(format!(
                         "{}: field {} instruction runs overlap Track Changes; skipped instruction rewrite",
                         part_name, pf.field_index
@@ -1361,7 +1360,7 @@ fn repair_endnote_field_if_needed(
 
     if !field.balanced && field.separate_run_span.is_none() {
         let instr_end = find_unbalanced_endnote_instr_end(xml, field.begin_run_span.end, para_end);
-        if contains_revision_tag(&xml[field.begin_run_span.start..instr_end]) {
+        if contains_any_revision_tag(&xml[field.begin_run_span.start..instr_end]) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
                 field.index
@@ -1391,7 +1390,7 @@ fn repair_endnote_field_if_needed(
         let Some(sep_span) = field.separate_run_span else {
             return;
         };
-        if contains_revision_tag(&xml[field.begin_run_span.start..sep_span.end]) {
+        if contains_any_revision_tag(&xml[field.begin_run_span.start..sep_span.end]) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
                 field.index
@@ -1434,7 +1433,7 @@ fn repair_endnote_field_if_needed(
             return;
         };
         let field_slice = field.full_span.slice(xml);
-        if field.in_revision || contains_revision_tag(field_slice) {
+        if field.in_revision || contains_any_revision_tag(field_slice) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
                 field.index
@@ -1496,7 +1495,7 @@ fn repair_endnote_field_if_needed(
             start: sep_span.end,
             end: end_span.start,
         };
-        if contains_revision_tag(disp_span.slice(xml)) {
+        if contains_any_revision_tag(disp_span.slice(xml)) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} display runs overlap Track Changes; skipped display repair",
                 field.index
@@ -1952,7 +1951,7 @@ fn unwrap_zotero_track_hazards_in_part(
         ) {
             continue;
         }
-        let touches_internal = contains_revision_tag(field.full_span.slice(xml));
+        let touches_internal = contains_any_revision_tag(field.full_span.slice(xml));
         if field.in_revision || touches_internal {
             hazard_fields.push((field, kind));
         }
@@ -2232,7 +2231,7 @@ fn unwrap_zotero_track_hazards_in_part(
             if f.para_idx == f.end_para_idx {
                 if ins.outer_span.start < f.full_span.start
                     && f.full_span.start < ins.inner_span.end
-                    && ins.inner_span.end <= f.full_span.end
+                    && ins.close_span.end <= f.full_span.end
                 {
                     let before = &xml[ins.inner_span.start..f.full_span.start];
                     if is_balanced_xml_fragment(before)
@@ -2250,7 +2249,7 @@ fn unwrap_zotero_track_hazards_in_part(
                         continue;
                     }
                 }
-                if f.full_span.start <= ins.inner_span.start
+                if f.full_span.start <= ins.open_span.start
                     && ins.inner_span.start < f.full_span.end
                     && f.full_span.end < ins.outer_span.end
                 {
@@ -2539,7 +2538,7 @@ mod tests {
             idx_after
                 .fields
                 .iter()
-                .all(|f| !contains_revision_tag(f.full_span.slice(&res.updated_doc_xml)))
+                .all(|f| !contains_any_revision_tag(f.full_span.slice(&res.updated_doc_xml)))
         );
         // Zero remaining Zotero Track Changes hazards in audit!
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_unwrap").unwrap();
@@ -2647,7 +2646,7 @@ mod tests {
             idx_after
                 .fields
                 .iter()
-                .all(|f| !contains_revision_tag(f.full_span.slice(repaired_doc)))
+                .all(|f| !contains_any_revision_tag(f.full_span.slice(repaired_doc)))
         );
     }
 

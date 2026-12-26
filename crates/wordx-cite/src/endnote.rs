@@ -997,7 +997,8 @@ fn unformat_endnote_part_inner(
                     ));
                     continue;
                 }
-                if crate::repair::contains_any_revision_tag(field_slice)
+                if field.in_revision
+                    || crate::repair::contains_any_revision_tag(field_slice)
                     || !crate::repair::is_balanced_xml_fragment(field_slice)
                 {
                     warnings.push(format!(
@@ -1042,7 +1043,7 @@ fn unformat_endnote_part_inner(
                     return Err(CiteError::UnbalancedField(field.index));
                 }
                 let field_slice = field.full_span.slice(xml);
-                if crate::repair::contains_any_revision_tag(field_slice) {
+                if field.in_revision || crate::repair::contains_any_revision_tag(field_slice) {
                     warnings.push(format!(
                         "EN.REFLIST field #{} crosses Track Changes; skipped removal",
                         field.index
@@ -1082,9 +1083,10 @@ fn unformat_endnote_part_inner(
                                 && p.col_idx == overlapping[0].col_idx
                         })
                         && overlapping.windows(2).all(|w| {
-                            crate::repair::is_balanced_xml_fragment(
-                                &xml[w[0].span.end..w[1].span.start],
-                            )
+                            w[0].span.end <= w[1].span.start
+                                && crate::repair::is_balanced_xml_fragment(
+                                    &xml[w[0].span.end..w[1].span.start],
+                                )
                         })
                         && overlapping
                             .first()

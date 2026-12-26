@@ -1850,8 +1850,11 @@ fn is_superscript_rpr(rpr_xml: Option<&str>) -> bool {
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
                 "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                _ if fallback_depth > 0 => {}
                 "w:txbxContent" => txbx_depth = txbx_depth.saturating_sub(1),
+                _ if txbx_depth > 0 => {}
                 "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                _ if del_depth > 0 => {}
                 "w:rPrChange" | "w:pPrChange" => {
                     pr_change_depth = pr_change_depth.saturating_sub(1);
                 }

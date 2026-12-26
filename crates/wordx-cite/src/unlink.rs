@@ -589,17 +589,29 @@ fn extract_visible_wt_text(fragment: &str) -> (String, bool) {
                 _ => {}
             },
             Ok(Event::Text(ref e))
-                if in_wt && fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 =>
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
             {
                 out.push_str(&e.xml10_content());
             }
             Ok(Event::CData(ref e))
-                if in_wt && fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 =>
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
             {
                 out.push_str(e.as_ref());
             }
             Ok(Event::GeneralRef(ref e))
-                if in_wt && fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 =>
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
             {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
                     out.push_str(&t);

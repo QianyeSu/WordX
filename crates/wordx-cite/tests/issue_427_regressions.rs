@@ -536,3 +536,164 @@ fn issue_427_endnote_multi_url_and_unformat_guards_reflist_revisions_and_anchors
     assert!(texts.contains(&" Tail"), "paragraphs: {texts:?}");
     assert!(!texts.iter().any(|t| t.contains("Intro  Tail")));
 }
+
+#[test]
+fn issue_427_repair_guards_move_from_and_move_to_inside_field_instr_and_disp() {
+    let e1 = sample_bib_entry("M1", "Smith", "2020");
+    let e2 = sample_bib_entry("M2", "Taylor", "2021");
+
+    // 1. Zotero field whose begin is outside revision, but display contains <w:moveFrom>
+    let f_move_disp = format!(
+        concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {{"citationID":"cidMove1","properties":{{"formattedCitation":"(Smith, 2020)","plainCitation":"(Smith, 2020)"}},"citationItems":[{{"id":"{uri}","uris":["{uri}"],"itemData":{item}}}]}} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:moveFrom w:id="50" w:author="Ed"><w:r><w:t>stale</w:t></w:r></w:moveFrom>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        ),
+        uri = e1.uri,
+        item = e1.csl_json,
+    );
+
+    // 2. Zotero field with broken RTF in instr + <w:moveTo> inside display (instr must still repair, disp must be skipped)
+    let f_move_to_disp = format!(
+        concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {{"citationID":"cidMove2","properties":{{"formattedCitation":"{{\super 1}}","plainCitation":"1"}},"citationItems":[{{"id":"{uri}","uris":["{uri}"],"itemData":{item}}}]}} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:moveTo w:id="51" w:author="Ed"><w:r><w:t>moved</w:t></w:r></w:moveTo>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        ),
+        uri = e1.uri,
+        item = e1.csl_json,
+    );
+
+    // 3. Zotero field with <w:moveFrom> inside instr (duplicate ID cidMove1 -> instr rewrite must skip, disp normalizes)
+    let f_move_instr = format!(
+        concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {{"citationID":"cidMove1","properties":{{"formattedCitation":"(Taylor, 2021)","plainCitation":"(Taylor, 2021)"}},"citationItems":[{{"id":"{uri}","uris":["{uri}"],"itemData":{item}}}]}} </w:instrText></w:r>"#,
+            r#"<w:moveFrom w:id="52" w:author="Ed"><w:r><w:instrText> OLD </w:instrText></w:r></w:moveFrom>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>stale</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        ),
+        uri = e2.uri,
+        item = e2.csl_json,
+    );
+
+    // 4. EndNote field whose display contains <w:moveFrom>
+    let en_move_disp = concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Chen&lt;/Author&gt;&lt;Year&gt;2022&lt;/Year&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:moveFrom w:id="53" w:author="Ed"><w:r><w:t></w:t></w:r></w:moveFrom>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    );
+
+    let doc = wrap_doc(&format!(
+        "<w:body><w:p>{f_move_disp}</w:p><w:p>{f_move_to_disp}</w:p><w:p>{f_move_instr}</w:p><w:p>{en_move_disp}</w:p></w:body>"
+    ));
+
+    // unwrap_zotero_track_hazards must detect <w:moveFrom> inside f_move_disp, f_move_instr, and en_move_disp as unrecoverable
+    let unwrap_res = unwrap_zotero_track_hazards(&doc).unwrap();
+    assert_eq!(
+        unwrap_res.report.unrecoverable.len(),
+        3,
+        "expected all three fields containing <w:moveFrom> to be reported unrecoverable: {:?}",
+        unwrap_res.report
+    );
+
+    // repair_citations_in_parts must NOT delete <w:moveFrom> or <w:moveTo>
+    let (custom, _) = ensure_zotero_prefs(None, None, "sess_move").unwrap();
+    let rep_res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+    let updated = &rep_res.updated_parts[0].1;
+    verify_well_formed_xml(updated).unwrap();
+    assert!(updated.contains(r#"<w:moveFrom w:id="50""#));
+    assert!(updated.contains(r#"<w:moveTo w:id="51""#));
+    assert!(updated.contains(r#"<w:moveFrom w:id="52""#));
+    assert!(updated.contains(r#"<w:moveFrom w:id="53""#));
+    assert_eq!(rep_res.report.rtf_escapes_repaired.len(), 1);
+    assert!(rep_res.report.endnote_fields_repaired.is_empty());
+    assert!(rep_res.report.citation_ids_reassigned.is_empty());
+    assert_eq!(rep_res.report.display_runs_normalized.len(), 1);
+}
+
+#[test]
+fn issue_427_endnote_unformat_guards_enclosing_del_and_move_from_revisions() {
+    let en_cite = concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2020&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>(Smith, 2020)</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    );
+    let en_reflist = concat!(
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText> ADDIN EN.REFLIST </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>Smith (2020)</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    );
+    let doc = wrap_doc(&format!(
+        concat!(
+            "<w:body>",
+            r#"<w:p><w:del w:id="1" w:author="Ed">{en_cite}</w:del></w:p>"#,
+            r#"<w:p><w:moveFrom w:id="2" w:author="Ed">{en_reflist}</w:moveFrom></w:p>"#,
+            "</w:body>",
+        ),
+        en_cite = en_cite,
+        en_reflist = en_reflist,
+    ));
+
+    let idx = DocumentIndex::parse(&doc).unwrap();
+    let (unformatted, rep) = unformat_endnote_citations(&doc, &idx).unwrap();
+    verify_well_formed_xml(&unformatted).unwrap();
+    assert_eq!(rep.fields_unformatted, 0);
+    assert_eq!(rep.bib_fields_removed, 0);
+    assert_eq!(rep.warnings.len(), 2);
+    assert_eq!(unformatted, doc);
+}
+
+#[test]
+fn issue_427_unlink_begin_eq_sep_and_endnote_reflist_table_cell_boundaries() {
+    // 1. Single-run begin == sep followed by separate display and end runs
+    let doc_unlink = wrap_doc(concat!(
+        "<w:body><w:p>",
+        r#"<w:r><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"cidBeginSep"} </w:instrText><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>(Gamma, 2023)</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        "</w:p></w:body>",
+    ));
+    let idx_u = DocumentIndex::parse(&doc_unlink).unwrap();
+    let (unlinked, rep_u) = unlink_citations(&doc_unlink, &idx_u, UnlinkScope::All).unwrap();
+    verify_well_formed_xml(&unlinked).unwrap();
+    assert_eq!(rep_u.fields_unlinked, 1);
+    assert!(unlinked.contains("(Gamma, 2023)"));
+    assert!(!unlinked.contains("ADDIN ZOTERO_ITEM"));
+
+    // 2. Multi-paragraph EN.REFLIST inside one <w:tc> cell removes cleanly, while cross-cell is guarded
+    let doc_tc = wrap_doc(concat!(
+        "<w:body><w:tbl><w:tr>",
+        "<w:tc>",
+        r#"<w:p><w:r><w:t>CellIntro </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN EN.REFLIST </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1. Ref</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>2. Ref</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> CellTail</w:t></w:r></w:p>"#,
+        "</w:tc>",
+        "<w:tc>",
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN EN.REFLIST </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>A</w:t></w:r></w:p>"#,
+        "</w:tc>",
+        "<w:tc>",
+        r#"<w:p><w:r><w:t>B</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        "</w:tc>",
+        "</w:tr></w:tbl></w:body>",
+    ));
+    let idx_tc = DocumentIndex::parse(&doc_tc).unwrap();
+    let (unformatted, rep_tc) = unformat_endnote_citations(&doc_tc, &idx_tc).unwrap();
+    verify_well_formed_xml(&unformatted).unwrap();
+    assert_eq!(rep_tc.bib_fields_removed, 1);
+    assert!(!rep_tc.warnings.is_empty());
+    assert!(unformatted.contains("CellIntro "));
+    assert!(unformatted.contains(" CellTail"));
+    // Cross-cell EN.REFLIST preserved untouched
+    assert_eq!(unformatted.matches("ADDIN EN.REFLIST").count(), 1);
+}
