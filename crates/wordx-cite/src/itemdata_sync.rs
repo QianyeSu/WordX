@@ -29,7 +29,8 @@ const SYNCABLE_ITEMDATA_FIELDS: &[&str] = &[
 /// Options controlling [`sync_zotero_itemdata_in_parts`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncItemDataOptions {
-    /// Preview updates without returning mutated XML parts.
+    /// Return staged XML parts even when `dry_run` is `true` so `--dry-run --diff` previews work
+    /// (gating disk writes upstream).
     #[serde(default)]
     pub dry_run: bool,
     /// Rewrite live Zotero DB URIs (`users/<uid>/items/<KEY>` or `groups/<gid>/items/<KEY>`)
@@ -623,10 +624,87 @@ fn detach_citation_item_uris(citation_item: &mut Value) -> Option<(String, Strin
     Some((old_u, new_u))
 }
 
+fn strip_rpr_change(rpr_xml: &str) -> String {
+    if !rpr_xml.contains("rPrChange") {
+        return rpr_xml.to_string();
+    }
+    let mut reader = Reader::from_str(rpr_xml);
+    reader.config_mut().trim_text(false);
+    let mut rpr_change_depth = 0usize;
+    let mut change_start = 0usize;
+    let mut delete_spans: Vec<ByteSpan> = Vec::new();
+    let mut has_other_child = false;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) if e.name().as_ref() == "w:rPrChange" => {
+                if rpr_change_depth == 0 {
+                    change_start = ev_start;
+                }
+                rpr_change_depth += 1;
+            }
+            Event::Empty(ref e) if e.name().as_ref() == "w:rPrChange" => {
+                if rpr_change_depth == 0 {
+                    delete_spans.push(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            Event::End(ref e) if e.name().as_ref() == "w:rPrChange" => {
+                if rpr_change_depth > 0 {
+                    rpr_change_depth -= 1;
+                    if rpr_change_depth == 0 {
+                        delete_spans.push(ByteSpan {
+                            start: change_start,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            Event::Start(ref e) | Event::Empty(ref e)
+                if rpr_change_depth == 0 && e.name().as_ref() != "w:rPr" =>
+            {
+                has_other_child = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !has_other_child {
+        return String::new();
+    }
+    if delete_spans.is_empty() {
+        return rpr_xml.to_string();
+    }
+    let mut out = String::with_capacity(rpr_xml.len());
+    let mut cursor = 0usize;
+    for sp in delete_spans {
+        if sp.start >= cursor && sp.end <= rpr_xml.len() {
+            out.push_str(&rpr_xml[cursor..sp.start]);
+            cursor = sp.end;
+        }
+    }
+    out.push_str(&rpr_xml[cursor..]);
+    out
+}
+
 fn build_chunked_zotero_instr_runs(full_instr: &str, rpr_xml: &str) -> String {
     let chars: Vec<char> = full_instr.chars().collect();
+    let chunks: Vec<&[char]> = chars.chunks(512).collect();
+    let tail_rpr = if chunks.len() > 1 {
+        strip_rpr_change(rpr_xml)
+    } else {
+        String::new()
+    };
     let mut out = String::with_capacity(full_instr.len() + 128);
-    for chunk in chars.chunks(512) {
+    for (idx, chunk) in chunks.iter().enumerate() {
         let s: String = chunk.iter().collect();
         let escaped = escape_xml_text(&s);
         let space_attr = if s.starts_with(' ') || s.ends_with(' ') {
@@ -635,7 +713,7 @@ fn build_chunked_zotero_instr_runs(full_instr: &str, rpr_xml: &str) -> String {
             ""
         };
         out.push_str("<w:r>");
-        out.push_str(rpr_xml);
+        out.push_str(if idx == 0 { rpr_xml } else { &tail_rpr });
         out.push_str("<w:instrText");
         out.push_str(space_attr);
         out.push('>');
@@ -645,10 +723,23 @@ fn build_chunked_zotero_instr_runs(full_instr: &str, rpr_xml: &str) -> String {
     out
 }
 
+fn fld_char_type_attr(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == "w:fldCharType" {
+            return Some(
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| attr.value.to_string()),
+            );
+        }
+    }
+    None
+}
+
 /// Scans `[region.start..region.end)` for pure `<w:r>` runs carrying `<w:instrText>`
-/// (outside `<w:del>` and `<mc:Fallback>`), returning each run's absolute `ByteSpan`
-/// and optional raw `<w:rPr>...</w:rPr>` XML slice. Any interleaved comment anchors,
-/// bookmarks, or non-instr runs remain untouched outside these spans.
+/// (outside `<w:del>`, `<w:moveFrom>`, `<mc:Fallback>`, `<w:txbxContent>`, and nested fields),
+/// returning each run's absolute `ByteSpan` and optional raw `<w:rPr>...</w:rPr>` XML slice.
+/// Any interleaved comment anchors, bookmarks, or non-instr runs remain untouched outside these spans.
 fn collect_instr_run_spans<'a>(
     xml: &'a str,
     region: ByteSpan,
@@ -660,12 +751,15 @@ fn collect_instr_run_spans<'a>(
     let mut runs = Vec::new();
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
+    let mut txbx_depth = 0usize;
+    let mut nested_simple_depth = 0usize;
+    let mut nested_fld_depth = 0usize;
 
-    let mut in_run = false;
+    let mut run_depth = 0usize;
     let mut run_start = 0usize;
     let mut run_has_instr = false;
     let mut run_has_non_instr_content = false;
-    let mut in_rpr = false;
+    let mut rpr_depth = 0usize;
     let mut rpr_start = 0usize;
     let mut run_rpr: Option<&'a str> = None;
 
@@ -683,66 +777,102 @@ fn collect_instr_run_spans<'a>(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                match qn.as_ref() {
-                    "w:del" => del_depth += 1,
-                    "w:r" if del_depth == 0 && !in_run => {
-                        in_run = true;
-                        run_start = ev_start;
-                        run_has_instr = false;
-                        run_has_non_instr_content = false;
-                        in_rpr = false;
-                        run_rpr = None;
+                if qname == "w:txbxContent" {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
+                if matches!(qname, "w:del" | "w:moveFrom") {
+                    del_depth += 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                if qname == "w:fldSimple" {
+                    if run_depth == 1 && rpr_depth == 0 {
+                        run_has_non_instr_content = true;
                     }
-                    "w:rPr" if in_run && !in_rpr => {
-                        in_rpr = true;
-                        rpr_start = ev_start;
+                    nested_simple_depth += 1;
+                    continue;
+                }
+                if nested_simple_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:r" if nested_fld_depth == 0 => {
+                        if run_depth == 0 {
+                            run_depth = 1;
+                            run_start = ev_start;
+                            run_has_instr = false;
+                            run_has_non_instr_content = false;
+                            rpr_depth = 0;
+                            run_rpr = None;
+                        } else {
+                            run_depth += 1;
+                            if rpr_depth == 0 {
+                                run_has_non_instr_content = true;
+                            }
+                        }
                     }
-                    "w:instrText" if in_run && !in_rpr => {
+                    "w:rPr" if run_depth == 1 => {
+                        if rpr_depth == 0 {
+                            rpr_start = ev_start;
+                        }
+                        rpr_depth += 1;
+                    }
+                    "w:instrText" if run_depth == 1 && rpr_depth == 0 && nested_fld_depth == 0 => {
                         run_has_instr = true;
                     }
-                    "w:fldChar"
-                    | "w:t"
-                    | "w:commentReference"
-                    | "w:drawing"
-                    | "w:pict"
-                    | "w:object"
-                    | "w:footnoteReference"
-                    | "w:endnoteReference"
-                        if in_run && !in_rpr =>
-                    {
+                    "w:fldChar" if rpr_depth == 0 => {
+                        if run_depth == 1 {
+                            run_has_non_instr_content = true;
+                        }
+                        match fld_char_type_attr(e).as_deref() {
+                            Some("begin") => nested_fld_depth += 1,
+                            Some("end") => nested_fld_depth = nested_fld_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    _ if run_depth == 1 && rpr_depth == 0 => {
                         run_has_non_instr_content = true;
                     }
                     _ => {}
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 || del_depth > 0 || !in_run {
+                if fallback_depth > 0 || txbx_depth > 0 || del_depth > 0 || nested_simple_depth > 0
+                {
                     continue;
                 }
                 match e.name().as_ref() {
-                    "w:rPr" if !in_rpr => {
+                    "w:rPr" if run_depth == 1 && rpr_depth == 0 => {
                         run_rpr = Some(&slice[ev_start..ev_end]);
                     }
-                    "w:instrText" if !in_rpr => {
+                    "w:instrText" if run_depth == 1 && rpr_depth == 0 && nested_fld_depth == 0 => {
                         run_has_instr = true;
                     }
-                    "w:fldChar"
-                    | "w:t"
-                    | "w:commentReference"
-                    | "w:drawing"
-                    | "w:pict"
-                    | "w:object"
-                    | "w:footnoteReference"
-                    | "w:endnoteReference"
-                        if !in_rpr =>
-                    {
+                    "w:fldChar" if rpr_depth == 0 => {
+                        if run_depth == 1 {
+                            run_has_non_instr_content = true;
+                        }
+                        match fld_char_type_attr(e).as_deref() {
+                            Some("begin") => nested_fld_depth += 1,
+                            Some("end") => nested_fld_depth = nested_fld_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    _ if run_depth == 1 && rpr_depth == 0 => {
                         run_has_non_instr_content = true;
                     }
                     _ => {}
@@ -750,31 +880,59 @@ fn collect_instr_run_spans<'a>(
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                match qn.as_ref() {
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
-                    "w:rPr" if in_run && in_rpr => {
-                        in_rpr = false;
-                        run_rpr = Some(&slice[rpr_start..ev_end]);
-                    }
-                    "w:r" if in_run => {
-                        if run_has_instr && !run_has_non_instr_content {
-                            runs.push((
-                                ByteSpan {
-                                    start: region.start + run_start,
-                                    end: region.start + ev_end,
-                                },
-                                run_rpr,
-                            ));
+                if qname == "w:txbxContent" {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
+                if matches!(qname, "w:del" | "w:moveFrom") {
+                    del_depth = del_depth.saturating_sub(1);
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                if qname == "w:fldSimple" {
+                    nested_simple_depth = nested_simple_depth.saturating_sub(1);
+                    continue;
+                }
+                if nested_simple_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:rPr" if run_depth == 1 && rpr_depth > 0 => {
+                        rpr_depth -= 1;
+                        if rpr_depth == 0 {
+                            run_rpr = Some(&slice[rpr_start..ev_end]);
                         }
-                        in_run = false;
-                        in_rpr = false;
+                    }
+                    "w:r" if run_depth > 0 => {
+                        if run_depth == 1 {
+                            if run_has_instr && !run_has_non_instr_content && nested_fld_depth == 0
+                            {
+                                runs.push((
+                                    ByteSpan {
+                                        start: region.start + run_start,
+                                        end: region.start + ev_end,
+                                    },
+                                    run_rpr,
+                                ));
+                            }
+                            run_depth = 0;
+                            rpr_depth = 0;
+                        } else {
+                            run_depth -= 1;
+                        }
                     }
                     _ => {}
                 }
@@ -921,19 +1079,17 @@ pub fn sync_zotero_itemdata_in_parts(
             report.uris_detached += field_uris_detached;
             report.results.extend(field_results);
 
-            if !opts.dry_run {
-                let json_out = serde_json::to_string(&payload)?;
-                let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_out} ");
-                let first_rpr = instr_runs.iter().find_map(|(_, rpr)| *rpr).unwrap_or("");
-                let rebuilt_instr = build_chunked_zotero_instr_runs(&full_instr, first_rpr);
-                patches.replace(instr_runs[0].0, rebuilt_instr);
-                for &(span, _) in &instr_runs[1..] {
-                    patches.delete(span);
-                }
+            let json_out = serde_json::to_string(&payload)?;
+            let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_out} ");
+            let first_rpr = instr_runs.iter().find_map(|(_, rpr)| *rpr).unwrap_or("");
+            let rebuilt_instr = build_chunked_zotero_instr_runs(&full_instr, first_rpr);
+            patches.replace(instr_runs[0].0, rebuilt_instr);
+            for &(span, _) in &instr_runs[1..] {
+                patches.delete(span);
             }
         }
 
-        if !opts.dry_run && !patches.is_empty() {
+        if !patches.is_empty() {
             let updated_xml = patches.apply(xml)?;
             verify_well_formed_xml(&updated_xml)?;
             let updated_idx = DocumentIndex::parse(&updated_xml)?;
@@ -1084,7 +1240,7 @@ mod tests {
             }),
         ];
 
-        // Dry run reports changes without mutating XML
+        // Dry run returns staged XML parts for --diff preview while setting dry_run=true
         let dry_opts = SyncItemDataOptions {
             dry_run: true,
             detach_stale_uris: true,
@@ -1093,7 +1249,7 @@ mod tests {
         let (dry_parts, dry_rep) =
             sync_zotero_itemdata_in_parts(&[("word/document.xml", &doc)], &csl_updates, &dry_opts)
                 .unwrap();
-        assert!(dry_parts.is_empty());
+        assert_eq!(dry_parts.len(), 1);
         assert!(dry_rep.dry_run);
         assert_eq!(dry_rep.fields_scanned, 2);
         assert_eq!(dry_rep.fields_updated, 2);

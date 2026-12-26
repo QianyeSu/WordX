@@ -69,17 +69,7 @@ pub fn unlink_citations(
     let mut patches = PatchSet::new();
     let mut occupied = Vec::new();
     let fields_unlinked = collect_field_patches(xml, index, scope, &mut patches, &mut occupied)?;
-    let mut sdt_unlinked = 0usize;
-
-    if scope.matches(CitationKind::MendeleySdt) {
-        for sdt_span in &index.sdt_citation_spans {
-            let slice = sdt_span.slice(xml);
-            if let Some(inner) = extract_sdt_content(slice) {
-                patches.replace(*sdt_span, inner);
-                sdt_unlinked += 1;
-            }
-        }
-    }
+    let sdt_unlinked = unwrap_mendeley_sdts(xml, index, scope, &mut patches, &mut occupied);
 
     let updated = patches.apply(xml)?;
     Ok((
@@ -111,26 +101,7 @@ pub fn unlink_citations_full(
         ZoteroBrefScan::default()
     };
 
-    let mut sdt_unlinked = 0usize;
-    if scope.matches(CitationKind::MendeleySdt) {
-        for sdt_span in &index.sdt_citation_spans {
-            let slice = sdt_span.slice(xml);
-            if let Some((gt, close)) = extract_sdt_content_bounds(slice) {
-                let inner_abs_start = sdt_span.start + gt;
-                let inner_abs_end = sdt_span.start + close;
-                let inner = strip_brefs_in_slice(
-                    &slice[gt..close],
-                    inner_abs_start,
-                    inner_abs_end,
-                    &bref_scan.tag_spans,
-                    &occupied_spans,
-                )?;
-                patches.replace(*sdt_span, inner);
-                occupied_spans.push(*sdt_span);
-                sdt_unlinked += 1;
-            }
-        }
-    }
+    let sdt_unlinked = unwrap_mendeley_sdts(xml, index, scope, &mut patches, &mut occupied_spans);
 
     if !bref_scan.tag_spans.is_empty() {
         bref_scan.tag_spans.sort_by_key(|s| (s.start, s.end));
@@ -138,6 +109,7 @@ pub fn unlink_citations_full(
         for bm_span in bref_scan.tag_spans {
             if !occupied_spans.iter().any(|s| spans_overlap(*s, bm_span)) {
                 patches.delete(bm_span);
+                occupied_spans.push(bm_span);
             }
         }
     }
@@ -155,6 +127,42 @@ pub fn unlink_citations_full(
 
     let updated = patches.apply(xml)?;
     Ok((updated, report))
+}
+
+fn unwrap_mendeley_sdts(
+    xml: &str,
+    index: &DocumentIndex,
+    scope: UnlinkScope,
+    patches: &mut PatchSet,
+    occupied: &mut Vec<ByteSpan>,
+) -> usize {
+    if !scope.matches(CitationKind::MendeleySdt) {
+        return 0;
+    }
+    let mut sdt_unlinked = 0usize;
+    for sdt_span in &index.sdt_citation_spans {
+        let slice = sdt_span.slice(xml);
+        if let Some((gt, close)) = extract_sdt_content_bounds(slice) {
+            let head = ByteSpan {
+                start: sdt_span.start,
+                end: sdt_span.start + gt,
+            };
+            let tail = ByteSpan {
+                start: sdt_span.start + close,
+                end: sdt_span.end,
+            };
+            if !occupied.iter().any(|s| spans_overlap(*s, head))
+                && !occupied.iter().any(|s| spans_overlap(*s, tail))
+            {
+                patches.delete(head);
+                patches.delete(tail);
+                occupied.push(head);
+                occupied.push(tail);
+                sdt_unlinked += 1;
+            }
+        }
+    }
+    sdt_unlinked
 }
 
 fn collect_field_patches(
@@ -175,25 +183,33 @@ fn collect_field_patches(
         }
         match (field.separate_run_span, field.end_run_span) {
             (Some(sep), Some(end)) => {
-                if field.begin_run_span.end > sep.start {
+                let is_fld_simple = field
+                    .full_span
+                    .slice(xml)
+                    .trim_start()
+                    .starts_with("<w:fldSimple");
+                if is_fld_simple && field.begin_run_span.end > sep.start {
                     // `<w:fldSimple ...>...</w:fldSimple>`: delete open and close tags only.
                     let head = ByteSpan {
                         start: field.begin_run_span.start,
                         end: sep.end,
                     };
-                    patches.delete(head);
-                    patches.delete(end);
-                    deleted_spans.push(head);
-                    deleted_spans.push(end);
+                    push_delete_if_unoccupied(head, patches, deleted_spans);
+                    push_delete_if_unoccupied(end, patches, deleted_spans);
                 } else {
                     // Complex field: delete fldChar runs and instruction runs while preserving
-                    // interleaved comment markers and bookmark anchors.
-                    delete_fldchar_run_preserving_markers(
-                        xml,
-                        field.begin_run_span,
-                        patches,
-                        deleted_spans,
-                    )?;
+                    // interleaved comment markers, bookmark anchors, and co-located run content.
+                    let mut fld_runs = Vec::with_capacity(3);
+                    fld_runs.push(field.begin_run_span);
+                    if !fld_runs.contains(&sep) {
+                        fld_runs.push(sep);
+                    }
+                    if !fld_runs.contains(&end) {
+                        fld_runs.push(end);
+                    }
+                    for r_span in fld_runs {
+                        delete_fldchar_run_preserving_markers(xml, r_span, patches, deleted_spans)?;
+                    }
                     if field.begin_run_span.end < sep.start {
                         delete_instr_runs_preserving_markers(
                             xml,
@@ -205,8 +221,6 @@ fn collect_field_patches(
                             deleted_spans,
                         )?;
                     }
-                    delete_fldchar_run_preserving_markers(xml, sep, patches, deleted_spans)?;
-                    delete_fldchar_run_preserving_markers(xml, end, patches, deleted_spans)?;
                 }
                 fields_unlinked += 1;
             }
@@ -245,18 +259,23 @@ fn collect_field_patches(
     Ok(fields_unlinked)
 }
 
+fn push_delete_if_unoccupied(
+    sp: ByteSpan,
+    patches: &mut PatchSet,
+    deleted_spans: &mut Vec<ByteSpan>,
+) {
+    if !deleted_spans.iter().any(|d| spans_overlap(*d, sp)) {
+        patches.delete(sp);
+        deleted_spans.push(sp);
+    }
+}
+
 fn delete_fldchar_run_preserving_markers(
     xml: &str,
     run_span: ByteSpan,
     patches: &mut PatchSet,
     deleted_spans: &mut Vec<ByteSpan>,
 ) -> Result<(), CiteError> {
-    let slice = run_span.slice(xml);
-    if !slice.contains("commentReference") {
-        patches.delete(run_span);
-        deleted_spans.push(run_span);
-        return Ok(());
-    }
     delete_instr_runs_preserving_markers(xml, run_span, patches, deleted_spans)
 }
 
@@ -273,9 +292,9 @@ fn delete_instr_runs_preserving_markers(
 
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
-    let mut in_run = false;
+    let mut txbx_depth = 0usize;
+    let mut run_depth = 0usize;
     let mut run_start = 0usize;
-    let mut in_rpr = false;
     let mut rpr_depth = 0usize;
     let mut run_has_non_instr = false;
     let mut target_start: Option<usize> = None;
@@ -303,56 +322,62 @@ fn delete_instr_runs_preserving_markers(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qname == "w:txbxContent" {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 match qname {
-                    "w:del" => del_depth += 1,
-                    "w:r" if del_depth == 0 && !in_run => {
-                        in_run = true;
-                        run_start = ev_start;
-                        in_rpr = false;
-                        rpr_depth = 0;
-                        run_has_non_instr = false;
-                        target_start = None;
-                        target_spans.clear();
+                    "w:del" | "w:moveFrom" => del_depth += 1,
+                    "w:r" if del_depth == 0 => {
+                        if run_depth == 0 {
+                            run_depth = 1;
+                            run_start = ev_start;
+                            rpr_depth = 0;
+                            run_has_non_instr = false;
+                            target_start = None;
+                            target_spans.clear();
+                        } else {
+                            run_depth += 1;
+                            if rpr_depth == 0 && target_start.is_none() {
+                                run_has_non_instr = true;
+                            }
+                        }
                     }
-                    "w:rPr" if in_run => {
-                        in_rpr = true;
+                    "w:rPr" if run_depth == 1 => {
                         rpr_depth += 1;
                     }
-                    "w:instrText" | "w:fldChar" if in_run && !in_rpr => {
-                        target_start = Some(ev_start);
+                    "w:instrText" | "w:fldChar" if run_depth == 1 && rpr_depth == 0 => {
+                        if target_start.is_none() {
+                            target_start = Some(ev_start);
+                        }
                     }
-                    "w:t"
-                    | "w:commentReference"
-                    | "w:drawing"
-                    | "w:pict"
-                    | "w:object"
-                    | "w:footnoteReference"
-                    | "w:endnoteReference"
-                        if in_run && !in_rpr =>
-                    {
+                    _ if run_depth == 1 && rpr_depth == 0 && target_start.is_none() => {
                         run_has_non_instr = true;
                     }
                     _ => {}
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 || del_depth > 0 || !in_run || in_rpr {
+                if fallback_depth > 0
+                    || txbx_depth > 0
+                    || del_depth > 0
+                    || run_depth != 1
+                    || rpr_depth > 0
+                {
                     continue;
                 }
                 match e.name().as_ref() {
-                    "w:instrText" | "w:fldChar" => {
+                    "w:instrText" | "w:fldChar" if target_start.is_none() => {
                         target_spans.push(ByteSpan {
                             start: region.start + ev_start,
                             end: region.start + ev_end,
                         });
                     }
-                    "w:t"
-                    | "w:commentReference"
-                    | "w:drawing"
-                    | "w:pict"
-                    | "w:object"
-                    | "w:footnoteReference"
-                    | "w:endnoteReference" => {
+                    "w:rPr" => {}
+                    _ if target_start.is_none() => {
                         run_has_non_instr = true;
                     }
                     _ => {}
@@ -368,15 +393,19 @@ fn delete_instr_runs_preserving_markers(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qname == "w:txbxContent" {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 match qname {
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
-                    "w:rPr" if in_run && in_rpr => {
+                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                    "w:rPr" if run_depth == 1 && rpr_depth > 0 => {
                         rpr_depth = rpr_depth.saturating_sub(1);
-                        if rpr_depth == 0 {
-                            in_rpr = false;
-                        }
                     }
-                    "w:instrText" | "w:fldChar" if in_run && !in_rpr => {
+                    "w:instrText" | "w:fldChar" if run_depth == 1 && rpr_depth == 0 => {
                         if let Some(ts) = target_start.take() {
                             target_spans.push(ByteSpan {
                                 start: region.start + ts,
@@ -384,27 +413,28 @@ fn delete_instr_runs_preserving_markers(
                             });
                         }
                     }
-                    "w:r" if in_run => {
-                        if !target_spans.is_empty() {
-                            if !run_has_non_instr {
-                                let sp = ByteSpan {
-                                    start: region.start + run_start,
-                                    end: region.start + ev_end,
-                                };
-                                patches.delete(sp);
-                                deleted_spans.push(sp);
-                            } else {
-                                for &sp in &target_spans {
-                                    patches.delete(sp);
-                                    deleted_spans.push(sp);
+                    "w:r" if run_depth > 0 => {
+                        if run_depth == 1 {
+                            if !target_spans.is_empty() {
+                                if !run_has_non_instr {
+                                    let sp = ByteSpan {
+                                        start: region.start + run_start,
+                                        end: region.start + ev_end,
+                                    };
+                                    push_delete_if_unoccupied(sp, patches, deleted_spans);
+                                } else {
+                                    for &sp in &target_spans {
+                                        push_delete_if_unoccupied(sp, patches, deleted_spans);
+                                    }
                                 }
                             }
+                            run_depth = 0;
+                            rpr_depth = 0;
+                            target_start = None;
+                            target_spans.clear();
+                        } else {
+                            run_depth -= 1;
                         }
-                        in_run = false;
-                        in_rpr = false;
-                        rpr_depth = 0;
-                        target_start = None;
-                        target_spans.clear();
                     }
                     _ => {}
                 }
@@ -471,24 +501,36 @@ fn extract_visible_wt_text(fragment: &str) -> (String, bool) {
     reader.config_mut().check_end_names = false;
     let mut out = String::new();
     let mut any_sup = false;
-    let mut in_run = false;
+    let mut run_depth = 0usize;
     let mut run_is_sup = false;
     let mut run_has_wt = false;
     let mut in_wt = false;
     let mut del_depth = 0usize;
     let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
+    let mut pr_change_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
                 "mc:Fallback" => fallback_depth += 1,
-                "w:del" if fallback_depth == 0 => del_depth += 1,
-                "w:r" if fallback_depth == 0 && del_depth == 0 => {
-                    in_run = true;
-                    run_is_sup = false;
-                    run_has_wt = false;
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth += 1,
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth += 1,
+                _ if del_depth > 0 => {}
+                "w:rPrChange" | "w:pPrChange" => pr_change_depth += 1,
+                _ if pr_change_depth > 0 => {}
+                "w:r" => {
+                    if run_depth == 0 {
+                        run_depth = 1;
+                        run_is_sup = false;
+                        run_has_wt = false;
+                    } else {
+                        run_depth += 1;
+                    }
                 }
-                "w:vertAlign" if in_run && fallback_depth == 0 && del_depth == 0 => {
+                "w:vertAlign" if run_depth == 1 => {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "w:val"
                             && attr.value.trim().eq_ignore_ascii_case("superscript")
@@ -497,16 +539,18 @@ fn extract_visible_wt_text(fragment: &str) -> (String, bool) {
                         }
                     }
                 }
-                "w:t" if in_run && fallback_depth == 0 && del_depth == 0 => {
+                "w:t" if run_depth == 1 => {
                     in_wt = true;
                     run_has_wt = true;
                 }
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => {
-                if in_run
+                if run_depth == 1
                     && fallback_depth == 0
+                    && txbx_depth == 0
                     && del_depth == 0
+                    && pr_change_depth == 0
                     && e.name().as_ref() == "w:vertAlign"
                 {
                     for attr in e.attributes().flatten() {
@@ -520,22 +564,55 @@ fn extract_visible_wt_text(fragment: &str) -> (String, bool) {
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
                 "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
-                "w:del" if fallback_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth = txbx_depth.saturating_sub(1),
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                _ if del_depth > 0 => {}
+                "w:rPrChange" | "w:pPrChange" => {
+                    pr_change_depth = pr_change_depth.saturating_sub(1);
+                }
+                _ if pr_change_depth > 0 => {}
                 "w:t" => in_wt = false,
-                "w:r" if in_run => {
-                    if run_has_wt && run_is_sup {
-                        any_sup = true;
+                "w:r" if run_depth > 0 => {
+                    if run_depth == 1 {
+                        if run_has_wt && run_is_sup {
+                            any_sup = true;
+                        }
+                        run_depth = 0;
+                        run_is_sup = false;
+                        run_has_wt = false;
+                    } else {
+                        run_depth -= 1;
                     }
-                    in_run = false;
-                    run_is_sup = false;
-                    run_has_wt = false;
                 }
                 _ => {}
             },
-            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::Text(ref e))
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
+            {
                 out.push_str(&e.xml10_content());
             }
-            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::CData(ref e))
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
+            {
+                out.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(ref e))
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
+            {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
                     out.push_str(&t);
                 }
@@ -560,6 +637,8 @@ fn scan_zotero_bref_bookmarks(xml: &str) -> Result<ZoteroBrefScan, CiteError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
+    let mut fallback_depth = 0usize;
+    let mut move_from_depth = 0usize;
     let mut zotero_bref_ids: HashSet<String> = HashSet::new();
     let mut non_bref_ids: HashSet<String> = HashSet::new();
     let mut start_spans: Vec<ByteSpan> = Vec::new();
@@ -579,49 +658,44 @@ fn scan_zotero_bref_bookmarks(xml: &str) -> Result<ZoteroBrefScan, CiteError> {
 
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) => match e.local_name().as_ref() {
-                "bookmarkStart" => {
-                    let (id, is_bref) = extract_bookmark_start_meta(e);
-                    open_start = Some((ev_start, id, is_bref));
+            Event::Start(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
                 }
-                "bookmarkEnd" => {
-                    open_end = Some((ev_start, extract_bookmark_id(e)));
+                if fallback_depth > 0 {
+                    continue;
                 }
-                _ => {}
-            },
-            Event::Empty(ref e) => match e.local_name().as_ref() {
-                "bookmarkStart" => {
-                    let (id, is_bref) = extract_bookmark_start_meta(e);
-                    record_bookmark_start(
-                        ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        },
-                        id,
-                        is_bref,
-                        &mut start_spans,
-                        &mut zotero_bref_ids,
-                        &mut non_bref_ids,
-                    );
+                if e.name().as_ref() == "w:moveFrom" {
+                    move_from_depth += 1;
+                    continue;
                 }
-                "bookmarkEnd" => {
-                    if let Some(id) = extract_bookmark_id(e) {
-                        end_candidates.push((
-                            id,
+                if move_from_depth > 0 {
+                    continue;
+                }
+                match e.local_name().as_ref() {
+                    "bookmarkStart" => {
+                        let (id, is_bref) = extract_bookmark_start_meta(e);
+                        open_start = Some((ev_start, id, is_bref));
+                    }
+                    "bookmarkEnd" => {
+                        open_end = Some((ev_start, extract_bookmark_id(e)));
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || move_from_depth > 0 {
+                    continue;
+                }
+                match e.local_name().as_ref() {
+                    "bookmarkStart" => {
+                        let (id, is_bref) = extract_bookmark_start_meta(e);
+                        record_bookmark_start(
                             ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             },
-                        ));
-                    }
-                }
-                _ => {}
-            },
-            Event::End(ref e) => match e.local_name().as_ref() {
-                "bookmarkStart" => {
-                    if let Some((start, id, is_bref)) = open_start.take() {
-                        record_bookmark_start(
-                            ByteSpan { start, end: ev_end },
                             id,
                             is_bref,
                             &mut start_spans,
@@ -629,14 +703,56 @@ fn scan_zotero_bref_bookmarks(xml: &str) -> Result<ZoteroBrefScan, CiteError> {
                             &mut non_bref_ids,
                         );
                     }
-                }
-                "bookmarkEnd" => {
-                    if let Some((start, Some(id))) = open_end.take() {
-                        end_candidates.push((id, ByteSpan { start, end: ev_end }));
+                    "bookmarkEnd" => {
+                        if let Some(id) = extract_bookmark_id(e) {
+                            end_candidates.push((
+                                id,
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                            ));
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
+            Event::End(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if e.name().as_ref() == "w:moveFrom" {
+                    move_from_depth = move_from_depth.saturating_sub(1);
+                    continue;
+                }
+                if move_from_depth > 0 {
+                    continue;
+                }
+                match e.local_name().as_ref() {
+                    "bookmarkStart" => {
+                        if let Some((start, id, is_bref)) = open_start.take() {
+                            record_bookmark_start(
+                                ByteSpan { start, end: ev_end },
+                                id,
+                                is_bref,
+                                &mut start_spans,
+                                &mut zotero_bref_ids,
+                                &mut non_bref_ids,
+                            );
+                        }
+                    }
+                    "bookmarkEnd" => {
+                        if let Some((start, Some(id))) = open_end.take() {
+                            end_candidates.push((id, ByteSpan { start, end: ev_end }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -710,32 +826,6 @@ fn extract_bookmark_id(e: &BytesStart<'_>) -> Option<String> {
     None
 }
 
-fn strip_brefs_in_slice(
-    inner: &str,
-    abs_start: usize,
-    abs_end: usize,
-    tag_spans: &[ByteSpan],
-    occupied_spans: &[ByteSpan],
-) -> Result<String, CiteError> {
-    let mut inner_patches = PatchSet::new();
-    for &bm in tag_spans {
-        if bm.start >= abs_start
-            && bm.end <= abs_end
-            && !occupied_spans.iter().any(|s| spans_overlap(*s, bm))
-        {
-            inner_patches.delete(ByteSpan {
-                start: bm.start - abs_start,
-                end: bm.end - abs_start,
-            });
-        }
-    }
-    if inner_patches.is_empty() {
-        Ok(inner.to_string())
-    } else {
-        Ok(inner_patches.apply(inner)?)
-    }
-}
-
 fn spans_overlap(a: ByteSpan, b: ByteSpan) -> bool {
     a.start < b.end && b.start < a.end
 }
@@ -745,11 +835,6 @@ fn extract_sdt_content_bounds(sdt_xml: &str) -> Option<(usize, usize)> {
     let gt = sdt_xml[open..].find('>')? + open + 1;
     let close = sdt_xml.rfind("</w:sdtContent>")?;
     if gt <= close { Some((gt, close)) } else { None }
-}
-
-fn extract_sdt_content(sdt_xml: &str) -> Option<String> {
-    let (gt, close) = extract_sdt_content_bounds(sdt_xml)?;
-    Some(sdt_xml[gt..close].to_string())
 }
 
 #[cfg(test)]

@@ -5,8 +5,8 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wordx_span::{
-    DocumentIndex, EditableCluster, PatchSet, escape_xml_text, extract_editable_clusters,
-    extract_para_style_template, space_preserve_attr,
+    ByteSpan, DocumentIndex, EditableCluster, InsWrapperInfo, PatchSet, escape_xml_text,
+    extract_editable_clusters, extract_para_style_template, space_preserve_attr,
 };
 
 use crate::CiteError;
@@ -74,6 +74,8 @@ pub fn upgrade_temp_citations_in_parts(
         let index = DocumentIndex::parse(xml)?;
         let note_spans = collect_note_spans(part_name, xml);
         let mut patches = PatchSet::new();
+        let mut next_rev_id = index.revision_stats.max_id + 1;
+        let mut split_ins_ids: HashSet<String> = HashSet::new();
 
         for para in &index.paragraphs {
             let note_index = if part_name == "word/document.xml" {
@@ -133,11 +135,12 @@ pub fn upgrade_temp_citations_in_parts(
                                     &para_tpl.run_style,
                                     note_index,
                                 )?;
-                            let wrapped_field = if let Some(ref ins) = cluster.ins_wrapper {
-                                format!("</w:ins>{field_xml}{}", ins.open_tag)
-                            } else {
-                                field_xml
-                            };
+                            let wrapped_field = wrap_field_with_ins_split(
+                                field_xml,
+                                cluster.ins_wrapper.as_ref(),
+                                &mut next_rev_id,
+                                &mut split_ins_ids,
+                            );
                             upgraded.push(UpgradedTempCitation {
                                 part: Some(part_name.to_string()),
                                 para_idx: para.index,
@@ -165,7 +168,10 @@ pub fn upgrade_temp_citations_in_parts(
         }
 
         if !patches.is_empty() {
-            let new_xml = patches.apply(xml)?;
+            let mut new_xml = patches.apply(xml)?;
+            if !split_ins_ids.is_empty() {
+                new_xml = collapse_empty_ins_for_ids(&new_xml, &split_ins_ids)?;
+            }
             updated_parts.push((part_name.to_string(), new_xml));
         }
     }
@@ -679,37 +685,284 @@ fn resolve_marker(
     Ok(resolved)
 }
 
+fn extract_ins_rev_id(open_tag: &str) -> Option<String> {
+    let wrapped = format!("{open_tag}</w:ins>");
+    let mut reader = Reader::from_str(&wrapped);
+    if let Ok(Event::Start(ref e)) = reader.read_event() {
+        for attr in e.attributes().flatten() {
+            if matches!(attr.key.as_ref(), "w:id" | "id") {
+                let val = attr
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| attr.value.to_string());
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_ins_open_tag_id(open_tag: &str, new_id: u64) -> String {
+    let bytes = open_tag.as_bytes();
+    let end_limit = if open_tag.ends_with("/>") {
+        bytes.len().saturating_sub(2)
+    } else if open_tag.ends_with('>') {
+        bytes.len().saturating_sub(1)
+    } else {
+        return open_tag.to_string();
+    };
+    let mut i = open_tag
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(end_limit);
+    while i < end_limit {
+        while i < end_limit && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end_limit {
+            break;
+        }
+        let name_start = i;
+        while i < end_limit && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &open_tag[name_start..i];
+        while i < end_limit && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < end_limit && bytes[i] == b'=' {
+            i += 1;
+            while i < end_limit && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < end_limit && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < end_limit && bytes[i] != quote {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < end_limit {
+                    i += 1;
+                }
+                if matches!(name, "w:id" | "id") {
+                    return format!(
+                        "{}{}{}",
+                        &open_tag[..val_start],
+                        new_id,
+                        &open_tag[val_end..]
+                    );
+                }
+            }
+        }
+    }
+    format!(
+        "{} w:id=\"{}\"{}",
+        &open_tag[..end_limit],
+        new_id,
+        &open_tag[end_limit..]
+    )
+}
+
+fn wrap_field_with_ins_split(
+    field_xml: String,
+    ins_wrapper: Option<&InsWrapperInfo>,
+    next_rev_id: &mut u64,
+    split_ins_ids: &mut HashSet<String>,
+) -> String {
+    let Some(ins) = ins_wrapper else {
+        return field_xml;
+    };
+    if let Some(orig_id) = extract_ins_rev_id(&ins.open_tag) {
+        split_ins_ids.insert(orig_id);
+    }
+    let new_id = *next_rev_id;
+    *next_rev_id += 1;
+    split_ins_ids.insert(new_id.to_string());
+    let reopened = rewrite_ins_open_tag_id(&ins.open_tag, new_id);
+    format!("</w:ins>{field_xml}{reopened}")
+}
+
+fn collapse_empty_ins_for_ids(
+    xml: &str,
+    target_ids: &HashSet<String>,
+) -> Result<String, CiteError> {
+    if target_ids.is_empty() || !xml.contains("<w:ins") {
+        return Ok(xml.to_string());
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut rpr_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut stack: Vec<(usize, bool, bool)> = Vec::new();
+    let mut empty_candidates: Vec<ByteSpan> = Vec::new();
+
+    let extract_id = |e: &quick_xml::events::BytesStart<'_>| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            if matches!(attr.key.as_ref(), "w:id" | "id") {
+                return Some(
+                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| attr.value.to_string()),
+                );
+            }
+        }
+        None
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) => match e.name().as_ref() {
+                "w:rPr" => {
+                    rpr_depth += 1;
+                    if let Some(top) = stack.last_mut() {
+                        top.2 = true;
+                    }
+                }
+                "w:pPr" => {
+                    ppr_depth += 1;
+                    if let Some(top) = stack.last_mut() {
+                        top.2 = true;
+                    }
+                }
+                "w:ins" => {
+                    let is_target = rpr_depth == 0
+                        && ppr_depth == 0
+                        && extract_id(e).is_some_and(|id| target_ids.contains(&id));
+                    if !is_target && let Some(top) = stack.last_mut() {
+                        top.2 = true;
+                    }
+                    stack.push((ev_start, is_target, false));
+                }
+                _ => {
+                    if let Some(top) = stack.last_mut() {
+                        top.2 = true;
+                    }
+                }
+            },
+            Event::Empty(ref e) => match e.name().as_ref() {
+                "w:ins" if rpr_depth == 0 && ppr_depth == 0 => {
+                    if extract_id(e).is_some_and(|id| target_ids.contains(&id)) {
+                        empty_candidates.push(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    } else if let Some(top) = stack.last_mut() {
+                        top.2 = true;
+                    }
+                }
+                _ => {
+                    if let Some(top) = stack.last_mut() {
+                        top.2 = true;
+                    }
+                }
+            },
+            Event::End(ref e) => match e.name().as_ref() {
+                "w:rPr" => rpr_depth = rpr_depth.saturating_sub(1),
+                "w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
+                "w:ins" => {
+                    if let Some((start, is_target, has_content)) = stack.pop() {
+                        if has_content {
+                            if let Some(parent) = stack.last_mut() {
+                                parent.2 = true;
+                            }
+                        } else if is_target {
+                            empty_candidates.push(ByteSpan { start, end: ev_end });
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(ref e) => {
+                if let Some(top) = stack.last_mut()
+                    && !e.xml10_content().trim().is_empty()
+                {
+                    top.2 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if empty_candidates.is_empty() {
+        return Ok(xml.to_string());
+    }
+
+    empty_candidates.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
+    let mut patches = PatchSet::new();
+    let mut last_deleted_end = 0usize;
+    for sp in empty_candidates {
+        if sp.start < last_deleted_end {
+            continue;
+        }
+        patches.delete(sp);
+        last_deleted_end = sp.end;
+    }
+
+    if patches.is_empty() {
+        Ok(xml.to_string())
+    } else {
+        Ok(patches.apply(xml)?)
+    }
+}
+
 fn collect_note_spans(part_name: &str, xml: &str) -> Vec<(u64, usize, usize)> {
-    let tag = if part_name == "word/footnotes.xml" {
-        "footnote"
+    let target_tag = if part_name == "word/footnotes.xml" {
+        "w:footnote"
     } else if part_name == "word/endnotes.xml" {
-        "endnote"
+        "w:endnote"
     } else {
         return Vec::new();
     };
-    let open_pfx = format!("<w:{tag} ");
-    let close_tag = format!("</w:{tag}>");
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
     let mut spans = Vec::new();
-    let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find(&open_pfx) {
-        let start = pos + rel;
-        let Some(gt_rel) = xml[start..].find('>') else {
-            break;
-        };
-        let open_end = start + gt_rel + 1;
-        let open_slice = &xml[start..open_end];
-        let id = open_slice.find("w:id=\"").and_then(|s| {
-            let after = &open_slice[s + 6..];
-            after.find('"').and_then(|e| after[..e].parse::<u64>().ok())
-        });
-        let Some(close_rel) = xml[open_end..].find(&close_tag) else {
-            break;
-        };
-        let end = open_end + close_rel + close_tag.len();
-        if let Some(nid) = id {
-            spans.push((nid, start, end));
+    let mut active: Option<(Option<u64>, usize)> = None;
+
+    let parse_note_id = |e: &quick_xml::events::BytesStart<'_>| -> Option<u64> {
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == "w:id" {
+                let val = attr
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| attr.value.to_string());
+                return val.trim().parse::<u64>().ok();
+            }
         }
-        pos = end;
+        None
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) if e.name().as_ref() == target_tag && active.is_none() => {
+                active = Some((parse_note_id(e), ev_start));
+            }
+            Event::Empty(ref e) if e.name().as_ref() == target_tag && active.is_none() => {
+                if let Some(nid) = parse_note_id(e) {
+                    spans.push((nid, ev_start, ev_end));
+                }
+            }
+            Event::End(ref e) if e.name().as_ref() == target_tag => {
+                if let Some((id_opt, start)) = active.take()
+                    && let Some(nid) = id_opt
+                {
+                    spans.push((nid, start, ev_end));
+                }
+            }
+            _ => {}
+        }
     }
     spans
 }
@@ -768,7 +1021,9 @@ pub struct RelinkPlainReport {
 /// Supports `(Author et al., Year)`, `(Author & Author, Year)`, `(Author, Year)`, and
 /// numeric `[1]` / `[1,2]` / superscript numbers (when backed by an in-document numbered
 /// reference list). Existing `ADDIN ZOTERO_ITEM` / `ADDIN EN.CITE` fields are preserved
-/// untouched. When `dry_run` is `true`, makes zero edits and returns `doc_xml` unchanged.
+/// untouched. When `dry_run` is `true`, computes and returns the staged XML preview
+/// (for `--dry-run --diff` inspection) while marking `report.dry_run = true`,
+/// `markers_relinked = 0`, and `applied = false`.
 pub fn relink_plain_citations(
     doc_xml: &str,
     entries: &[BibEntry],
@@ -819,6 +1074,8 @@ pub fn relink_plain_citations_in_parts(
         let index = DocumentIndex::parse(xml)?;
         let note_spans = collect_note_spans(part_name, xml);
         let mut patches = PatchSet::new();
+        let mut next_rev_id = index.revision_stats.max_id + 1;
+        let mut split_ins_ids: HashSet<String> = HashSet::new();
 
         for para in &index.paragraphs {
             if part_name == "word/document.xml" && ref_para_indices.contains(&para.index) {
@@ -864,56 +1121,43 @@ pub fn relink_plain_citations_in_parts(
                             let keys: Vec<String> =
                                 items.iter().map(|i| i.entry.key.clone()).collect();
                             let display_text = cand.display_text.clone();
-                            if dry_run {
-                                report.items.push(RelinkMatchItem {
-                                    part: Some(part_name.to_string()),
-                                    para_idx: para.index,
-                                    marker: marker_str.to_string(),
-                                    confidence,
-                                    score,
-                                    reason,
-                                    applied: false,
-                                    citation_id: None,
-                                    keys,
-                                    candidate_keys: Vec::new(),
-                                    display_text: Some(display_text),
-                                });
-                            } else {
-                                let cid = generate_citation_id();
-                                let field_xml =
-                                    ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
-                                        &cid,
-                                        &items,
-                                        &display_text,
-                                        cand.superscript,
-                                        &para_tpl.run_style,
-                                        note_index,
-                                    )?;
-                                let wrapped_field = if let Some(ref ins) = cluster.ins_wrapper {
-                                    format!("</w:ins>{field_xml}{}", ins.open_tag)
-                                } else {
-                                    field_xml
-                                };
+                            let cid = generate_citation_id();
+                            let field_xml =
+                                ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
+                                    &cid,
+                                    &items,
+                                    &display_text,
+                                    cand.superscript,
+                                    &para_tpl.run_style,
+                                    note_index,
+                                )?;
+                            let wrapped_field = wrap_field_with_ins_split(
+                                field_xml,
+                                cluster.ins_wrapper.as_ref(),
+                                &mut next_rev_id,
+                                &mut split_ins_ids,
+                            );
+                            if !dry_run {
                                 report.markers_relinked += 1;
-                                report.items.push(RelinkMatchItem {
-                                    part: Some(part_name.to_string()),
-                                    para_idx: para.index,
-                                    marker: marker_str.to_string(),
-                                    confidence,
-                                    score,
-                                    reason,
-                                    applied: true,
-                                    citation_id: Some(cid),
-                                    keys,
-                                    candidate_keys: Vec::new(),
-                                    display_text: Some(display_text),
-                                });
-                                resolved_matches.push(ResolvedMatch {
-                                    start: cand.start,
-                                    end: cand.end,
-                                    field_xml: wrapped_field,
-                                });
                             }
+                            report.items.push(RelinkMatchItem {
+                                part: Some(part_name.to_string()),
+                                para_idx: para.index,
+                                marker: marker_str.to_string(),
+                                confidence,
+                                score,
+                                reason,
+                                applied: !dry_run,
+                                citation_id: if dry_run { None } else { Some(cid) },
+                                keys,
+                                candidate_keys: Vec::new(),
+                                display_text: Some(display_text),
+                            });
+                            resolved_matches.push(ResolvedMatch {
+                                start: cand.start,
+                                end: cand.end,
+                                field_xml: wrapped_field,
+                            });
                         }
                         PlainResolution::Ambiguous {
                             candidate_keys,
@@ -961,14 +1205,17 @@ pub fn relink_plain_citations_in_parts(
                     }
                 }
 
-                if !dry_run && !resolved_matches.is_empty() {
+                if !resolved_matches.is_empty() {
                     apply_matches_to_cluster(cluster, &resolved_matches, &mut patches);
                 }
             }
         }
 
-        if !dry_run && !patches.is_empty() {
-            let new_xml = patches.apply(xml)?;
+        if !patches.is_empty() {
+            let mut new_xml = patches.apply(xml)?;
+            if !split_ins_ids.is_empty() {
+                new_xml = collapse_empty_ins_for_ids(&new_xml, &split_ins_ids)?;
+            }
             updated_parts.push((part_name.to_string(), new_xml));
         }
     }
@@ -1001,6 +1248,8 @@ fn extract_para_text_and_meta(para_xml: &str) -> (String, bool, Option<String>) 
     let mut p_style = None;
     let mut del_depth = 0usize;
     let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
+    let mut pr_change_depth = 0usize;
     let mut in_wt = false;
 
     loop {
@@ -1008,19 +1257,31 @@ fn extract_para_text_and_meta(para_xml: &str) -> (String, bool, Option<String>) 
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
                 "mc:Fallback" => fallback_depth += 1,
-                "w:del" if fallback_depth == 0 => del_depth += 1,
-                "w:numPr" if fallback_depth == 0 && del_depth == 0 => has_num_pr = true,
-                "w:t" | "w:delText" if fallback_depth == 0 && del_depth == 0 => in_wt = true,
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth += 1,
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth += 1,
+                _ if del_depth > 0 => {}
+                "w:pPrChange" | "w:rPrChange" => pr_change_depth += 1,
+                _ if pr_change_depth > 0 => {}
+                "w:numPr" => has_num_pr = true,
+                "w:t" | "w:delText" => in_wt = true,
+                "w:pStyle" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w:val" {
+                            p_style = Some(attr.value.to_string());
+                        }
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 || del_depth > 0 {
+                if fallback_depth > 0 || txbx_depth > 0 || del_depth > 0 || pr_change_depth > 0 {
                     continue;
                 }
                 match e.name().as_ref() {
                     "w:numPr" => has_num_pr = true,
-                    "w:tab" => text.push(' '),
-                    "w:br" | "w:cr" => text.push(' '),
+                    "w:tab" | "w:br" | "w:cr" => text.push(' '),
                     "w:pStyle" => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "w:val" {
@@ -1033,14 +1294,42 @@ fn extract_para_text_and_meta(para_xml: &str) -> (String, bool, Option<String>) 
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
                 "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
-                "w:del" if fallback_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth = txbx_depth.saturating_sub(1),
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                _ if del_depth > 0 => {}
+                "w:pPrChange" | "w:rPrChange" => {
+                    pr_change_depth = pr_change_depth.saturating_sub(1);
+                }
                 "w:t" | "w:delText" => in_wt = false,
                 _ => {}
             },
-            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::Text(ref e))
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
+            {
                 text.push_str(&e.xml10_content());
             }
-            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::CData(ref e))
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
+            {
+                text.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(ref e))
+                if in_wt
+                    && fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0 =>
+            {
                 if let Ok(decoded) = wordx_span::decode_general_ref(e) {
                     text.push_str(&decoded);
                 }
@@ -1514,7 +1803,67 @@ fn is_superscript_rpr(rpr_xml: Option<&str>) -> bool {
     let Some(raw) = rpr_xml else {
         return false;
     };
-    raw.contains("vertAlign") && raw.contains("superscript")
+    let mut reader = Reader::from_str(raw);
+    let mut pr_change_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut txbx_depth = 0usize;
+    let mut is_sup = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth += 1,
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth += 1,
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth += 1,
+                _ if del_depth > 0 => {}
+                "w:rPrChange" | "w:pPrChange" => pr_change_depth += 1,
+                _ if pr_change_depth > 0 => {}
+                "w:vertAlign" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w:val" {
+                            is_sup = attr
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("superscript"));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && pr_change_depth == 0
+                    && e.name().as_ref() == "w:vertAlign" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == "w:val" {
+                        is_sup = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("superscript"));
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth = txbx_depth.saturating_sub(1),
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                _ if del_depth > 0 => {}
+                "w:rPrChange" | "w:pPrChange" => {
+                    pr_change_depth = pr_change_depth.saturating_sub(1);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    is_sup
 }
 
 fn looks_like_math_or_unit_superscript(before: &str, sup_trimmed: &str) -> bool {
@@ -2374,9 +2723,10 @@ mod tests {
             live = live_field
         );
 
-        // 1. Dry run must perform zero XML edits
+        // 1. Dry run returns staged XML preview while keeping markers_relinked == 0 and applied == false
         let (dry_xml, dry_rep) = relink_plain_citations(&doc, &entries, true).unwrap();
-        assert_eq!(dry_xml, doc);
+        assert_ne!(dry_xml, doc);
+        assert!(dry_xml.contains("ADDIN ZOTERO_ITEM CSL_CITATION"));
         assert!(dry_rep.dry_run);
         assert_eq!(dry_rep.references_parsed, 2);
         assert_eq!(dry_rep.markers_scanned, 7);
@@ -2384,6 +2734,12 @@ mod tests {
         assert_eq!(dry_rep.high_confidence, 5);
         assert_eq!(dry_rep.ambiguous, 1);
         assert_eq!(dry_rep.unmatched, 1);
+        assert!(
+            dry_rep
+                .items
+                .iter()
+                .all(|it| !it.applied && it.citation_id.is_none())
+        );
 
         // 2. Apply mode splices valid Zotero fields, skips ambiguous/unmatched, preserves live field & References list
         let (applied_xml, rep) = relink_plain_citations(&doc, &entries, false).unwrap();

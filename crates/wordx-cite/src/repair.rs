@@ -10,10 +10,9 @@ use crate::CiteError;
 use crate::audit::detect_zotero_modified_lock;
 use crate::backend::generate_citation_id;
 use crate::bib_sync::{
-    FieldRunKind, build_chunked_instr_runs, build_field_xml_from_payload, contains_revision_tag,
-    csl_html_to_ooxml_runs, extract_field_run_style, format_author_year_items, is_simple_field,
-    patch_field_run_region, preserve_markers_around_field, strip_csl_inline_html,
-    update_payload_properties,
+    FieldRunKind, build_chunked_instr_runs, build_field_xml_from_payload, csl_html_to_ooxml_runs,
+    extract_field_run_style, format_author_year_items, is_simple_field, patch_field_run_region,
+    preserve_markers_around_field, strip_csl_inline_html, update_payload_properties,
 };
 use crate::custom_props::{
     chunk_zotero_pref, ensure_zotero_prefs, mark_zotero_has_bibliography, parse_zotero_pref_xml,
@@ -374,22 +373,9 @@ pub fn repair_citations_in_parts_with_options(
         let run_style = extract_field_run_style(field_slice);
         let superscript = payload_wants_superscript(&pf.payload, field_slice);
 
-        // If we had to backfill plainCitation from citationItems, or reassign citationID,
-        // serialize payload; if ONLY RTF escapes changed, preserve raw JSON key ordering verbatim.
-        if props_need_backfill {
-            if let Some(ref target_disp) = target_display_opt {
-                update_payload_properties(&mut pf.payload, target_disp, superscript);
-            }
-        }
-
-        let mut patched_this_field = false;
-
         let is_simple = is_simple_field(field_slice, pf.begin_run_span, pf.separate_run_span);
-        if (props_need_backfill
-            || pf.separate_run_span.is_none()
-            || pf.end_run_span.is_none()
-            || is_simple)
-            && (pf.in_revision || contains_revision_tag(field_slice))
+        if (pf.separate_run_span.is_none() || pf.end_run_span.is_none() || is_simple)
+            && (pf.in_revision || contains_any_revision_tag(field_slice))
         {
             report.warnings.push(format!(
                 "{}: field {} overlaps Track Changes; skipped structural field rebuild",
@@ -397,6 +383,10 @@ pub fn repair_citations_in_parts_with_options(
             ));
             continue;
         }
+
+        let mut instr_patched = false;
+        let mut disp_patched = false;
+
         if let (Some(sep_span), Some(end_span)) = (pf.separate_run_span, pf.end_run_span)
             && !is_simple
         {
@@ -408,19 +398,33 @@ pub fn repair_citations_in_parts_with_options(
                 continue;
             }
 
-            if rtf_changed || need_id_reassign || props_need_backfill {
+            let disp_span = ByteSpan {
+                start: sep_span.end,
+                end: end_span.start,
+            };
+            let disp_slice = disp_span.slice(xml);
+            let disp_blocked = target_display_opt.is_some()
+                && (pf.in_revision || contains_any_revision_tag(disp_slice));
+            let do_backfill = props_need_backfill && !disp_blocked;
+            if do_backfill {
+                if let Some(ref target_disp) = target_display_opt {
+                    update_payload_properties(&mut pf.payload, target_disp, superscript);
+                }
+            }
+
+            if rtf_changed || need_id_reassign || do_backfill {
                 let instr_span = ByteSpan {
                     start: pf.begin_run_span.end,
                     end: sep_span.start,
                 };
                 let instr_slice = instr_span.slice(xml);
-                if pf.in_revision || contains_revision_tag(instr_slice) {
+                if pf.in_revision || contains_any_revision_tag(instr_slice) {
                     report.warnings.push(format!(
                         "{}: field {} instruction runs overlap Track Changes; skipped instruction rewrite",
                         part_name, pf.field_index
                     ));
                 } else {
-                    let json_out = if need_id_reassign || props_need_backfill {
+                    let json_out = if need_id_reassign || do_backfill {
                         serde_json::to_string(&pf.payload)?
                     } else {
                         pf.sanitized_json.clone()
@@ -434,17 +438,12 @@ pub fn repair_citations_in_parts_with_options(
                         &instr_xml,
                         &mut part_patches[pf.part_idx],
                     )?;
-                    patched_this_field = true;
+                    instr_patched = true;
                 }
             }
 
             if let Some(ref target_disp) = target_display_opt {
-                let disp_span = ByteSpan {
-                    start: sep_span.end,
-                    end: end_span.start,
-                };
-                let disp_slice = disp_span.slice(xml);
-                if pf.in_revision || contains_revision_tag(disp_slice) {
+                if disp_blocked {
                     report.warnings.push(format!(
                         "{}: field {} display runs overlap Track Changes; skipped display normalization",
                         part_name, pf.field_index
@@ -463,10 +462,15 @@ pub fn repair_citations_in_parts_with_options(
                         &disp_run,
                         &mut part_patches[pf.part_idx],
                     )?;
-                    patched_this_field = true;
+                    disp_patched = true;
                 }
             }
         } else {
+            if props_need_backfill {
+                if let Some(ref target_disp) = target_display_opt {
+                    update_payload_properties(&mut pf.payload, target_disp, superscript);
+                }
+            }
             let final_disp = target_display_opt
                 .clone()
                 .unwrap_or_else(|| pf.display_text.clone());
@@ -474,15 +478,20 @@ pub fn repair_citations_in_parts_with_options(
                 build_field_xml_from_payload(&pf.payload, &final_disp, superscript, &run_style)?;
             let replacement = preserve_markers_around_field(field_slice, rebuilt);
             part_patches[pf.part_idx].replace(pf.full_span, replacement);
-            patched_this_field = true;
+            instr_patched = rtf_changed || need_id_reassign || props_need_backfill;
+            disp_patched = target_display_opt.is_some();
         }
 
-        if !patched_this_field {
+        if !instr_patched && !disp_patched {
             continue;
         }
 
-        let effective_cid = new_id.clone().or_else(|| pf.citation_id.clone());
-        if rtf_changed {
+        let effective_cid = if instr_patched {
+            new_id.clone().or_else(|| pf.citation_id.clone())
+        } else {
+            pf.citation_id.clone()
+        };
+        if instr_patched && rtf_changed {
             report.rtf_escapes_repaired.push(RepairedRtfEscape {
                 part: part_name.to_string(),
                 field_index: pf.field_index,
@@ -491,16 +500,18 @@ pub fn repair_citations_in_parts_with_options(
                 fixed_sequences: pf.rtf_fixed_count,
             });
         }
-        if let Some(reassigned) = new_id {
-            report.citation_ids_reassigned.push(ReassignedCitationId {
-                part: part_name.to_string(),
-                field_index: pf.field_index,
-                para_idx: pf.para_idx,
-                old_id,
-                new_id: reassigned,
-            });
+        if instr_patched {
+            if let Some(reassigned) = new_id {
+                report.citation_ids_reassigned.push(ReassignedCitationId {
+                    part: part_name.to_string(),
+                    field_index: pf.field_index,
+                    para_idx: pf.para_idx,
+                    old_id,
+                    new_id: reassigned,
+                });
+            }
         }
-        if let Some(target_disp) = target_display_opt {
+        if disp_patched && let Some(target_disp) = target_display_opt {
             report.display_runs_normalized.push(NormalizedDisplayRun {
                 part: part_name.to_string(),
                 field_index: pf.field_index,
@@ -740,13 +751,138 @@ pub fn sanitize_zotero_json_rtf_escapes(raw: &str) -> (String, usize) {
     (out, fixed)
 }
 
+fn has_rtf_super_command(fmt: &str) -> bool {
+    for (idx, _) in fmt.match_indices(r"\super") {
+        let after = &fmt[idx + r"\super".len()..];
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn field_slice_has_active_superscript(field_slice: &str) -> bool {
+    let wrapped = format!("<w:p>{field_slice}</w:p>");
+    let mut reader = Reader::from_str(&wrapped);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut txbx_depth = 0usize;
+    let mut pr_change_depth = 0usize;
+    let mut run_depth = 0usize;
+    let mut rpr_depth = 0usize;
+    let mut run_has_wt = false;
+    let mut run_is_sup = false;
+    let mut any_wt_run = false;
+    let mut any_wt_sup = false;
+    let mut any_run_sup = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth += 1,
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth += 1,
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth += 1,
+                _ if del_depth > 0 => {}
+                "w:rPrChange" | "w:pPrChange" => pr_change_depth += 1,
+                _ if pr_change_depth > 0 => {}
+                "w:r" => {
+                    if run_depth == 0 {
+                        run_depth = 1;
+                        rpr_depth = 0;
+                        run_has_wt = false;
+                        run_is_sup = false;
+                    } else {
+                        run_depth += 1;
+                    }
+                }
+                "w:rPr" if run_depth == 1 => rpr_depth += 1,
+                "w:t" if run_depth == 1 && rpr_depth == 0 => run_has_wt = true,
+                "w:vertAlign" if run_depth == 1 && rpr_depth > 0 => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w:val" {
+                            run_is_sup = attr
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("superscript"));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0
+                    || txbx_depth > 0
+                    || del_depth > 0
+                    || pr_change_depth > 0
+                    || run_depth != 1
+                {
+                    continue;
+                }
+                if rpr_depth > 0 && e.name().as_ref() == "w:vertAlign" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w:val" {
+                            run_is_sup = attr
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("superscript"));
+                        }
+                    }
+                } else if rpr_depth == 0 && e.name().as_ref() == "w:t" {
+                    run_has_wt = true;
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                _ if fallback_depth > 0 => {}
+                "w:txbxContent" => txbx_depth = txbx_depth.saturating_sub(1),
+                _ if txbx_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                _ if del_depth > 0 => {}
+                "w:rPrChange" | "w:pPrChange" => {
+                    pr_change_depth = pr_change_depth.saturating_sub(1);
+                }
+                _ if pr_change_depth > 0 => {}
+                "w:rPr" if run_depth == 1 => rpr_depth = rpr_depth.saturating_sub(1),
+                "w:r" if run_depth > 0 => {
+                    if run_depth == 1 {
+                        if run_has_wt {
+                            any_wt_run = true;
+                            if run_is_sup {
+                                any_wt_sup = true;
+                            }
+                        }
+                        if run_is_sup {
+                            any_run_sup = true;
+                        }
+                        run_depth = 0;
+                        rpr_depth = 0;
+                    } else {
+                        run_depth -= 1;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if any_wt_run { any_wt_sup } else { any_run_sup }
+}
+
 fn payload_wants_superscript(payload: &Value, field_slice: &str) -> bool {
-    let fmt = payload
+    if let Some(fmt) = payload
         .get("properties")
         .and_then(|p| p.get("formattedCitation"))
         .and_then(|v| v.as_str())
-        .unwrap_or("");
-    fmt.contains(r"\super") || field_slice.contains(r#"w:val="superscript""#)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return has_rtf_super_command(fmt) || fmt.contains("<sup>") || fmt.contains("<sup ");
+    }
+    field_slice_has_active_superscript(field_slice)
 }
 
 fn resolve_display_normalization(
@@ -1224,7 +1360,7 @@ fn repair_endnote_field_if_needed(
 
     if !field.balanced && field.separate_run_span.is_none() {
         let instr_end = find_unbalanced_endnote_instr_end(xml, field.begin_run_span.end, para_end);
-        if contains_revision_tag(&xml[field.begin_run_span.start..instr_end]) {
+        if contains_any_revision_tag(&xml[field.begin_run_span.start..instr_end]) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
                 field.index
@@ -1254,7 +1390,7 @@ fn repair_endnote_field_if_needed(
         let Some(sep_span) = field.separate_run_span else {
             return;
         };
-        if contains_revision_tag(&xml[field.begin_run_span.start..sep_span.end]) {
+        if contains_any_revision_tag(&xml[field.begin_run_span.start..sep_span.end]) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
                 field.index
@@ -1297,7 +1433,7 @@ fn repair_endnote_field_if_needed(
             return;
         };
         let field_slice = field.full_span.slice(xml);
-        if field.in_revision || contains_revision_tag(field_slice) {
+        if field.in_revision || contains_any_revision_tag(field_slice) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
                 field.index
@@ -1324,6 +1460,15 @@ fn repair_endnote_field_if_needed(
             });
             return;
         }
+        if !field_slice.trim_start().starts_with("<w:fldSimple")
+            && field.begin_run_span.end > end_span.start
+        {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} has overlapping begin/end spans; skipped repair",
+                field.index
+            ));
+            return;
+        }
         patches.replace(
             ByteSpan {
                 start: end_span.start,
@@ -1339,11 +1484,18 @@ fn repair_endnote_field_if_needed(
             display_text,
         });
     } else if let (Some(sep_span), Some(end_span)) = (field.separate_run_span, field.end_run_span) {
+        if sep_span.end > end_span.start {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} has overlapping separate/end spans; skipped display repair",
+                field.index
+            ));
+            return;
+        }
         let disp_span = ByteSpan {
             start: sep_span.end,
             end: end_span.start,
         };
-        if contains_revision_tag(disp_span.slice(xml)) {
+        if contains_any_revision_tag(disp_span.slice(xml)) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} display runs overlap Track Changes; skipped display repair",
                 field.index
@@ -1352,7 +1504,15 @@ fn repair_endnote_field_if_needed(
         }
         let run_style = extract_field_run_style(field.full_span.slice(xml));
         let disp_run = RunBuilder::from_style(&display_text, &run_style).build_xml();
-        patches.replace(disp_span, disp_run);
+        if let Err(err) =
+            patch_field_run_region(xml, disp_span, FieldRunKind::Display, &disp_run, patches)
+        {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} display repair failed ({err}); skipped",
+                field.index
+            ));
+            return;
+        }
         repaired.push(RepairedEndNoteField {
             part: part_name.to_string(),
             field_index: field.index,
@@ -1363,13 +1523,42 @@ fn repair_endnote_field_if_needed(
     }
 }
 
-fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) -> usize {
+fn is_endnote_boundary_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "w:ins"
+            | "w:del"
+            | "w:p"
+            | "w:fldSimple"
+            | "w:sdt"
+            | "w:sdtContent"
+            | "m:oMath"
+            | "w:hyperlink"
+            | "w:txbxContent"
+            | "w:moveFrom"
+            | "w:moveTo"
+            | "w:smartTag"
+            | "mc:AlternateContent"
+            | "mc:Choice"
+            | "mc:Fallback"
+            | "w:customXml"
+    )
+}
+
+fn find_unbalanced_endnote_run_end(
+    xml: &str,
+    from: usize,
+    para_end: usize,
+    target_tag: &str,
+) -> usize {
     let slice = &xml[from..para_end.min(xml.len())];
     let mut reader = Reader::from_str(slice);
     reader.config_mut().trim_text(false);
     let mut last_end = from;
     let mut run_depth = 0usize;
-    let mut run_has_instr = false;
+    let mut txbx_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut run_has_target = false;
     let mut run_has_fldchar = false;
 
     loop {
@@ -1379,37 +1568,76 @@ fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) ->
         };
         let ev_end = reader.buffer_position() as usize;
         match ev {
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:r" if run_depth == 0 => {
-                    run_depth = 1;
-                    run_has_instr = false;
-                    run_has_fldchar = false;
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let name = qn.as_ref();
+                if name == "mc:Fallback" && run_depth > 0 {
+                    fallback_depth += 1;
+                    continue;
                 }
-                "w:r" => run_depth += 1,
-                "w:instrText" if run_depth == 1 => run_has_instr = true,
-                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
-                "w:ins" | "w:del" | "w:p" | "w:fldSimple" | "w:sdt" | "m:oMath"
-                    if run_depth == 0 =>
-                {
-                    break;
+                if fallback_depth > 0 {
+                    continue;
                 }
-                _ => {}
-            },
-            Event::Empty(ref e) => match e.name().as_ref() {
-                "w:instrText" if run_depth == 1 => run_has_instr = true,
-                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
-                _ => {}
-            },
-            Event::End(ref e) if e.name().as_ref() == "w:r" => {
-                if run_depth == 1 {
-                    run_depth = 0;
-                    if run_has_instr && !run_has_fldchar {
-                        last_end = from + ev_end;
-                    } else {
-                        break;
+                if name == "w:txbxContent" && run_depth > 0 {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
+                match name {
+                    "w:r" if run_depth == 0 => {
+                        run_depth = 1;
+                        run_has_target = false;
+                        run_has_fldchar = false;
                     }
-                } else {
-                    run_depth = run_depth.saturating_sub(1);
+                    "w:r" => run_depth += 1,
+                    t if run_depth == 1 && t == target_tag => run_has_target = true,
+                    "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                    _ if run_depth == 0 && is_endnote_boundary_tag(name) => break,
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || txbx_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    t if run_depth == 1 && t == target_tag => run_has_target = true,
+                    "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let name = qn.as_ref();
+                if name == "mc:Fallback" && fallback_depth > 0 {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if name == "w:txbxContent" && txbx_depth > 0 {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
+                if name == "w:r" {
+                    if run_depth == 1 {
+                        run_depth = 0;
+                        if run_has_target && !run_has_fldchar {
+                            last_end = from + ev_end;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        run_depth = run_depth.saturating_sub(1);
+                    }
+                } else if run_depth == 0 && is_endnote_boundary_tag(name) {
+                    break;
                 }
             }
             _ => {}
@@ -1418,59 +1646,12 @@ fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) ->
     last_end
 }
 
-fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) -> usize {
-    let slice = &xml[from..para_end.min(xml.len())];
-    let mut reader = Reader::from_str(slice);
-    reader.config_mut().trim_text(false);
-    let mut last_end = from;
-    let mut run_depth = 0usize;
-    let mut run_has_fldchar = false;
-    let mut run_has_wt = false;
+fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) -> usize {
+    find_unbalanced_endnote_run_end(xml, from, para_end, "w:instrText")
+}
 
-    loop {
-        let ev = match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(e) => e,
-        };
-        let ev_end = reader.buffer_position() as usize;
-        match ev {
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:r" if run_depth == 0 => {
-                    run_depth = 1;
-                    run_has_fldchar = false;
-                    run_has_wt = false;
-                }
-                "w:r" => run_depth += 1,
-                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
-                "w:t" if run_depth == 1 => run_has_wt = true,
-                "w:ins" | "w:del" | "w:p" | "w:fldSimple" | "w:sdt" | "m:oMath"
-                    if run_depth == 0 =>
-                {
-                    break;
-                }
-                _ => {}
-            },
-            Event::Empty(ref e) => match e.name().as_ref() {
-                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
-                "w:t" if run_depth == 1 => run_has_wt = true,
-                _ => {}
-            },
-            Event::End(ref e) if e.name().as_ref() == "w:r" => {
-                if run_depth == 1 {
-                    run_depth = 0;
-                    if run_has_wt && !run_has_fldchar {
-                        last_end = from + ev_end;
-                    } else {
-                        break;
-                    }
-                } else {
-                    run_depth = run_depth.saturating_sub(1);
-                }
-            }
-            _ => {}
-        }
-    }
-    last_end
+fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) -> usize {
+    find_unbalanced_endnote_run_end(xml, from, para_end, "w:t")
 }
 
 /// Safely lifts intact `ADDIN ZOTERO_ITEM` / `ADDIN ZOTERO_BIBL` fields out of
@@ -1629,6 +1810,77 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
     Ok(out)
 }
 
+pub(crate) fn is_balanced_xml_fragment(fragment: &str) -> bool {
+    let mut reader = Reader::from_str(fragment);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return depth == 0,
+            Ok(Event::Start(_)) => depth += 1,
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+pub(crate) fn contains_any_revision_tag(xml_fragment: &str) -> bool {
+    let mut reader = Reader::from_str(xml_fragment);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if matches!(
+                    e.name().as_ref(),
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+                ) {
+                    return true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if matches!(
+                    e.name().as_ref(),
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+                ) {
+                    return true;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn fragment_balanced_without_spans(
+    xml: &str,
+    start: usize,
+    end: usize,
+    skip_spans: &[ByteSpan],
+) -> bool {
+    if !skip_spans
+        .iter()
+        .any(|sp| sp.start >= start && sp.end <= end)
+    {
+        return is_balanced_xml_fragment(&xml[start..end]);
+    }
+    let mut buf = String::with_capacity(end.saturating_sub(start));
+    let mut cursor = start;
+    for sp in skip_spans {
+        if sp.start >= cursor && sp.end <= end {
+            buf.push_str(&xml[cursor..sp.start]);
+            cursor = sp.end;
+        }
+    }
+    buf.push_str(&xml[cursor..end]);
+    is_balanced_xml_fragment(&buf)
+}
+
 fn spans_overlap(a: ByteSpan, b: ByteSpan) -> bool {
     a.start < b.end && b.start < a.end
 }
@@ -1699,7 +1951,7 @@ fn unwrap_zotero_track_hazards_in_part(
         ) {
             continue;
         }
-        let touches_internal = contains_revision_tag(field.full_span.slice(xml));
+        let touches_internal = contains_any_revision_tag(field.full_span.slice(xml));
         if field.in_revision || touches_internal {
             hazard_fields.push((field, kind));
         }
@@ -1883,30 +2135,94 @@ fn unwrap_zotero_track_hazards_in_part(
                 continue;
             }
 
-            let mut cursor = ins.inner_span.start;
-            for (idx, f) in overlapping.iter().enumerate() {
-                let before = &xml[cursor..f.full_span.start];
-                if idx == 0 {
-                    if before.trim().is_empty() {
-                        patches.delete(ins.open_span);
-                    } else {
-                        patches.insert_at(f.full_span.start, &ins.close_tag);
+            let mut nested_skip_spans: Vec<ByteSpan> = Vec::new();
+            for p in &ins_elems[ins_idx + 1..] {
+                if !p.is_empty
+                    && p.depth > ins.depth
+                    && ins.inner_span.start <= p.outer_span.start
+                    && p.outer_span.end <= ins.inner_span.end
+                    && p.open_tag.starts_with("<w:ins")
+                    && !blocked_spans
+                        .iter()
+                        .any(|&b| spans_overlap(p.outer_span, b))
+                {
+                    let mut p_has_overlap = false;
+                    let mut p_all_enclosed = true;
+                    for f in &wrappable_fields {
+                        if spans_overlap(p.outer_span, f.full_span) {
+                            p_has_overlap = true;
+                            if !(p.inner_span.start <= f.full_span.start
+                                && f.full_span.end <= p.inner_span.end)
+                            {
+                                p_all_enclosed = false;
+                                break;
+                            }
+                        }
                     }
-                } else if !before.trim().is_empty() {
-                    patches.insert_at(cursor, &ins.open_tag);
-                    patches.insert_at(f.full_span.start, &ins.close_tag);
+                    if p_has_overlap && p_all_enclosed {
+                        nested_skip_spans.push(p.open_span);
+                        nested_skip_spans.push(p.close_span);
+                    }
+                }
+            }
+            nested_skip_spans.sort_by_key(|s| (s.start, s.end));
+
+            let mut segments_ok = true;
+            let mut cursor = ins.inner_span.start;
+            for f in &overlapping {
+                if !fragment_balanced_without_spans(
+                    xml,
+                    cursor,
+                    f.full_span.start,
+                    &nested_skip_spans,
+                ) || !fragment_balanced_without_spans(
+                    xml,
+                    f.full_span.start,
+                    f.full_span.end,
+                    &nested_skip_spans,
+                ) {
+                    segments_ok = false;
+                    break;
                 }
                 cursor = f.full_span.end;
-                unwrapped_field_indices.insert(f.field_index);
             }
-            let after = &xml[cursor..ins.inner_span.end];
-            if after.trim().is_empty() {
-                patches.delete(ins.close_span);
-            } else {
-                patches.insert_at(cursor, &ins.open_tag);
+            if segments_ok
+                && !fragment_balanced_without_spans(
+                    xml,
+                    cursor,
+                    ins.inner_span.end,
+                    &nested_skip_spans,
+                )
+            {
+                segments_ok = false;
             }
-            unwrapped_ins[ins_idx] = true;
-            continue;
+
+            if segments_ok {
+                let mut cursor = ins.inner_span.start;
+                for (idx, f) in overlapping.iter().enumerate() {
+                    let before = &xml[cursor..f.full_span.start];
+                    if idx == 0 {
+                        if before.trim().is_empty() {
+                            patches.delete(ins.open_span);
+                        } else {
+                            patches.insert_at(f.full_span.start, &ins.close_tag);
+                        }
+                    } else if !before.trim().is_empty() {
+                        patches.insert_at(cursor, &ins.open_tag);
+                        patches.insert_at(f.full_span.start, &ins.close_tag);
+                    }
+                    cursor = f.full_span.end;
+                    unwrapped_field_indices.insert(f.field_index);
+                }
+                let after = &xml[cursor..ins.inner_span.end];
+                if after.trim().is_empty() {
+                    patches.delete(ins.close_span);
+                } else {
+                    patches.insert_at(cursor, &ins.open_tag);
+                }
+                unwrapped_ins[ins_idx] = true;
+                continue;
+            }
         }
 
         // Case 3: <w:ins> straddles the start or end boundary of a single-paragraph field.
@@ -1915,33 +2231,43 @@ fn unwrap_zotero_track_hazards_in_part(
             if f.para_idx == f.end_para_idx {
                 if ins.outer_span.start < f.full_span.start
                     && f.full_span.start < ins.inner_span.end
-                    && ins.inner_span.end <= f.full_span.end
+                    && ins.close_span.end <= f.full_span.end
                 {
                     let before = &xml[ins.inner_span.start..f.full_span.start];
-                    if before.trim().is_empty() {
-                        patches.delete(ins.open_span);
-                    } else {
-                        patches.insert_at(f.full_span.start, &ins.close_tag);
+                    if is_balanced_xml_fragment(before)
+                        && is_balanced_xml_fragment(&xml[f.full_span.start..ins.inner_span.end])
+                        && is_balanced_xml_fragment(&xml[ins.close_span.end..f.full_span.end])
+                    {
+                        if before.trim().is_empty() {
+                            patches.delete(ins.open_span);
+                        } else {
+                            patches.insert_at(f.full_span.start, &ins.close_tag);
+                        }
+                        patches.delete(ins.close_span);
+                        unwrapped_field_indices.insert(f.field_index);
+                        unwrapped_ins[ins_idx] = true;
+                        continue;
                     }
-                    patches.delete(ins.close_span);
-                    unwrapped_field_indices.insert(f.field_index);
-                    unwrapped_ins[ins_idx] = true;
-                    continue;
                 }
-                if f.full_span.start <= ins.inner_span.start
+                if f.full_span.start <= ins.open_span.start
                     && ins.inner_span.start < f.full_span.end
                     && f.full_span.end < ins.outer_span.end
                 {
-                    patches.delete(ins.open_span);
                     let after = &xml[f.full_span.end..ins.inner_span.end];
-                    if after.trim().is_empty() {
-                        patches.delete(ins.close_span);
-                    } else {
-                        patches.insert_at(f.full_span.end, &ins.open_tag);
+                    if is_balanced_xml_fragment(&xml[f.full_span.start..ins.open_span.start])
+                        && is_balanced_xml_fragment(&xml[ins.inner_span.start..f.full_span.end])
+                        && is_balanced_xml_fragment(after)
+                    {
+                        patches.delete(ins.open_span);
+                        if after.trim().is_empty() {
+                            patches.delete(ins.close_span);
+                        } else {
+                            patches.insert_at(f.full_span.end, &ins.open_tag);
+                        }
+                        unwrapped_field_indices.insert(f.field_index);
+                        unwrapped_ins[ins_idx] = true;
+                        continue;
                     }
-                    unwrapped_field_indices.insert(f.field_index);
-                    unwrapped_ins[ins_idx] = true;
-                    continue;
                 }
             }
         }
@@ -2212,7 +2538,7 @@ mod tests {
             idx_after
                 .fields
                 .iter()
-                .all(|f| !contains_revision_tag(f.full_span.slice(&res.updated_doc_xml)))
+                .all(|f| !contains_any_revision_tag(f.full_span.slice(&res.updated_doc_xml)))
         );
         // Zero remaining Zotero Track Changes hazards in audit!
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_unwrap").unwrap();
@@ -2320,7 +2646,7 @@ mod tests {
             idx_after
                 .fields
                 .iter()
-                .all(|f| !contains_revision_tag(f.full_span.slice(repaired_doc)))
+                .all(|f| !contains_any_revision_tag(f.full_span.slice(repaired_doc)))
         );
     }
 
