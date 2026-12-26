@@ -404,7 +404,7 @@ pub fn apply_core_metadata_to_pkg(
     if pkg.has_part("[Content_Types].xml") {
         let ct = pkg.read_part_string("[Content_Types].xml")?;
         let has_core_override = XmlTagIter::new(&ct).any(|t| {
-            t.name == "Override"
+            xml_local_name(t.name) == "Override"
                 && t.kind != XmlTagKind::Close
                 && extract_attr_value(&ct[t.start..t.end], "PartName").is_some_and(|p| {
                     let norm = p.trim();
@@ -413,11 +413,11 @@ pub fn apply_core_metadata_to_pkg(
                 })
         });
         if !has_core_override {
-            let updated_ct = append_child_to_root(
-                &ct,
-                "Types",
-                r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+            let override_tag = qualify_child_for_root(&ct, "Types", "Override");
+            let override_elem = format!(
+                r#"  <{override_tag} PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#
             );
+            let updated_ct = append_child_to_root(&ct, "Types", &override_elem);
             pkg.set_part_string("[Content_Types].xml", &updated_ct);
         }
     }
@@ -426,13 +426,15 @@ pub fn apply_core_metadata_to_pkg(
         let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut has_core_rel = false;
         for t in XmlTagIter::new(&rels) {
-            if t.name == "Relationship" && t.kind != XmlTagKind::Close {
+            if xml_local_name(t.name) == "Relationship" && t.kind != XmlTagKind::Close {
                 let tag_slice = &rels[t.start..t.end];
                 if let Some(id) = extract_attr_value(tag_slice, "Id") {
                     used_ids.insert(id);
                 }
                 let is_core_target = extract_attr_value(tag_slice, "Target").is_some_and(|tgt| {
                     tgt.trim()
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
                         .trim_start_matches('/')
                         .eq_ignore_ascii_case("docProps/core.xml")
                 });
@@ -459,8 +461,9 @@ pub fn apply_core_metadata_to_pkg(
                     idx += 1;
                 }
             };
+            let rel_tag = qualify_child_for_root(&rels, "Relationships", "Relationship");
             let rel_elem = format!(
-                r#"  <Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#
+                r#"  <{rel_tag} Id="{rid}" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#
             );
             let updated_rels = append_child_to_root(&rels, "Relationships", &rel_elem);
             pkg.set_part_string("_rels/.rels", &updated_rels);
@@ -727,15 +730,52 @@ impl<'a> Iterator for XmlTagIter<'a> {
     }
 }
 
+fn decode_xml_entity(entity: &str) -> Option<char> {
+    match entity {
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let num_str = entity.strip_prefix('#')?;
+            let code = if let Some(hex) = num_str
+                .strip_prefix('x')
+                .or_else(|| num_str.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                num_str.parse::<u32>().ok()?
+            };
+            char::from_u32(code).filter(|&ch| wordx_span::is_valid_xml_1_0_char(ch))
+        }
+    }
+}
+
 fn unescape_xml_entities(raw: &str) -> String {
     if !raw.contains('&') {
         return raw.to_string();
     }
-    raw.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let candidate = &after_amp[..semi];
+            if !candidate.contains('&') {
+                if let Some(ch) = decode_xml_entity(candidate) {
+                    out.push(ch);
+                    rest = &after_amp[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_attr_value(tag_slice: &str, attr_name: &str) -> Option<String> {
@@ -1038,10 +1078,35 @@ fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgErr
     Ok(out)
 }
 
-fn append_child_to_root(xml: &str, root_name: &str, child_xml: &str) -> String {
+fn xml_local_name(qname: &str) -> &str {
+    qname.split_once(':').map_or(qname, |(_, local)| local)
+}
+
+fn xml_tag_prefix(qname: &str) -> Option<&str> {
+    qname.split_once(':').map(|(prefix, _)| prefix)
+}
+
+fn root_tag_slice<'a>(xml: &'a str, local_root: &str) -> Option<(XmlTag<'a>, &'a str)> {
+    XmlTagIter::new(xml)
+        .find(|t| t.kind != XmlTagKind::Close && xml_local_name(t.name) == local_root)
+        .map(|t| (t, &xml[t.start..t.end]))
+}
+
+fn qualify_child_for_root(xml: &str, root_local: &str, child_local: &str) -> String {
+    if let Some((root_tag, root_slice)) = root_tag_slice(xml, root_local) {
+        if extract_attr_value(root_slice, "xmlns").is_none() {
+            if let Some(prefix) = xml_tag_prefix(root_tag.name) {
+                return format!("{prefix}:{child_local}");
+            }
+        }
+    }
+    child_local.to_string()
+}
+
+fn append_child_to_root(xml: &str, root_local_name: &str, child_xml: &str) -> String {
     let mut depth = 0usize;
     for tag in XmlTagIter::new(xml) {
-        if tag.name != root_name {
+        if xml_local_name(tag.name) != root_local_name {
             continue;
         }
         match tag.kind {
@@ -1049,12 +1114,12 @@ fn append_child_to_root(xml: &str, root_name: &str, child_xml: &str) -> String {
                 if let Some(rel_slash) = xml[tag.start..tag.end].rfind('/') {
                     let slash = tag.start + rel_slash;
                     let mut out =
-                        String::with_capacity(xml.len() + child_xml.len() + root_name.len() + 4);
+                        String::with_capacity(xml.len() + child_xml.len() + tag.name.len() + 4);
                     out.push_str(xml[..slash].trim_end());
                     out.push('>');
                     out.push_str(child_xml);
                     out.push_str("</");
-                    out.push_str(root_name);
+                    out.push_str(tag.name);
                     out.push('>');
                     out.push_str(&xml[tag.end..]);
                     return out;
@@ -1077,34 +1142,49 @@ fn append_child_to_root(xml: &str, root_name: &str, child_xml: &str) -> String {
     xml.to_string()
 }
 
+fn resolve_core_prop_tag(core_xml: &str, tag: &str) -> String {
+    if let Some(local) = tag.strip_prefix("cp:") {
+        if let Some((root_tag, root_slice)) = root_tag_slice(core_xml, "coreProperties") {
+            if extract_attr_value(root_slice, "xmlns:cp").is_none() {
+                return match xml_tag_prefix(root_tag.name) {
+                    Some(prefix) => format!("{prefix}:{local}"),
+                    None => local.to_string(),
+                };
+            }
+        }
+    }
+    tag.to_string()
+}
+
 fn upsert_core_elem(core_xml: &str, tag: &str, value: &str) -> String {
+    let resolved_tag = resolve_core_prop_tag(core_xml, tag);
     let escaped = escape_xml(value.trim());
     let mut iter = XmlTagIter::new(core_xml);
     while let Some(t) = iter.next() {
-        if t.name != tag {
+        if t.name != resolved_tag {
             continue;
         }
         let end = match t.kind {
             XmlTagKind::Empty => Some(t.end),
-            XmlTagKind::Open => find_matching_close_end(&mut iter, tag),
+            XmlTagKind::Open => find_matching_close_end(&mut iter, t.name),
             XmlTagKind::Close => None,
         };
         if let Some(elem_end) = end {
             let mut out = String::with_capacity(core_xml.len() + escaped.len());
             out.push_str(&core_xml[..t.start]);
             out.push('<');
-            out.push_str(tag);
+            out.push_str(&resolved_tag);
             out.push('>');
             out.push_str(&escaped);
             out.push_str("</");
-            out.push_str(tag);
+            out.push_str(&resolved_tag);
             out.push('>');
             out.push_str(&core_xml[elem_end..]);
             return out;
         }
     }
-    let new_elem = format!("  <{tag}>{escaped}</{tag}>\n");
-    append_child_to_root(core_xml, "cp:coreProperties", &new_elem)
+    let new_elem = format!("  <{resolved_tag}>{escaped}</{resolved_tag}>\n");
+    append_child_to_root(core_xml, "coreProperties", &new_elem)
 }
 
 fn detect_paper_from_doc_xml(doc_xml: &str) -> String {
@@ -1930,5 +2010,93 @@ mod tests {
         let sz_cs = block.find("<w:szCs ").unwrap();
         let shd = block.find("<w:shd ").unwrap();
         assert!(rfonts < sz && sz < sz_cs && sz_cs < shd);
+    }
+
+    #[test]
+    fn extract_attr_value_and_root_helpers_handle_char_refs_and_prefixed_or_default_ns_roots() {
+        assert_eq!(
+            extract_attr_value(
+                r#"<Relationship Id="rId&#x39;" Target="docProps&#47;core.xml" Name="a&#38;lt;b&#x26;c"/>"#,
+                "Id"
+            )
+            .as_deref(),
+            Some("rId9")
+        );
+        assert_eq!(
+            extract_attr_value(
+                r#"<Relationship Id="rId&#x39;" Target="docProps&#47;core.xml" Name="a&#38;lt;b&#x26;c"/>"#,
+                "Target"
+            )
+            .as_deref(),
+            Some("docProps/core.xml")
+        );
+        assert_eq!(
+            extract_attr_value(
+                r#"<Relationship Id="rId&#x39;" Target="docProps&#47;core.xml" Name="a&#38;lt;b&#x26;c"/>"#,
+                "Name"
+            )
+            .as_deref(),
+            Some("a&lt;b&c")
+        );
+
+        let unprefixed_core = r#"<?xml version="1.0" encoding="UTF-8"?><coreProperties xmlns="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"/>"#;
+        let updated_unprefixed = apply_core_metadata_to_xml(
+            unprefixed_core,
+            &NewDocCoreMetadata {
+                title: Some("Default NS Title".to_string()),
+                creator: Some("Ada".to_string()),
+                keywords: Some("alpha, beta".to_string()),
+                ..Default::default()
+            },
+        );
+        wordx_span::verify_well_formed_xml(&updated_unprefixed).unwrap();
+        assert!(updated_unprefixed.contains("<dc:title>Default NS Title</dc:title>"));
+        assert!(updated_unprefixed.contains("<lastModifiedBy>Ada</lastModifiedBy>"));
+        assert!(updated_unprefixed.contains("<keywords>alpha, beta</keywords>"));
+        assert!(!updated_unprefixed.contains("cp:"));
+        assert!(updated_unprefixed.ends_with("</coreProperties>"));
+
+        let custom_ns_core = r#"<?xml version="1.0" encoding="UTF-8"?><ns0:coreProperties xmlns:ns0="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><ns0:keywords>old</ns0:keywords></ns0:coreProperties>"#;
+        let updated_custom = apply_core_metadata_to_xml(
+            custom_ns_core,
+            &NewDocCoreMetadata {
+                creator: Some("Bob".to_string()),
+                keywords: Some("new".to_string()),
+                ..Default::default()
+            },
+        );
+        wordx_span::verify_well_formed_xml(&updated_custom).unwrap();
+        assert!(updated_custom.contains("<ns0:keywords>new</ns0:keywords>"));
+        assert!(updated_custom.contains("<ns0:lastModifiedBy>Bob</ns0:lastModifiedBy>"));
+        assert!(!updated_custom.contains("cp:"));
+
+        let base_bytes = build_scaffold_bytes(&NewDocOptions::default()).unwrap();
+        let mut pkg = DocxPackage::from_bytes(base_bytes).unwrap();
+        pkg.remove_part("docProps/core.xml");
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><ct:Types xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships"><r:Relationship Id="rId&#x43;ore" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="custom.xml"/></r:Relationships>"#,
+        );
+        apply_core_metadata_to_pkg(
+            &mut pkg,
+            &NewDocCoreMetadata {
+                title: Some("Prefixed Roots".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        wordx_span::verify_well_formed_xml(&ct).unwrap();
+        assert!(ct.contains(r#"<ct:Override PartName="/docProps/core.xml""#));
+        assert!(ct.ends_with("</ct:Types>"));
+
+        let rels = pkg.read_part_string("_rels/.rels").unwrap();
+        wordx_span::verify_well_formed_xml(&rels).unwrap();
+        assert!(rels.contains(r#"<r:Relationship Id="rIdCore2""#));
+        assert!(rels.ends_with("</r:Relationships>"));
     }
 }
