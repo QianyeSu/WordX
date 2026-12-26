@@ -2,7 +2,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use wordx_span::{DocumentIndex, PatchSet, RunBuilder, RunStyle};
+use wordx_span::{ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, verify_well_formed_xml};
 
 use crate::CiteError;
 use crate::bib_sync::extract_field_run_style;
@@ -678,7 +678,8 @@ pub fn parse_endnote_en_cite_field(
         year: String,
         publisher: String,
         doi: String,
-        url: String,
+        urls: Vec<String>,
+        cur_url: String,
     }
 
     let mut reader = Reader::from_str(&xml_body);
@@ -720,7 +721,7 @@ pub fn parse_endnote_en_cite_field(
             } else if stack.iter().any(|s| s == "electronic-resource-num") {
                 cite.doi.push_str(txt);
             } else if stack.iter().any(|s| s == "url") {
-                cite.url.push_str(txt);
+                cite.cur_url.push_str(txt);
             }
         } else if stack.iter().any(|s| s == "Author") {
             cite.cite_author.push_str(txt);
@@ -762,6 +763,8 @@ pub fn parse_endnote_en_cite_field(
                         cite.has_record = true;
                     } else if name == "author" && stack.iter().any(|s| s == "authors") {
                         cite.cur_author.clear();
+                    } else if name == "url" && stack.iter().any(|s| s == "record") {
+                        cite.cur_url.clear();
                     } else if name == "ref-type" {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "name" {
@@ -794,6 +797,12 @@ pub fn parse_endnote_en_cite_field(
                         cite.authors.push(a);
                     }
                     cite.cur_author.clear();
+                } else if in_cite && name == "url" && stack.iter().any(|s| s == "record") {
+                    let u = cite.cur_url.trim().to_string();
+                    if !u.is_empty() && !cite.urls.contains(&u) {
+                        cite.urls.push(u);
+                    }
+                    cite.cur_url.clear();
                 }
                 if stack.last().is_some_and(|top| top == &name) {
                     stack.pop();
@@ -826,7 +835,11 @@ pub fn parse_endnote_en_cite_field(
                                 year: non_empty(cite.year),
                                 publisher: non_empty(cite.publisher),
                                 doi: non_empty(cite.doi),
-                                url: non_empty(cite.url),
+                                url: if cite.urls.is_empty() {
+                                    None
+                                } else {
+                                    Some(cite.urls.join("; "))
+                                },
                             })
                         } else {
                             None
@@ -907,6 +920,56 @@ pub fn unformat_endnote_citations_in_parts(
     ))
 }
 
+fn para_body_bounds(xml: &str, para_span: ByteSpan) -> Option<(usize, usize)> {
+    let slice = para_span.slice(xml);
+    let mut reader = Reader::from_str(slice);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut body_start = None;
+    let mut in_top_ppr = false;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) => {
+                if depth == 0 && e.name().as_ref() == "w:p" {
+                    depth = 1;
+                    body_start = Some(para_span.start + ev_end);
+                } else if depth == 1 && e.name().as_ref() == "w:pPr" {
+                    in_top_ppr = true;
+                    depth = 2;
+                } else if depth > 0 {
+                    depth += 1;
+                }
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 && e.name().as_ref() == "w:pPr" {
+                    body_start = Some(para_span.start + ev_end);
+                }
+            }
+            Event::End(ref e) => {
+                if depth == 2 && in_top_ppr && e.name().as_ref() == "w:pPr" {
+                    in_top_ppr = false;
+                    body_start = Some(para_span.start + ev_end);
+                    depth = 1;
+                } else if depth == 1 && e.name().as_ref() == "w:p" {
+                    let bs = body_start?;
+                    let be = para_span.start + ev_start;
+                    return (bs <= be).then_some((bs, be));
+                } else {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn unformat_endnote_part_inner(
     part_name: Option<&str>,
     xml: &str,
@@ -926,13 +989,33 @@ fn unformat_endnote_part_inner(
                 if !field.balanced {
                     return Err(CiteError::UnbalancedField(field.index));
                 }
+                let field_slice = field.full_span.slice(xml);
+                if field.para_idx.is_none() || field.para_idx != field.end_para_idx {
+                    warnings.push(format!(
+                        "field #{} spans multiple paragraphs; skipped unformat",
+                        field.index
+                    ));
+                    continue;
+                }
+                if crate::repair::contains_any_revision_tag(field_slice)
+                    || !crate::repair::is_balanced_xml_fragment(field_slice)
+                {
+                    warnings.push(format!(
+                        "field #{} crosses Track Changes or container boundary; skipped unformat",
+                        field.index
+                    ));
+                    continue;
+                }
                 match parse_endnote_en_cite_field(&field.instr_text, field.fld_data.as_deref()) {
                     Ok(parsed) => {
                         if let Some(marker) = parsed.to_temp_marker() {
-                            let run_style: RunStyle =
-                                extract_field_run_style(field.full_span.slice(xml));
+                            let run_style: RunStyle = extract_field_run_style(field_slice);
                             let run_xml = RunBuilder::from_style(&marker, &run_style).build_xml();
-                            patches.replace(field.full_span, run_xml);
+                            let replacement = crate::bib_sync::preserve_markers_around_field(
+                                field_slice,
+                                run_xml,
+                            );
+                            patches.replace(field.full_span, replacement);
                             fields_unformatted += 1;
                             items.push(UnformatEndNoteItem {
                                 part: part_name.map(str::to_string),
@@ -958,8 +1041,119 @@ fn unformat_endnote_part_inner(
                 if !field.balanced {
                     return Err(CiteError::UnbalancedField(field.index));
                 }
-                patches.delete(field.full_span);
-                bib_fields_removed += 1;
+                let field_slice = field.full_span.slice(xml);
+                if crate::repair::contains_any_revision_tag(field_slice) {
+                    warnings.push(format!(
+                        "EN.REFLIST field #{} crosses Track Changes; skipped removal",
+                        field.index
+                    ));
+                    continue;
+                }
+                if field.para_idx.is_some() && field.para_idx == field.end_para_idx {
+                    if !crate::repair::is_balanced_xml_fragment(field_slice) {
+                        warnings.push(format!(
+                            "EN.REFLIST field #{} crosses container boundary; skipped removal",
+                            field.index
+                        ));
+                        continue;
+                    }
+                    let preserved =
+                        crate::bib_sync::preserve_markers_around_field(field_slice, String::new());
+                    if preserved.is_empty() {
+                        patches.delete(field.full_span);
+                    } else {
+                        patches.replace(field.full_span, preserved);
+                    }
+                    bib_fields_removed += 1;
+                } else {
+                    let overlapping: Vec<&wordx_span::ParagraphSpan> = index
+                        .paragraphs
+                        .iter()
+                        .filter(|p| {
+                            p.span.start < field.full_span.end && p.span.end > field.full_span.start
+                        })
+                        .collect();
+                    let same_container = !overlapping.is_empty()
+                        && overlapping.iter().all(|p| {
+                            p.in_table == overlapping[0].in_table
+                                && p.in_textbox == overlapping[0].in_textbox
+                                && p.table_idx == overlapping[0].table_idx
+                                && p.row_idx == overlapping[0].row_idx
+                                && p.col_idx == overlapping[0].col_idx
+                        })
+                        && overlapping.windows(2).all(|w| {
+                            crate::repair::is_balanced_xml_fragment(
+                                &xml[w[0].span.end..w[1].span.start],
+                            )
+                        })
+                        && overlapping
+                            .first()
+                            .is_some_and(|first| field.full_span.start >= first.span.start)
+                        && overlapping
+                            .last()
+                            .is_some_and(|last| field.full_span.end <= last.span.end);
+
+                    let mut planned: Vec<(ByteSpan, Option<String>)> = Vec::new();
+                    let mut all_ok = same_container;
+                    if all_ok {
+                        for (idx, p) in overlapping.iter().enumerate() {
+                            let Some((body_start, body_end)) = para_body_bounds(xml, p.span) else {
+                                all_ok = false;
+                                break;
+                            };
+                            let del_start = field.full_span.start.max(body_start);
+                            let del_end = field.full_span.end.min(body_end);
+                            if del_start < del_end {
+                                let sub = &xml[del_start..del_end];
+                                if !crate::repair::is_balanced_xml_fragment(sub) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let preserved = crate::bib_sync::preserve_markers_around_field(
+                                    sub,
+                                    String::new(),
+                                );
+                                let is_middle = idx > 0 && idx + 1 < overlapping.len();
+                                let has_other_body = !xml[body_start..del_start].trim().is_empty()
+                                    || !xml[del_end..body_end].trim().is_empty();
+                                if is_middle && !has_other_body && preserved.is_empty() {
+                                    planned.push((p.span, None));
+                                } else if preserved.is_empty() {
+                                    planned.push((
+                                        ByteSpan {
+                                            start: del_start,
+                                            end: del_end,
+                                        },
+                                        None,
+                                    ));
+                                } else {
+                                    planned.push((
+                                        ByteSpan {
+                                            start: del_start,
+                                            end: del_end,
+                                        },
+                                        Some(preserved),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    if !all_ok {
+                        warnings.push(format!(
+                            "EN.REFLIST field #{} crosses container boundary; skipped removal",
+                            field.index
+                        ));
+                        continue;
+                    }
+                    for (span, repl) in planned {
+                        match repl {
+                            Some(s) => patches.replace(span, s),
+                            None => patches.delete(span),
+                        }
+                    }
+                    bib_fields_removed += 1;
+                }
             }
             _ => {}
         }
@@ -968,7 +1162,9 @@ fn unformat_endnote_part_inner(
     let updated = if patches.is_empty() {
         xml.to_string()
     } else {
-        patches.apply(xml)?
+        let out = patches.apply(xml)?;
+        verify_well_formed_xml(&out)?;
+        out
     };
 
     Ok((
