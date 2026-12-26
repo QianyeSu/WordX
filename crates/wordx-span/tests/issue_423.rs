@@ -366,3 +366,106 @@ fn streaming_handles_utf16_boms_and_emits_textbox_paragraphs_in_document_order()
         assert_eq!(hits[0].text, "InnerTwo");
     }
 }
+
+#[test]
+fn fld_data_after_end_or_on_non_begin_fldchar_in_single_run_is_ignored() {
+    let doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        // Field 0: valid fldData on begin must NOT be overwritten by fldData inside end or after end
+        r#"<w:p><w:r>"#,
+        r#"<w:fldChar w:fldCharType="begin"><w:fldData>VALID</w:fldData></w:fldChar>"#,
+        r#"<w:instrText> PAGE </w:instrText>"#,
+        r#"<w:fldChar w:fldCharType="separate"/>"#,
+        r#"<w:t>1</w:t>"#,
+        r#"<w:fldChar w:fldCharType="end"><w:fldData>BOGUS_END</w:fldData></w:fldChar>"#,
+        r#"<w:fldData>STRAY_AFTER</w:fldData>"#,
+        r#"</w:r></w:p>"#,
+        // Field 1: begin without fldData followed by stray fldData after end must stay None
+        r#"<w:p><w:r>"#,
+        r#"<w:fldChar w:fldCharType="begin"/>"#,
+        r#"<w:instrText> NUMPAGES </w:instrText>"#,
+        r#"<w:fldChar w:fldCharType="separate"/>"#,
+        r#"<w:t>9</w:t>"#,
+        r#"<w:fldChar w:fldCharType="end"/>"#,
+        r#"<w:fldData>SHOULD_NOT_ATTACH</w:fldData>"#,
+        r#"</w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    let idx = DocumentIndex::parse(doc).unwrap();
+    assert_eq!(idx.fields.len(), 2);
+    assert_eq!(idx.fields[0].fld_data.as_deref(), Some("VALID"));
+    assert_eq!(idx.fields[0].display_text, "1");
+    assert_eq!(idx.fields[1].fld_data, None);
+    assert_eq!(idx.fields[1].display_text, "9");
+}
+
+#[test]
+fn multi_para_fields_spanning_del_and_nested_txbx_inside_fldsimple_inside_fldchar_match_streaming()
+{
+    let doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>"#,
+        r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+        r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+        r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+        r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>"#,
+        // Multi-paragraph complex field spanning <w:del> in instruction and display
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> INCLUDETEXT </w:instrText></w:r></w:p>"#,
+        r#"<w:p><w:del w:id="1" w:author="Ed"><w:r><w:instrText xml:space="preserve"> DEL_INSTR </w:instrText></w:r></w:del><w:r><w:instrText xml:space="preserve">LIVE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:del w:id="2" w:author="Ed"><w:r><w:delText>Old</w:delText></w:r></w:del><w:ins w:id="3" w:author="Ed"><w:r><w:t>New</w:t></w:r></w:ins></w:p>"#,
+        r#"<w:p><w:r><w:t>Tail</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        // Deeply nested <w:txbxContent> inside <w:fldSimple> inside <w:fldChar>
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> OUTER </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:fldSimple w:instr=" INNER "><w:r><w:t>VisSimple</w:t><w:drawing><wp:inline><wp:docPr id="4" name="Deep"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+        r#"<w:p><w:r><w:t>Deep实验</w:t></w:r></w:p>"#,
+        r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing><w:t>EndSimple</w:t></w:r></w:fldSimple>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    let idx = DocumentIndex::parse(doc).unwrap();
+    assert_eq!(idx.fields.len(), 3);
+    // Multi-para field
+    assert_eq!(idx.fields[0].para_idx, Some(0));
+    assert_eq!(idx.fields[0].end_para_idx, Some(2));
+    assert_eq!(idx.fields[0].instr_text, " INCLUDETEXT LIVE");
+    assert_eq!(idx.fields[0].display_text, "NewTail");
+    assert!(!idx.fields[0].in_revision);
+
+    // Outer complex field and inner fldSimple must not swallow Deep实验 from nested textbox
+    assert_eq!(idx.fields[1].display_text, "VisSimpleEndSimple");
+    assert_eq!(idx.fields[2].display_text, "VisSimpleEndSimple");
+    assert_eq!(idx.paragraphs[3].final_text, "VisSimpleEndSimple");
+    assert_eq!(idx.paragraphs[4].final_text, "Deep实验");
+
+    for bytes in [
+        doc.as_bytes().to_vec(),
+        encode_utf16le_bom(doc),
+        encode_utf16be_bom(doc),
+    ] {
+        let stats = DocumentStats::scan_streaming(&bytes).unwrap();
+        assert_eq!(stats.paragraphs, idx.paragraphs.len());
+        assert_eq!(stats.fields, idx.fields.len());
+        assert_eq!(stats.simple_fields, idx.simple_fields_count);
+
+        let mut streamed = Vec::new();
+        scan_paragraphs_streaming(&bytes, |p| {
+            streamed.push((
+                p.index,
+                p.final_text.to_string(),
+                p.original_text.to_string(),
+                p.has_citations,
+                p.has_drawings,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(streamed.len(), idx.paragraphs.len());
+        for (sp, dp) in streamed.iter().zip(idx.paragraphs.iter()) {
+            assert_eq!(sp.0, dp.index);
+            assert_eq!(sp.1, dp.final_text);
+            assert_eq!(sp.2, dp.original_text);
+            assert_eq!(sp.3, dp.has_citations);
+            assert_eq!(sp.4, dp.has_drawings);
+        }
+    }
+}

@@ -263,6 +263,7 @@ struct ActiveRun {
     sep_field_indices: Vec<usize>,
     end_field_indices: Vec<usize>,
     orphan_indices: Vec<usize>,
+    open_begin_field_idx: Option<usize>,
     fld_data: Option<String>,
 }
 
@@ -274,6 +275,7 @@ impl ActiveRun {
             sep_field_indices: Vec::new(),
             end_field_indices: Vec::new(),
             orphan_indices: Vec::new(),
+            open_begin_field_idx: None,
             fld_data: None,
         }
     }
@@ -1567,12 +1569,16 @@ impl FieldParseState {
         &mut self,
         e: &quick_xml::events::BytesStart<'_>,
         ev_span: ByteSpan,
+        is_start: bool,
         txbx_depth: usize,
         in_revision: bool,
         del_depth: usize,
         p_stack: &mut [ActivePara],
         run_stack: &mut [ActiveRun],
     ) {
+        if let Some(r) = run_stack.last_mut() {
+            r.open_begin_field_idx = None;
+        }
         let Some(kind) = parse_fld_char_kind(e) else {
             return;
         };
@@ -1605,6 +1611,7 @@ impl FieldParseState {
                 if let Some(r) = run_stack.last_mut() {
                     r.fld_data = None;
                     r.begin_field_indices.push(idx);
+                    r.open_begin_field_idx = is_start.then_some(idx);
                 }
             }
             FldCharKind::Separate => {
@@ -2014,6 +2021,9 @@ impl DocumentIndex {
                         }
                         "w:fldData" => {
                             in_fld_data = true;
+                            if let Some(r) = run_stack.last_mut() {
+                                r.fld_data = None;
+                            }
                         }
                         "w:fldChar" => {
                             field_state.handle_fld_char(
@@ -2022,6 +2032,7 @@ impl DocumentIndex {
                                     start: ev_start,
                                     end: ev_end,
                                 },
+                                true,
                                 txbx_depth,
                                 rev_tracker.in_revision(),
                                 rev_tracker.del_depth,
@@ -2433,6 +2444,7 @@ impl DocumentIndex {
                                     start: ev_start,
                                     end: ev_end,
                                 },
+                                false,
                                 txbx_depth,
                                 rev_tracker.in_revision(),
                                 rev_tracker.del_depth,
@@ -2686,12 +2698,16 @@ impl DocumentIndex {
                             in_fld_data = false;
                             if let Some(r) = run_stack.last_mut() {
                                 if let Some(raw) = r.fld_data.take() {
-                                    let target_idx = r.begin_field_indices.last().copied();
+                                    let target_idx = r.open_begin_field_idx;
                                     field_state.attach_fld_data(&raw, target_idx);
                                 }
                             }
                         }
-                        "w:fldChar" => {}
+                        "w:fldChar" => {
+                            if let Some(r) = run_stack.last_mut() {
+                                r.open_begin_field_idx = None;
+                            }
+                        }
                         "m:t" => in_math_text = false,
                         "w:rPr" => {
                             rpr_depth = rpr_depth.saturating_sub(1);
