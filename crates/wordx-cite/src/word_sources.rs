@@ -14,9 +14,17 @@ pub struct WordSourceEntry {
     pub source_type: String,
     pub title: String,
     pub year: String,
-    /// `(Last, First)` pairs from `<b:NameList><b:Person>`.
+    /// `(Last, First)` pairs from `<b:NameList><b:Person>` under `<b:Author>`.
     pub authors: Vec<(String, String)>,
     pub corporate_authors: Vec<String>,
+    #[serde(default)]
+    pub editors: Vec<(String, String)>,
+    #[serde(default)]
+    pub corporate_editors: Vec<String>,
+    #[serde(default)]
+    pub translators: Vec<(String, String)>,
+    #[serde(default)]
+    pub corporate_translators: Vec<String>,
     pub journal: Option<String>,
     pub book_title: Option<String>,
     pub volume: Option<String>,
@@ -27,37 +35,60 @@ pub struct WordSourceEntry {
     pub url: Option<String>,
 }
 
+fn build_csl_role_list(
+    persons: &[(String, String)],
+    corporates: &[String],
+    first_fallback: &mut String,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (last, first) in persons {
+        let fam = last.trim();
+        let giv = first.trim();
+        if first_fallback.is_empty() && !fam.is_empty() {
+            *first_fallback = fam.to_string();
+        }
+        if giv.is_empty() {
+            if !fam.is_empty() {
+                out.push(json!({ "literal": fam }));
+            }
+        } else {
+            out.push(json!({ "family": fam, "given": giv }));
+        }
+    }
+    for corp in corporates {
+        let t = corp.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if first_fallback.is_empty() {
+            *first_fallback = t.to_string();
+        }
+        out.push(json!({ "literal": t }));
+    }
+    out
+}
+
 impl WordSourceEntry {
     /// Converts this Word `b:Source` into a normalized [`BibEntry`] keyed by `<b:Tag>`.
     pub fn to_bib_entry(&self) -> BibEntry {
-        let mut csl_authors: Vec<Value> = Vec::new();
         let mut first_author = String::new();
-        for (last, first) in &self.authors {
-            let fam = last.trim();
-            let giv = first.trim();
-            if first_author.is_empty() && !fam.is_empty() {
-                first_author = fam.to_string();
-            }
-            if giv.is_empty() {
-                if !fam.is_empty() {
-                    csl_authors.push(json!({ "literal": fam }));
-                }
-            } else {
-                csl_authors.push(json!({ "family": fam, "given": giv }));
-            }
-        }
-        for corp in &self.corporate_authors {
-            let t = corp.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if first_author.is_empty() {
-                first_author = t.to_string();
-            }
-            csl_authors.push(json!({ "literal": t }));
-        }
+        let csl_authors =
+            build_csl_role_list(&self.authors, &self.corporate_authors, &mut first_author);
+        let mut first_editor = String::new();
+        let csl_editors =
+            build_csl_role_list(&self.editors, &self.corporate_editors, &mut first_editor);
+        let mut first_translator = String::new();
+        let csl_translators = build_csl_role_list(
+            &self.translators,
+            &self.corporate_translators,
+            &mut first_translator,
+        );
         if first_author.is_empty() {
-            first_author = "Unknown".to_string();
+            first_author = if !first_editor.is_empty() {
+                first_editor
+            } else {
+                "Unknown".to_string()
+            };
         }
 
         let year = extract_4digit_year(&self.year).unwrap_or_else(|| self.year.trim().to_string());
@@ -127,6 +158,12 @@ impl WordSourceEntry {
         if !csl_authors.is_empty() {
             csl.insert("author".to_string(), Value::Array(csl_authors));
         }
+        if !csl_editors.is_empty() {
+            csl.insert("editor".to_string(), Value::Array(csl_editors));
+        }
+        if !csl_translators.is_empty() {
+            csl.insert("translator".to_string(), Value::Array(csl_translators));
+        }
         if let Ok(yn) = year.parse::<i64>() {
             csl.insert("issued".to_string(), json!({ "date-parts": [[yn]] }));
         }
@@ -154,6 +191,40 @@ fn word_source_type_to_csl(ty: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContributorRole {
+    Author,
+    Editor,
+    Translator,
+    Other,
+}
+
+fn current_contributor_role(stack: &[String]) -> ContributorRole {
+    for tag in stack.iter().rev() {
+        match tag.as_str() {
+            "Editor" => return ContributorRole::Editor,
+            "Translator" => return ContributorRole::Translator,
+            "BookAuthor" | "Compiler" | "Director" | "Performer" | "ProducerName" | "Writer"
+            | "Counsel" | "Interviewee" | "Interviewer" | "Inventor" | "Artist" | "Composer"
+            | "Conductor" => return ContributorRole::Other,
+            "Author" => return ContributorRole::Author,
+            "Source" => break,
+            _ => {}
+        }
+    }
+    ContributorRole::Author
+}
+
+#[derive(Default)]
+struct SourceTextBuffers {
+    person_last: String,
+    person_first: String,
+    person_middle: String,
+    corporate: String,
+    in_person: bool,
+    in_corporate: bool,
+}
+
 /// Parses Word built-in bibliography `customXml/item*.xml` (`b:Sources`).
 /// Non-bibliography `customXml` payloads cleanly return an empty `Vec`.
 pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteError> {
@@ -161,10 +232,7 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
     let mut stack: Vec<String> = Vec::new();
     let mut is_sources_doc = false;
     let mut cur_source: Option<WordSourceEntry> = None;
-    let mut cur_person_last = String::new();
-    let mut cur_person_first = String::new();
-    let mut cur_person_middle = String::new();
-    let mut in_person = false;
+    let mut bufs = SourceTextBuffers::default();
     let mut out = Vec::new();
 
     loop {
@@ -178,10 +246,13 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
                     if local == "Source" {
                         cur_source = Some(WordSourceEntry::default());
                     } else if local == "Person" && stack.iter().any(|s| s == "NameList") {
-                        in_person = true;
-                        cur_person_last.clear();
-                        cur_person_first.clear();
-                        cur_person_middle.clear();
+                        bufs.in_person = true;
+                        bufs.person_last.clear();
+                        bufs.person_first.clear();
+                        bufs.person_middle.clear();
+                    } else if local == "Corporate" && cur_source.is_some() {
+                        bufs.in_corporate = true;
+                        bufs.corporate.clear();
                     }
                 }
                 stack.push(local);
@@ -189,19 +260,49 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
             Ok(Event::End(ref e)) => {
                 let local = e.local_name().as_ref().to_string();
                 if is_sources_doc {
-                    if local == "Person" && in_person {
-                        in_person = false;
+                    if local == "Person" && bufs.in_person {
+                        bufs.in_person = false;
                         if let Some(ref mut src) = cur_source {
-                            let given = if cur_person_middle.trim().is_empty() {
-                                cur_person_first.trim().to_string()
+                            let given = if bufs.person_middle.trim().is_empty() {
+                                bufs.person_first.trim().to_string()
                             } else {
-                                format!("{} {}", cur_person_first.trim(), cur_person_middle.trim())
-                                    .trim()
-                                    .to_string()
+                                format!(
+                                    "{} {}",
+                                    bufs.person_first.trim(),
+                                    bufs.person_middle.trim()
+                                )
+                                .trim()
+                                .to_string()
                             };
-                            let fam = cur_person_last.trim().to_string();
+                            let fam = bufs.person_last.trim().to_string();
                             if !fam.is_empty() || !given.is_empty() {
-                                src.authors.push((fam, given));
+                                match current_contributor_role(&stack) {
+                                    ContributorRole::Author => src.authors.push((fam, given)),
+                                    ContributorRole::Editor => src.editors.push((fam, given)),
+                                    ContributorRole::Translator => {
+                                        src.translators.push((fam, given));
+                                    }
+                                    ContributorRole::Other => {}
+                                }
+                            }
+                        }
+                    } else if local == "Corporate" && bufs.in_corporate {
+                        bufs.in_corporate = false;
+                        if let Some(ref mut src) = cur_source {
+                            let t = bufs.corporate.trim();
+                            if !t.is_empty() {
+                                match current_contributor_role(&stack) {
+                                    ContributorRole::Author => {
+                                        src.corporate_authors.push(t.to_string());
+                                    }
+                                    ContributorRole::Editor => {
+                                        src.corporate_editors.push(t.to_string());
+                                    }
+                                    ContributorRole::Translator => {
+                                        src.corporate_translators.push(t.to_string());
+                                    }
+                                    ContributorRole::Other => {}
+                                }
                             }
                         }
                     } else if local == "Source" {
@@ -216,27 +317,15 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
             }
             Ok(Event::Text(ref e)) if is_sources_doc => {
                 let txt = e.xml10_content();
-                push_source_text(
-                    cur_source.as_mut(),
-                    &stack,
-                    in_person,
-                    &mut cur_person_last,
-                    &mut cur_person_first,
-                    &mut cur_person_middle,
-                    &txt,
-                );
+                push_source_text(cur_source.as_mut(), &stack, &mut bufs, &txt);
+            }
+            Ok(Event::CData(ref e)) if is_sources_doc => {
+                let txt = e.as_ref();
+                push_source_text(cur_source.as_mut(), &stack, &mut bufs, txt);
             }
             Ok(Event::GeneralRef(ref e)) if is_sources_doc => {
                 if let Ok(txt) = wordx_span::decode_general_ref(e) {
-                    push_source_text(
-                        cur_source.as_mut(),
-                        &stack,
-                        in_person,
-                        &mut cur_person_last,
-                        &mut cur_person_first,
-                        &mut cur_person_middle,
-                        &txt,
-                    );
+                    push_source_text(cur_source.as_mut(), &stack, &mut bufs, &txt);
                 }
             }
             Err(err) => {
@@ -253,10 +342,7 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
 fn push_source_text(
     cur_source: Option<&mut WordSourceEntry>,
     stack: &[String],
-    in_person: bool,
-    cur_person_last: &mut String,
-    cur_person_first: &mut String,
-    cur_person_middle: &mut String,
+    bufs: &mut SourceTextBuffers,
     txt: &str,
 ) {
     if txt.is_empty() {
@@ -266,13 +352,15 @@ fn push_source_text(
         return;
     };
     let leaf = stack.last().map(String::as_str).unwrap_or("");
-    if in_person {
+    if bufs.in_person {
         match leaf {
-            "Last" => cur_person_last.push_str(txt),
-            "First" => cur_person_first.push_str(txt),
-            "Middle" => cur_person_middle.push_str(txt),
+            "Last" => bufs.person_last.push_str(txt),
+            "First" => bufs.person_first.push_str(txt),
+            "Middle" => bufs.person_middle.push_str(txt),
             _ => {}
         }
+    } else if bufs.in_corporate && leaf == "Corporate" {
+        bufs.corporate.push_str(txt);
     } else {
         match leaf {
             "Tag" => src.tag.push_str(txt),
@@ -287,12 +375,6 @@ fn push_source_text(
             "Publisher" => append_opt(&mut src.publisher, txt),
             "DOI" => append_opt(&mut src.doi, txt),
             "URL" => append_opt(&mut src.url, txt),
-            "Corporate" => {
-                let t = txt.trim();
-                if !t.is_empty() {
-                    src.corporate_authors.push(t.to_string());
-                }
-            }
             _ => {}
         }
     }

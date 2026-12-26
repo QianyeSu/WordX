@@ -232,15 +232,21 @@ pub(crate) fn split_cjk_personal_name(raw: &str) -> Option<(String, String)> {
     Some((family, given))
 }
 
-/// Expands a leading `~/` or `~\` to the current user's home directory.
+/// Expands a leading `~`, `~/`, or `~\` to the current user's home directory.
 pub fn expand_tilde(raw: &Path) -> PathBuf {
+    expand_tilde_with_home(raw, home_dir().as_deref())
+}
+
+pub(crate) fn expand_tilde_with_home(raw: &Path, home: Option<&Path>) -> PathBuf {
     let s = raw.to_string_lossy();
     if s == "~" {
-        return home_dir().unwrap_or_else(|| raw.to_path_buf());
+        return home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| raw.to_path_buf());
     }
     if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        if let Some(home) = home_dir() {
-            return home.join(rest);
+        if let Some(h) = home {
+            return h.join(rest);
         }
     }
     raw.to_path_buf()
@@ -1124,7 +1130,7 @@ impl ZoteroSqliteBackend {
         }
 
         let libs = self.list_libraries()?;
-        let lower = needle.to_ascii_lowercase();
+        let lower = needle.to_lowercase();
 
         if matches!(lower.as_str(), "user" | "personal" | "my library") {
             if let Some(lib) = libs
@@ -1135,10 +1141,7 @@ impl ZoteroSqliteBackend {
             }
         }
 
-        if let Some(lib) = libs
-            .iter()
-            .find(|l| l.name.trim().eq_ignore_ascii_case(needle))
-        {
+        if let Some(lib) = libs.iter().find(|l| l.name.trim().to_lowercase() == lower) {
             return Ok(lib.clone());
         }
 
@@ -1217,8 +1220,12 @@ impl ZoteroSqliteBackend {
                         .conn
                         .query_row(
                             "SELECT i.itemID FROM items i
+                             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
                              LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                             WHERE i.key = ?1 AND i.libraryID = ?2 AND di.itemID IS NULL
+                             WHERE i.key = ?1
+                               AND i.libraryID = ?2
+                               AND di.itemID IS NULL
+                               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
                              LIMIT 1",
                             params![trimmed, lid],
                             |r| r.get(0),
@@ -1228,8 +1235,11 @@ impl ZoteroSqliteBackend {
                         .conn
                         .query_row(
                             "SELECT i.itemID FROM items i
+                             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
                              LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                             WHERE i.key = ?1 AND di.itemID IS NULL
+                             WHERE i.key = ?1
+                               AND di.itemID IS NULL
+                               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
                              LIMIT 1",
                             params![trimmed],
                             |r| r.get(0),
@@ -1272,43 +1282,34 @@ impl ZoteroSqliteBackend {
     }
 
     fn find_item_id_by_extra_citekey(&self, citekey: &str, library_id: Option<i64>) -> Option<i64> {
-        let (sql, lib_param) = if let Some(lid) = library_id {
-            (
-                "SELECT i.itemID, CAST(v.value AS TEXT)
-                 FROM items i
-                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
-                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                 JOIN itemData idata ON idata.itemID = i.itemID
-                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
-                 JOIN itemDataValues v ON idata.valueID = v.valueID
-                 WHERE di.itemID IS NULL
-                   AND i.libraryID = ?2
-                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
-                   AND fc.fieldName = 'extra'
-                   AND INSTR(LOWER(CAST(v.value AS TEXT)), LOWER(?1)) > 0",
-                Some(lid),
-            )
-        } else {
-            (
-                "SELECT i.itemID, CAST(v.value AS TEXT)
-                 FROM items i
-                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
-                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                 JOIN itemData idata ON idata.itemID = i.itemID
-                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
-                 JOIN itemDataValues v ON idata.valueID = v.valueID
-                 WHERE di.itemID IS NULL
-                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
-                   AND fc.fieldName = 'extra'
-                   AND INSTR(LOWER(CAST(v.value AS TEXT)), LOWER(?1)) > 0",
-                None,
-            )
-        };
-        let mut stmt = self.conn.prepare(sql).ok()?;
-        let mut param_vals = vec![rusqlite::types::Value::Text(citekey.to_string())];
-        if let Some(lid) = lib_param {
+        let ascii_filter = citekey.is_ascii();
+        let mut sql = String::from(
+            "SELECT i.itemID, CAST(v.value AS TEXT)
+             FROM items i
+             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+             LEFT JOIN deletedItems di ON i.itemID = di.itemID
+             JOIN itemData idata ON idata.itemID = i.itemID
+             JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+             JOIN itemDataValues v ON idata.valueID = v.valueID
+             WHERE di.itemID IS NULL
+               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+               AND fc.fieldName = 'extra'",
+        );
+        let mut param_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(lid) = library_id {
+            let idx = param_vals.len() + 1;
             param_vals.push(rusqlite::types::Value::Integer(lid));
+            let _ = write!(sql, " AND i.libraryID = ?{idx}");
         }
+        if ascii_filter {
+            let idx = param_vals.len() + 1;
+            param_vals.push(rusqlite::types::Value::Text(citekey.to_string()));
+            let _ = write!(
+                sql,
+                " AND INSTR(LOWER(CAST(v.value AS TEXT)), LOWER(?{idx})) > 0"
+            );
+        }
+        let mut stmt = self.conn.prepare(&sql).ok()?;
         let rows = stmt
             .query_map(params_from_iter(param_vals.iter()), |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -1373,11 +1374,11 @@ impl ZoteroSqliteBackend {
         self.hydrate_entries_batch(&self.conn, &rows)
     }
 
-    fn validate_collection_exists(
+    fn resolve_matching_root_collection_ids(
         &self,
         needle: &str,
         lib_id: Option<i64>,
-    ) -> Result<bool, CiteError> {
+    ) -> Result<(Vec<i64>, bool), CiteError> {
         let has_collections: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collections')
              AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collectionItems')",
@@ -1409,35 +1410,41 @@ impl ZoteroSqliteBackend {
             ""
         };
 
-        let has_match = match lib_id.filter(|_| self.has_collections_library_id) {
-            Some(lid) => {
-                let root_sql = format!(
-                    "SELECT c.collectionID
-                     FROM collections c
-                     WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1))
-                       AND c.libraryID = ?2{deleted_root_clause}"
-                );
-                let mut root_stmt = self.conn.prepare(&root_sql)?;
-                root_stmt.exists(params![needle, lid])?
-            }
-            None => {
-                let root_sql = format!(
-                    "SELECT c.collectionID
-                     FROM collections c
-                     WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){deleted_root_clause}"
-                );
-                let mut root_stmt = self.conn.prepare(&root_sql)?;
-                root_stmt.exists(params![needle])?
-            }
-        };
+        let mut sql = format!(
+            "SELECT c.collectionID, c.key, c.collectionName
+             FROM collections c
+             WHERE 1=1{deleted_root_clause}"
+        );
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(lid) = lib_id.filter(|_| self.has_collections_library_id) {
+            sql.push_str(" AND c.libraryID = ?1");
+            params_vec.push(rusqlite::types::Value::Integer(lid));
+        }
 
-        if !has_match {
+        let needle_lower = needle.to_lowercase();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params_vec.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut root_ids = Vec::new();
+        for row in rows {
+            let (cid, ckey, cname) = row?;
+            if ckey == needle || cname.to_lowercase() == needle_lower {
+                root_ids.push(cid);
+            }
+        }
+
+        if root_ids.is_empty() {
             return Err(CiteError::BibParse(format!(
                 "Zotero collection not found: {needle}"
             )));
         }
 
-        Ok(has_deleted_cols)
+        Ok((root_ids, has_deleted_cols))
     }
 
     /// Returns all non-deleted citable items belonging to a Zotero collection
@@ -1475,30 +1482,22 @@ impl ZoteroSqliteBackend {
         }
 
         let lib_id = self.resolve_optional_library_id(library)?;
-        let has_deleted_cols = self.validate_collection_exists(needle, lib_id)?;
+        let (root_ids, has_deleted_cols) =
+            self.resolve_matching_root_collection_ids(needle, lib_id)?;
+        let root_id_list: String = root_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
 
-        let deleted_root_clause = if has_deleted_cols {
-            " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)"
-        } else {
-            ""
-        };
         let deleted_child_clause = if has_deleted_cols {
             " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)"
         } else {
             ""
         };
 
-        let mut sql_params: Vec<rusqlite::types::Value> =
-            vec![rusqlite::types::Value::Text(needle.to_string())];
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
 
-        let col_lib_scope = match lib_id.filter(|_| self.has_collections_library_id) {
-            Some(lid) => {
-                let p_idx = sql_params.len() + 1;
-                sql_params.push(rusqlite::types::Value::Integer(lid));
-                format!(" AND c.libraryID = ?{p_idx}")
-            }
-            None => String::new(),
-        };
         let child_lib_scope = if self.has_collections_library_id {
             if let Some(lid) = lib_id {
                 let p_idx = sql_params.len() + 1;
@@ -1539,7 +1538,7 @@ impl ZoteroSqliteBackend {
             "WITH RECURSIVE {cte_cols} AS (
                  {cte_select_root}
                  FROM collections c
-                 WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){col_lib_scope}{deleted_root_clause}
+                 WHERE c.collectionID IN ({root_id_list})
                  UNION
                  {cte_select_child}
                  FROM collections child
@@ -1804,12 +1803,19 @@ impl ZoteroSqliteBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut col_deleted_root = "";
+        let mut col_root_id_list: Option<String> = None;
         let mut col_deleted_child = "";
         if let Some(needle) = col_needle {
-            let has_deleted_cols = self.validate_collection_exists(needle, lib_id)?;
+            let (root_ids, has_deleted_cols) =
+                self.resolve_matching_root_collection_ids(needle, lib_id)?;
+            col_root_id_list = Some(
+                root_ids
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
             if has_deleted_cols {
-                col_deleted_root = " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)";
                 col_deleted_child = " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)";
             }
         }
@@ -1840,18 +1846,8 @@ impl ZoteroSqliteBackend {
         let mut sql = String::new();
         let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(sql_tokens.len() + 8);
 
-        if let Some(needle) = col_needle {
+        if let Some(ref root_id_list) = col_root_id_list {
             if filter.recursive {
-                let p_idx = sql_params.len() + 1;
-                sql_params.push(rusqlite::types::Value::Text(needle.to_string()));
-                let col_lib_scope = match lib_id.filter(|_| self.has_collections_library_id) {
-                    Some(lid) => {
-                        let lib_idx = sql_params.len() + 1;
-                        sql_params.push(rusqlite::types::Value::Integer(lid));
-                        format!(" AND c.libraryID = ?{lib_idx}")
-                    }
-                    None => String::new(),
-                };
                 let child_lib_scope = if self.has_collections_library_id {
                     if let Some(lid) = lib_id {
                         let lib_idx = sql_params.len() + 1;
@@ -1881,7 +1877,7 @@ impl ZoteroSqliteBackend {
                     "WITH RECURSIVE {cte_cols} AS (
                          {cte_root}
                          FROM collections c
-                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_lib_scope}{col_deleted_root}
+                         WHERE c.collectionID IN ({root_id_list})
                          UNION
                          {cte_child}
                          FROM collections child
@@ -1907,7 +1903,7 @@ impl ZoteroSqliteBackend {
             let _ = write!(sql, " AND i.libraryID = ?{p_idx}");
         }
 
-        if let Some(needle) = col_needle {
+        if let Some(ref root_id_list) = col_root_id_list {
             if filter.recursive {
                 sql.push_str(
                     " AND i.itemID IN (
@@ -1917,23 +1913,12 @@ impl ZoteroSqliteBackend {
                      )",
                 );
             } else {
-                let p_idx = sql_params.len() + 1;
-                sql_params.push(rusqlite::types::Value::Text(needle.to_string()));
-                let col_lib_scope = match lib_id.filter(|_| self.has_collections_library_id) {
-                    Some(lid) => {
-                        let lib_idx = sql_params.len() + 1;
-                        sql_params.push(rusqlite::types::Value::Integer(lid));
-                        format!(" AND c.libraryID = ?{lib_idx}")
-                    }
-                    None => String::new(),
-                };
                 let _ = write!(
                     sql,
                     " AND i.itemID IN (
                          SELECT ci.itemID
                          FROM collectionItems ci
-                         JOIN collections c ON ci.collectionID = c.collectionID
-                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_lib_scope}{col_deleted_root}
+                         WHERE ci.collectionID IN ({root_id_list})
                      )"
                 );
             }
@@ -2012,7 +1997,7 @@ impl ZoteroSqliteBackend {
                         JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
                         JOIN itemDataValues v ON idata.valueID = v.valueID
                         WHERE idata.itemID = i.itemID
-                          AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'extra')
+                          AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'proceedingsTitle', 'extra')
                           AND CAST(v.value AS TEXT) LIKE ?{p_idx} ESCAPE '\\'
                     )
                     OR EXISTS (
@@ -2058,7 +2043,7 @@ impl ZoteroSqliteBackend {
                  JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
                  JOIN itemDataValues v ON idata.valueID = v.valueID
                  WHERE idata.itemID = ?1
-                   AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'extra')",
+                   AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'proceedingsTitle', 'extra')",
             )?;
             let mut stmt_creators = self.conn.prepare(
                 "SELECT COALESCE(c.firstName, ''), COALESCE(c.lastName, '')
@@ -2255,7 +2240,12 @@ impl ZoteroSqliteBackend {
         let mut authors: Vec<Value> = Vec::new();
         let mut editors: Vec<Value> = Vec::new();
         let mut translators: Vec<Value> = Vec::new();
+        let mut container_authors: Vec<Value> = Vec::new();
+        let mut collection_editors: Vec<Value> = Vec::new();
+        let mut reviewed_authors: Vec<Value> = Vec::new();
+        let mut contributors: Vec<Value> = Vec::new();
         let mut first_author = String::new();
+        let mut first_editor = String::new();
 
         for (ctype, given, family, field_mode) in creators {
             let trimmed_family = family.trim();
@@ -2294,14 +2284,17 @@ impl ZoteroSqliteBackend {
                     }
                     authors.push(csl_person);
                 }
-                "editor" => editors.push(csl_person),
-                "translator" => translators.push(csl_person),
-                _ => {
-                    if first_author.is_empty() {
-                        first_author = trimmed_family.to_string();
+                "editor" => {
+                    if first_editor.is_empty() {
+                        first_editor = trimmed_family.to_string();
                     }
-                    authors.push(csl_person);
+                    editors.push(csl_person);
                 }
+                "translator" => translators.push(csl_person),
+                "bookAuthor" => container_authors.push(csl_person),
+                "seriesEditor" => collection_editors.push(csl_person),
+                "reviewedAuthor" => reviewed_authors.push(csl_person),
+                _ => contributors.push(csl_person),
             }
         }
 
@@ -2311,14 +2304,24 @@ impl ZoteroSqliteBackend {
             .get("extra")
             .map(|s| parse_zotero_extra(s))
             .unwrap_or_default();
-        let mut year = extract_year(&raw_date).unwrap_or_default();
-        if year.is_empty() {
-            if let Some(orig) = extra_meta.csl_vars.get("original-date") {
-                year = extract_year(orig).unwrap_or_default();
-            }
-        }
+        let year = extra_meta
+            .csl_vars
+            .get("issued")
+            .and_then(|s| extract_year(s))
+            .or_else(|| extract_year(&raw_date))
+            .or_else(|| {
+                extra_meta
+                    .csl_vars
+                    .get("original-date")
+                    .and_then(|s| extract_year(s))
+            })
+            .unwrap_or_default();
         if first_author.is_empty() {
-            first_author = "Unknown".to_string();
+            first_author = if !first_editor.is_empty() {
+                first_editor
+            } else {
+                "Unknown".to_string()
+            };
         }
 
         let mut csl = Map::new();
@@ -2332,7 +2335,8 @@ impl ZoteroSqliteBackend {
             "container-title",
             fields
                 .get("publicationTitle")
-                .or_else(|| fields.get("bookTitle")),
+                .or_else(|| fields.get("bookTitle"))
+                .or_else(|| fields.get("proceedingsTitle")),
         );
         insert_opt_str(
             &mut csl,
@@ -2354,6 +2358,21 @@ impl ZoteroSqliteBackend {
         insert_opt_str(&mut csl, "ISSN", fields.get("ISSN"));
         insert_opt_str(&mut csl, "language", fields.get("language"));
 
+        if let Some(raw_year) = extract_year(&raw_date)
+            && let Ok(year_num) = raw_year.parse::<i64>()
+        {
+            csl.insert("issued".to_string(), json!({ "date-parts": [[year_num]] }));
+        } else if !raw_date.is_empty() {
+            csl.insert("issued".to_string(), json!({ "literal": raw_date }));
+        } else if let Some(orig_year) = extra_meta
+            .csl_vars
+            .get("original-date")
+            .and_then(|s| extract_year(s))
+            .and_then(|y| y.parse::<i64>().ok())
+        {
+            csl.insert("issued".to_string(), json!({ "date-parts": [[orig_year]] }));
+        }
+
         apply_extra_metadata_to_csl(&mut csl, &extra_meta);
 
         if !authors.is_empty() {
@@ -2365,10 +2384,26 @@ impl ZoteroSqliteBackend {
         if !translators.is_empty() {
             csl.insert("translator".to_string(), Value::Array(translators));
         }
-        if let Ok(year_num) = year.parse::<i64>() {
-            csl.insert("issued".to_string(), json!({ "date-parts": [[year_num]] }));
-        } else if !raw_date.is_empty() {
-            csl.insert("issued".to_string(), json!({ "literal": raw_date }));
+        if !container_authors.is_empty() {
+            csl.insert(
+                "container-author".to_string(),
+                Value::Array(container_authors),
+            );
+        }
+        if !collection_editors.is_empty() {
+            csl.insert(
+                "collection-editor".to_string(),
+                Value::Array(collection_editors),
+            );
+        }
+        if !reviewed_authors.is_empty() {
+            csl.insert(
+                "reviewed-author".to_string(),
+                Value::Array(reviewed_authors),
+            );
+        }
+        if !contributors.is_empty() {
+            csl.insert("contributor".to_string(), Value::Array(contributors));
         }
 
         let uri = self.build_item_uri(&key, library_id);
@@ -2563,6 +2598,40 @@ pub fn parse_zotero_extra(extra: &str) -> ZoteroExtraMetadata {
     out
 }
 
+fn parse_extra_csl_date(raw: &str) -> Value {
+    let t = raw.trim();
+    let primary = t.split('/').next().unwrap_or(t).trim();
+    let segs: Vec<&str> = primary.split('-').collect();
+    if !segs.is_empty()
+        && segs[0].len() == 4
+        && let Ok(y) = segs[0].parse::<i64>()
+        && (1000..=2100).contains(&y)
+    {
+        let mut parts = vec![y];
+        if let Some(m_str) = segs.get(1)
+            && let Ok(m) = m_str.trim().parse::<i64>()
+            && (1..=12).contains(&m)
+        {
+            parts.push(m);
+            if let Some(d_str) = segs.get(2) {
+                let d_clean: String = d_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(d) = d_clean.parse::<i64>()
+                    && (1..=31).contains(&d)
+                {
+                    parts.push(d);
+                }
+            }
+        }
+        return json!({ "date-parts": [parts] });
+    }
+    if let Some(y_str) = extract_year(t)
+        && let Ok(y_num) = y_str.parse::<i64>()
+    {
+        return json!({ "date-parts": [[y_num]] });
+    }
+    json!({ "literal": t })
+}
+
 fn apply_extra_metadata_to_csl(csl: &mut Map<String, Value>, meta: &ZoteroExtraMetadata) {
     if let Some(ref doi) = meta.doi {
         csl.entry("DOI".to_string()).or_insert_with(|| json!(doi));
@@ -2583,17 +2652,8 @@ fn apply_extra_metadata_to_csl(csl: &mut Map<String, Value>, meta: &ZoteroExtraM
     for (k, v) in &meta.csl_vars {
         match k.as_str() {
             "DOI" | "PMID" | "PMCID" | "arXiv" | "citation-key" => {}
-            "original-date" => {
-                if let Some(y_str) = extract_year(v) {
-                    if let Ok(y_num) = y_str.parse::<i64>() {
-                        csl.insert(
-                            "original-date".to_string(),
-                            json!({ "date-parts": [[y_num]] }),
-                        );
-                        continue;
-                    }
-                }
-                csl.insert("original-date".to_string(), json!({ "literal": v }));
+            "issued" | "original-date" | "accessed" | "event-date" | "submitted" => {
+                csl.insert(k.clone(), parse_extra_csl_date(v));
             }
             "URL" | "ISBN" | "ISSN" | "publisher" | "publisher-place" | "volume" | "issue"
             | "page" | "container-title" => {
@@ -2886,14 +2946,17 @@ fn insert_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<&String>)
 
 fn extract_year(raw_date: &str) -> Option<String> {
     let bytes = raw_date.as_bytes();
-    for win in bytes.windows(4) {
-        if win.iter().all(|b| b.is_ascii_digit()) {
-            let s = std::str::from_utf8(win).ok()?;
-            if let Ok(y) = s.parse::<u16>() {
-                if (1800..=2100).contains(&y) {
-                    return Some(s.to_string());
-                }
-            }
+    for i in 0..bytes.len().saturating_sub(3) {
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+        let after_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+        if before_ok
+            && after_ok
+            && bytes[i..i + 4].iter().all(|b| b.is_ascii_digit())
+            && let Ok(s) = std::str::from_utf8(&bytes[i..i + 4])
+            && let Ok(y) = s.parse::<u16>()
+            && (1000..=2100).contains(&y)
+        {
+            return Some(s.to_string());
         }
     }
     None

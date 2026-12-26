@@ -563,17 +563,25 @@ pub(crate) fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String
         .to_string()
 }
 
+fn eq_unicode_ci(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
 fn catalog_aliases_for(slug: &str, id_uri: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
     let tail = slug_from_id_or_path(id_uri, None);
     for entry in builtin_journal_catalog() {
-        let matches = entry.slug.eq_ignore_ascii_case(slug)
-            || entry.slug.eq_ignore_ascii_case(&tail)
-            || entry.style_uri.eq_ignore_ascii_case(id_uri.trim())
+        let matches = eq_unicode_ci(&entry.slug, slug)
+            || eq_unicode_ci(&entry.slug, &tail)
+            || eq_unicode_ci(&entry.style_uri, id_uri.trim())
             || entry
                 .aliases
                 .iter()
-                .any(|a| a.eq_ignore_ascii_case(slug) || a.eq_ignore_ascii_case(&tail));
+                .any(|a| eq_unicode_ci(a, slug) || eq_unicode_ci(a, &tail));
         if matches {
             out.insert(entry.alias.clone());
             for a in &entry.aliases {
@@ -925,17 +933,19 @@ pub fn parse_csl_style_header(
 
 /// Streams and parses the `<info>` header of a `.csl` file on disk.
 pub fn parse_csl_style_file(path: &Path) -> Result<CslStyleInfo, CiteError> {
-    let f = File::open(path)?;
-    parse_csl_style_header_from_reader(BufReader::new(f), Some(path))
+    let expanded = crate::zotero_db::expand_tilde(path);
+    let f = File::open(&expanded)?;
+    parse_csl_style_header_from_reader(BufReader::new(f), Some(&expanded))
 }
 
 /// Scans `styles_dir/*.csl`, streaming only `<style>`/`<info>` headers and skipping invalid files.
 pub fn scan_installed_csl_styles(styles_dir: &Path) -> Result<Vec<CslStyleInfo>, CiteError> {
-    if !styles_dir.is_dir() {
+    let expanded_dir = crate::zotero_db::expand_tilde(styles_dir);
+    if !expanded_dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut paths: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(styles_dir)? {
+    for entry in fs::read_dir(&expanded_dir)? {
         let entry = entry?;
         let p = entry.path();
         if p.is_file()
@@ -962,11 +972,12 @@ fn scan_installed_csl_styles_in_dirs(dirs: &[PathBuf]) -> Result<Vec<CslStyleInf
     let mut seen_slugs = BTreeSet::new();
     let mut out = Vec::new();
     for dir in dirs {
-        if !dir.is_dir() {
+        let expanded_dir = crate::zotero_db::expand_tilde(dir);
+        if !expanded_dir.is_dir() {
             continue;
         }
-        for info in scan_installed_csl_styles(dir)? {
-            if seen_slugs.insert(info.slug.to_ascii_lowercase()) {
+        for info in scan_installed_csl_styles(&expanded_dir)? {
+            if seen_slugs.insert(info.slug.to_lowercase()) {
                 out.push(info);
             }
         }
@@ -982,16 +993,16 @@ fn find_installed_match<'a>(
     installed
         .iter()
         .find(|s| {
-            s.slug.eq_ignore_ascii_case(&alias_entry.slug)
-                || s.id.eq_ignore_ascii_case(&alias_entry.style_uri)
+            eq_unicode_ci(&s.slug, &alias_entry.slug)
+                || eq_unicode_ci(&s.id, &alias_entry.style_uri)
         })
         .or_else(|| {
             installed.iter().find(|s| {
-                s.slug.eq_ignore_ascii_case(&alias_entry.alias)
+                eq_unicode_ci(&s.slug, &alias_entry.alias)
                     || alias_entry
                         .aliases
                         .iter()
-                        .any(|a| s.slug.eq_ignore_ascii_case(a))
+                        .any(|a| eq_unicode_ci(&s.slug, a))
             })
         })
 }
@@ -1052,7 +1063,7 @@ pub fn search_csl_styles(
     if q.is_empty() {
         return Err(CiteError::BibParse("empty style search query".to_string()));
     }
-    let q_low = q.to_ascii_lowercase();
+    let q_low = q.to_lowercase();
     let resolved_dir = discover_zotero_styles_dir(styles_dir, None);
     let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
     let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
@@ -1061,36 +1072,35 @@ pub fn search_csl_styles(
     let mut matches: Vec<CslStyleInfo> = Vec::new();
 
     for s in &installed {
-        let hit = s.slug.to_ascii_lowercase().contains(&q_low)
-            || s.title.to_ascii_lowercase().contains(&q_low)
-            || s.id.to_ascii_lowercase().contains(&q_low)
+        let slug_low = s.slug.to_lowercase();
+        let hit = slug_low.contains(&q_low)
+            || s.title.to_lowercase().contains(&q_low)
+            || s.id.to_lowercase().contains(&q_low)
             || s.title_short
                 .as_deref()
-                .is_some_and(|ts| ts.to_ascii_lowercase().contains(&q_low))
+                .is_some_and(|ts| ts.to_lowercase().contains(&q_low))
             || s.builtin_aliases
                 .iter()
-                .any(|a| a.to_ascii_lowercase().contains(&q_low))
-            || s.fields
-                .iter()
-                .any(|f| f.to_ascii_lowercase().contains(&q_low));
-        if hit && seen_keys.insert(s.slug.to_ascii_lowercase()) {
+                .any(|a| a.to_lowercase().contains(&q_low))
+            || s.fields.iter().any(|f| f.to_lowercase().contains(&q_low));
+        if hit && seen_keys.insert(slug_low) {
             matches.push(s.clone());
         }
     }
 
     for entry in builtin_journal_catalog() {
-        let hit = entry.alias.to_ascii_lowercase().contains(&q_low)
-            || entry.slug.to_ascii_lowercase().contains(&q_low)
-            || entry.title.to_ascii_lowercase().contains(&q_low)
-            || entry.style_uri.to_ascii_lowercase().contains(&q_low)
+        let hit = entry.alias.to_lowercase().contains(&q_low)
+            || entry.slug.to_lowercase().contains(&q_low)
+            || entry.title.to_lowercase().contains(&q_low)
+            || entry.style_uri.to_lowercase().contains(&q_low)
             || entry
                 .aliases
                 .iter()
-                .any(|a| a.to_ascii_lowercase().contains(&q_low));
+                .any(|a| a.to_lowercase().contains(&q_low));
         if hit {
             let inst = find_installed_match(&installed, entry);
             let item = alias_to_csl_info(entry, inst);
-            if seen_keys.insert(item.slug.to_ascii_lowercase()) {
+            if seen_keys.insert(item.slug.to_lowercase()) {
                 matches.push(item);
             }
         }
@@ -1144,14 +1154,25 @@ pub fn resolve_journal_style(
     style_or_file: &str,
     styles_dir: Option<&Path>,
 ) -> Result<ResolvedJournalStyle, CiteError> {
+    resolve_journal_style_with_home(style_or_file, styles_dir, None)
+}
+
+fn resolve_journal_style_with_home(
+    style_or_file: &str,
+    styles_dir: Option<&Path>,
+    home_override: Option<&Path>,
+) -> Result<ResolvedJournalStyle, CiteError> {
     let raw = style_or_file.trim();
     if raw.is_empty() {
         return Err(CiteError::BibParse("empty style identifier".to_string()));
     }
 
-    let direct_path = Path::new(raw);
+    let direct_path = match home_override {
+        Some(h) => crate::zotero_db::expand_tilde_with_home(Path::new(raw), Some(h)),
+        None => crate::zotero_db::expand_tilde(Path::new(raw)),
+    };
     if direct_path.is_file() {
-        let info = parse_csl_style_file(direct_path)?;
+        let info = parse_csl_style_file(&direct_path)?;
         let preview = infer_preview_style(
             &info.slug,
             info.citation_format.as_deref(),
@@ -1175,12 +1196,12 @@ pub fn resolve_journal_style(
     let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
     let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
 
-    let low = raw.to_ascii_lowercase();
+    let low = raw.to_lowercase();
     for entry in builtin_journal_catalog() {
-        let matches_alias = entry.alias.eq_ignore_ascii_case(&low)
-            || entry.slug.eq_ignore_ascii_case(&low)
-            || entry.style_uri.eq_ignore_ascii_case(&low)
-            || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&low));
+        let matches_alias = entry.alias.to_lowercase() == low
+            || entry.slug.to_lowercase() == low
+            || entry.style_uri.to_lowercase() == low
+            || entry.aliases.iter().any(|a| a.to_lowercase() == low);
         if matches_alias {
             let inst = find_installed_match(&installed, entry);
             return Ok(ResolvedJournalStyle {
@@ -1208,9 +1229,7 @@ pub fn resolve_journal_style(
     }
 
     if let Some(inst) = installed.iter().find(|s| {
-        s.slug.eq_ignore_ascii_case(&low)
-            || s.id.eq_ignore_ascii_case(&low)
-            || s.title.eq_ignore_ascii_case(&low)
+        s.slug.to_lowercase() == low || s.id.to_lowercase() == low || s.title.to_lowercase() == low
     }) {
         let preview = infer_preview_style(
             &inst.slug,
@@ -1238,7 +1257,7 @@ pub fn resolve_journal_style(
 
     if low.starts_with("http://") || low.starts_with("https://") {
         let slug = slug_from_id_or_path(raw, None);
-        let slug_low = slug.to_ascii_lowercase();
+        let slug_low = slug.to_lowercase();
         let default_locale = if slug_low.contains("gb7714")
             || slug_low.contains("gbt7714")
             || slug_low.contains("gb-t-7714")
@@ -1279,24 +1298,35 @@ pub fn get_csl_style_info(
     style_or_file: &str,
     styles_dir: Option<&Path>,
 ) -> Result<CslStyleInfo, CiteError> {
+    get_csl_style_info_with_home(style_or_file, styles_dir, None)
+}
+
+fn get_csl_style_info_with_home(
+    style_or_file: &str,
+    styles_dir: Option<&Path>,
+    home_override: Option<&Path>,
+) -> Result<CslStyleInfo, CiteError> {
     let raw = style_or_file.trim();
     if raw.is_empty() {
         return Err(CiteError::BibParse("empty style identifier".to_string()));
     }
-    let direct = Path::new(raw);
+    let direct = match home_override {
+        Some(h) => crate::zotero_db::expand_tilde_with_home(Path::new(raw), Some(h)),
+        None => crate::zotero_db::expand_tilde(Path::new(raw)),
+    };
     if direct.is_file() {
-        return parse_csl_style_file(direct);
+        return parse_csl_style_file(&direct);
     }
 
     let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
     let installed = scan_installed_csl_styles_in_dirs(&candidate_dirs)?;
 
-    let low = raw.to_ascii_lowercase();
+    let low = raw.to_lowercase();
     for entry in builtin_journal_catalog() {
-        if entry.alias.eq_ignore_ascii_case(&low)
-            || entry.slug.eq_ignore_ascii_case(&low)
-            || entry.style_uri.eq_ignore_ascii_case(&low)
-            || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&low))
+        if entry.alias.to_lowercase() == low
+            || entry.slug.to_lowercase() == low
+            || entry.style_uri.to_lowercase() == low
+            || entry.aliases.iter().any(|a| a.to_lowercase() == low)
         {
             return Ok(alias_to_csl_info(
                 entry,
@@ -1306,9 +1336,7 @@ pub fn get_csl_style_info(
     }
 
     if let Some(inst) = installed.into_iter().find(|s| {
-        s.slug.eq_ignore_ascii_case(&low)
-            || s.id.eq_ignore_ascii_case(&low)
-            || s.title.eq_ignore_ascii_case(&low)
+        s.slug.to_lowercase() == low || s.id.to_lowercase() == low || s.title.to_lowercase() == low
     }) {
         return Ok(inst);
     }
@@ -1386,14 +1414,27 @@ pub fn install_csl_style(
     styles_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<StyleInstallReport, CiteError> {
+    install_csl_style_with_home(csl_file, styles_dir, dry_run, None)
+}
+
+fn install_csl_style_with_home(
+    csl_file: &Path,
+    styles_dir: Option<&Path>,
+    dry_run: bool,
+    home_override: Option<&Path>,
+) -> Result<StyleInstallReport, CiteError> {
+    let csl_file = match home_override {
+        Some(h) => crate::zotero_db::expand_tilde_with_home(csl_file, Some(h)),
+        None => crate::zotero_db::expand_tilde(csl_file),
+    };
     if !csl_file.is_file() {
         return Err(CiteError::BibParse(format!(
             "CSL file does not exist: {}",
             redact_home_path(&csl_file.display().to_string())
         )));
     }
-    let mut style = parse_csl_style_file(csl_file)?;
-    let slug = validate_safe_csl_slug(&slug_from_id_or_path(&style.id, Some(csl_file)))?;
+    let mut style = parse_csl_style_file(&csl_file)?;
+    let slug = validate_safe_csl_slug(&slug_from_id_or_path(&style.id, Some(&csl_file)))?;
     style.slug = slug.clone();
 
     let dest_dir = discover_zotero_styles_dir(styles_dir, None).ok_or_else(|| {
@@ -1401,7 +1442,7 @@ pub fn install_csl_style(
             "unable to determine Zotero styles directory; pass --styles-dir explicitly".to_string(),
         )
     })?;
-    let bytes = fs::read(csl_file)?;
+    let bytes = fs::read(&csl_file)?;
     let (dest_path, overwrote_existing) =
         write_csl_bytes_atomic(&bytes, &dest_dir, &slug, dry_run, false)?;
 
@@ -1445,11 +1486,11 @@ pub fn remove_csl_style(
 
     if matched.is_none() {
         for entry in builtin_journal_catalog() {
-            let matches_alias = entry.alias.eq_ignore_ascii_case(&requested_slug)
+            let matches_alias = eq_unicode_ci(&entry.alias, &requested_slug)
                 || entry
                     .aliases
                     .iter()
-                    .any(|a| a.eq_ignore_ascii_case(&requested_slug));
+                    .any(|a| eq_unicode_ci(a, &requested_slug));
             if !matches_alias {
                 continue;
             }
@@ -1679,11 +1720,11 @@ fn parse_and_validate_remote_url(
             "invalid whitespace or control character in remote URL '{trimmed}'"
         )));
     }
-    let (is_https, after_scheme, default_port) = if trimmed
+    let (is_https, scheme_str, after_scheme, default_port) = if trimmed
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
     {
-        (true, &trimmed[8..], 443u16)
+        (true, "https://", &trimmed[8..], 443u16)
     } else if trimmed
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
@@ -1693,7 +1734,7 @@ fn parse_and_validate_remote_url(
                 "refusing insecure http:// URL '{trimmed}' without --allow-http"
             )));
         }
-        (false, &trimmed[7..], 80u16)
+        (false, "http://", &trimmed[7..], 80u16)
     } else {
         return Err(CiteError::BibParse(format!(
             "unsupported remote URL scheme in '{trimmed}' (expected https:// or http:// with --allow-http)"
@@ -1704,6 +1745,7 @@ fn parse_and_validate_remote_url(
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
+    let tail = &after_scheme[authority_end..];
     if authority.is_empty()
         || authority.contains('@')
         || authority.contains('\\')
@@ -1732,10 +1774,10 @@ fn parse_and_validate_remote_url(
                 "invalid IPv6 address in remote CSL URL '{trimmed}'"
             ))
         })?;
-        let port = if rest.is_empty() {
-            default_port
+        let (has_explicit_port, port) = if rest.is_empty() {
+            (false, default_port)
         } else if let Some(p_str) = rest.strip_prefix(':') {
-            parse_valid_port(p_str, trimmed)?
+            (true, parse_valid_port(p_str, trimmed)?)
         } else {
             return Err(CiteError::BibParse(format!(
                 "invalid host/port syntax in remote CSL URL '{trimmed}'"
@@ -1747,10 +1789,16 @@ fn parse_and_validate_remote_url(
                 "refusing remote CSL URL '{trimmed}': non-public IPv6 address {ip} is disallowed"
             )));
         }
+        let v6_str = v6.to_string();
+        let normalized_url = if has_explicit_port {
+            format!("{scheme_str}[{v6_str}]:{port}{tail}")
+        } else {
+            format!("{scheme_str}[{v6_str}]{tail}")
+        };
         return Ok(ParsedRemoteUrl {
-            normalized_url: trimmed.to_string(),
+            normalized_url,
             is_https,
-            host_for_dns: v6.to_string(),
+            host_for_dns: v6_str,
             port,
             literal_ip: Some(ip),
         });
@@ -1761,15 +1809,15 @@ fn parse_and_validate_remote_url(
             "invalid host brackets in remote CSL URL '{trimmed}'"
         )));
     }
-    let (host_raw, port) = if let Some((h, p_str)) = authority.split_once(':') {
+    let (host_raw, has_explicit_port, port) = if let Some((h, p_str)) = authority.split_once(':') {
         if p_str.contains(':') {
             return Err(CiteError::BibParse(format!(
                 "invalid host/port syntax in remote CSL URL '{trimmed}'"
             )));
         }
-        (h, parse_valid_port(p_str, trimmed)?)
+        (h, true, parse_valid_port(p_str, trimmed)?)
     } else {
-        (authority, default_port)
+        (authority, false, default_port)
     };
     let host_norm = host_raw.strip_suffix('.').unwrap_or(host_raw);
     if host_norm.is_empty()
@@ -1786,6 +1834,13 @@ fn parse_and_validate_remote_url(
             "refusing remote CSL URL '{trimmed}': local/internal hostname '{host_norm}' is disallowed"
         )));
     }
+    let rebuild_url = |host: &str| -> String {
+        if has_explicit_port {
+            format!("{scheme_str}{host}:{port}{tail}")
+        } else {
+            format!("{scheme_str}{host}{tail}")
+        }
+    };
     if let Ok(v4) = host_norm.parse::<Ipv4Addr>() {
         let ip = IpAddr::V4(v4);
         if !is_ip_allowed(ip, allow_loopback_test) {
@@ -1793,10 +1848,11 @@ fn parse_and_validate_remote_url(
                 "refusing remote CSL URL '{trimmed}': non-public IPv4 address {ip} is disallowed"
             )));
         }
+        let v4_str = v4.to_string();
         return Ok(ParsedRemoteUrl {
-            normalized_url: trimmed.to_string(),
+            normalized_url: rebuild_url(&v4_str),
             is_https,
-            host_for_dns: v4.to_string(),
+            host_for_dns: v4_str,
             port,
             literal_ip: Some(ip),
         });
@@ -1808,7 +1864,7 @@ fn parse_and_validate_remote_url(
     }
 
     Ok(ParsedRemoteUrl {
-        normalized_url: trimmed.to_string(),
+        normalized_url: rebuild_url(host_norm),
         is_https,
         host_for_dns: host_norm.to_string(),
         port,
@@ -1892,6 +1948,13 @@ fn next_hop_allow_http(allow_http: bool, started_https: bool) -> bool {
     allow_http && !started_https
 }
 
+fn format_curl_resolve_arg(host: &str, port: u16, ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
+        IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
+    }
+}
+
 fn curl_fetch_bytes(url: &str, allow_http: bool, max_bytes: usize) -> Result<Vec<u8>, CiteError> {
     let allow_loopback_test = is_loopback_allowed_in_test();
     let max_filesize_arg = max_bytes.to_string();
@@ -1956,7 +2019,7 @@ fn curl_fetch_bytes(url: &str, allow_http: bool, max_bytes: usize) -> Result<Vec
         if let Some(ip) = pin_ip {
             cmd.args([
                 "--resolve",
-                &format!("{}:{}:{}", parsed.host_for_dns, parsed.port, ip),
+                &format_curl_resolve_arg(&parsed.host_for_dns, parsed.port, ip),
             ]);
         }
         cmd.arg(&parsed.normalized_url);
@@ -2120,9 +2183,9 @@ fn canonical_slug_for_remote_fetch(slug: &str, source_name: &str) -> String {
         return slug.to_string();
     }
     for entry in builtin_journal_catalog() {
-        if entry.slug.eq_ignore_ascii_case(slug)
-            || entry.alias.eq_ignore_ascii_case(slug)
-            || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(slug))
+        if eq_unicode_ci(&entry.slug, slug)
+            || eq_unicode_ci(&entry.alias, slug)
+            || entry.aliases.iter().any(|a| eq_unicode_ci(a, slug))
         {
             return entry.slug.clone();
         }
@@ -2316,7 +2379,7 @@ fn parse_remote_styles_json(
 
     let installed_by_slug: BTreeMap<String, &CslStyleInfo> = installed
         .iter()
-        .map(|s| (s.slug.to_ascii_lowercase(), s))
+        .map(|s| (s.slug.to_lowercase(), s))
         .collect();
 
     let is_non_dir_github_entry = |obj: &serde_json::Map<String, Value>| -> bool {
@@ -2428,10 +2491,10 @@ fn parse_remote_styles_json(
                     .cloned()
             });
 
-        let slug_low = slug.to_ascii_lowercase();
-        let title_low = title.to_ascii_lowercase();
-        let href_low = href.as_deref().unwrap_or("").to_ascii_lowercase();
-        let cats_low: Vec<String> = categories.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let slug_low = slug.to_lowercase();
+        let title_low = title.to_lowercase();
+        let href_low = href.as_deref().unwrap_or("").to_lowercase();
+        let cats_low: Vec<String> = categories.iter().map(|c| c.to_lowercase()).collect();
 
         let phrase_hit = slug_low.contains(query_full_lower)
             || title_low.contains(query_full_lower)
@@ -2490,7 +2553,7 @@ pub(crate) fn search_remote_csl_styles_with_env(
     if q.is_empty() {
         return Err(CiteError::BibParse("empty style search query".to_string()));
     }
-    let q_low = q.to_ascii_lowercase();
+    let q_low = q.to_lowercase();
     let tokens: Vec<String> = q_low
         .split_whitespace()
         .map(str::to_string)
@@ -3676,5 +3739,84 @@ mod tests {
         );
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn issue_429_trailing_dot_strips_host_and_normalized_url_for_ssrf_pinning() {
+        let parsed =
+            parse_and_validate_remote_url("https://example.com./style.csl", false, false).unwrap();
+        assert_eq!(parsed.host_for_dns, "example.com");
+        assert_eq!(parsed.normalized_url, "https://example.com/style.csl");
+
+        let parsed_port = parse_and_validate_remote_url(
+            "https://example.com.:8443/style.csl?a=1#b",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed_port.host_for_dns, "example.com");
+        assert_eq!(
+            parsed_port.normalized_url,
+            "https://example.com:8443/style.csl?a=1#b"
+        );
+        assert_eq!(parsed_port.port, 8443);
+
+        assert!(
+            parse_and_validate_remote_url("https://localhost./style.csl", false, false).is_err()
+        );
+        assert!(
+            parse_and_validate_remote_url("https://127.0.0.1./style.csl", false, false).is_err()
+        );
+
+        let v4: IpAddr = "93.184.216.34".parse().unwrap();
+        let v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        assert_eq!(
+            format_curl_resolve_arg("example.com", 443, v4),
+            "example.com:443:93.184.216.34"
+        );
+        assert_eq!(
+            format_curl_resolve_arg("example.com", 443, v6),
+            "example.com:443:[2606:2800:220:1:248:1893:25c8:1946]"
+        );
+    }
+
+    #[test]
+    fn issue_429_expands_tilde_in_csl_style_paths() {
+        let dir = temp_test_dir("tilde_expand");
+        let fake_home = dir.path();
+        let styles_sub = fake_home.join("my_styles");
+        fs::create_dir_all(&styles_sub).unwrap();
+        let csl_file = styles_sub.join("custom-tilde.csl");
+        fs::write(
+            &csl_file,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+                r#"<info><title>Tilde Expanded Style</title><id>https://example.org/styles/custom-tilde</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+
+        let resolved =
+            resolve_journal_style_with_home("~/my_styles/custom-tilde.csl", None, Some(fake_home))
+                .unwrap();
+        assert_eq!(resolved.slug, "custom-tilde");
+        assert_eq!(resolved.title, "Tilde Expanded Style");
+
+        let info =
+            get_csl_style_info_with_home("~/my_styles/custom-tilde.csl", None, Some(fake_home))
+                .unwrap();
+        assert_eq!(info.title, "Tilde Expanded Style");
+
+        let dest_dir = fake_home.join("dest_styles");
+        let installed = install_csl_style_with_home(
+            Path::new("~/my_styles/custom-tilde.csl"),
+            Some(&dest_dir),
+            false,
+            Some(fake_home),
+        )
+        .unwrap();
+        assert_eq!(installed.style.slug, "custom-tilde");
+        assert!(dest_dir.join("custom-tilde.csl").is_file());
     }
 }

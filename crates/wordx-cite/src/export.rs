@@ -591,7 +591,7 @@ fn str_or_num(v: Option<&Value>) -> Option<String> {
     }
 }
 
-fn format_csl_authors_list_impl(csl: &Map<String, Value>, bibtex_order: bool) -> Vec<String> {
+fn format_csl_authors_list_impl(csl: &Map<String, Value>, is_bibtex: bool) -> Vec<String> {
     let Some(arr) = csl
         .get("author")
         .or_else(|| csl.get("editor"))
@@ -627,7 +627,7 @@ fn format_csl_authors_list_impl(csl: &Map<String, Value>, bibtex_order: bool) ->
                         Some(p) => format!("{p} {f}"),
                         None => f.to_string(),
                     };
-                    if bibtex_order {
+                    if is_bibtex {
                         match (sfx, giv) {
                             (Some(s), Some(g)) => Some(format!("{full_fam}, {s}, {g}")),
                             (Some(s), None) => Some(format!("{full_fam}, {s},")),
@@ -647,8 +647,16 @@ fn format_csl_authors_list_impl(csl: &Map<String, Value>, bibtex_order: bool) ->
                     .get("literal")
                     .or_else(|| a.get("name"))
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if is_bibtex {
+                            let escaped = s.replace('{', r"\{").replace('}', r"\}");
+                            format!("{{{escaped}}}")
+                        } else {
+                            s.to_string()
+                        }
+                    }),
             }
         })
         .collect()

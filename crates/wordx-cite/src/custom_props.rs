@@ -135,15 +135,17 @@ pub fn ensure_zotero_prefs(
         if has_zotero_pref(existing) {
             return Ok((existing.to_string(), false));
         }
-        let max_pid = max_property_pid(existing);
-        let pref_xml = default_zotero_pref_xml(style_id, session_id);
-        let chunks = chunk_zotero_pref(&pref_xml);
-        let props_xml = render_property_elements(&chunks, max_pid + 1);
-        if let Some(close_idx) = existing.rfind("</Properties>") {
-            let mut updated = String::with_capacity(existing.len() + props_xml.len());
-            updated.push_str(&existing[..close_idx]);
-            updated.push_str(&props_xml);
-            updated.push_str(&existing[close_idx..]);
+        if let Some(info) = inspect_properties_container(existing)? {
+            let max_pid = max_property_pid(existing);
+            let pref_xml = default_zotero_pref_xml(style_id, session_id);
+            let chunks = chunk_zotero_pref(&pref_xml);
+            let props_xml = render_property_elements_with_prefix(
+                &chunks,
+                max_pid + 1,
+                &info.prop_prefix,
+                &info.vt_prefix,
+            );
+            let updated = insert_properties_into_xml(existing, &[], &props_xml, &info)?;
             verify_well_formed_xml(&updated)?;
             return Ok((updated, true));
         }
@@ -180,32 +182,37 @@ pub fn mark_zotero_has_bibliography(
         return Ok((base_xml, existing_custom_xml.is_none()));
     }
 
-    let full_pref: String = pref_entries
+    let full_pref_raw: String = pref_entries
         .iter()
         .map(|(_, _, val)| val.as_str())
         .collect();
+    let (full_pref, was_empty) = if full_pref_raw.trim().is_empty() {
+        (default_zotero_pref_xml(style_id, session_id), true)
+    } else {
+        (full_pref_raw, false)
+    };
     let (updated_pref, pref_changed) = set_has_bibliography_flag(&full_pref);
-    if !pref_changed {
+    if !pref_changed && !was_empty {
         let created_new = existing_custom_xml.is_none();
         return Ok((base_xml, created_new));
     }
 
+    let info = inspect_properties_container(&base_xml)?.ok_or_else(|| {
+        wordx_span::SpanError::XmlParse {
+            offset: base_xml.len(),
+            detail: "missing </Properties> in docProps/custom.xml".into(),
+        }
+    })?;
     let chunks = chunk_zotero_pref(&updated_pref);
-    let new_props = render_property_elements(&chunks, max_other_pid + 1);
-    let close_idx =
-        base_xml
-            .rfind("</Properties>")
-            .ok_or_else(|| wordx_span::SpanError::XmlParse {
-                offset: base_xml.len(),
-                detail: "missing </Properties> in docProps/custom.xml".into(),
-            })?;
-
-    let mut patches = PatchSet::new();
-    for (_, span, _) in &pref_entries {
-        patches.delete(*span);
-    }
-    patches.insert_at(close_idx, new_props);
-    let updated = patches.apply(&base_xml)?;
+    let new_props = render_property_elements_with_prefix(
+        &chunks,
+        max_other_pid + 1,
+        &info.prop_prefix,
+        &info.vt_prefix,
+    );
+    let delete_spans: Vec<ByteSpan> = pref_entries.iter().map(|(_, sp, _)| *sp).collect();
+    let updated = insert_properties_into_xml(&base_xml, &delete_spans, &new_props, &info)?;
+    verify_well_formed_xml(&updated)?;
     Ok((updated, true))
 }
 
@@ -359,35 +366,42 @@ pub fn write_zotero_prefs(
         ));
     }
 
-    let full_pref: String = pref_entries
+    let full_pref_raw: String = pref_entries
         .iter()
         .map(|(_, _, val)| val.as_str())
         .collect();
+    let (full_pref, was_empty) = if full_pref_raw.trim().is_empty() {
+        (
+            default_zotero_pref_xml(patch.style_id.as_deref(), session_id),
+            true,
+        )
+    } else {
+        (full_pref_raw, false)
+    };
     let updated_pref = apply_patch_to_zotero_pref_xml(&full_pref, patch)?;
     verify_well_formed_xml(&updated_pref)?;
 
-    if !created_base && updated_pref == full_pref {
+    if !created_base && !was_empty && updated_pref == full_pref {
         let parsed = parse_zotero_pref_xml(&full_pref, pref_entries.len())?;
         return Ok((base_xml, parsed, false));
     }
 
+    let info = inspect_properties_container(&base_xml)?.ok_or_else(|| {
+        wordx_span::SpanError::XmlParse {
+            offset: base_xml.len(),
+            detail: "missing </Properties> in docProps/custom.xml".into(),
+        }
+    })?;
     let chunks = chunk_zotero_pref(&updated_pref);
     let chunk_count = chunks.len();
-    let new_props = render_property_elements(&chunks, max_other_pid + 1);
-    let close_idx =
-        base_xml
-            .rfind("</Properties>")
-            .ok_or_else(|| wordx_span::SpanError::XmlParse {
-                offset: base_xml.len(),
-                detail: "missing </Properties> in docProps/custom.xml".into(),
-            })?;
-
-    let mut patches = PatchSet::new();
-    for (_, span, _) in &pref_entries {
-        patches.delete(*span);
-    }
-    patches.insert_at(close_idx, new_props);
-    let updated = patches.apply(&base_xml)?;
+    let new_props = render_property_elements_with_prefix(
+        &chunks,
+        max_other_pid + 1,
+        &info.prop_prefix,
+        &info.vt_prefix,
+    );
+    let delete_spans: Vec<ByteSpan> = pref_entries.iter().map(|(_, sp, _)| *sp).collect();
+    let updated = insert_properties_into_xml(&base_xml, &delete_spans, &new_props, &info)?;
     verify_well_formed_xml(&updated)?;
 
     let parsed = parse_zotero_pref_xml(&updated_pref, chunk_count)?;
@@ -681,8 +695,11 @@ fn extract_zotero_pref_properties(
                 let mut pid = 0i64;
                 let mut pref_num = None;
                 for attr in e.attributes().flatten() {
-                    let val = attr.value.as_ref();
-                    match attr.key.as_ref() {
+                    let val = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| attr.value.to_string());
+                    match attr.key.local_name().as_ref() {
                         "pid" => {
                             if let Ok(p) = val.parse::<i64>() {
                                 pid = p;
@@ -706,18 +723,39 @@ fn extract_zotero_pref_properties(
             }
             Event::Empty(ref e) if e.local_name().as_ref() == "property" => {
                 let mut pid = 0i64;
-                let mut is_pref = false;
+                let mut pref_num = None;
                 for attr in e.attributes().flatten() {
-                    let val = attr.value.as_ref();
-                    if attr.key.as_ref() == "pid" {
-                        if let Ok(p) = val.parse::<i64>() {
-                            pid = p;
+                    let val = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| attr.value.to_string());
+                    match attr.key.local_name().as_ref() {
+                        "pid" => {
+                            if let Ok(p) = val.parse::<i64>() {
+                                pid = p;
+                            }
                         }
-                    } else if attr.key.as_ref() == "name" && val.starts_with("ZOTERO_PREF_") {
-                        is_pref = true;
+                        "name" => {
+                            if let Some(num) = val
+                                .strip_prefix("ZOTERO_PREF_")
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                pref_num = Some(num);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                if !is_pref {
+                if let Some(num) = pref_num {
+                    entries.push((
+                        num,
+                        ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        String::new(),
+                    ));
+                } else {
                     max_other_pid = max_other_pid.max(pid);
                 }
             }
@@ -752,32 +790,217 @@ fn extract_zotero_pref_properties(
     Ok((entries, max_other_pid))
 }
 
-fn set_has_bibliography_flag(pref_xml: &str) -> (String, bool) {
-    if pref_xml.contains(r#"hasBibliography="1""#) {
-        return (pref_xml.to_string(), false);
-    }
-    if pref_xml.contains(r#"hasBibliography="0""#) {
-        return (
-            pref_xml.replacen(r#"hasBibliography="0""#, r#"hasBibliography="1""#, 1),
-            true,
-        );
-    }
-    if let Some(pos) = pref_xml.find("<style ") {
-        let rest = &pref_xml[pos..];
-        if let Some(rel_end) = rest.find("/>").or_else(|| rest.find('>')) {
-            let ins = pos + rel_end;
-            let mut out = String::with_capacity(pref_xml.len() + 24);
-            out.push_str(&pref_xml[..ins]);
-            out.push_str(r#" hasBibliography="1""#);
-            out.push_str(&pref_xml[ins..]);
-            return (out, true);
+struct PropertiesContainerInfo {
+    prop_prefix: String,
+    vt_prefix: String,
+    has_vt_ns: bool,
+    open_tag_gt: Option<usize>,
+    close_idx: Option<usize>,
+    empty_tag_end: Option<(ByteSpan, String)>,
+}
+
+fn inspect_properties_container(xml: &str) -> Result<Option<PropertiesContainerInfo>, CiteError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut prop_prefix = String::new();
+    let mut vt_prefix = "vt".to_string();
+    let mut has_vt_ns = false;
+    let mut open_tag_gt = None;
+    let mut close_idx = None;
+    let mut empty_tag_end = None;
+    let mut depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| wordx_span::SpanError::XmlParse {
+                offset: ev_start,
+                detail: e.to_string(),
+            })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if depth == 0 && e.local_name().as_ref() == "Properties" => {
+                let qname = e.name().as_ref().to_string();
+                if let Some((pfx, _)) = qname.split_once(':') {
+                    prop_prefix = format!("{pfx}:");
+                }
+                for attr in e.attributes().flatten() {
+                    let k = attr.key.as_ref();
+                    if let Some(p) = k.strip_prefix("xmlns:") {
+                        let v = attr.value.as_ref();
+                        if v.contains("docPropsVTypes") {
+                            vt_prefix = p.to_string();
+                            has_vt_ns = true;
+                        }
+                    }
+                }
+                if xml.get(..ev_end).is_some_and(|s| s.ends_with('>')) {
+                    open_tag_gt = Some(ev_end - 1);
+                }
+                depth = 1;
+            }
+            Event::Empty(ref e) if depth == 0 && e.local_name().as_ref() == "Properties" => {
+                let qname = e.name().as_ref().to_string();
+                if let Some((pfx, _)) = qname.split_once(':') {
+                    prop_prefix = format!("{pfx}:");
+                }
+                for attr in e.attributes().flatten() {
+                    let k = attr.key.as_ref();
+                    if let Some(p) = k.strip_prefix("xmlns:") {
+                        let v = attr.value.as_ref();
+                        if v.contains("docPropsVTypes") {
+                            vt_prefix = p.to_string();
+                            has_vt_ns = true;
+                        }
+                    }
+                }
+                if xml.get(..ev_end).is_some_and(|s| s.ends_with("/>")) {
+                    empty_tag_end = Some((
+                        ByteSpan {
+                            start: ev_end - 2,
+                            end: ev_end,
+                        },
+                        qname,
+                    ));
+                }
+                break;
+            }
+            Event::Start(_) if depth > 0 => depth += 1,
+            Event::End(ref e) if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && e.local_name().as_ref() == "Properties" {
+                    close_idx = Some(ev_start);
+                    break;
+                }
+            }
+            _ => {}
         }
     }
-    (pref_xml.to_string(), false)
+
+    if close_idx.is_none() && empty_tag_end.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(PropertiesContainerInfo {
+        prop_prefix,
+        vt_prefix,
+        has_vt_ns,
+        open_tag_gt,
+        close_idx,
+        empty_tag_end,
+    }))
+}
+
+fn insert_properties_into_xml(
+    xml: &str,
+    delete_spans: &[ByteSpan],
+    new_props: &str,
+    info: &PropertiesContainerInfo,
+) -> Result<String, CiteError> {
+    let mut patches = PatchSet::new();
+    for &sp in delete_spans {
+        patches.delete(sp);
+    }
+    let vt_ns_decl = if info.has_vt_ns {
+        ""
+    } else {
+        r#" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#
+    };
+    if let Some(close_idx) = info.close_idx {
+        if !vt_ns_decl.is_empty()
+            && let Some(gt_idx) = info.open_tag_gt
+            && gt_idx < close_idx
+        {
+            patches.insert_at(gt_idx, vt_ns_decl.to_string());
+        }
+        patches.insert_at(close_idx, new_props.to_string());
+    } else if let Some((slash_span, ref qname)) = info.empty_tag_end {
+        patches.replace(slash_span, format!("{vt_ns_decl}>{new_props}</{qname}>"));
+    } else {
+        return Err(wordx_span::SpanError::XmlParse {
+            offset: xml.len(),
+            detail: "missing </Properties> in docProps/custom.xml".into(),
+        }
+        .into());
+    }
+    Ok(patches.apply(xml)?)
+}
+
+fn set_has_bibliography_flag(pref_xml: &str) -> (String, bool) {
+    let mut reader = Reader::from_str(pref_xml);
+    reader.config_mut().trim_text(false);
+    let mut style_found = false;
+    let mut already_one = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == "style" =>
+            {
+                style_found = true;
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == "hasBibliography" {
+                        let val = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| attr.value.to_string());
+                        if val.trim() == "1" {
+                            already_one = true;
+                        }
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !style_found || already_one {
+        return (pref_xml.to_string(), false);
+    }
+
+    let patch = ZoteroPrefsPatch {
+        has_bibliography: Some(true),
+        ..Default::default()
+    };
+    match apply_patch_to_zotero_pref_xml(pref_xml, &patch) {
+        Ok(updated) if updated != pref_xml => (updated, true),
+        _ => (pref_xml.to_string(), false),
+    }
 }
 
 fn has_zotero_pref(xml: &str) -> bool {
-    xml.contains(r#"name="ZOTERO_PREF_1""#) || xml.contains(r#"name="ZOTERO_PREF_""#)
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == "property" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == "name" {
+                        let val = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| attr.value.to_string());
+                        if val
+                            .strip_prefix("ZOTERO_PREF_")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .is_some()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn max_property_pid(xml: &str) -> i64 {
@@ -788,7 +1011,7 @@ fn max_property_pid(xml: &str) -> i64 {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "property" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "pid" {
+                        if attr.key.local_name().as_ref() == "pid" {
                             if let Ok(v) = attr.value.parse::<i64>() {
                                 max_pid = max_pid.max(v);
                             }
@@ -804,11 +1027,20 @@ fn max_property_pid(xml: &str) -> i64 {
 }
 
 pub(crate) fn render_property_elements(chunks: &[(String, String)], start_pid: i64) -> String {
+    render_property_elements_with_prefix(chunks, start_pid, "", "vt")
+}
+
+fn render_property_elements_with_prefix(
+    chunks: &[(String, String)],
+    start_pid: i64,
+    prop_prefix: &str,
+    vt_prefix: &str,
+) -> String {
     let mut out = String::new();
     for (idx, (name, val)) in chunks.iter().enumerate() {
         let pid = start_pid + idx as i64;
         out.push_str(&format!(
-            r#"<property fmtid="{CUSTOM_PROPS_FMTID}" pid="{pid}" name="{}"><vt:lpwstr>{}</vt:lpwstr></property>"#,
+            r#"<{prop_prefix}property fmtid="{CUSTOM_PROPS_FMTID}" pid="{pid}" name="{}"><{vt_prefix}:lpwstr>{}</{vt_prefix}:lpwstr></{prop_prefix}property>"#,
             escape_xml_attr(name),
             escape_xml_text(val)
         ));
