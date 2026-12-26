@@ -90,6 +90,7 @@ fn macos_lock_file_paths(doc_path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(test)]
 fn lock_file_path(doc_path: &Path) -> Option<PathBuf> {
     macos_lock_file_paths(doc_path).into_iter().next()
 }
@@ -581,9 +582,38 @@ impl OpenedDocGuard {
     fn close_now(&mut self) {
         if self.active {
             self.active = false;
-            let script =
-                build_close_doc_script(&self.target_abs, &self.target_raw, &self.target_name);
-            let _ = run_osascript_with_timeout(&script, Duration::from_secs(5));
+            if MacOsWordBridge.is_live() {
+                let script =
+                    build_close_doc_script(&self.target_abs, &self.target_raw, &self.target_name);
+                let _ = run_osascript_with_timeout(&script, Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_doc_with_guard(
+    abs: &Path,
+    raw_abs: &Path,
+    doc_name: &str,
+    guard: &mut OpenedDocGuard,
+) -> Result<(), BridgeError> {
+    match open_and_wait_for_doc(abs, raw_abs, doc_name) {
+        Ok(true) => {
+            guard.arm();
+            Ok(())
+        }
+        Ok(false) => {
+            guard.arm();
+            Err(BridgeError::Automation(format!(
+                "document '{doc_name}' could not be located in Microsoft Word after waiting for open"
+            )))
+        }
+        Err(e) => {
+            if !is_tcc_permission_error(&e.to_string()) {
+                guard.arm();
+            }
+            Err(e)
         }
     }
 }
@@ -642,6 +672,7 @@ end timeout"#
     )
 }
 
+#[cfg(test)]
 pub(crate) fn build_export_pdf_script(
     target_abs: &Path,
     target_raw: &Path,
@@ -768,6 +799,9 @@ struct LocateTarget {
     target_abs: PathBuf,
     target_raw: PathBuf,
     target_name: String,
+    // Declared before `_staged_guard` so Rust drops `opened_doc_guard` first,
+    // closing `targetDoc` in Word before removing any staged `.docx`.
+    opened_doc_guard: OpenedDocGuard,
     _staged_guard: Option<TempDirGuard>,
 }
 
@@ -797,7 +831,7 @@ fn prepare_locate_target(
         if !abs.exists() {
             return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
         }
-        let (open_abs, open_raw, open_name) = match stage_docx_without_dirty_fields(&abs)? {
+        match stage_docx_without_dirty_fields(&abs)? {
             Some((guard, staged_path)) => {
                 staged_guard = Some(guard);
                 let staged_abs =
@@ -810,16 +844,26 @@ fn prepare_locate_target(
                 (staged_abs, staged_path, staged_name)
             }
             None => (abs, raw_abs, doc_name),
-        };
-        let _ = open_and_wait_for_doc(&open_abs, &open_raw, &open_name)?;
-        (open_abs, open_raw, open_name)
+        }
     };
+
+    // Declared after `staged_guard` so local-var LIFO drop closes `targetDoc` before unlinking.
+    let mut opened_doc_guard = OpenedDocGuard::new(false, &target_abs, &target_raw, &target_name);
+    if !was_already_open {
+        open_doc_with_guard(
+            &target_abs,
+            &target_raw,
+            &target_name,
+            &mut opened_doc_guard,
+        )?;
+    }
 
     Ok(LocateTarget {
         was_already_open,
         target_abs,
         target_raw,
         target_name,
+        opened_doc_guard,
         _staged_guard: staged_guard,
     })
 }
@@ -1538,7 +1582,7 @@ impl WordBridge for MacOsWordBridge {
         if sanitized.is_empty() {
             return Ok(None);
         }
-        let target = prepare_locate_target(self, doc_path)?;
+        let mut target = prepare_locate_target(self, doc_path)?;
         let script = build_locate_phrase_script(
             &target.target_abs,
             &target.target_raw,
@@ -1549,15 +1593,20 @@ impl WordBridge for MacOsWordBridge {
         let out = run_osascript(&script)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        match parse_locate_phrase_output(out.status.success(), &stdout, &stderr) {
+        let first_res = parse_locate_phrase_output(out.status.success(), &stdout, &stderr);
+        if first_res.is_ok() || (out.status.success() && stdout.trim().starts_with("ERR:")) {
+            target.opened_doc_guard.disarm();
+        }
+        match first_res {
             Err(BridgeError::Automation(ref err)) if is_apple_event_1708_error(err) => {
                 let retry_phrase = shorten_for_1708_retry(&sanitized);
                 thread::sleep(Duration::from_millis(150));
                 if !target.was_already_open {
-                    let _ = open_and_wait_for_doc(
+                    open_doc_with_guard(
                         &target.target_abs,
                         &target.target_raw,
                         &target.target_name,
+                        &mut target.opened_doc_guard,
                     )?;
                 }
                 let retry_script = build_locate_phrase_script(
@@ -1570,11 +1619,17 @@ impl WordBridge for MacOsWordBridge {
                 let retry_out = run_osascript(&retry_script)?;
                 let retry_stdout = String::from_utf8_lossy(&retry_out.stdout);
                 let retry_stderr = String::from_utf8_lossy(&retry_out.stderr);
-                match parse_locate_phrase_output(
+                let retry_res = parse_locate_phrase_output(
                     retry_out.status.success(),
                     &retry_stdout,
                     &retry_stderr,
-                ) {
+                );
+                if retry_res.is_ok()
+                    || (retry_out.status.success() && retry_stdout.trim().starts_with("ERR:"))
+                {
+                    target.opened_doc_guard.disarm();
+                }
+                match retry_res {
                     Err(BridgeError::Automation(err2)) if is_apple_event_1708_error(&err2) => Err(
                         BridgeError::Automation(format_apple_event_1708_error(&err2, &sanitized)),
                     ),
@@ -1597,7 +1652,7 @@ impl WordBridge for MacOsWordBridge {
         if sanitized.iter().all(|s| s.is_empty()) {
             return Ok(vec![None; phrases.len()]);
         }
-        let target = prepare_locate_target(self, doc_path)?;
+        let mut target = prepare_locate_target(self, doc_path)?;
         let script = build_locate_phrases_script(
             &target.target_abs,
             &target.target_raw,
@@ -1610,7 +1665,11 @@ impl WordBridge for MacOsWordBridge {
         let out = run_osascript_with_timeout(&script, Duration::from_secs(timeout_secs + 2))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        parse_locate_phrases_output(out.status.success(), &stdout, &stderr, phrases)
+        let res = parse_locate_phrases_output(out.status.success(), &stdout, &stderr, phrases);
+        if res.is_ok() || (out.status.success() && stdout.trim().starts_with("ERR:")) {
+            target.opened_doc_guard.disarm();
+        }
+        res
     }
 
     fn export_pdf(&self, doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError> {
@@ -1679,23 +1738,16 @@ impl WordBridge for MacOsWordBridge {
                 // closing `targetDoc` in Microsoft Word before removing any staged `.docx`.
                 let mut opened_doc_guard =
                     OpenedDocGuard::new(false, &target_abs, &target_raw, &target_name);
-                if word_err.is_none() && !was_already_open {
-                    match open_and_wait_for_doc(&target_abs, &target_raw, &target_name) {
-                        Ok(true) => opened_doc_guard.arm(),
-                        Ok(false) => {
-                            opened_doc_guard.arm();
-                            word_err = Some(format!(
-                                "document '{target_name}' could not be located in Microsoft Word after waiting for open"
-                            ));
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if !is_tcc_permission_error(&msg) {
-                                opened_doc_guard.arm();
-                            }
-                            word_err = Some(msg);
-                        }
-                    }
+                if word_err.is_none()
+                    && !was_already_open
+                    && let Err(e) = open_doc_with_guard(
+                        &target_abs,
+                        &target_raw,
+                        &target_name,
+                        &mut opened_doc_guard,
+                    )
+                {
+                    word_err = Some(e.to_string());
                 }
 
                 if word_err.is_none() {
@@ -1804,10 +1856,7 @@ impl WordBridge for MacOsWordBridge {
         };
         let mut opened_doc_guard = OpenedDocGuard::new(false, &abs, &raw_abs, doc_name);
         if !was_already_open {
-            let opened = open_and_wait_for_doc(&abs, &raw_abs, doc_name)?;
-            if opened {
-                opened_doc_guard.arm();
-            }
+            open_doc_with_guard(&abs, &raw_abs, doc_name, &mut opened_doc_guard)?;
         }
 
         let script = build_sync_fields_script(&abs, &raw_abs, doc_name, was_already_open);
@@ -1939,20 +1988,13 @@ mod tests {
 
     #[test]
     fn builds_sandbox_safe_pdf_temp_candidates() {
-        let cands = build_pdf_temp_candidates(
-            Path::new("/tmp/a/manuscript.docx"),
-            Path::new("/tmp/b/out.pdf"),
-        );
-        assert!(
-            cands
-                .iter()
-                .any(|p| p.parent() == Some(Path::new("/tmp/b")))
-        );
-        assert!(
-            cands
-                .iter()
-                .any(|p| p.parent() == Some(Path::new("/tmp/a")))
-        );
+        let dir_a = std::env::temp_dir().join("wordx-pdf-cand-a");
+        let dir_b = std::env::temp_dir().join("wordx-pdf-cand-b");
+        let doc = dir_a.join("manuscript.docx");
+        let out = dir_b.join("out.pdf");
+        let cands = build_pdf_temp_candidates(&doc, &out);
+        assert!(cands.iter().any(|p| p.parent() == Some(dir_b.as_path())));
+        assert!(cands.iter().any(|p| p.parent() == Some(dir_a.as_path())));
         assert!(cands.iter().all(|p| {
             p.file_name()
                 .unwrap()

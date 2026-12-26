@@ -195,18 +195,25 @@ fn configure_process_group(cmd: &mut Command) {
 }
 
 #[cfg(unix)]
-fn kill_process_tree(child: &mut Child) {
-    if let Ok(pgid) = i32::try_from(child.id())
-        && pgid > 0
-    {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        const SIGKILL: i32 = 9;
-        // SAFETY: `pgid` is a live positive PID/PGID captured before `child.wait()`,
-        // and `kill(-pgid, SIGKILL)` terminates the isolated process group created by
-        // `CommandExt::process_group(0)`.
-        let _ = unsafe { kill(-pgid, SIGKILL) };
+fn capture_pgid(child: &Child) -> Option<i32> {
+    i32::try_from(child.id()).ok().filter(|&id| id > 0)
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // SAFETY: `pgid` was captured from a live child spawned with `process_group(0)`
+    // before termination/wait, and `kill(-pgid, SIGKILL)` terminates that process group.
+    let _ = unsafe { kill(-pgid, SIGKILL) };
+}
+
+#[cfg(unix)]
+fn kill_process_tree(child: &mut Child, pgid: Option<i32>) {
+    if let Some(pgid) = pgid {
+        kill_process_group(pgid);
     }
     let _ = child.kill();
 }
@@ -305,6 +312,8 @@ pub(crate) fn run_command_with_timeout_and_cap(
 
     #[cfg(windows)]
     let job = win_job::JobGuard::assign(&child);
+    #[cfg(unix)]
+    let pgid = capture_pgid(&child);
 
     let stdout_drainer = spawn_pipe_drainer(child.stdout.take(), max_bytes);
     let stderr_drainer = spawn_pipe_drainer(child.stderr.take(), max_bytes);
@@ -318,7 +327,7 @@ pub(crate) fn run_command_with_timeout_and_cap(
                     #[cfg(windows)]
                     kill_process_tree(&mut child, job.as_ref());
                     #[cfg(unix)]
-                    kill_process_tree(&mut child);
+                    kill_process_tree(&mut child, pgid);
                     #[cfg(not(any(unix, windows)))]
                     let _ = child.kill();
                     let _ = child.wait();
@@ -333,7 +342,7 @@ pub(crate) fn run_command_with_timeout_and_cap(
                 #[cfg(windows)]
                 kill_process_tree(&mut child, job.as_ref());
                 #[cfg(unix)]
-                kill_process_tree(&mut child);
+                kill_process_tree(&mut child, pgid);
                 #[cfg(not(any(unix, windows)))]
                 let _ = child.kill();
                 let _ = child.wait();
@@ -345,14 +354,24 @@ pub(crate) fn run_command_with_timeout_and_cap(
     match status {
         Ok(status) => {
             let drain_deadline = deadline.max(Instant::now() + Duration::from_millis(250));
-            let map_drain_err = |err: BridgeError| match err {
-                BridgeError::Automation(ref m) if m.contains("pipe drain timed out") => {
-                    BridgeError::Automation(format!(
-                        "Word automation timed out after {}s while draining child output (dismiss any modal dialog in Microsoft Word)",
-                        timeout.as_secs()
-                    ))
+            let map_drain_err = |err: BridgeError| {
+                #[cfg(windows)]
+                if let Some(ref job_guard) = job {
+                    job_guard.terminate();
                 }
-                other => other,
+                #[cfg(unix)]
+                if let Some(pgid) = pgid {
+                    kill_process_group(pgid);
+                }
+                match err {
+                    BridgeError::Automation(ref m) if m.contains("pipe drain timed out") => {
+                        BridgeError::Automation(format!(
+                            "Word automation timed out after {}s while draining child output (dismiss any modal dialog in Microsoft Word)",
+                            timeout.as_secs()
+                        ))
+                    }
+                    other => other,
+                }
             };
             let stdout =
                 finish_pipe_drainer(stdout_drainer, drain_deadline).map_err(map_drain_err)?;
@@ -1610,9 +1629,16 @@ mod tests {
     #[test]
     fn run_command_with_timeout_handles_detached_child_holding_pipes_past_deadline() {
         // Direct child exits immediately while leaving a grandchild holding stdout/stderr open.
-        // Pipe draining must still respect the timeout instead of hanging indefinitely.
+        // Pipe draining must respect the timeout AND terminate the grandchild process group.
+        let guard = TempDirGuard::create_unique("wordx-detached-child").unwrap();
+        let pid_file = guard.path().join("grandchild.pid");
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 15 & exit 0"]);
+        cmd.args([
+            "-c",
+            "sleep 15 & echo $! > \"$1\"; exit 0",
+            "sh",
+            &pid_file.to_string_lossy(),
+        ]);
         let started = Instant::now();
         let err = run_command_with_timeout(cmd, Duration::from_millis(120)).unwrap_err();
         assert!(
@@ -1623,6 +1649,27 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "pipe drain hung waiting for background grandchild: {:?}",
             started.elapsed()
+        );
+        let grandchild_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(!grandchild_pid.is_empty());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut still_alive = true;
+        while Instant::now() < deadline {
+            let alive = Command::new("kill")
+                .args(["-0", &grandchild_pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                still_alive = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !still_alive,
+            "detached grandchild PID {grandchild_pid} survived pipe-drain timeout"
         );
     }
 }
