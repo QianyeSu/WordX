@@ -63,9 +63,9 @@ use crate::commands::{
     apply_merge, apply_new, apply_new_from_dotx, apply_new_from_md, apply_stats_sync_app_xml,
     apply_template_fill, apply_template_inspect, apply_textbox_replace, build_inspect_report_fast,
     build_inspect_report_from_cached, build_lint_issues, build_outline_report,
-    build_read_page_with_scope, build_stats_report_with_filter, build_validate_report_from_cached,
-    commit_package, detect_package_citations, open_docx_counted, paginate_items,
-    parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
+    build_read_all_parts_page, build_read_page_with_scope, build_stats_report_with_filter,
+    build_validate_report_from_cached, commit_package, detect_package_citations, open_docx_counted,
+    paginate_items, parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
     resolve_part_path, search_docx_parts_with_scope,
 };
 use crate::config::WordxConfig;
@@ -2831,7 +2831,7 @@ fn dispatch_tool_with_opts(
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
             let view = parse_view(opt_str(args, "view"))?;
-            let part_path = resolve_part_path(opt_str(args, "part"));
+            let raw_part = opt_str(args, "part");
             let textbox_mode = opt_str(args, "textbox");
             let has_textbox_selector = opt_usize(args, "textbox_idx").is_some()
                 || opt_str(args, "textbox_id").is_some()
@@ -2839,6 +2839,38 @@ fn dispatch_tool_with_opts(
                 || opt_str(args, "textbox_anchor").is_some();
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let cached = doc_cache.get_or_load(&file)?;
+            let scope = parse_mcp_scope_query(args)?;
+            let slice_opts = ReadSliceOptions {
+                para: opt_str(args, "para"),
+                range: opt_str(args, "range"),
+                section: opt_str(args, "section"),
+                inline_tables: opt_bool(args, "inline_tables", false),
+                include_notes: opt_bool(args, "include_notes", false),
+                include_comments: opt_bool(args, "include_comments", false),
+            };
+            if raw_part
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("all"))
+            {
+                if textbox_mode.is_some() || has_textbox_selector {
+                    return Err(
+                        "wordx_read with part='all' cannot be combined with textbox selectors; specify a single part"
+                            .to_string(),
+                    );
+                }
+                let out = build_read_all_parts_page(
+                    &cached.pkg,
+                    view,
+                    &slice_opts,
+                    &scope,
+                    Some(limit),
+                    Some(offset),
+                    None,
+                    Some(max_bytes),
+                )?;
+                return serde_json::to_value(out).map_err(|e| e.to_string());
+            }
+            let part_path = resolve_part_path(raw_part);
             let mut owned_xml: Option<String> = None;
             let mut owned_idx: Option<DocumentIndex> = None;
             let (doc_xml, idx): (&str, &DocumentIndex) = if part_path == "word/document.xml" {
@@ -8612,7 +8644,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "body_only": { "type": "boolean" },
                 "headings_only": { "type": "boolean" },
                 "tables_only": { "type": "boolean" },
-                "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
+                "part": { "type": "string", "description": "Optional part: body|all|header1|footer1|footnotes|endnotes|comments|word/..." },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
                 "inline_tables": { "type": "boolean", "description": "Collapse table rows into compact pipe-delimited single items" },
                 "include_notes": { "type": "boolean", "description": "Attach referenced footnote and endnote snippets to matching paragraphs" },
@@ -22492,5 +22524,103 @@ mod tests {
             serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(list_payload["total"], 2, "{list_payload}");
+    }
+
+    #[test]
+    fn issue_413_mcp_read_part_all_streams_all_stories_and_rejects_textbox() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_413_mcp_read");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("multi_story.docx");
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Body text</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Header text</w:t></w:r></w:p></w:hdr>"#,
+        );
+        pkg.set_part_string(
+            "word/footer1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Footer text</w:t></w:r></w:p></w:ftr>"#,
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>Footnote text</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+        );
+        pkg.set_part_string(
+            "word/endnotes.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:r><w:t>Endnote text</w:t></w:r></w:p></w:endnote></w:endnotes>"#,
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1" w:author="Ed"><w:p><w:r><w:t>Comment text</w:t></w:r></w:p></w:comment></w:comments>"#,
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.to_path_buf()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let path_s = doc_path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &path_s, "part": "all" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &path_s } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &path_s, "part": "all", "textbox": "list" } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        let all_payload: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let items = all_payload["items"].as_array().unwrap();
+        let parts: Vec<&str> = items.iter().map(|i| i["part"].as_str().unwrap()).collect();
+        assert_eq!(
+            parts,
+            vec![
+                "word/document.xml",
+                "word/header1.xml",
+                "word/footer1.xml",
+                "word/footnotes.xml",
+                "word/endnotes.xml",
+                "word/comments.xml",
+            ]
+        );
+
+        let single_payload: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(single_payload["items"][0].get("part").is_none());
+
+        assert_eq!(resps[2]["result"]["isError"], true);
     }
 }
