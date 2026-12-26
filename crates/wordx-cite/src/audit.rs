@@ -10,7 +10,10 @@ use crate::CiteError;
 use crate::backend::BibEntry;
 use crate::bib_sync::contains_revision_tag;
 use crate::custom_props::read_zotero_prefs;
-use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
+use crate::detect::{
+    CitationKind, classify_instr, extract_plain_w_t, extract_zotero_json_slice,
+    innermost_enclosing_para_idx,
+};
 use crate::itemdata_sync::{is_live_zotero_uri, rewrite_live_zotero_uri_to_local};
 use crate::validate::validate_citations;
 use crate::zotero_db::{is_unsplit_cjk_personal_name, normalize_doi_value, parse_zotero_extra};
@@ -414,7 +417,11 @@ pub fn audit_citations_in_parts_with_options(
 
         for finding in scan_superscript_findings_in_part(part_name, xml, &index) {
             if finding.kind == SuperscriptIssueKind::NakedCitation {
-                bib_crosscheck.record_plain_numeric_text(&finding.text);
+                bib_crosscheck.record_plain_numeric_text(
+                    &finding.part,
+                    finding.para_idx,
+                    &finding.text,
+                );
                 naked_superscripts.push(NakedSuperscriptItem {
                     part: finding.part,
                     para_idx: finding.para_idx,
@@ -570,7 +577,11 @@ pub fn audit_citations_in_parts_with_options(
         }
 
         if !index.sdt_citation_spans.is_empty() {
-            let has_revs = index.revision_stats.ins_count + index.revision_stats.del_count > 0;
+            let has_revs = index.revision_stats.ins_count
+                + index.revision_stats.del_count
+                + index.revision_stats.move_from_count
+                + index.revision_stats.move_to_count
+                > 0;
             let enclosing_revs = if has_revs {
                 collect_sdt_enclosing_revisions(xml, &index.sdt_citation_spans)
             } else {
@@ -583,10 +594,7 @@ pub fn audit_citations_in_parts_with_options(
                 part_field_spans.push(*sdt_span);
                 let slice = sdt_span.slice(xml);
                 let plain = extract_plain_w_t(slice);
-                let para_idx = index
-                    .paragraphs
-                    .iter()
-                    .position(|p| p.span.start <= sdt_span.start && sdt_span.end <= p.span.end);
+                let para_idx = innermost_enclosing_para_idx(&index, *sdt_span);
                 bib_crosscheck.record_sdt_citation(&plain, part_name, para_idx);
                 let touches_internal_rev = contains_revision_tag(slice);
                 if in_enclosing_rev || touches_internal_rev {
@@ -989,6 +997,113 @@ fn is_affiliation_paragraph(
         && (marker_matches_byline || has_address_or_institution_structure(trimmed))
 }
 
+fn attr_w_val_matches(
+    e: &quick_xml::events::BytesStart<'_>,
+    pred: impl FnOnce(&str) -> bool,
+) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == "w:val"
+            && let Ok(val) = wordx_span::decode_attr_value(&attr)
+        {
+            return pred(val.as_ref());
+        }
+    }
+    false
+}
+
+fn scan_top_level_para_xml(
+    para_xml: &str,
+    mut on_tag: impl FnMut(&str, &quick_xml::events::BytesStart<'_>, bool, usize) -> bool,
+) -> bool {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
+    let mut rpr_change_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut run_depth = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    "w:pPrChange" if p_depth == 1 => ppr_change_depth += 1,
+                    "w:rPrChange" if p_depth == 1 => rpr_change_depth += 1,
+                    "w:del" | "w:moveFrom" if p_depth == 1 => del_depth += 1,
+                    "w:r" if p_depth == 1 && ppr_depth == 0 && del_depth == 0 => run_depth += 1,
+                    _ if p_depth == 1
+                        && ppr_change_depth == 0
+                        && rpr_change_depth == 0
+                        && del_depth == 0 =>
+                    {
+                        if on_tag(qname, e, ppr_depth > 0, run_depth) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if p_depth == 1
+                    && ppr_change_depth == 0
+                    && rpr_change_depth == 0
+                    && del_depth == 0
+                    && on_tag(e.name().as_ref(), e, ppr_depth > 0, run_depth)
+                {
+                    return true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    "w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:pPrChange" if p_depth == 1 => {
+                        ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                    }
+                    "w:rPrChange" if p_depth == 1 => {
+                        rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                    }
+                    "w:del" | "w:moveFrom" if p_depth == 1 => {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
+                    "w:r" if p_depth == 1 && ppr_depth == 0 && del_depth == 0 => {
+                        run_depth = run_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn is_body_heading_para(style: Option<&str>, para_xml: Option<&str>) -> bool {
     if let Some(st) = style {
         let sl = st.to_ascii_lowercase();
@@ -999,7 +1114,13 @@ fn is_body_heading_para(style: Option<&str>, para_xml: Option<&str>) -> bool {
             return true;
         }
     }
-    para_xml.is_some_and(|px| px.contains("<w:outlineLvl"))
+    para_xml.is_some_and(|px| {
+        scan_top_level_para_xml(px, |qname, e, in_ppr, _| {
+            qname == "w:outlineLvl"
+                && in_ppr
+                && attr_w_val_matches(e, |v| v.trim().parse::<u8>().is_ok_and(|lvl| lvl < 9))
+        })
+    })
 }
 
 fn ends_with_prose_sentence(para_text: &str) -> bool {
@@ -1454,25 +1575,22 @@ pub fn scan_superscript_findings_in_part(
         }
     }
 
-    let mut raw_balanced: Vec<ByteSpan> = index
+    let mut balanced_field_spans: Vec<ByteSpan> = index
         .fields
         .iter()
         .filter(|f| f.balanced)
         .map(|f| f.full_span)
         .collect();
-    raw_balanced.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
-    let mut balanced_field_spans: Vec<ByteSpan> = Vec::with_capacity(raw_balanced.len());
-    for sp in raw_balanced {
-        if let Some(last) = balanced_field_spans.last_mut()
-            && sp.start <= last.end
-        {
-            last.end = last.end.max(sp.end);
-            continue;
-        }
-        balanced_field_spans.push(sp);
+    balanced_field_spans.extend(index.sdt_citation_spans.iter().copied());
+    balanced_field_spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
+    let mut balanced_prefix_max_end: Vec<usize> = Vec::with_capacity(balanced_field_spans.len());
+    let mut running_max_end = 0usize;
+    for sp in &balanced_field_spans {
+        running_max_end = running_max_end.max(sp.end);
+        balanced_prefix_max_end.push(running_max_end);
     }
 
-    let citation_field_spans: Vec<ByteSpan> = index
+    let mut citation_field_spans: Vec<ByteSpan> = index
         .fields
         .iter()
         .filter(|f| {
@@ -1487,6 +1605,16 @@ pub fn scan_superscript_findings_in_part(
         })
         .map(|f| f.full_span)
         .collect();
+    citation_field_spans.extend(index.sdt_citation_spans.iter().copied());
+
+    struct ActiveSupRun {
+        start: usize,
+        ignored: bool,
+        is_superscript: bool,
+        has_note_ref: bool,
+        in_wt: bool,
+        text: String,
+    }
 
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -1498,19 +1626,20 @@ pub fn scan_superscript_findings_in_part(
     let mut active_byline_markers: HashSet<String> = HashSet::new();
     let mut last_byline_para: Option<usize> = None;
 
+    struct TxbxStoryState {
+        start: usize,
+        prev_fld_simple_depth: usize,
+        prev_math_depth: usize,
+    }
+
     let mut fallback_depth = 0usize;
     let mut ppr_depth = 0usize;
+    let mut rpr_change_depth = 0usize;
     let mut math_depth = 0usize;
     let mut del_depth = 0usize;
     let mut fld_simple_depth = 0usize;
-    let mut field_cursor = 0usize;
-
-    let mut in_run = false;
-    let mut run_start = 0usize;
-    let mut run_is_sup = false;
-    let mut run_has_note_ref = false;
-    let mut run_text = String::new();
-    let mut in_wt = false;
+    let mut txbx_story_stack: Vec<TxbxStoryState> = Vec::new();
+    let mut run_stack: Vec<ActiveSupRun> = Vec::new();
 
     let mut flush_paragraph = |p_idx: usize, para_id: Option<String>, raw_runs: Vec<RunPiece>| {
         let mut coalesced: Vec<RunPiece> = Vec::with_capacity(raw_runs.len());
@@ -1688,8 +1817,10 @@ pub fn scan_superscript_findings_in_part(
                         next_para_idx += 1;
                         let mut p_id = None;
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == "paraId" {
-                                let t = attr.value.trim();
+                            if attr.key.local_name().as_ref() == "paraId"
+                                && let Ok(decoded) = wordx_span::decode_attr_value(&attr)
+                            {
+                                let t = decoded.trim();
                                 if !t.is_empty() {
                                     p_id = Some(t.to_string());
                                 }
@@ -1698,6 +1829,7 @@ pub fn scan_superscript_findings_in_part(
                         para_stack.push((p_idx, p_id, Vec::new()));
                     }
                     "w:pPr" if !para_stack.is_empty() => ppr_depth += 1,
+                    "w:rPrChange" => rpr_change_depth += 1,
                     "m:oMath" | "m:oMathPara" => {
                         if ppr_depth == 0 && del_depth == 0 {
                             push_non_sup_barrier(&mut para_stack);
@@ -1707,34 +1839,55 @@ pub fn scan_superscript_findings_in_part(
                     "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
                         push_non_sup_barrier(&mut para_stack);
                     }
-                    "w:del" if ppr_depth == 0 => del_depth += 1,
-                    "w:fldSimple" => fld_simple_depth += 1,
-                    "w:r" if ppr_depth == 0 && del_depth == 0 => {
-                        in_run = true;
-                        run_start = ev_start;
-                        run_is_sup = false;
-                        run_has_note_ref = false;
-                        run_text.clear();
+                    "w:del" | "w:moveFrom" if ppr_depth == 0 => del_depth += 1,
+                    "w:txbxContent" => {
+                        txbx_story_stack.push(TxbxStoryState {
+                            start: ev_start,
+                            prev_fld_simple_depth: fld_simple_depth,
+                            prev_math_depth: math_depth,
+                        });
+                        fld_simple_depth = 0;
+                        math_depth = 0;
                     }
-                    "w:vertAlign" if in_run && math_depth == 0 => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:val"
-                                && attr.value.trim().eq_ignore_ascii_case("superscript")
-                            {
-                                run_is_sup = true;
-                            }
+                    "w:fldSimple" => fld_simple_depth += 1,
+                    "w:r" => {
+                        run_stack.push(ActiveSupRun {
+                            start: ev_start,
+                            ignored: ppr_depth > 0 || del_depth > 0,
+                            is_superscript: false,
+                            has_note_ref: false,
+                            in_wt: false,
+                            text: String::new(),
+                        });
+                    }
+                    "w:vertAlign"
+                        if ppr_depth == 0
+                            && del_depth == 0
+                            && rpr_change_depth == 0
+                            && math_depth == 0 =>
+                    {
+                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored)
+                            && attr_w_val_matches(e, |v| {
+                                v.trim().eq_ignore_ascii_case("superscript")
+                            })
+                        {
+                            r.is_superscript = true;
                         }
                     }
-                    "w:footnoteReference" | "w:endnoteReference" if in_run => {
-                        run_has_note_ref = true;
+                    "w:footnoteReference" | "w:endnoteReference" => {
+                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored) {
+                            r.has_note_ref = true;
+                        }
                     }
                     "w:fldChar" => {
                         if ppr_depth == 0 && del_depth == 0 {
                             push_non_sup_barrier(&mut para_stack);
                         }
                     }
-                    "w:t" if in_run && ppr_depth == 0 && del_depth == 0 => {
-                        in_wt = true;
+                    "w:t" if ppr_depth == 0 && del_depth == 0 => {
+                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored) {
+                            r.in_wt = true;
+                        }
                     }
                     _ => {}
                 }
@@ -1750,17 +1903,24 @@ pub fn scan_superscript_findings_in_part(
                     "m:oMath" | "m:oMathPara" | "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
                         push_non_sup_barrier(&mut para_stack);
                     }
-                    "w:vertAlign" if in_run && math_depth == 0 => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:val"
-                                && attr.value.trim().eq_ignore_ascii_case("superscript")
-                            {
-                                run_is_sup = true;
-                            }
+                    "w:vertAlign"
+                        if ppr_depth == 0
+                            && del_depth == 0
+                            && rpr_change_depth == 0
+                            && math_depth == 0 =>
+                    {
+                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored)
+                            && attr_w_val_matches(e, |v| {
+                                v.trim().eq_ignore_ascii_case("superscript")
+                            })
+                        {
+                            r.is_superscript = true;
                         }
                     }
-                    "w:footnoteReference" | "w:endnoteReference" if in_run => {
-                        run_has_note_ref = true;
+                    "w:footnoteReference" | "w:endnoteReference" => {
+                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored) {
+                            r.has_note_ref = true;
+                        }
                     }
                     "w:fldChar" => {
                         if ppr_depth == 0 && del_depth == 0 {
@@ -1770,12 +1930,21 @@ pub fn scan_superscript_findings_in_part(
                     _ => {}
                 }
             }
-            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
-                run_text.push_str(&e.xml10_content());
+            Ok(Event::Text(ref e)) if fallback_depth == 0 && del_depth == 0 => {
+                if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored && r.in_wt) {
+                    r.text.push_str(&e.xml10_content());
+                }
             }
-            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
-                if let Ok(t) = wordx_span::decode_general_ref(e) {
-                    run_text.push_str(&t);
+            Ok(Event::CData(ref e)) if fallback_depth == 0 && del_depth == 0 => {
+                if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored && r.in_wt) {
+                    r.text.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if fallback_depth == 0 && del_depth == 0 => {
+                if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored && r.in_wt)
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    r.text.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -1788,41 +1957,63 @@ pub fn scan_superscript_findings_in_part(
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:t" => in_wt = false,
-                    "w:r" if in_run => {
-                        if !run_text.is_empty() {
+                    "w:t" => {
+                        if let Some(r) = run_stack.last_mut() {
+                            r.in_wt = false;
+                        }
+                    }
+                    "w:r" => {
+                        if let Some(r) = run_stack.pop()
+                            && !r.ignored
+                            && !r.text.is_empty()
+                        {
                             let run_end = ev_end;
-                            while field_cursor < balanced_field_spans.len()
-                                && balanced_field_spans[field_cursor].end <= run_start
-                            {
-                                field_cursor += 1;
+                            let txbx_start = txbx_story_stack.last().map(|s| s.start);
+                            let upper =
+                                balanced_field_spans.partition_point(|sp| sp.start <= r.start);
+                            let mut in_balanced_field = false;
+                            for i in (0..upper).rev() {
+                                if balanced_prefix_max_end[i] < run_end {
+                                    break;
+                                }
+                                let sp = balanced_field_spans[i];
+                                if txbx_start.is_some_and(|tb| sp.start < tb) {
+                                    break;
+                                }
+                                if sp.start <= r.start && run_end <= sp.end {
+                                    in_balanced_field = true;
+                                    break;
+                                }
                             }
-                            let in_balanced_field = balanced_field_spans
-                                .get(field_cursor)
-                                .is_some_and(|sp| sp.start <= run_start && run_end <= sp.end);
-                            let is_sup = run_is_sup
+                            let is_sup = r.is_superscript
                                 && !in_balanced_field
                                 && fld_simple_depth == 0
                                 && math_depth == 0
-                                && !run_has_note_ref;
+                                && !r.has_note_ref;
                             if let Some((_, _, runs)) = para_stack.last_mut() {
                                 runs.push(RunPiece {
-                                    text: std::mem::take(&mut run_text),
+                                    text: r.text,
                                     is_superscript: is_sup,
                                 });
                             }
                         }
-                        in_run = false;
-                        run_is_sup = false;
-                        run_has_note_ref = false;
                     }
                     "w:fldSimple" => fld_simple_depth = fld_simple_depth.saturating_sub(1),
+                    "w:txbxContent" => {
+                        if let Some(prev) = txbx_story_stack.pop() {
+                            fld_simple_depth = prev.prev_fld_simple_depth;
+                            math_depth = prev.prev_math_depth;
+                        }
+                    }
                     "w:pPr" if !para_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:rPrChange" => rpr_change_depth = rpr_change_depth.saturating_sub(1),
                     "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
                     "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
                         push_non_sup_barrier(&mut para_stack);
                     }
-                    "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" if ppr_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
                     "w:p" => {
                         if let Some((p_idx, p_id, runs)) = para_stack.pop() {
                             flush_paragraph(p_idx, p_id, runs);
@@ -2777,6 +2968,7 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
     let mut reader = Reader::from_str(xml);
     let mut ins_depth = 0usize;
     let mut del_depth = 0usize;
+    let mut fallback_depth = 0usize;
     let mut seen: BTreeSet<usize> = BTreeSet::new();
 
     loop {
@@ -2784,8 +2976,10 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "w:ins" => ins_depth += 1,
-                "w:del" => del_depth += 1,
+                "mc:Fallback" => fallback_depth += 1,
+                _ if fallback_depth > 0 => {}
+                "w:ins" | "w:moveTo" => ins_depth += 1,
+                "w:del" | "w:moveFrom" => del_depth += 1,
                 "w:sdt" => {
                     if let Some(&idx) = start_to_idx.get(&pos) {
                         out[idx] = ins_depth > 0 || del_depth > 0;
@@ -2797,7 +2991,7 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
                 }
                 _ => {}
             },
-            Ok(Event::Empty(ref e)) => {
+            Ok(Event::Empty(ref e)) if fallback_depth == 0 => {
                 if e.name().as_ref() == "w:sdt" {
                     if let Some(&idx) = start_to_idx.get(&pos) {
                         out[idx] = ins_depth > 0 || del_depth > 0;
@@ -2809,37 +3003,12 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
                 }
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                "w:ins" => ins_depth = ins_depth.saturating_sub(1),
-                "w:del" => del_depth = del_depth.saturating_sub(1),
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                _ if fallback_depth > 0 => {}
+                "w:ins" | "w:moveTo" => ins_depth = ins_depth.saturating_sub(1),
+                "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
                 _ => {}
             },
-            _ => {}
-        }
-    }
-    out
-}
-
-fn extract_plain_w_t(fragment: &str) -> String {
-    let mut out = String::new();
-    let mut reader = Reader::from_str(fragment);
-    let mut in_t = false;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "w:t" => {
-                in_t = true;
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "w:t" => {
-                in_t = false;
-            }
-            Ok(Event::Text(ref e)) if in_t => {
-                out.push_str(&e.xml10_content());
-            }
-            Ok(Event::GeneralRef(ref e)) if in_t => {
-                if let Ok(t) = wordx_span::decode_general_ref(e) {
-                    out.push_str(&t);
-                }
-            }
             _ => {}
         }
     }
@@ -3869,14 +4038,14 @@ impl BibCrossCheckTracker {
         }
     }
 
-    fn record_plain_numeric_text(&mut self, text: &str) {
+    fn record_plain_numeric_text(&mut self, part_name: &str, para_idx: Option<usize>, text: &str) {
         for n in parse_numeric_citation_indices(text) {
             self.all_cited_numeric_indices.insert(n);
             self.plain_numeric_indices
                 .entry(n)
                 .or_insert_with(|| CitationLocation {
-                    part: "word/document.xml".to_string(),
-                    para_idx: None,
+                    part: part_name.to_string(),
+                    para_idx,
                     field_index: None,
                     citation_id: None,
                 });
@@ -4855,6 +5024,7 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
     let mut ppr_depth = 0usize;
+    let mut txbx_depth = 0usize;
 
     loop {
         match reader.read_event() {
@@ -4868,9 +5038,16 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 match qn.as_ref() {
                     "w:pPr" => ppr_depth += 1,
-                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:del" | "w:moveFrom" if ppr_depth == 0 => del_depth += 1,
                     "w:t" if ppr_depth == 0 && del_depth == 0 => in_wt = true,
                     "w:br" if ppr_depth == 0 && del_depth == 0 => {
                         let t = cur.trim();
@@ -4882,7 +5059,9 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
                     _ => {}
                 }
             }
-            Ok(Event::Empty(ref e)) if fallback_depth == 0 && del_depth == 0 && ppr_depth == 0 => {
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0 && del_depth == 0 && ppr_depth == 0 && txbx_depth == 0 =>
+            {
                 match e.name().as_ref() {
                     "w:br" | "w:cr" | "w:p" => {
                         let t = cur.trim();
@@ -4897,10 +5076,19 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
                     _ => {}
                 }
             }
-            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::Text(ref e))
+                if in_wt && fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 =>
+            {
                 cur.push_str(&e.xml10_content());
             }
-            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::CData(ref e))
+                if in_wt && fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 =>
+            {
+                cur.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(ref e))
+                if in_wt && fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 =>
+            {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
                     cur.push_str(&t);
                 }
@@ -4914,10 +5102,19 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 match qn.as_ref() {
                     "w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
                     "w:t" => in_wt = false,
-                    "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" if ppr_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
                     "w:p" => {
                         in_wt = false;
                         let t = cur.trim();
@@ -5433,6 +5630,7 @@ fn extract_paragraph_text_outside_fields(
     let mut in_wt = false;
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
+    let mut txbx_depth = 0usize;
 
     loop {
         let pos = reader.buffer_position() as usize;
@@ -5448,8 +5646,15 @@ fn extract_paragraph_text_outside_fields(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 match qn.as_ref() {
-                    "w:del" => del_depth += 1,
+                    "w:del" | "w:moveFrom" => del_depth += 1,
                     "w:t" if del_depth == 0 => {
                         let inside_field = field_spans
                             .iter()
@@ -5461,10 +5666,19 @@ fn extract_paragraph_text_outside_fields(
                     _ => {}
                 }
             }
-            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::Text(ref e))
+                if in_wt && fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 =>
+            {
                 out.push_str(&e.xml10_content());
             }
-            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+            Ok(Event::CData(ref e))
+                if in_wt && fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 =>
+            {
+                out.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(ref e))
+                if in_wt && fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 =>
+            {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
                     out.push_str(&t);
                 }
@@ -5478,9 +5692,16 @@ fn extract_paragraph_text_outside_fields(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 match qn.as_ref() {
                     "w:t" => in_wt = false,
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
                     _ => {}
                 }
             }
@@ -5642,7 +5863,12 @@ fn is_post_ref_byline_or_affiliation(text: &str, para_xml: &str) -> bool {
         return false;
     }
     // Author byline after numbered references: e.g. "ZHANG San^1, LI Si^2*" or "Zhang San1, Li Si2*"
-    if para_xml.contains(r#"w:val="superscript""#) {
+    if scan_top_level_para_xml(para_xml, |qname, e, in_ppr, run_depth| {
+        qname == "w:vertAlign"
+            && !in_ppr
+            && run_depth > 0
+            && attr_w_val_matches(e, |v| v.trim().eq_ignore_ascii_case("superscript"))
+    }) {
         return true;
     }
     let has_corr_or_aff_digits = trimmed.chars().any(is_corresponding_marker)
@@ -7409,5 +7635,96 @@ mod tests {
             .map(|f| (f.para_idx, f.text.as_str()))
             .collect();
         assert_eq!(naked, vec![(Some(2), "12")], "{findings:?}");
+    }
+
+    #[test]
+    fn issue_428_structured_heading_byline_bibl_and_sdt_revision_helpers() {
+        // 1. is_body_heading_para must ignore pPrChange, rPrChange, mc:Fallback, del, txbxContent, and outlineLvl=9.
+        assert!(!is_body_heading_para(
+            None,
+            Some(
+                r#"<w:p><w:pPr><w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>"#
+            )
+        ));
+        assert!(!is_body_heading_para(
+            None,
+            Some(
+                r#"<w:p><w:pPr><mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback><w:outlineLvl w:val="0"/></mc:Fallback></mc:AlternateContent></w:pPr></w:p>"#
+            )
+        ));
+        assert!(!is_body_heading_para(
+            None,
+            Some(r#"<w:p><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:p>"#)
+        ));
+        assert!(!is_body_heading_para(
+            None,
+            Some(r#"<w:p><w:pPr><w:outlineLvl w:val="&#x39;"/></w:pPr></w:p>"#)
+        ));
+        assert!(!is_body_heading_para(
+            None,
+            Some(
+                r#"<w:p><w:r><w:drawing><wps:txbx><w:txbxContent><w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:p></w:txbxContent></wps:txbx></w:drawing></w:r></w:p>"#
+            )
+        ));
+        assert!(is_body_heading_para(
+            None,
+            Some(r#"<w:p><w:pPr><w:outlineLvl w:val="&#x30;"/></w:pPr></w:p>"#)
+        ));
+
+        // 2. is_post_ref_byline_or_affiliation must ignore pPrChange, rPrChange, mc:Fallback, del, moveFrom, txbxContent.
+        assert!(!is_post_ref_byline_or_affiliation(
+            "Smith J",
+            r#"<w:p><w:r><w:rPr><w:rPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:rPrChange></w:rPr><w:t>Smith J</w:t></w:r></w:p>"#
+        ));
+        assert!(!is_post_ref_byline_or_affiliation(
+            "Smith J",
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r></mc:Fallback></mc:AlternateContent><w:r><w:t>Smith J</w:t></w:r></w:p>"#
+        ));
+        assert!(!is_post_ref_byline_or_affiliation(
+            "Smith J",
+            r#"<w:p><w:del w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:delText>1</w:delText></w:r></w:del><w:r><w:t>Smith J</w:t></w:r></w:p>"#
+        ));
+        assert!(!is_post_ref_byline_or_affiliation(
+            "Smith J",
+            r#"<w:p><w:pPr><w:pPrChange w:id="3" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Smith J</w:t></w:r></w:p>"#
+        ));
+        assert!(is_post_ref_byline_or_affiliation(
+            "Smith J",
+            r#"<w:p><w:r><w:t>Smith J</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="&#x73;uperscript"/></w:rPr><w:t>1</w:t></w:r></w:p>"#
+        ));
+
+        // 3. extract_rendered_bibl_lines & extract_paragraph_text_outside_fields skip <w:moveFrom> & <w:txbxContent>.
+        let bibl_frag = concat!(
+            r#"<w:r><w:t>[1] Alpha A. (2020).</w:t></w:r>"#,
+            r#"<w:moveFrom w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>OLD</w:t></w:r></w:moveFrom>"#,
+            r#"<w:r><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box Line</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></w:r>"#,
+        );
+        assert_eq!(
+            extract_rendered_bibl_lines(bibl_frag),
+            vec!["[1] Alpha A. (2020).".to_string()]
+        );
+
+        let para_frag = concat!(
+            r#"<w:p><w:r><w:t>Body</w:t></w:r>"#,
+            r#"<w:moveFrom w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t> Moved</w:t></w:r></w:moveFrom>"#,
+            r#"<w:r><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t> Box</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></w:r></w:p>"#,
+        );
+        assert_eq!(
+            extract_paragraph_text_outside_fields(para_frag, 0, &[]),
+            "Body"
+        );
+
+        // 4. collect_sdt_enclosing_revisions detects <w:moveFrom> and <w:moveTo>.
+        let move_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:moveFrom w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sdt><w:sdtPr><w:tag w:val="MENDELEY_CITATION_v3_a"/></w:sdtPr><w:sdtContent><w:r><w:t>(A)</w:t></w:r></w:sdtContent></w:sdt></w:moveFrom></w:p>"#,
+            r#"<w:p><w:moveTo w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sdt><w:sdtPr><w:tag w:val="MENDELEY_CITATION_v3_b"/></w:sdtPr><w:sdtContent><w:r><w:t>(B)</w:t></w:r></w:sdtContent></w:sdt></w:moveTo></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let move_idx = DocumentIndex::parse(move_doc).unwrap();
+        assert_eq!(
+            collect_sdt_enclosing_revisions(move_doc, &move_idx.sdt_citation_spans),
+            vec![true, true]
+        );
     }
 }
