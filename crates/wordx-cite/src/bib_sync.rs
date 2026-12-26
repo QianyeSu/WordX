@@ -3711,37 +3711,251 @@ fn strip_sect_pr(ppr_xml: &str) -> String {
     strip_ppr_child_element(ppr_xml, "w:sectPr")
 }
 
-fn ensure_ppr_snap_to_grid_zero(ppr_xml: &str) -> String {
-    let trimmed = ppr_xml.trim();
-    if trimmed.is_empty() || trimmed == "<w:pPr/>" {
-        return r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#.to_string();
-    }
-    if trimmed.contains("<w:snapToGrid") {
-        return ppr_xml.to_string();
-    }
-    const AFTER_SNAP_TO_GRID: &[&str] = &[
-        "<w:spacing",
-        "<w:ind",
-        "<w:contextualSpacing",
-        "<w:mirrorIndents",
-        "<w:suppressOverlap",
-        "<w:jc",
-        "<w:textDirection",
-        "<w:textAlignment",
-        "<w:textboxTightWrap",
-        "<w:outlineLvl",
-        "<w:divId",
-        "<w:cnfStyle",
-        "<w:rPr",
-        "<w:sectPr",
-        "</w:pPr>",
-    ];
-    let mut insert_at = ppr_xml.len();
-    for marker in AFTER_SNAP_TO_GRID {
-        if let Some(pos) = ppr_xml.find(marker) {
-            insert_at = insert_at.min(pos);
+struct DirectChildSlot {
+    root_is_empty: bool,
+    root_open_end: usize,
+    root_close_start: usize,
+    target_span: Option<ByteSpan>,
+    earliest_after: Option<usize>,
+}
+
+fn scan_direct_child_slot(
+    xml: &str,
+    root_tag: &str,
+    target_tag: &str,
+    after_tags: &[&str],
+) -> Option<DirectChildSlot> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut root_seen = false;
+    let mut root_open_end = 0usize;
+    let mut root_close_start = xml.len();
+    let mut open_target: Option<(usize, usize)> = None;
+    let mut target_span: Option<ByteSpan> = None;
+    let mut earliest_after: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                depth += 1;
+                if !root_seen {
+                    if depth == 1 && qn.as_ref() == root_tag {
+                        root_seen = true;
+                        root_open_end = ev_end;
+                    }
+                    continue;
+                }
+                if depth == 2 {
+                    let qname = qn.as_ref();
+                    if qname == target_tag && target_span.is_none() && open_target.is_none() {
+                        open_target = Some((ev_start, depth));
+                    } else if after_tags.contains(&qname) {
+                        earliest_after = Some(earliest_after.map_or(ev_start, |p| p.min(ev_start)));
+                    }
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if !root_seen {
+                    if depth == 0 && qname == root_tag {
+                        let close_start = ev_end.saturating_sub(2);
+                        return Some(DirectChildSlot {
+                            root_is_empty: true,
+                            root_open_end: ev_end,
+                            root_close_start: close_start,
+                            target_span: None,
+                            earliest_after: None,
+                        });
+                    }
+                    continue;
+                }
+                if depth == 1 {
+                    if qname == target_tag && target_span.is_none() && open_target.is_none() {
+                        target_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    } else if after_tags.contains(&qname) {
+                        earliest_after = Some(earliest_after.map_or(ev_start, |p| p.min(ev_start)));
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                if let Some((s, d)) = open_target
+                    && d == closing_depth
+                    && qn.as_ref() == target_tag
+                {
+                    open_target = None;
+                    target_span = Some(ByteSpan {
+                        start: s,
+                        end: ev_end,
+                    });
+                } else if root_seen && closing_depth == 1 && qn.as_ref() == root_tag {
+                    root_close_start = ev_start;
+                    break;
+                }
+            }
+            _ => {}
         }
     }
+
+    root_seen.then_some(DirectChildSlot {
+        root_is_empty: false,
+        root_open_end,
+        root_close_start,
+        target_span,
+        earliest_after,
+    })
+}
+
+fn find_style_span_by_id(styles_xml: &str, target_id: &str) -> Option<ByteSpan> {
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut match_depth: Option<(usize, usize)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                depth += 1;
+                if match_depth.is_none()
+                    && qn.as_ref() == "w:style"
+                    && e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "w:styleId"
+                            && wordx_span::decode_attr_value(&a)
+                                .is_ok_and(|v| v.as_ref() == target_id)
+                    })
+                {
+                    match_depth = Some((ev_start, depth));
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || match_depth.is_some() {
+                    continue;
+                }
+                if e.name().as_ref() == "w:style"
+                    && e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "w:styleId"
+                            && wordx_span::decode_attr_value(&a)
+                                .is_ok_and(|v| v.as_ref() == target_id)
+                    })
+                {
+                    return Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                if let Some((start, d)) = match_depth
+                    && d == closing_depth
+                    && qn.as_ref() == "w:style"
+                {
+                    return Some(ByteSpan { start, end: ev_end });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn ensure_ppr_snap_to_grid_zero(ppr_xml: &str) -> String {
+    if ppr_xml.trim().is_empty() {
+        return r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#.to_string();
+    }
+    const AFTER_SNAP_TO_GRID: &[&str] = &[
+        "w:spacing",
+        "w:ind",
+        "w:contextualSpacing",
+        "w:mirrorIndents",
+        "w:suppressOverlap",
+        "w:jc",
+        "w:textDirection",
+        "w:textAlignment",
+        "w:textboxTightWrap",
+        "w:outlineLvl",
+        "w:divId",
+        "w:cnfStyle",
+        "w:rPr",
+        "w:sectPr",
+        "w:pPrChange",
+    ];
+    let Some(slot) = scan_direct_child_slot(ppr_xml, "w:pPr", "w:snapToGrid", AFTER_SNAP_TO_GRID)
+    else {
+        return ppr_xml.to_string();
+    };
+    if slot.target_span.is_some() {
+        return ppr_xml.to_string();
+    }
+    if slot.root_is_empty
+        && ppr_xml
+            .as_bytes()
+            .get(slot.root_close_start..slot.root_open_end)
+            == Some(b"/>")
+    {
+        let mut out = String::with_capacity(ppr_xml.len() + 32);
+        out.push_str(&ppr_xml[..slot.root_close_start]);
+        out.push_str(r#"><w:snapToGrid w:val="0"/></w:pPr>"#);
+        out.push_str(&ppr_xml[slot.root_open_end..]);
+        return out;
+    }
+    let insert_at = slot.earliest_after.unwrap_or(slot.root_close_start);
     let mut out = String::with_capacity(ppr_xml.len() + 24);
     out.push_str(&ppr_xml[..insert_at]);
     out.push_str(r#"<w:snapToGrid w:val="0"/>"#);
@@ -3756,31 +3970,27 @@ fn patch_para_snap_to_grid_zero(
     patches: &mut PatchSet,
 ) {
     let para_xml = para_span.slice(part_xml);
-    if let Some(ppr_start) = para_xml.find("<w:pPr") {
-        let after_ppr = &para_xml[ppr_start..];
-        let Some(tag_close) = after_ppr.find('>') else {
-            return;
-        };
-        let ppr_end = if after_ppr.as_bytes().get(tag_close.saturating_sub(1)) == Some(&b'/') {
-            ppr_start + tag_close + 1
-        } else if let Some(close_rel) = after_ppr.find("</w:pPr>") {
-            ppr_start + close_rel + "</w:pPr>".len()
-        } else {
-            return;
-        };
-        let abs_start = para_span.start + ppr_start;
-        let abs_end = para_span.start + ppr_end;
-        if abs_end <= max_end && !para_xml[ppr_start..ppr_end].contains("<w:snapToGrid") {
-            patches.replace(
-                ByteSpan {
-                    start: abs_start,
-                    end: abs_end,
-                },
-                ensure_ppr_snap_to_grid_zero(&para_xml[ppr_start..ppr_end]),
-            );
+    let Some(slot) = scan_direct_child_slot(para_xml, "w:p", "w:pPr", &[]) else {
+        return;
+    };
+    if let Some(rel_ppr) = slot.target_span {
+        let abs_start = para_span.start + rel_ppr.start;
+        let abs_end = para_span.start + rel_ppr.end;
+        if abs_end <= max_end {
+            let orig = rel_ppr.slice(para_xml);
+            let updated = ensure_ppr_snap_to_grid_zero(orig);
+            if updated != orig {
+                patches.replace(
+                    ByteSpan {
+                        start: abs_start,
+                        end: abs_end,
+                    },
+                    updated,
+                );
+            }
         }
-    } else if let Some(open_end) = para_xml.find('>') {
-        let abs_pos = para_span.start + open_end + 1;
+    } else if !slot.root_is_empty {
+        let abs_pos = para_span.start + slot.root_open_end;
         if abs_pos <= max_end {
             patches.replace(
                 ByteSpan {
@@ -3794,49 +4004,41 @@ fn patch_para_snap_to_grid_zero(
 }
 
 fn patch_bibliography_style_snap_to_grid(styles_xml: &str) -> Option<String> {
-    let id_pos = styles_xml
-        .find(r#"w:styleId="Bibliography""#)
-        .or_else(|| styles_xml.find(r#"w:styleId='Bibliography'"#))?;
-    let style_start = styles_xml[..id_pos].rfind("<w:style")?;
-    let style_close_rel = styles_xml[style_start..].find("</w:style>")?;
-    let style_end = style_start + style_close_rel + "</w:style>".len();
-    let style_slice = &styles_xml[style_start..style_end];
-    if style_slice.contains("<w:snapToGrid") {
-        return None;
-    }
+    let style_span = find_style_span_by_id(styles_xml, "Bibliography")?;
+    let style_slice = style_span.slice(styles_xml);
+    const AFTER_STYLE_PPR: &[&str] = &["w:rPr", "w:tblPr", "w:trPr", "w:tcPr", "w:tblStylePr"];
+    let slot = scan_direct_child_slot(style_slice, "w:style", "w:pPr", AFTER_STYLE_PPR)?;
 
     let mut patches = PatchSet::new();
-    if let Some(ppr_rel) = style_slice.find("<w:pPr") {
-        let after = &style_slice[ppr_rel..];
-        let close = after.find('>')?;
-        let ppr_end_rel = if after.as_bytes().get(close.saturating_sub(1)) == Some(&b'/') {
-            ppr_rel + close + 1
-        } else {
-            ppr_rel + after.find("</w:pPr>")? + "</w:pPr>".len()
-        };
+    if let Some(rel_ppr) = slot.target_span {
+        let orig = rel_ppr.slice(style_slice);
+        let updated = ensure_ppr_snap_to_grid_zero(orig);
+        if updated == orig {
+            return None;
+        }
         patches.replace(
             ByteSpan {
-                start: style_start + ppr_rel,
-                end: style_start + ppr_end_rel,
+                start: style_span.start + rel_ppr.start,
+                end: style_span.start + rel_ppr.end,
             },
-            ensure_ppr_snap_to_grid_zero(&style_slice[ppr_rel..ppr_end_rel]),
+            updated,
+        );
+    } else if slot.root_is_empty
+        && style_slice
+            .as_bytes()
+            .get(slot.root_close_start..slot.root_open_end)
+            == Some(b"/>")
+    {
+        patches.replace(
+            ByteSpan {
+                start: style_span.start + slot.root_close_start,
+                end: style_span.start + slot.root_open_end,
+            },
+            r#"><w:pPr><w:snapToGrid w:val="0"/></w:pPr></w:style>"#,
         );
     } else {
-        const AFTER_STYLE_PPR: &[&str] = &[
-            "<w:rPr",
-            "<w:tblPr",
-            "<w:trPr",
-            "<w:tcPr",
-            "<w:tblStylePr",
-            "</w:style>",
-        ];
-        let mut insert_rel = style_slice.len();
-        for marker in AFTER_STYLE_PPR {
-            if let Some(pos) = style_slice.find(marker) {
-                insert_rel = insert_rel.min(pos);
-            }
-        }
-        let ins = style_start + insert_rel;
+        let insert_rel = slot.earliest_after.unwrap_or(slot.root_close_start);
+        let ins = style_span.start + insert_rel;
         patches.replace(
             ByteSpan {
                 start: ins,
@@ -6915,6 +7117,55 @@ mod tests {
             .unwrap();
         let rpr_pos = updated_styles.find("<w:rPr>").unwrap();
         assert!(name_pos < based_pos && based_pos < ppr_pos && ppr_pos < rpr_pos);
+    }
+
+    #[test]
+    fn snap_to_grid_helpers_ignore_ppr_change_and_mc_fallback_and_handle_self_closing_ppr() {
+        let ppr_with_change = concat!(
+            r#"<w:pPr><w:pStyle w:val="Bibliography"/>"#,
+            r#"<w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:snapToGrid w:val="1"/><w:spacing w:line="240"/></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr>"#,
+        );
+        let updated_ppr = ensure_ppr_snap_to_grid_zero(ppr_with_change);
+        let snap_pos = updated_ppr.find(r#"<w:snapToGrid w:val="0"/>"#).unwrap();
+        let change_pos = updated_ppr.find("<w:pPrChange").unwrap();
+        assert!(snap_pos < change_pos);
+        verify_well_formed_xml(&updated_ppr).unwrap();
+
+        let self_closing = ensure_ppr_snap_to_grid_zero(r#"<w:pPr w:rsidR="0012"/>"#);
+        assert_eq!(
+            self_closing,
+            r#"<w:pPr w:rsidR="0012"><w:snapToGrid w:val="0"/></w:pPr>"#
+        );
+
+        let para_xml = concat!(
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>x</w:t></w:r></mc:Choice>"#,
+            r#"<mc:Fallback><w:p><w:pPr><w:snapToGrid w:val="1"/></w:pPr></w:p></mc:Fallback></mc:AlternateContent>"#,
+            r#"<w:r><w:t>body</w:t></w:r></w:p>"#,
+        );
+        let mut patches = PatchSet::new();
+        patch_para_snap_to_grid_zero(
+            para_xml,
+            ByteSpan {
+                start: 0,
+                end: para_xml.len(),
+            },
+            para_xml.len(),
+            &mut patches,
+        );
+        let patched_para = patches.apply(para_xml).unwrap();
+        assert!(patched_para.starts_with(r#"<w:p><w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#));
+        verify_well_formed_xml(&patched_para).unwrap();
+
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/>"#,
+            r#"<w:pPr><w:pPrChange w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:snapToGrid w:val="1"/></w:pPr></w:pPrChange></w:pPr>"#,
+            r#"<w:tblStylePr w:type="firstRow"><w:pPr><w:snapToGrid w:val="1"/></w:pPr></w:tblStylePr>"#,
+            r#"</w:style></w:styles>"#,
+        );
+        let updated_styles = patch_bibliography_style_snap_to_grid(styles).unwrap();
+        assert!(updated_styles.contains(r#"<w:pPr><w:snapToGrid w:val="0"/><w:pPrChange"#));
     }
 
     #[test]

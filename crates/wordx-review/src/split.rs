@@ -939,6 +939,69 @@ fn build_slice_document_xml(
     Ok(cleaned)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrossMarkerKind {
+    BmStart,
+    BmEnd,
+    CmStart,
+    CmEnd,
+}
+
+impl CrossMarkerKind {
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "w:bookmarkStart" => Some(Self::BmStart),
+            "w:bookmarkEnd" => Some(Self::BmEnd),
+            "w:commentRangeStart" => Some(Self::CmStart),
+            "w:commentRangeEnd" => Some(Self::CmEnd),
+            _ => None,
+        }
+    }
+
+    fn tag_name(self) -> &'static str {
+        match self {
+            Self::BmStart => "w:bookmarkStart",
+            Self::BmEnd => "w:bookmarkEnd",
+            Self::CmStart => "w:commentRangeStart",
+            Self::CmEnd => "w:commentRangeEnd",
+        }
+    }
+}
+
+fn extract_marker_kind_and_id(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Option<(CrossMarkerKind, String)> {
+    let kind = CrossMarkerKind::from_tag(e.name().as_ref())?;
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == "w:id" {
+            let id = attr.value.to_string();
+            if !id.is_empty() {
+                return Some((kind, id));
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn push_marker_span(
+    kind: CrossMarkerKind,
+    id: String,
+    span: ByteSpan,
+    bm_starts: &mut HashMap<String, Vec<ByteSpan>>,
+    bm_ends: &mut HashMap<String, Vec<ByteSpan>>,
+    cm_starts: &mut HashMap<String, Vec<ByteSpan>>,
+    cm_ends: &mut HashMap<String, Vec<ByteSpan>>,
+) {
+    let target_map = match kind {
+        CrossMarkerKind::BmStart => bm_starts,
+        CrossMarkerKind::BmEnd => bm_ends,
+        CrossMarkerKind::CmStart => cm_starts,
+        CrossMarkerKind::CmEnd => cm_ends,
+    };
+    target_map.entry(id).or_default().push(span);
+}
+
 /// Removes unpaired `<w:bookmarkStart>` / `<w:bookmarkEnd>` and unpaired
 /// `<w:commentRangeStart>` / `<w:commentRangeEnd>` tags caused by slicing across paragraphs.
 fn strip_dangling_cross_boundary_markers(doc_xml: &str) -> Result<String, ReviewError> {
@@ -949,6 +1012,8 @@ fn strip_dangling_cross_boundary_markers(doc_xml: &str) -> Result<String, Review
     let mut bm_ends: HashMap<String, Vec<ByteSpan>> = HashMap::new();
     let mut cm_starts: HashMap<String, Vec<ByteSpan>> = HashMap::new();
     let mut cm_ends: HashMap<String, Vec<ByteSpan>> = HashMap::new();
+    let mut open_markers: Vec<(CrossMarkerKind, String, usize, usize)> = Vec::new();
+    let mut depth = 0usize;
     let mut fallback_depth = 0usize;
 
     loop {
@@ -968,37 +1033,55 @@ fn strip_dangling_cross_boundary_markers(doc_xml: &str) -> Result<String, Review
                 if fallback_depth > 0 {
                     continue;
                 }
-                record_marker_tag(
-                    e,
-                    ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    },
-                    &mut bm_starts,
-                    &mut bm_ends,
-                    &mut cm_starts,
-                    &mut cm_ends,
-                );
+                depth += 1;
+                if let Some((kind, id)) = extract_marker_kind_and_id(e) {
+                    open_markers.push((kind, id, ev_start, depth));
+                }
             }
             Event::Empty(ref e) => {
                 if fallback_depth > 0 {
                     continue;
                 }
-                record_marker_tag(
-                    e,
-                    ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    },
-                    &mut bm_starts,
-                    &mut bm_ends,
-                    &mut cm_starts,
-                    &mut cm_ends,
-                );
+                if let Some((kind, id)) = extract_marker_kind_and_id(e) {
+                    push_marker_span(
+                        kind,
+                        id,
+                        ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        &mut bm_starts,
+                        &mut bm_ends,
+                        &mut cm_starts,
+                        &mut cm_ends,
+                    );
+                }
             }
             Event::End(ref e) => {
-                if e.name().as_ref() == "mc:Fallback" {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                if let Some(pos) = open_markers
+                    .iter()
+                    .rposition(|(k, _, _, d)| *d == closing_depth && k.tag_name() == qn.as_ref())
+                {
+                    let (kind, id, start, _) = open_markers.remove(pos);
+                    push_marker_span(
+                        kind,
+                        id,
+                        ByteSpan { start, end: ev_end },
+                        &mut bm_starts,
+                        &mut bm_ends,
+                        &mut cm_starts,
+                        &mut cm_ends,
+                    );
                 }
             }
             _ => {}
@@ -1013,36 +1096,6 @@ fn strip_dangling_cross_boundary_markers(doc_xml: &str) -> Result<String, Review
     }
     let updated = patches.apply(doc_xml)?;
     Ok(updated)
-}
-
-fn record_marker_tag(
-    e: &quick_xml::events::BytesStart<'_>,
-    span: ByteSpan,
-    bm_starts: &mut HashMap<String, Vec<ByteSpan>>,
-    bm_ends: &mut HashMap<String, Vec<ByteSpan>>,
-    cm_starts: &mut HashMap<String, Vec<ByteSpan>>,
-    cm_ends: &mut HashMap<String, Vec<ByteSpan>>,
-) {
-    let qn = e.name();
-    let target_map = match qn.as_ref() {
-        "w:bookmarkStart" => Some(bm_starts),
-        "w:bookmarkEnd" => Some(bm_ends),
-        "w:commentRangeStart" => Some(cm_starts),
-        "w:commentRangeEnd" => Some(cm_ends),
-        _ => None,
-    };
-    let Some(map) = target_map else {
-        return;
-    };
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == "w:id" {
-            let id = attr.value.to_string();
-            if !id.is_empty() {
-                map.entry(id).or_default().push(span);
-            }
-            break;
-        }
-    }
 }
 
 fn collect_unpaired_spans(
@@ -1784,5 +1837,66 @@ mod tests {
         assert_eq!(rng_rep.chunks_created, 2);
         assert_eq!(rng_outs[0].info.para_count, 2);
         assert_eq!(rng_outs[1].info.para_count, 3);
+    }
+
+    #[test]
+    fn strip_dangling_cross_boundary_markers_removes_full_paired_tags() {
+        let mut src = seed_rich_pkg();
+        src.set_str(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="1"/></w:pPr>"#,
+                r#"<w:bookmarkStart w:id="99" w:name="_GoBack"></w:bookmarkStart>"#,
+                r#"<w:commentRangeStart w:id="10"></w:commentRangeStart>"#,
+                r#"<w:bookmarkStart w:id="1" w:name="local"></w:bookmarkStart>"#,
+                r#"<w:r><w:t>Chapter One</w:t></w:r>"#,
+                r#"<w:bookmarkEnd w:id="1"></w:bookmarkEnd>"#,
+                r#"</w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="1"/></w:pPr>"#,
+                r#"<w:r><w:t>Chapter Two</w:t></w:r>"#,
+                r#"<w:bookmarkEnd w:id="99"></w:bookmarkEnd>"#,
+                r#"<w:commentRangeEnd w:id="10"></w:commentRangeEnd>"#,
+                r#"</w:p>"#,
+                r#"<w:sectPr/>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+
+        let (rep, outs) = split_package(
+            &src,
+            &SplitOptions {
+                by: Some(SplitByKind::Heading1),
+                ranges: None,
+                prefix: "paired".to_string(),
+            },
+            || Ok(src.clone()),
+        )
+        .unwrap();
+        assert_eq!(rep.chunks_created, 2);
+
+        let d0 = outs[0]
+            .package
+            .read_part_string("word/document.xml")
+            .unwrap();
+        verify_well_formed_xml(&d0).unwrap();
+        assert!(!d0.contains(r#"w:id="99""#));
+        assert!(!d0.contains("</w:bookmarkStart>") || d0.contains(r#"w:id="1""#));
+        assert!(!d0.contains("w:commentRangeStart"));
+        assert!(!d0.contains("</w:commentRangeStart>"));
+        assert!(d0.contains(r#"<w:bookmarkStart w:id="1" w:name="local"></w:bookmarkStart>"#));
+        assert!(d0.contains(r#"<w:bookmarkEnd w:id="1"></w:bookmarkEnd>"#));
+
+        let d1 = outs[1]
+            .package
+            .read_part_string("word/document.xml")
+            .unwrap();
+        verify_well_formed_xml(&d1).unwrap();
+        assert!(!d1.contains("w:bookmarkEnd"));
+        assert!(!d1.contains("</w:bookmarkEnd>"));
+        assert!(!d1.contains("w:commentRangeEnd"));
+        assert!(!d1.contains("</w:commentRangeEnd>"));
     }
 }
