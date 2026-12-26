@@ -3,6 +3,10 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::SpanError;
+use crate::index::{
+    FldCharKind, attr_str, decode_text_event, is_citation_tag_val, is_root_part_tag,
+    parse_fld_char_kind,
+};
 
 /// Lightweight single-pass structural counters parsed without building a full `DocumentIndex`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,23 +68,27 @@ fn record_rev_attrs_bytes(e: &quick_xml::events::BytesStart<'_>, stats: &mut Doc
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
             "w:id" => {
-                if let Ok(n) = attr.value.parse::<u64>() {
+                if let Ok(n) = attr_str(&attr).trim().parse::<u64>() {
                     stats.revision_max_id = stats.revision_max_id.max(n);
                 }
             }
             "w:author" => {
-                push_unique_str(&mut stats.revision_authors, attr.value.to_string());
+                push_unique_str(&mut stats.revision_authors, attr_str(&attr));
             }
             _ => {}
         }
     }
 }
 
-fn is_root_part_tag(qname: &str) -> bool {
-    matches!(
-        qname,
-        "w:document" | "w:hdr" | "w:ftr" | "w:footnotes" | "w:endnotes" | "w:comments"
-    )
+#[inline]
+fn decode_utf16_bom_if_present(xml_bytes: &[u8]) -> Result<Option<String>, SpanError> {
+    if xml_bytes.starts_with(&[0xFF, 0xFE]) || xml_bytes.starts_with(&[0xFE, 0xFF]) {
+        crate::decode_text_bytes_to_string(xml_bytes)
+            .map(Some)
+            .map_err(|detail| SpanError::XmlParse { offset: 0, detail })
+    } else {
+        Ok(None)
+    }
 }
 
 #[inline]
@@ -91,13 +99,12 @@ fn collect_root_part_attrs(
 ) {
     for attr in e.attributes().flatten() {
         let k = attr.key.as_ref();
-        let v = attr.value.as_ref();
         if let Some(prefix) = k.strip_prefix("xmlns:") {
             namespaces.push(prefix.to_string());
         } else if k == "xmlns" {
             namespaces.push(String::new());
         } else if k == "mc:Ignorable" {
-            mc_ignorable.extend(v.split_whitespace().map(str::to_string));
+            mc_ignorable.extend(attr_str(&attr).split_whitespace().map(str::to_string));
         }
     }
 }
@@ -112,7 +119,12 @@ fn record_common_stats_tag(
         "w:p" => stats.paragraphs += 1,
         "w:tbl" => stats.tables += 1,
         "w:drawing" => stats.drawings += 1,
-        "w:fldSimple" => stats.simple_fields += 1,
+        "w:comment" => stats.comments_count += 1,
+        "w:commentReference" => stats.comment_refs += 1,
+        "w:fldSimple" => {
+            stats.simple_fields += 1;
+            stats.fields += 1;
+        }
         "w:ins" => {
             stats.ins_count += 1;
             record_rev_attrs_bytes(e, stats);
@@ -144,10 +156,8 @@ fn record_common_stats_tag(
             record_rev_attrs_bytes(e, stats);
         }
         "w:fldChar" => {
-            for attr in e.attributes().flatten() {
-                if attr.key.as_ref() == "w:fldCharType" && attr.value.as_ref() == "begin" {
-                    stats.fields += 1;
-                }
+            if parse_fld_char_kind(e) == Some(FldCharKind::Begin) {
+                stats.fields += 1;
             }
         }
         _ => {}
@@ -158,7 +168,14 @@ impl DocumentStats {
     /// Streams raw OOXML bytes (`word/document.xml`, `word/comments.xml`, header/footer, etc.)
     /// in a single forward pass using a tiny reusable byte buffer without constructing `DocumentIndex`.
     pub fn scan_streaming(xml_bytes: &[u8]) -> Result<Self, SpanError> {
-        let mut reader = Reader::from_reader(xml_bytes);
+        let decoded_utf16 = decode_utf16_bom_if_present(xml_bytes)?;
+        let effective_bytes = match &decoded_utf16 {
+            Some(s) => s.as_bytes(),
+            None => xml_bytes
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(xml_bytes),
+        };
+        let mut reader = Reader::from_reader(effective_bytes);
         reader.config_mut().trim_text(false);
 
         let mut buf = Vec::with_capacity(4096);
@@ -198,7 +215,6 @@ impl DocumentStats {
                     }
 
                     match qname {
-                        "w:comment" => stats.comments_count += 1,
                         "m:oMathPara" => math_display_stack.push(true),
                         "m:oMath" => {
                             if !math_display_stack.last().is_some_and(|&d| d) {
@@ -220,7 +236,12 @@ impl DocumentStats {
                     }
 
                     match qname {
-                        "w:commentReference" => stats.comment_refs += 1,
+                        "m:oMathPara" => stats.display_omath_para += 1,
+                        "m:oMath" => {
+                            if !math_display_stack.last().is_some_and(|&d| d) {
+                                stats.inline_omath += 1;
+                            }
+                        }
                         _ => record_common_stats_tag(qname, e, &mut stats),
                     }
                 }
@@ -312,17 +333,43 @@ impl ActiveStreamPara {
     }
 }
 
+struct PendingStreamPara {
+    index: usize,
+    start: usize,
+    end: usize,
+    in_table: bool,
+    style: Option<String>,
+    final_text: String,
+    original_text: String,
+    has_math: bool,
+    has_citations: bool,
+    has_drawings: bool,
+}
+
+#[inline]
+fn is_stream_in_field_instr(field_sep_stack: &[(usize, bool)], txbx_depth: usize) -> bool {
+    field_sep_stack
+        .iter()
+        .any(|&(d, has_sep)| d == txbx_depth && !has_sep)
+}
+
 #[inline]
 fn handle_stream_inline_char_tag(
     qname: &str,
     e: &quick_xml::events::BytesStart<'_>,
     p_stack: &mut [ActiveStreamPara],
+    run_depth: usize,
+    rpr_depth: usize,
     ins_depth: usize,
     del_depth: usize,
+    in_field_instr: bool,
 ) -> bool {
     match qname {
         "w:tab" => {
-            if let Some(p) = p_stack.last_mut()
+            if !in_field_instr
+                && run_depth > 0
+                && rpr_depth == 0
+                && let Some(p) = p_stack.last_mut()
                 && p.ppr_depth == 0
             {
                 p.push_inline_char('\t', ins_depth, del_depth);
@@ -330,13 +377,14 @@ fn handle_stream_inline_char_tag(
             true
         }
         "w:noBreakHyphen" => {
-            if let Some(p) = p_stack.last_mut() {
+            if !in_field_instr && let Some(p) = p_stack.last_mut() {
                 p.push_inline_char('\u{2011}', ins_depth, del_depth);
             }
             true
         }
         "w:sym" => {
-            if let Some(ch) = crate::index::decode_w_sym_elem(e)
+            if !in_field_instr
+                && let Some(ch) = crate::index::decode_w_sym_elem(e)
                 && let Some(p) = p_stack.last_mut()
             {
                 p.push_inline_char(ch, ins_depth, del_depth);
@@ -347,30 +395,209 @@ fn handle_stream_inline_char_tag(
     }
 }
 
+#[inline]
+fn handle_stream_p_style(e: &quick_xml::events::BytesStart<'_>, p_stack: &mut [ActiveStreamPara]) {
+    if let Some(p) = p_stack.last_mut()
+        && p.ppr_depth == 1
+        && !p.has_style
+    {
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == "w:val" {
+                p.style = attr_str(&attr);
+                p.has_style = true;
+            }
+        }
+    }
+}
+
+#[inline]
+fn handle_stream_fld_char(
+    e: &quick_xml::events::BytesStart<'_>,
+    txbx_depth: usize,
+    p_stack: &mut [ActiveStreamPara],
+    field_sep_stack: &mut Vec<(usize, bool)>,
+) {
+    match parse_fld_char_kind(e) {
+        Some(FldCharKind::Begin) => {
+            if let Some(p) = p_stack.last_mut() {
+                p.has_citations = true;
+            }
+            field_sep_stack.push((txbx_depth, false));
+        }
+        Some(FldCharKind::Separate) => {
+            if let Some((_, has_sep)) = field_sep_stack
+                .iter_mut()
+                .rev()
+                .find(|(d, _)| *d == txbx_depth)
+            {
+                *has_sep = true;
+            }
+        }
+        Some(FldCharKind::End) => {
+            if let Some(pos) = field_sep_stack.iter().rposition(|(d, _)| *d == txbx_depth) {
+                field_sep_stack.remove(pos);
+            }
+        }
+        None => {}
+    }
+}
+
+#[inline]
+fn handle_stream_sdt_tag(e: &quick_xml::events::BytesStart<'_>, sdt_stack: &mut [(usize, bool)]) {
+    if let Some((sdt_pr_depth, is_cit)) = sdt_stack.last_mut()
+        && *sdt_pr_depth > 0
+    {
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == "w:val" && is_citation_tag_val(&attr_str(&attr)) {
+                *is_cit = true;
+            }
+        }
+    }
+}
+
+#[inline]
+fn handle_stream_br_cr(
+    in_del_text: bool,
+    del_depth: usize,
+    ins_depth: usize,
+    in_field_instr: bool,
+    p_stack: &mut [ActiveStreamPara],
+) {
+    if in_field_instr {
+        return;
+    }
+    if in_del_text || del_depth > 0 {
+        if let Some(p) = p_stack.last_mut() {
+            p.original_text.push('\n');
+        }
+    } else if let Some(p) = p_stack.last_mut() {
+        p.final_text.push(' ');
+        if ins_depth == 0 {
+            p.original_text.push(' ');
+        }
+    }
+}
+
+struct StreamParaState {
+    p_stack: Vec<ActiveStreamPara>,
+    pending_nested: Vec<PendingStreamPara>,
+    spare_para: Option<ActiveStreamPara>,
+    sdt_citation_stack: Vec<(usize, bool)>,
+    field_sep_stack: Vec<(usize, bool)>,
+    tbl_depth: usize,
+    txbx_depth: usize,
+    run_depth: usize,
+    rpr_depth: usize,
+    ins_depth: usize,
+    del_depth: usize,
+    fallback_depth: usize,
+    next_para_idx: usize,
+    in_text: bool,
+    in_del_text: bool,
+}
+
+impl StreamParaState {
+    fn new() -> Self {
+        Self {
+            p_stack: Vec::with_capacity(2),
+            pending_nested: Vec::new(),
+            spare_para: Some(ActiveStreamPara::default()),
+            sdt_citation_stack: Vec::new(),
+            field_sep_stack: Vec::new(),
+            tbl_depth: 0,
+            txbx_depth: 0,
+            run_depth: 0,
+            rpr_depth: 0,
+            ins_depth: 0,
+            del_depth: 0,
+            fallback_depth: 0,
+            next_para_idx: 0,
+            in_text: false,
+            in_del_text: false,
+        }
+    }
+
+    #[inline]
+    fn handle_common_tag(&mut self, qname: &str, e: &quick_xml::events::BytesStart<'_>) {
+        match qname {
+            "w:pStyle" => handle_stream_p_style(e, &mut self.p_stack),
+            "w:fldSimple" => {
+                if let Some(p) = self.p_stack.last_mut() {
+                    p.has_citations = true;
+                }
+            }
+            "w:fldChar" => {
+                handle_stream_fld_char(
+                    e,
+                    self.txbx_depth,
+                    &mut self.p_stack,
+                    &mut self.field_sep_stack,
+                );
+            }
+            "w:tag" => handle_stream_sdt_tag(e, &mut self.sdt_citation_stack),
+            "m:oMath" | "m:oMathPara" => {
+                if let Some(p) = self.p_stack.last_mut() {
+                    p.has_math = true;
+                }
+            }
+            "w:drawing" => {
+                if let Some(p) = self.p_stack.last_mut() {
+                    p.has_drawings = true;
+                }
+            }
+            "w:br" | "w:cr" => {
+                let in_field_instr =
+                    is_stream_in_field_instr(&self.field_sep_stack, self.txbx_depth);
+                handle_stream_br_cr(
+                    self.in_del_text,
+                    self.del_depth,
+                    self.ins_depth,
+                    in_field_instr,
+                    &mut self.p_stack,
+                );
+            }
+            _ => {
+                let in_field_instr =
+                    is_stream_in_field_instr(&self.field_sep_stack, self.txbx_depth);
+                handle_stream_inline_char_tag(
+                    qname,
+                    e,
+                    &mut self.p_stack,
+                    self.run_depth,
+                    self.rpr_depth,
+                    self.ins_depth,
+                    self.del_depth,
+                    in_field_instr,
+                );
+            }
+        }
+    }
+}
+
 /// Streams `<w:p>` elements over `xml_bytes` in a single zero-copy pass (skipping `<mc:Fallback>`),
 /// invoking `visitor` for each paragraph without storing a `DocumentIndex`.
 pub fn scan_paragraphs_streaming<F>(xml_bytes: &[u8], mut visitor: F) -> Result<(), SpanError>
 where
     F: FnMut(StreamedPara<'_>) -> Result<(), SpanError>,
 {
-    let xml = std::str::from_utf8(xml_bytes).map_err(|e| SpanError::XmlParse {
-        offset: e.valid_up_to(),
-        detail: e.to_string(),
-    })?;
+    let decoded_utf16 = decode_utf16_bom_if_present(xml_bytes)?;
+    let xml = match decoded_utf16.as_deref() {
+        Some(s) => s,
+        None => {
+            let utf8_bytes = xml_bytes
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(xml_bytes);
+            std::str::from_utf8(utf8_bytes).map_err(|e| SpanError::XmlParse {
+                offset: e.valid_up_to(),
+                detail: e.to_string(),
+            })?
+        }
+    };
 
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
-    let mut p_stack: Vec<ActiveStreamPara> = Vec::with_capacity(2);
-    let mut spare_para: Option<ActiveStreamPara> = Some(ActiveStreamPara::default());
-    let mut sdt_citation_stack: Vec<bool> = Vec::new();
-    let mut tbl_depth = 0usize;
-    let mut ins_depth = 0usize;
-    let mut del_depth = 0usize;
-    let mut fallback_depth = 0usize;
-    let mut next_para_idx = 0usize;
-    let mut in_text = false;
-    let mut in_del_text = false;
+    let mut st = StreamParaState::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -386,169 +613,104 @@ where
                 let qn = e.name();
                 let qname = qn.as_ref();
                 if qname == "mc:Fallback" {
-                    fallback_depth += 1;
+                    st.fallback_depth += 1;
                     continue;
                 }
-                if fallback_depth > 0 {
+                if st.fallback_depth > 0 {
                     continue;
                 }
 
                 match qname {
-                    "w:tbl" => tbl_depth += 1,
+                    "w:tbl" => st.tbl_depth += 1,
+                    "w:txbxContent" => st.txbx_depth += 1,
+                    "w:r" => st.run_depth += 1,
+                    "w:rPr" => st.rpr_depth += 1,
                     "w:p" => {
-                        let idx = next_para_idx;
-                        next_para_idx += 1;
-                        let mut p = spare_para.take().unwrap_or_default();
-                        p.reset(idx, ev_start, tbl_depth > 0);
-                        p_stack.push(p);
+                        let idx = st.next_para_idx;
+                        st.next_para_idx += 1;
+                        let mut p = st.spare_para.take().unwrap_or_default();
+                        p.reset(idx, ev_start, st.tbl_depth > 0);
+                        st.p_stack.push(p);
                     }
                     "w:pPr" => {
-                        if let Some(p) = p_stack.last_mut() {
+                        if let Some(p) = st.p_stack.last_mut() {
                             p.ppr_depth += 1;
                         }
                     }
-                    "w:ins" | "w:moveTo" => ins_depth += 1,
-                    "w:del" | "w:moveFrom" => del_depth += 1,
-                    "w:t" => in_text = true,
-                    "w:delText" => in_del_text = true,
-                    "w:fldSimple" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            p.has_citations = true;
+                    "w:ins" | "w:moveTo" => st.ins_depth += 1,
+                    "w:del" | "w:moveFrom" => st.del_depth += 1,
+                    "w:t" => st.in_text = true,
+                    "w:delText" => st.in_del_text = true,
+                    "w:sdt" => st.sdt_citation_stack.push((0, false)),
+                    "w:sdtPr" => {
+                        if let Some((sdt_pr_depth, _)) = st.sdt_citation_stack.last_mut() {
+                            *sdt_pr_depth += 1;
                         }
                     }
-                    "w:fldChar" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:fldCharType"
-                                && attr.value.as_ref() == "begin"
-                            {
-                                if let Some(p) = p_stack.last_mut() {
-                                    p.has_citations = true;
-                                }
-                            }
-                        }
-                    }
-                    "w:sdt" => sdt_citation_stack.push(false),
-                    "m:oMath" | "m:oMathPara" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            p.has_math = true;
-                        }
-                    }
-                    "w:drawing" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            p.has_drawings = true;
-                        }
-                    }
-                    _ => {
-                        handle_stream_inline_char_tag(qname, e, &mut p_stack, ins_depth, del_depth);
-                    }
+                    _ => st.handle_common_tag(qname, e),
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 {
+                if st.fallback_depth > 0 {
                     continue;
                 }
                 let qn = e.name();
                 let qname = qn.as_ref();
                 match qname {
                     "w:p" => {
-                        let idx = next_para_idx;
-                        next_para_idx += 1;
-                        visitor(StreamedPara {
-                            index: idx,
-                            in_table: tbl_depth > 0,
-                            style: None,
-                            para_xml: &xml[ev_start..ev_end],
-                            final_text: "",
-                            original_text: "",
-                            has_math: false,
-                            has_citations: false,
-                            has_drawings: false,
-                        })?;
-                    }
-                    "w:pStyle" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            if p.ppr_depth == 1 && !p.has_style {
-                                for attr in e.attributes().flatten() {
-                                    if attr.key.as_ref() == "w:val" {
-                                        p.style = attr.value.to_string();
-                                        p.has_style = true;
-                                    }
-                                }
-                            }
+                        let idx = st.next_para_idx;
+                        st.next_para_idx += 1;
+                        let in_table = st.tbl_depth > 0;
+                        if st.p_stack.is_empty() {
+                            visitor(StreamedPara {
+                                index: idx,
+                                in_table,
+                                style: None,
+                                para_xml: &xml[ev_start..ev_end],
+                                final_text: "",
+                                original_text: "",
+                                has_math: false,
+                                has_citations: false,
+                                has_drawings: false,
+                            })?;
+                        } else {
+                            st.pending_nested.push(PendingStreamPara {
+                                index: idx,
+                                start: ev_start,
+                                end: ev_end,
+                                in_table,
+                                style: None,
+                                final_text: String::new(),
+                                original_text: String::new(),
+                                has_math: false,
+                                has_citations: false,
+                                has_drawings: false,
+                            });
                         }
                     }
-                    "w:fldSimple" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            p.has_citations = true;
-                        }
-                    }
-                    "w:fldChar" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w:fldCharType"
-                                && attr.value.as_ref() == "begin"
-                            {
-                                if let Some(p) = p_stack.last_mut() {
-                                    p.has_citations = true;
-                                }
-                            }
-                        }
-                    }
-                    "w:tag" => {
-                        if let Some(is_cit) = sdt_citation_stack.last_mut() {
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == "w:val" {
-                                    let v = attr.value.as_ref();
-                                    if v.contains("MENDELEY")
-                                        || v.contains("ZOTERO")
-                                        || v.contains("CITATION")
-                                    {
-                                        *is_cit = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "w:br" | "w:cr" => {
-                        if in_del_text || del_depth > 0 {
-                            if let Some(p) = p_stack.last_mut() {
-                                p.original_text.push('\n');
-                            }
-                        } else if let Some(p) = p_stack.last_mut() {
-                            p.final_text.push(' ');
-                            if ins_depth == 0 {
-                                p.original_text.push(' ');
-                            }
-                        }
-                    }
-                    _ => {
-                        handle_stream_inline_char_tag(qname, e, &mut p_stack, ins_depth, del_depth);
-                    }
+                    _ => st.handle_common_tag(qname, e),
                 }
             }
-            Event::Text(_) | Event::GeneralRef(_)
-                if (in_text || in_del_text) && fallback_depth == 0 =>
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)
+                if (st.in_text || st.in_del_text) && st.fallback_depth == 0 =>
             {
-                let Some(p) = p_stack.last_mut() else {
+                if is_stream_in_field_instr(&st.field_sep_stack, st.txbx_depth) {
+                    continue;
+                }
+                let Some(decoded) = decode_text_event(&event, ev_start)? else {
                     continue;
                 };
-                let decoded = match &event {
-                    Event::Text(e) => e.xml10_content(),
-                    Event::GeneralRef(e) => {
-                        crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
-                            offset: ev_start,
-                            detail: err.to_string(),
-                        })?
-                    }
-                    _ => unreachable!(),
+                let Some(p) = st.p_stack.last_mut() else {
+                    continue;
                 };
                 let txt = decoded.as_ref();
-                if in_del_text {
+                if st.in_del_text {
                     p.original_text.push_str(txt);
-                } else if in_text {
-                    if del_depth == 0 {
+                } else if st.in_text {
+                    if st.del_depth == 0 {
                         p.final_text.push_str(txt);
                     }
-                    if ins_depth == 0 {
+                    if st.ins_depth == 0 {
                         p.original_text.push_str(txt);
                     }
                 }
@@ -557,50 +719,92 @@ where
                 let qn = e.name();
                 let qname = qn.as_ref();
                 if qname == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
+                    st.fallback_depth = st.fallback_depth.saturating_sub(1);
                     continue;
                 }
-                if fallback_depth > 0 {
+                if st.fallback_depth > 0 {
                     continue;
                 }
 
                 match qname {
-                    "w:t" => in_text = false,
-                    "w:delText" => in_del_text = false,
+                    "w:t" => st.in_text = false,
+                    "w:delText" => st.in_del_text = false,
+                    "w:txbxContent" => st.txbx_depth = st.txbx_depth.saturating_sub(1),
+                    "w:r" => st.run_depth = st.run_depth.saturating_sub(1),
+                    "w:rPr" => st.rpr_depth = st.rpr_depth.saturating_sub(1),
                     "w:pPr" => {
-                        if let Some(p) = p_stack.last_mut() {
+                        if let Some(p) = st.p_stack.last_mut() {
                             p.ppr_depth = p.ppr_depth.saturating_sub(1);
                         }
                     }
-                    "w:ins" | "w:moveTo" => ins_depth = ins_depth.saturating_sub(1),
-                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                    "w:ins" | "w:moveTo" => st.ins_depth = st.ins_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" => st.del_depth = st.del_depth.saturating_sub(1),
+                    "w:sdtPr" => {
+                        if let Some((sdt_pr_depth, _)) = st.sdt_citation_stack.last_mut() {
+                            *sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
+                        }
+                    }
                     "w:sdt" => {
-                        if sdt_citation_stack.pop() == Some(true) {
-                            if let Some(p) = p_stack.last_mut() {
-                                p.has_citations = true;
-                            }
+                        if let Some((_, true)) = st.sdt_citation_stack.pop()
+                            && let Some(p) = st.p_stack.last_mut()
+                        {
+                            p.has_citations = true;
                         }
                     }
                     "w:p" => {
-                        if let Some(p) = p_stack.pop() {
-                            let res = visitor(StreamedPara {
-                                index: p.index,
-                                in_table: p.in_table,
-                                style: p.has_style.then_some(p.style.as_str()),
-                                para_xml: &xml[p.start..ev_end],
-                                final_text: p.final_text.as_str(),
-                                original_text: p.original_text.as_str(),
-                                has_math: p.has_math,
-                                has_citations: p.has_citations,
-                                has_drawings: p.has_drawings,
-                            });
-                            if spare_para.is_none() {
-                                spare_para = Some(p);
+                        if let Some(p) = st.p_stack.pop() {
+                            if st.p_stack.is_empty() {
+                                let res = visitor(StreamedPara {
+                                    index: p.index,
+                                    in_table: p.in_table,
+                                    style: p.has_style.then_some(p.style.as_str()),
+                                    para_xml: &xml[p.start..ev_end],
+                                    final_text: p.final_text.as_str(),
+                                    original_text: p.original_text.as_str(),
+                                    has_math: p.has_math,
+                                    has_citations: p.has_citations,
+                                    has_drawings: p.has_drawings,
+                                });
+                                if st.spare_para.is_none() {
+                                    st.spare_para = Some(p);
+                                }
+                                res?;
+                                if !st.pending_nested.is_empty() {
+                                    st.pending_nested.sort_by_key(|np| np.index);
+                                    for np in st.pending_nested.drain(..) {
+                                        visitor(StreamedPara {
+                                            index: np.index,
+                                            in_table: np.in_table,
+                                            style: np.style.as_deref(),
+                                            para_xml: &xml[np.start..np.end],
+                                            final_text: np.final_text.as_str(),
+                                            original_text: np.original_text.as_str(),
+                                            has_math: np.has_math,
+                                            has_citations: np.has_citations,
+                                            has_drawings: np.has_drawings,
+                                        })?;
+                                    }
+                                }
+                            } else {
+                                st.pending_nested.push(PendingStreamPara {
+                                    index: p.index,
+                                    start: p.start,
+                                    end: ev_end,
+                                    in_table: p.in_table,
+                                    style: p.has_style.then(|| p.style.clone()),
+                                    final_text: p.final_text.clone(),
+                                    original_text: p.original_text.clone(),
+                                    has_math: p.has_math,
+                                    has_citations: p.has_citations,
+                                    has_drawings: p.has_drawings,
+                                });
+                                if st.spare_para.is_none() {
+                                    st.spare_para = Some(p);
+                                }
                             }
-                            res?;
                         }
                     }
-                    "w:tbl" => tbl_depth = tbl_depth.saturating_sub(1),
+                    "w:tbl" => st.tbl_depth = st.tbl_depth.saturating_sub(1),
                     _ => {}
                 }
             }
