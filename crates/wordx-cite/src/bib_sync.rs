@@ -270,10 +270,13 @@ pub fn detect_zotero_track_changes_hazards(
 }
 
 pub(crate) fn contains_revision_tag(xml_fragment: &str) -> bool {
-    let mut reader = Reader::from_str(xml_fragment);
+    let wrapped = format!("<w:p>{xml_fragment}</w:p>");
+    let mut reader = Reader::from_str(&wrapped);
+    reader.config_mut().check_end_names = false;
     let mut fallback_depth = 0usize;
     let mut change_depth = 0usize;
     loop {
+        let prev_pos = reader.buffer_position();
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
@@ -335,7 +338,9 @@ pub(crate) fn contains_revision_tag(xml_fragment: &str) -> bool {
                     return true;
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(_) if reader.buffer_position() > prev_pos => continue,
+            Err(_) => break,
             _ => {}
         }
     }
@@ -1132,6 +1137,14 @@ pub fn merge_zotero_citation_fields_in_parts(
         }
         let part = &parsed_parts[p_idx];
         let mut patches = PatchSet::new();
+        let mut absorbed_field_set: HashSet<usize> = HashSet::new();
+        for group in groups {
+            for &pos in &group[1..] {
+                absorbed_field_set.insert(part.zotero_fields[pos].field.index);
+            }
+        }
+        let mut occupied_spans: Vec<ByteSpan> = Vec::new();
+        let mut extra_bm_deletes: Vec<ByteSpan> = Vec::new();
 
         for group in groups {
             let first = &part.zotero_fields[group[0]];
@@ -1168,10 +1181,10 @@ pub fn merge_zotero_citation_fields_in_parts(
                 &run_style,
                 &mut patches,
             )?;
+            occupied_spans.push(first.field.full_span);
 
             let mut absorbed_field_indices = Vec::new();
             let mut absorbed_citation_ids = Vec::new();
-            let empty_brefs = HashSet::new();
             for pair in group.windows(2) {
                 let prev = &part.zotero_fields[pair[0]];
                 let next = &part.zotero_fields[pair[1]];
@@ -1185,11 +1198,17 @@ pub fn merge_zotero_citation_fields_in_parts(
                 } else {
                     next.field.full_span.start
                 };
+                let (surviving_bref_ids, removed_bref_ids, _) = collect_exclusive_field_brefs(
+                    &part.index,
+                    &next.field,
+                    &absorbed_field_set,
+                    &mut extra_bm_deletes,
+                );
                 let (before_m, after_m) = extract_field_markers(
                     next.field.full_span.slice(&part.xml),
                     true,
-                    &empty_brefs,
-                    &empty_brefs,
+                    &surviving_bref_ids,
+                    &removed_bref_ids,
                 );
                 let del_span = ByteSpan {
                     start: del_start,
@@ -1200,6 +1219,7 @@ pub fn merge_zotero_citation_fields_in_parts(
                 } else {
                     patches.replace(del_span, format!("{before_m}{after_m}"));
                 }
+                occupied_spans.push(del_span);
             }
 
             total_absorbed += absorbed_field_indices.len();
@@ -1216,6 +1236,8 @@ pub fn merge_zotero_citation_fields_in_parts(
                 duplicates_removed: dups_removed,
             });
         }
+
+        apply_extra_bookmark_deletes(extra_bm_deletes, &mut occupied_spans, &mut patches);
 
         let patched_xml = patches.apply(&part.xml)?;
         verify_well_formed_xml(&patched_xml)?;
@@ -5296,6 +5318,70 @@ fn spans_overlap_bytes(a: ByteSpan, b: ByteSpan) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+fn collect_exclusive_field_brefs(
+    idx: &DocumentIndex,
+    field: &wordx_span::FieldSpan,
+    removed_field_indices: &HashSet<usize>,
+    extra_bm_deletes: &mut Vec<ByteSpan>,
+) -> (HashSet<String>, HashSet<String>, usize) {
+    let mut surviving_bref_ids: HashSet<String> = HashSet::new();
+    let mut removed_bref_ids: HashSet<String> = HashSet::new();
+    let mut removed_count = 0usize;
+    for bm in &idx.bookmarks {
+        if !bm.name.starts_with("ZOTERO_BREF_") {
+            continue;
+        }
+        let bm_start = bm.start_span.start;
+        let bm_end = bm.end_span.map(|e| e.end).unwrap_or(bm.start_span.end);
+        let bm_extent = ByteSpan {
+            start: bm_start,
+            end: bm_end,
+        };
+        if bm_start > field.full_span.end || bm_end < field.full_span.start {
+            continue;
+        }
+        let touches_surviving_field = idx.fields.iter().any(|other| {
+            other.index != field.index
+                && !removed_field_indices.contains(&other.index)
+                && spans_overlap_bytes(bm_extent, other.full_span)
+        });
+        if touches_surviving_field {
+            surviving_bref_ids.insert(bm.id.clone());
+            continue;
+        }
+        removed_bref_ids.insert(bm.id.clone());
+        removed_count += 1;
+        if bm.start_span.end <= field.full_span.start || bm.start_span.start >= field.full_span.end
+        {
+            extra_bm_deletes.push(bm.start_span);
+        }
+        if let Some(end_sp) = bm.end_span
+            && (end_sp.end <= field.full_span.start || end_sp.start >= field.full_span.end)
+        {
+            extra_bm_deletes.push(end_sp);
+        }
+    }
+    (surviving_bref_ids, removed_bref_ids, removed_count)
+}
+
+fn apply_extra_bookmark_deletes(
+    mut extra_bm_deletes: Vec<ByteSpan>,
+    occupied_spans: &mut Vec<ByteSpan>,
+    patches: &mut PatchSet,
+) {
+    extra_bm_deletes.sort_by_key(|s| (s.start, s.end));
+    extra_bm_deletes.dedup();
+    for bm_sp in extra_bm_deletes {
+        if !occupied_spans
+            .iter()
+            .any(|o| spans_overlap_bytes(*o, bm_sp))
+        {
+            patches.delete(bm_sp);
+            occupied_spans.push(bm_sp);
+        }
+    }
+}
+
 fn convert_display_slice_to_del_runs(display_slice: &str) -> (String, String) {
     let wrapped = format!("<w:p>{display_slice}</w:p>");
     let mut reader = Reader::from_str(&wrapped);
@@ -5721,7 +5807,9 @@ fn collect_marked_paragraph_cleanup_patches(
                 }
                 let qn = e.name();
                 if run_depth > 0 {
-                    if run_depth == 1 && qn.as_ref() == "w:t" {
+                    if run_depth == 1 && qn.as_ref() == "w:rPr" {
+                        // Empty <w:rPr/> does not add visible run content.
+                    } else if run_depth == 1 && qn.as_ref() == "w:t" {
                         run_wt_count += 1;
                         let ts_idx = text_slots.len();
                         text_slots.push(TextSlot {
@@ -6591,42 +6679,14 @@ pub fn remove_zotero_citation_fields(
             }
 
             // Collect exclusive ZOTERO_BREF_* bookmarks associated with this wholly removed field.
-            let mut surviving_bref_ids: HashSet<String> = HashSet::new();
-            let mut removed_bref_ids: HashSet<String> = HashSet::new();
-            for bm in &idx.bookmarks {
-                if !bm.name.starts_with("ZOTERO_BREF_") {
-                    continue;
-                }
-                let bm_start = bm.start_span.start;
-                let bm_end = bm.end_span.map(|e| e.end).unwrap_or(bm.start_span.end);
-                let bm_extent = ByteSpan {
-                    start: bm_start,
-                    end: bm_end,
-                };
-                if bm_start > f.full_span.end || bm_end < f.full_span.start {
-                    continue;
-                }
-                let touches_surviving_field = idx.fields.iter().any(|other| {
-                    other.index != f.index
-                        && !wholly_removed_field_indices.contains(&other.index)
-                        && spans_overlap_bytes(bm_extent, other.full_span)
-                });
-                if touches_surviving_field {
-                    surviving_bref_ids.insert(bm.id.clone());
-                    continue;
-                }
-                removed_bref_ids.insert(bm.id.clone());
-                report.bookmarks_removed += 1;
-                if bm.start_span.end <= f.full_span.start || bm.start_span.start >= f.full_span.end
-                {
-                    extra_bm_deletes.push(bm.start_span);
-                }
-                if let Some(end_sp) = bm.end_span
-                    && (end_sp.end <= f.full_span.start || end_sp.start >= f.full_span.end)
-                {
-                    extra_bm_deletes.push(end_sp);
-                }
-            }
+            let (surviving_bref_ids, removed_bref_ids, removed_bm_count) =
+                collect_exclusive_field_brefs(
+                    idx,
+                    f,
+                    &wholly_removed_field_indices,
+                    &mut extra_bm_deletes,
+                );
+            report.bookmarks_removed += removed_bm_count;
 
             let (before_markers, after_markers) =
                 extract_field_markers(field_slice, true, &surviving_bref_ids, &removed_bref_ids);
@@ -6688,17 +6748,7 @@ pub fn remove_zotero_citation_fields(
             });
         }
 
-        extra_bm_deletes.sort_by_key(|s| (s.start, s.end));
-        extra_bm_deletes.dedup();
-        for bm_sp in extra_bm_deletes {
-            if !occupied_spans
-                .iter()
-                .any(|o| spans_overlap_bytes(*o, bm_sp))
-            {
-                patches.delete(bm_sp);
-                occupied_spans.push(bm_sp);
-            }
-        }
+        apply_extra_bookmark_deletes(extra_bm_deletes, &mut occupied_spans, &mut patches);
 
         let mut updated_xml = patches.apply(&part.xml)?;
         if needs_marker_cleanup && updated_xml.contains(&marker) {

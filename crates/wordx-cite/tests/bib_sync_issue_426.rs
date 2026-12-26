@@ -719,3 +719,177 @@ fn unicode_uppercase_preserves_diacritics_in_gbt7714_surnames_and_initials() {
         "expected Unicode uppercase initials in APA bib, got: {apa_bib}"
     );
 }
+
+#[test]
+fn detects_revision_after_unmatched_closing_tag_and_cleans_self_closing_rpr_and_bref_boundaries() {
+    let e1 = sample_entry("K1", &[("Smith", "")], "2024");
+    let e2 = sample_entry("K2", &[("Jones", "")], "2023");
+
+    // 1. Field starts inside <w:hyperlink>, </w:hyperlink> closes inside field_slice,
+    //    and <w:del> appears later inside the same field. contains_revision_tag MUST still detect it!
+    let f_base = ZoteroLiveBuilder::build_field_xml("cidHyp", &[e1.clone()], "[1]", false).unwrap();
+    let field_rpr = RunBuilder::from_style("", &RunStyle::default()).build_rpr_xml();
+    let sep_marker = format!(r#"<w:r>{field_rpr}<w:fldChar w:fldCharType="separate"/></w:r>"#);
+    let f_hyp = f_base
+        .replacen(
+            &sep_marker,
+            &format!("</w:hyperlink>{sep_marker}"),
+            1,
+        )
+        .replacen(
+            r#"<w:t>[1]</w:t></w:r>"#,
+            r#"<w:t>[1]</w:t></w:r><w:del w:id="41" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>old</w:delText></w:r></w:del>"#,
+            1,
+        );
+    let hyp_doc = wrap_doc(&format!(r#"<w:p><w:hyperlink>{f_hyp}</w:p>"#));
+    let hyp_idx = DocumentIndex::parse(&hyp_doc).unwrap();
+    let hyp_hazards = detect_zotero_track_changes_hazards(&hyp_doc, &hyp_idx);
+    assert_eq!(
+        hyp_hazards.len(),
+        1,
+        "revision tag after unmatched closing tag inside field must be detected"
+    );
+    assert!(
+        mutate_zotero_citation_items(&hyp_doc, "cidHyp", &[e2.clone()], &[], &RunStyle::default())
+            .is_err()
+    );
+
+    // 2. merge_zotero_citation_fields_in_parts absorbing field with ZOTERO_BREF_* crossing field boundary
+    //    must remove both bookmarkStart and bookmarkEnd cleanly without leaving orphan bookmarkEnd,
+    //    while preserving shared ZOTERO_BREF_* touching the surviving target field.
+    let f_m1 =
+        ZoteroLiveBuilder::build_field_xml("cidBm1", std::slice::from_ref(&e1), "1", true).unwrap();
+    let f_m2 =
+        ZoteroLiveBuilder::build_field_xml("cidBm2", std::slice::from_ref(&e2), "2", true).unwrap();
+    let f_m2_bref = f_m2.replacen(
+        &sep_marker,
+        &format!(r#"{sep_marker}<w:bookmarkStart w:id="50" w:name="ZOTERO_BREF_M2Only"/>"#),
+        1,
+    );
+    let merge_bref_doc = wrap_doc(&format!(
+        concat!(
+            r#"<w:p>"#,
+            r#"<w:bookmarkStart w:id="51" w:name="ZOTERO_BREF_Shared"/>"#,
+            r#"{f_m1}<w:r><w:t xml:space="preserve">, </w:t></w:r>{f_m2_bref}"#,
+            r#"<w:bookmarkEnd w:id="50"/>"#,
+            r#"<w:bookmarkEnd w:id="51"/>"#,
+            r#"</w:p>"#,
+        ),
+        f_m1 = f_m1,
+        f_m2_bref = f_m2_bref,
+    ));
+    let (merged_bref_parts, _) = merge_zotero_citation_fields_in_parts(
+        &[("word/document.xml", &merge_bref_doc)],
+        &CiteMergeOptions {
+            field_ids: vec!["cidBm1".to_string(), "cidBm2".to_string()],
+            adjacent: false,
+            style_mode: Some(PreviewCiteStyle::NatureNumeric),
+        },
+    )
+    .unwrap();
+    let merged_bref_xml = &merged_bref_parts[0].1;
+    verify_well_formed_xml(merged_bref_xml).unwrap();
+    assert!(
+        !merged_bref_xml.contains(r#"w:id="50""#),
+        "exclusive crossing ZOTERO_BREF_M2Only must be fully removed without orphan bookmarkEnd: {merged_bref_xml}"
+    );
+    assert!(
+        merged_bref_xml.contains(r#"<w:bookmarkStart w:id="51" w:name="ZOTERO_BREF_Shared"/>"#)
+    );
+    assert!(merged_bref_xml.contains(r#"<w:bookmarkEnd w:id="51"/>"#));
+
+    // 3. trim_whitespace removes emptied run with self-closing <w:rPr/> instead of leaving <w:r><w:rPr/><w:t></w:t></w:r>.
+    let f_ws =
+        ZoteroLiveBuilder::build_field_xml("cidWs", std::slice::from_ref(&e1), "1", true).unwrap();
+    let ws_doc = wrap_doc(&format!(
+        r#"<w:p><w:r><w:t>Keep</w:t></w:r><w:r><w:rPr/><w:t xml:space="preserve"> </w:t></w:r>{f_ws}<w:r><w:t>.</w:t></w:r></w:p>"#
+    ));
+    let (ws_parts, _) = remove_zotero_citation_fields(
+        &[("word/document.xml", &ws_doc)],
+        &CiteRemoveOptions {
+            field_ids: vec!["cidWs".to_string()],
+            keys: Vec::new(),
+            track: false,
+            author: None,
+            sync_previews: false,
+            style_mode: None,
+            trim_whitespace: true,
+        },
+    )
+    .unwrap();
+    let ws_xml = &ws_parts[0].1;
+    assert!(
+        !ws_xml.contains("<w:rPr/>"),
+        "emptied whitespace run with self-closing <w:rPr/> should be deleted: {ws_xml}"
+    );
+    assert_eq!(
+        DocumentIndex::parse(ws_xml).unwrap().paragraphs[0].plain_text,
+        "Keep."
+    );
+}
+
+#[test]
+fn remove_track_same_author_ins_in_textbox_and_mixed_multi_run_style() {
+    let e1 = sample_entry("K1", &[("Smith", "")], "2024");
+    let e2 = sample_entry("K2", &[("Jones", "")], "2023");
+    let f_box =
+        ZoteroLiveBuilder::build_field_xml("cidBoxIns", std::slice::from_ref(&e1), "1", true)
+            .unwrap();
+
+    // Citation inside <w:txbxContent> wrapped in same-author <w:ins> alongside outer <w:ins>.
+    let txbx_ins_doc = wrap_doc(&format!(
+        concat!(
+            r#"<w:p>"#,
+            r#"<w:ins w:id="1" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:r><w:t>Outer</w:t></w:r></w:ins>"#,
+            r#"<w:ins w:id="2" w:author="Editor" w:date="2026-01-01T00:00:00Z"/>"#,
+            r#"<w:r><w:drawing><wp:inline><wp:docPr id="1" name="TB"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">In box </w:t></w:r><w:ins w:id="3" w:author="Editor" w:date="2026-01-01T00:00:00Z">{f_box}</w:ins></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r>"#,
+            r#"</w:p>"#,
+        ),
+        f_box = f_box,
+    ));
+    let (txbx_parts, txbx_rep) = remove_zotero_citation_fields(
+        &[("word/document.xml", &txbx_ins_doc)],
+        &CiteRemoveOptions {
+            field_ids: vec!["cidBoxIns".to_string()],
+            keys: Vec::new(),
+            track: true,
+            author: Some("Editor".to_string()),
+            sync_previews: false,
+            style_mode: None,
+            trim_whitespace: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(txbx_rep.fields_removed, 1);
+    let txbx_out = &txbx_parts[0].1;
+    verify_well_formed_xml(txbx_out).unwrap();
+    assert!(txbx_out.contains(r#"w:id="1""#));
+    assert!(txbx_out.contains(r#"w:id="2""#));
+    assert!(!txbx_out.contains(r#"w:id="3""#));
+
+    // Multiple display runs after <w:fldChar w:fldCharType="separate"/>:
+    // italicized prefix run (no font/size) followed by superscript citation run with Georgia 22 half-pt.
+    let f_multi_base =
+        ZoteroLiveBuilder::build_field_xml("cidMultiRun", &[e2], "?", false).unwrap();
+    let f_multi_runs = f_multi_base.replacen(
+        r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>?</w:t></w:r>"#,
+        concat!(
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>see </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:sz w:val="22"/><w:vertAlign w:val="superscript"/></w:rPr><w:t>9</w:t></w:r>"#,
+        ),
+        1,
+    );
+    let multi_doc = wrap_doc(&format!("<w:p>{f_multi_runs}</w:p>"));
+    let (multi_parts, multi_rep) = sync_zotero_citation_previews_in_parts(
+        &[("word/document.xml", &multi_doc)],
+        PreviewCiteStyle::NatureNumeric,
+    )
+    .unwrap();
+    assert_eq!(multi_rep.fields_updated, 1);
+    let multi_out = &multi_parts[0].1;
+    assert!(multi_out.contains(r#"w:ascii="Georgia""#));
+    assert!(multi_out.contains(r#"<w:sz w:val="22"/>"#));
+    assert!(multi_out.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+}
