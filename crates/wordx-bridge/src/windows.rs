@@ -350,9 +350,31 @@ fn ps_com_finally_block(extra_vars_to_null: &str) -> String {
     )
 }
 
+fn ps_locate_find_block(needle_var: &str) -> String {
+    // Collapse matched range to start (`wdCollapseStart = 1`) and query
+    // `wdActiveEndAdjustedPageNumber` (`1`) + `wdFirstCharacterLineNumber` (`10`)
+    // to align with macOS `active end adjusted page number` (respecting section
+    // page-number restarts, unlike `wdActiveEndPageNumber` = `3`).
+    format!(
+        r#"$rng = $doc.Range(0, 0)
+        $find = $rng.Find
+        $find.ClearFormatting()
+        $find.Text = {needle_var}
+        $find.Forward = $true
+        $find.Wrap = 0
+        $find.MatchWildcards = $false
+        $find.MatchCase = $false
+        $find.MatchWholeWord = $false
+        $find.MatchSoundsLike = $false
+        $find.MatchAllWordForms = $false
+        $find.Format = $false"#
+    )
+}
+
 pub(crate) fn build_locate_phrase_script(abs_str: &str, name: &str, phrase: &str) -> String {
     let acquire_block = ps_acquire_word_block(true);
     let finally_block = ps_com_finally_block("$find = $null; $rng = $null\n    ");
+    let find_setup = ps_locate_find_block("$needle");
     let sanitized = sanitize_locate_query(phrase);
     format!(
         r#"{PS_UTF8_PRELUDE}
@@ -373,20 +395,11 @@ try {{
     {find_block}
     if ($null -eq $doc) {{ $doc = $word.Documents.Open('{path}', $false, $true) }}
     if (-not [string]::IsNullOrEmpty($needle)) {{
-        $rng = $doc.Range(0, 0)
-        $find = $rng.Find
-        $find.ClearFormatting()
-        $find.Text = $needle
-        $find.Forward = $true
-        $find.Wrap = 0
-        $find.MatchWildcards = $false
-        $find.MatchCase = $false
-        $find.MatchWholeWord = $false
-        $find.MatchSoundsLike = $false
-        $find.MatchAllWordForms = $false
-        $find.Format = $false
+        try {{ $doc.Repaginate() }} catch {{}}
+        {find_setup}
         if ($find.Execute()) {{
-            $page = $rng.Information(3)
+            $rng.Collapse(1)
+            $page = $rng.Information(1)
             $line = $rng.Information(10)
             $result = "$page,$line"
         }}
@@ -405,6 +418,7 @@ exit 0
 pub(crate) fn build_locate_phrases_script(abs_str: &str, name: &str, phrases: &[&str]) -> String {
     let acquire_block = ps_acquire_word_block(true);
     let finally_block = ps_com_finally_block("$find = $null; $rng = $null\n    ");
+    let find_setup = ps_locate_find_block("$q");
     let query_literals: Vec<String> = phrases
         .iter()
         .map(|p| {
@@ -431,26 +445,19 @@ try {{
     $targetName = '{name}'
     {find_block}
     if ($null -eq $doc) {{ $doc = $word.Documents.Open('{path}', $false, $true) }}
+    if ($queries.Count -gt 0) {{
+        try {{ $doc.Repaginate() }} catch {{}}
+    }}
     for ($qi = 0; $qi -lt $queries.Count; $qi++) {{
         $q = $queries[$qi]
         if ([string]::IsNullOrEmpty($q)) {{
             $results += "${{qi}}:NOT_FOUND"
             continue
         }}
-        $rng = $doc.Range(0, 0)
-        $find = $rng.Find
-        $find.ClearFormatting()
-        $find.Text = $q
-        $find.Forward = $true
-        $find.Wrap = 0
-        $find.MatchWildcards = $false
-        $find.MatchCase = $false
-        $find.MatchWholeWord = $false
-        $find.MatchSoundsLike = $false
-        $find.MatchAllWordForms = $false
-        $find.Format = $false
+        {find_setup}
         if ($find.Execute()) {{
-            $page = $rng.Information(3)
+            $rng.Collapse(1)
+            $page = $rng.Information(1)
             $line = $rng.Information(10)
             $results += "${{qi}}:FOUND:$page,$line"
         }} else {{
@@ -475,9 +482,17 @@ pub(crate) fn parse_locate_phrase_output(stdout: &str) -> Result<Option<PageLine
     }
     let parts: Vec<&str> = trimmed.split(',').collect();
     if parts.len() == 2
-        && let (Ok(page), Ok(line)) = (parts[0].trim().parse(), parts[1].trim().parse())
+        && let (Ok(page), Ok(line)) = (
+            parts[0].trim().parse::<i32>(),
+            parts[1].trim().parse::<i32>(),
+        )
     {
-        return Ok(Some(PageLine { page, line }));
+        if page >= 1 && line >= 1 {
+            return Ok(Some(PageLine { page, line }));
+        }
+        return Err(BridgeError::Automation(format!(
+            "Word COM locate returned non-positive page/line coordinates: {trimmed}"
+        )));
     }
     Err(BridgeError::Automation(format!(
         "unexpected COM locate output: {trimmed}"
@@ -514,13 +529,22 @@ pub(crate) fn parse_locate_phrases_output(
         } else if let Some(coords) = rest.strip_prefix("FOUND:") {
             let parts: Vec<&str> = coords.split(',').collect();
             if parts.len() == 2
-                && let (Ok(page), Ok(line_num)) = (parts[0].trim().parse(), parts[1].trim().parse())
+                && let (Ok(page), Ok(line_num)) = (
+                    parts[0].trim().parse::<i32>(),
+                    parts[1].trim().parse::<i32>(),
+                )
             {
-                out[idx] = Some(PageLine {
-                    page,
-                    line: line_num,
-                });
-                seen[idx] = true;
+                if page >= 1 && line_num >= 1 {
+                    out[idx] = Some(PageLine {
+                        page,
+                        line: line_num,
+                    });
+                    seen[idx] = true;
+                } else {
+                    return Err(BridgeError::Automation(format!(
+                        "Word COM locate_phrases returned non-positive page/line coordinates: {line}"
+                    )));
+                }
             } else {
                 return Err(BridgeError::Automation(format!(
                     "unexpected COM locate_phrases coordinates: {line}"
@@ -1385,6 +1409,14 @@ mod tests {
     fn locate_phrase_script_resets_find_state_sanitizes_and_caps_255_chars() {
         let script =
             build_locate_phrase_script(r"C:\docs\paper.docx", "paper.docx", "alpha\r\nbeta\tgamma");
+        assert!(script.contains("$doc.Repaginate()"));
+        assert!(script.contains("$rng.Collapse(1)"));
+        assert!(script.contains("$rng.Information(1)"));
+        assert!(script.contains("$rng.Information(10)"));
+        assert!(!script.contains("Information(3)"));
+        let collapse_idx = script.find("$rng.Collapse(1)").unwrap();
+        let page_idx = script.find("$rng.Information(1)").unwrap();
+        assert!(collapse_idx < page_idx);
         assert!(script.contains("$find.ClearFormatting()"));
         assert!(script.contains("$find.Forward = $true"));
         assert!(script.contains("$find.Wrap = 0"));
@@ -1418,6 +1450,18 @@ mod tests {
             parse_locate_phrase_output(""),
             Err(BridgeError::Automation(_))
         ));
+        assert!(matches!(
+            parse_locate_phrase_output("0,1\r\n"),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrase_output("1,0\r\n"),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrase_output("-1,-1\r\n"),
+            Err(BridgeError::Automation(_))
+        ));
     }
 
     #[test]
@@ -1427,6 +1471,14 @@ mod tests {
             "paper.docx",
             &["first\nclause", "O'Brien\tref", ""],
         );
+        assert!(script.contains("$doc.Repaginate()"));
+        assert!(script.contains("$rng.Collapse(1)"));
+        assert!(script.contains("$rng.Information(1)"));
+        assert!(script.contains("$rng.Information(10)"));
+        assert!(!script.contains("Information(3)"));
+        let repag_idx = script.find("$doc.Repaginate()").unwrap();
+        let loop_idx = script.find("for ($qi = 0;").unwrap();
+        assert!(repag_idx < loop_idx);
         assert!(script.contains("$queries = @('first clause', 'O''Brien ref', '')"));
         assert!(script.contains("$find.ClearFormatting()"));
         assert!(script.contains("$find.Forward = $true"));
@@ -1444,6 +1496,18 @@ mod tests {
         );
         assert!(matches!(
             parse_locate_phrases_output("0:FOUND:3,11\r\n", 2),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrases_output("0:FOUND:0,1\r\n", 1),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrases_output("0:FOUND:1,0\r\n", 1),
+            Err(BridgeError::Automation(_))
+        ));
+        assert!(matches!(
+            parse_locate_phrases_output("0:FOUND:-1,2\r\n", 1),
             Err(BridgeError::Automation(_))
         ));
     }
