@@ -4582,7 +4582,6 @@ impl<'a> EvalContext<'a> {
             .as_deref()
             .or(base_inh.name_form.as_deref())
             == Some("count");
-        let mut substituted_match = false;
         if self.bib_author_check_active && !self.is_sort_key && !is_count_form {
             let names_key = rendered_vars
                 .iter()
@@ -4596,7 +4595,6 @@ impl<'a> EvalContext<'a> {
                 && prev == names_key
                 && !names_key.is_empty()
             {
-                substituted_match = true;
                 if rendered_vars.len() == 1 {
                     rendered_vars[0].1 = sub_str.to_string();
                 } else {
@@ -4610,7 +4608,6 @@ impl<'a> EvalContext<'a> {
                 }
             }
         }
-        let _ = substituted_match;
         let joined = rendered_vars
             .into_iter()
             .map(|(before, names, after)| format!("{before}{names}{after}"))

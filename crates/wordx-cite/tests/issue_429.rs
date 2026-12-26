@@ -148,6 +148,33 @@ fn issue_429_brace_csl_literal_corporate_authors_only_in_bibtex() {
         "RIS must NOT brace corporate author: {}",
         ris_rep.content
     );
+
+    // Corporate literal containing braces survives BibTeX export -> parse_bibtex round-trip
+    let braced_corp = BibEntry {
+        key: "ClimateLab2025".to_string(),
+        uri: "http://zotero.org/users/1/items/ClimateLab2025".to_string(),
+        title: "Modeling Note".to_string(),
+        first_author: "Center for {Climate} Research".to_string(),
+        year: "2025".to_string(),
+        csl_json: json!({
+            "id": "ClimateLab2025",
+            "citation-key": "ClimateLab2025",
+            "type": "report",
+            "title": "Modeling Note",
+            "author": [{ "literal": "Center for {Climate} Research" }],
+            "issued": { "date-parts": [[2025]] }
+        }),
+    };
+    let zf2 = ZoteroLiveBuilder::build_field_xml("c2", &[braced_corp], "1", true).unwrap();
+    let doc2 = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf2}</w:p></w:body></w:document>"#
+    );
+    let bib_braced = export_embedded_citations(&doc2, BibExportFormat::Bibtex).unwrap();
+    let parsed_braced = parse_bibtex(&bib_braced.content).unwrap();
+    assert_eq!(
+        parsed_braced[0].csl_json["author"][0],
+        json!({ "literal": "Center for {Climate} Research" })
+    );
 }
 
 #[test]
@@ -237,6 +264,22 @@ fn issue_429_custom_props_has_bib_prefixed_properties_empty_and_single_quotes() 
     assert!(rep_changed);
     verify_well_formed_xml(&repaired).unwrap();
     assert_eq!(rep_prefs.has_bibliography, Some(true));
+
+    // 5. Self-closing <cp:Properties .../> without xmlns:vt injects xmlns:vt and expands cleanly
+    let self_closing_no_vt = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<cp:Properties xmlns:cp="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"/>"#,
+    );
+    let (expanded_sc, sc_changed) =
+        mark_zotero_has_bibliography(Some(self_closing_no_vt), Some("apa"), "s5").unwrap();
+    assert!(sc_changed);
+    verify_well_formed_xml(&expanded_sc).unwrap();
+    assert!(expanded_sc.contains(
+        r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#
+    ));
+    assert!(expanded_sc.contains("</cp:Properties>"));
+    let sc_prefs = read_zotero_prefs(Some(&expanded_sc)).unwrap().unwrap();
+    assert_eq!(sc_prefs.has_bibliography, Some(true));
 }
 
 #[test]
@@ -447,6 +490,47 @@ fn issue_429_csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
         plain_doc.bibliography[2],
         "Jones, B. Reply to Smith, A. Now. Journal Three."
     );
+
+    // Multi-variable <names variable="author editor"> + <label> with subsequent-author-substitute
+    let multi_style_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>Multi Names Sub</title><id>http://www.zotero.org/styles/multi-names-sub</id></info>
+  <citation><layout><text variable="title"/></layout></citation>
+  <bibliography subsequent-author-substitute="———">
+    <layout suffix=".">
+      <names variable="author editor" delimiter="; " suffix=". ">
+        <name name-as-sort-order="first" sort-separator=", " initialize-with=". "/>
+        <label form="short" prefix=" (" suffix=")"/>
+      </names>
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+    let multi_style = CompiledCslStyle::parse_xml(multi_style_xml).unwrap();
+    let m1 = json!({
+        "id": "M1",
+        "type": "book",
+        "editor": [{ "family": "Smith", "given": "Alice" }],
+        "title": "First Edited Book"
+    });
+    let m2 = json!({
+        "id": "M2",
+        "type": "book",
+        "editor": [{ "family": "Smith", "given": "Alice" }],
+        "title": "Second Edited Book"
+    });
+    let multi_doc = multi_style.render_document(
+        &[CslCitationInput {
+            items: vec![m1, m2],
+            note_index: 0,
+        }],
+        |v| v["id"].as_str().unwrap_or("").to_string(),
+    );
+    assert_eq!(
+        multi_doc.bibliography[0],
+        "Smith, A. (ed.). First Edited Book."
+    );
+    assert_eq!(multi_doc.bibliography[1], "——— (ed.). Second Edited Book.");
 }
 
 #[test]

@@ -651,8 +651,8 @@ fn format_csl_authors_list_impl(csl: &Map<String, Value>, is_bibtex: bool) -> Ve
                     .filter(|s| !s.is_empty())
                     .map(|s| {
                         if is_bibtex {
-                            let safe = sanitize_bibtex_field_val(s);
-                            format!("{{{safe}}}")
+                            let escaped = s.replace('{', r"\{").replace('}', r"\}");
+                            format!("{{{escaped}}}")
                         } else {
                             s.to_string()
                         }

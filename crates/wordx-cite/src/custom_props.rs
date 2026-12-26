@@ -212,6 +212,7 @@ pub fn mark_zotero_has_bibliography(
     );
     let delete_spans: Vec<ByteSpan> = pref_entries.iter().map(|(_, sp, _)| *sp).collect();
     let updated = insert_properties_into_xml(&base_xml, &delete_spans, &new_props, &info)?;
+    verify_well_formed_xml(&updated)?;
     Ok((updated, true))
 }
 
@@ -792,6 +793,8 @@ fn extract_zotero_pref_properties(
 struct PropertiesContainerInfo {
     prop_prefix: String,
     vt_prefix: String,
+    has_vt_ns: bool,
+    open_tag_gt: Option<usize>,
     close_idx: Option<usize>,
     empty_tag_end: Option<(ByteSpan, String)>,
 }
@@ -802,6 +805,8 @@ fn inspect_properties_container(xml: &str) -> Result<Option<PropertiesContainerI
 
     let mut prop_prefix = String::new();
     let mut vt_prefix = "vt".to_string();
+    let mut has_vt_ns = false;
+    let mut open_tag_gt = None;
     let mut close_idx = None;
     let mut empty_tag_end = None;
     let mut depth = 0usize;
@@ -829,8 +834,12 @@ fn inspect_properties_container(xml: &str) -> Result<Option<PropertiesContainerI
                         let v = attr.value.as_ref();
                         if v.contains("docPropsVTypes") {
                             vt_prefix = p.to_string();
+                            has_vt_ns = true;
                         }
                     }
+                }
+                if xml.get(..ev_end).is_some_and(|s| s.ends_with('>')) {
+                    open_tag_gt = Some(ev_end - 1);
                 }
                 depth = 1;
             }
@@ -845,6 +854,7 @@ fn inspect_properties_container(xml: &str) -> Result<Option<PropertiesContainerI
                         let v = attr.value.as_ref();
                         if v.contains("docPropsVTypes") {
                             vt_prefix = p.to_string();
+                            has_vt_ns = true;
                         }
                     }
                 }
@@ -877,6 +887,8 @@ fn inspect_properties_container(xml: &str) -> Result<Option<PropertiesContainerI
     Ok(Some(PropertiesContainerInfo {
         prop_prefix,
         vt_prefix,
+        has_vt_ns,
+        open_tag_gt,
         close_idx,
         empty_tag_end,
     }))
@@ -892,10 +904,21 @@ fn insert_properties_into_xml(
     for &sp in delete_spans {
         patches.delete(sp);
     }
+    let vt_ns_decl = if info.has_vt_ns {
+        ""
+    } else {
+        r#" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes""#
+    };
     if let Some(close_idx) = info.close_idx {
+        if !vt_ns_decl.is_empty()
+            && let Some(gt_idx) = info.open_tag_gt
+            && gt_idx < close_idx
+        {
+            patches.insert_at(gt_idx, vt_ns_decl.to_string());
+        }
         patches.insert_at(close_idx, new_props.to_string());
     } else if let Some((slash_span, ref qname)) = info.empty_tag_end {
-        patches.replace(slash_span, format!(">{new_props}</{qname}>"));
+        patches.replace(slash_span, format!("{vt_ns_decl}>{new_props}</{qname}>"));
     } else {
         return Err(wordx_span::SpanError::XmlParse {
             offset: xml.len(),
