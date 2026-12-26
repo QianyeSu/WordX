@@ -5125,11 +5125,20 @@ pub struct LocateReport {
     pub line: Option<i32>,
 }
 
-/// Extracts the longest contiguous non-OMML, non-field literal prose span from `<w:p>` XML
-/// for live Word Find (`#308`).
+/// Extracts the leading sufficiently unique non-OMML, non-field literal prose span from
+/// `<w:p>` XML for live Word Find (`#308`, `#396`), falling back to the earliest longest
+/// segment when no leading segment meets the uniqueness threshold.
 ///
 /// Never emits `$...$` / `$$...$$` OMML representations or `[CITE:...]`/`[fn...]` wrappers.
 pub fn extract_locate_needle(para_xml: &str) -> Option<String> {
+    let segments = extract_locate_segments(para_xml);
+    let best = select_preferred_locate_segment(&segments)?;
+
+    const MAX_NEEDLE_CHARS: usize = 64;
+    Some(truncate_locate_needle(best, MAX_NEEDLE_CHARS))
+}
+
+fn extract_locate_segments(para_xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
 
@@ -5307,84 +5316,203 @@ pub fn extract_locate_needle(para_xml: &str) -> Option<String> {
         }
     }
     flush_segment(&mut current, &mut segments);
+    segments
+}
 
-    let best = segments.into_iter().max_by_key(|s| s.chars().count())?;
+fn is_sufficiently_unique_locate_segment(s: &str) -> bool {
+    let char_count = s.chars().count();
+    let word_count = s.split_whitespace().count();
+    let non_ascii_alnum = s
+        .chars()
+        .filter(|c| !c.is_ascii() && c.is_alphanumeric())
+        .count();
+    non_ascii_alnum >= 8
+        || (char_count >= 18 && word_count >= 3)
+        || (char_count >= 24 && word_count >= 2)
+}
 
-    const MAX_NEEDLE_CHARS: usize = 64;
-    if best.chars().count() <= MAX_NEEDLE_CHARS {
-        return Some(best);
+fn select_preferred_locate_segment(segments: &[String]) -> Option<&str> {
+    if let Some(first_unique) = segments
+        .iter()
+        .find(|s| is_sufficiently_unique_locate_segment(s))
+    {
+        return Some(first_unique.as_str());
     }
-    let truncated: String = best.chars().take(MAX_NEEDLE_CHARS).collect();
+    segments
+        .iter()
+        .enumerate()
+        .max_by(|(ia, a), (ib, b)| {
+            a.chars()
+                .count()
+                .cmp(&b.chars().count())
+                .then_with(|| ib.cmp(ia))
+        })
+        .map(|(_, s)| s.as_str())
+}
+
+fn truncate_locate_needle(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
     if let Some(ws_pos) = truncated.rfind(char::is_whitespace) {
         let candidate = truncated[..ws_pos].trim_end();
         if candidate.chars().count() >= 12 {
-            return Some(candidate.to_string());
+            return candidate.to_string();
         }
     }
-    Some(truncated.trim_end().to_string())
+    truncated.trim_end().to_string()
 }
 
-pub fn cmd_locate_with_scope_and_bridge(
-    path: &Path,
-    query: Option<&str>,
-    range: Option<&str>,
-    scope: &ScopeQuery,
-    json_out: bool,
-    test_bridge: Option<&dyn WordBridge>,
-) -> Result<(), String> {
-    let mut owned_bridge: Option<Box<dyn WordBridge>> = None;
-    let bridge: &dyn WordBridge = match test_bridge {
-        Some(b) => b,
-        None => &**owned_bridge.insert(select_bridge(true)),
+fn normalize_locate_match_text(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn para_matches_locate_query(para_xml: &str, final_text: &str, query_norm: &str) -> bool {
+    if query_norm.is_empty() {
+        return false;
+    }
+    if normalize_locate_match_text(final_text).contains(query_norm) {
+        return true;
+    }
+    extract_locate_segments(para_xml)
+        .iter()
+        .any(|seg| normalize_locate_match_text(seg).contains(query_norm))
+}
+
+fn slice_from_case_insensitive_match<'a>(seg: &'a str, query_norm: &str) -> Option<&'a str> {
+    if query_norm.is_empty() {
+        return None;
+    }
+    let query_chars: Vec<char> = query_norm.chars().collect();
+    for (byte_idx, _) in seg.char_indices() {
+        let mut seg_lower = seg[byte_idx..].chars().flat_map(char::to_lowercase);
+        let mut matched = true;
+        for &qc in &query_chars {
+            if seg_lower.next() != Some(qc) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(&seg[byte_idx..]);
+        }
+    }
+    None
+}
+
+fn first_earlier_occurrence(
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    before_para: usize,
+    needle_norm: &str,
+) -> Option<usize> {
+    if needle_norm.is_empty() {
+        return None;
+    }
+    (0..before_para).find(|&i| {
+        let p = &idx.paragraphs[i];
+        para_matches_locate_query(p.span.slice(doc_xml), &p.final_text, needle_norm)
+    })
+}
+
+fn extract_unique_locate_needle_for_para(
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    pidx: usize,
+) -> Option<String> {
+    let para_xml = idx.paragraphs[pidx].span.slice(doc_xml);
+    let default_needle = extract_locate_needle(para_xml)?;
+    if first_earlier_occurrence(
+        doc_xml,
+        idx,
+        pidx,
+        &normalize_locate_match_text(&default_needle),
+    )
+    .is_none()
+    {
+        return Some(default_needle);
+    }
+
+    let segments = extract_locate_segments(para_xml);
+    let preferred = select_preferred_locate_segment(&segments)?;
+
+    const WORD_FIND_SAFE_CHARS: usize = 200;
+    // Try extending the preferred leading segment up to Word Find's 200-char cap,
+    // then try other sufficiently unique segments, to avoid colliding with an earlier paragraph.
+    for seg in std::iter::once(preferred).chain(
+        segments
+            .iter()
+            .map(String::as_str)
+            .filter(|s| *s != preferred && is_sufficiently_unique_locate_segment(s)),
+    ) {
+        let seg_chars = seg.chars().count();
+        for cap in [64usize, 96, 144, WORD_FIND_SAFE_CHARS] {
+            let candidate = truncate_locate_needle(seg, cap);
+            if first_earlier_occurrence(
+                doc_xml,
+                idx,
+                pidx,
+                &normalize_locate_match_text(&candidate),
+            )
+            .is_none()
+            {
+                return Some(candidate);
+            }
+            if seg_chars <= cap {
+                break;
+            }
+        }
+    }
+
+    Some(default_needle)
+}
+
+fn resolve_scoped_query_needle(
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    pidx: usize,
+    raw_query: &str,
+) -> Result<String, String> {
+    let query_norm = normalize_locate_match_text(raw_query);
+    let Some(earlier) = first_earlier_occurrence(doc_xml, idx, pidx, &query_norm) else {
+        return Ok(raw_query.to_string());
     };
 
-    if let Some(q) = query {
-        if q.trim().is_empty() {
-            return Err("--query cannot be empty".to_string());
-        }
-        let para_index = if !scope.is_empty() || range.is_some() {
-            let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let styles_xml = if pkg.has_part("word/styles.xml") {
-                Some(
-                    pkg.read_part_string("word/styles.xml")
-                        .map_err(|e| e.to_string())?,
-                )
-            } else {
-                None
-            };
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let mut resolved = scope
-                .resolve(&doc_xml, styles_xml.as_deref(), &idx)
-                .map_err(|e| e.to_string())?;
-            if let Some(r) = range {
-                let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
-                resolved.retain(|&i| i >= rs && i < re_excl);
+    const WORD_FIND_SAFE_CHARS: usize = 200;
+    let segments = extract_locate_segments(idx.paragraphs[pidx].span.slice(doc_xml));
+    for seg in &segments {
+        let Some(tail) = slice_from_case_insensitive_match(seg, &query_norm) else {
+            continue;
+        };
+        let tail_chars = tail.chars().count();
+        for cap in [64usize, 96, 144, WORD_FIND_SAFE_CHARS] {
+            let candidate = truncate_locate_needle(tail, cap);
+            let cand_norm = normalize_locate_match_text(&candidate);
+            if cand_norm.starts_with(&query_norm)
+                && first_earlier_occurrence(doc_xml, idx, pidx, &cand_norm).is_none()
+            {
+                return Ok(candidate);
             }
-            resolved.first().copied()
-        } else {
-            None
-        };
-        let res = bridge.locate_phrase(path, q).map_err(|e| e.to_string())?;
-        let rep = LocateReport {
-            para_index,
-            query: q.to_string(),
-            found: res.is_some(),
-            page: res.map(|r| r.page),
-            line: res.map(|r| r.line),
-        };
-        return emit_single_locate_report(&rep, json_out);
+            if tail_chars <= cap {
+                break;
+            }
+        }
     }
 
-    if scope.is_empty() && range.is_none() {
-        return Err(
-            "must specify --query <text>, --para <SEL>, --range <pA..pB>, or scope filters"
-                .to_string(),
-        );
-    }
+    Err(format!(
+        "query \"{raw_query}\" also occurs in earlier paragraph p{earlier} before scoped paragraph p{pidx} and cannot be uniquely located from document start; add trailing context to `--query` or omit `--query` to locate p{pidx}"
+    ))
+}
 
+fn resolve_locate_scope_indices(
+    path: &Path,
+    range: Option<&str>,
+    scope: &ScopeQuery,
+) -> Result<(String, DocumentIndex, Vec<usize>), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
@@ -5408,11 +5536,79 @@ pub fn cmd_locate_with_scope_and_bridge(
     if indices.is_empty() {
         return Err("no paragraphs matched the locate scope".to_string());
     }
+    Ok((doc_xml, idx, indices))
+}
+
+pub fn cmd_locate_with_scope_and_bridge(
+    path: &Path,
+    query: Option<&str>,
+    range: Option<&str>,
+    scope: &ScopeQuery,
+    json_out: bool,
+    test_bridge: Option<&dyn WordBridge>,
+) -> Result<(), String> {
+    let mut owned_bridge: Option<Box<dyn WordBridge>> = None;
+    let bridge: &dyn WordBridge = match test_bridge {
+        Some(b) => b,
+        None => &**owned_bridge.insert(select_bridge(true)),
+    };
+
+    if let Some(q) = query {
+        if q.trim().is_empty() {
+            return Err("--query cannot be empty".to_string());
+        }
+        let (para_index, search_needle) = if !scope.is_empty() || range.is_some() {
+            let (doc_xml, idx, resolved) = resolve_locate_scope_indices(path, range, scope)?;
+            let query_norm = normalize_locate_match_text(q);
+            let matching: Vec<usize> = resolved
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let p = &idx.paragraphs[i];
+                    para_matches_locate_query(p.span.slice(&doc_xml), &p.final_text, &query_norm)
+                })
+                .collect();
+            let Some(&pidx) = matching.first() else {
+                let rep = LocateReport {
+                    para_index: (resolved.len() == 1).then_some(resolved[0]),
+                    query: q.to_string(),
+                    found: false,
+                    page: None,
+                    line: None,
+                };
+                return emit_single_locate_report(&rep, json_out);
+            };
+            let needle = resolve_scoped_query_needle(&doc_xml, &idx, pidx, q)?;
+            (Some(pidx), needle)
+        } else {
+            (None, q.to_string())
+        };
+        let res = bridge
+            .locate_phrase(path, &search_needle)
+            .map_err(|e| e.to_string())?;
+        let rep = LocateReport {
+            para_index,
+            query: q.to_string(),
+            found: res.is_some(),
+            page: res.map(|r| r.page),
+            line: res.map(|r| r.line),
+        };
+        return emit_single_locate_report(&rep, json_out);
+    }
+
+    if scope.is_empty() && range.is_none() {
+        return Err(
+            "must specify --query <text>, --para <SEL>, --range <pA..pB>, or scope filters"
+                .to_string(),
+        );
+    }
+
+    let (doc_xml, idx, indices) = resolve_locate_scope_indices(path, range, scope)?;
 
     if indices.len() == 1 {
         let pidx = indices[0];
         let needle =
-            extract_locate_needle(idx.paragraphs[pidx].span.slice(&doc_xml)).ok_or_else(|| {
+            extract_unique_locate_needle_for_para(&doc_xml, &idx, pidx).ok_or_else(|| {
                 format!("paragraph p{pidx} has no visible non-OMML, non-field text to locate")
             })?;
         let res = bridge
@@ -5431,7 +5627,7 @@ pub fn cmd_locate_with_scope_and_bridge(
     let needles_per_para: Vec<(usize, Option<String>)> = indices
         .into_iter()
         .map(|pidx| {
-            let n = extract_locate_needle(idx.paragraphs[pidx].span.slice(&doc_xml));
+            let n = extract_unique_locate_needle_for_para(&doc_xml, &idx, pidx);
             (pidx, n)
         })
         .collect();
@@ -9888,6 +10084,171 @@ mod tests {
         cmd_locate_with_scope_and_bridge(&doc_path, None, None, &multi_scope, true, Some(&mock))
             .unwrap();
         assert_eq!(mock.batch_calls.get(), 1);
+    }
+
+    #[test]
+    fn locate_needle_prefers_leading_unique_segment_and_scopes_para_queries_honestly() {
+        use std::cell::RefCell;
+        use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine, WordBridge};
+
+        // Leading unique prose segment must win over a longer trailing segment after OMML.
+        let p_long_tail = concat!(
+            r#"<w:p>"#,
+            r#"<w:r><w:t>Greenhouse gas forcing drives expansion</w:t></w:r>"#,
+            r#"<m:oMath><m:r><m:t>Q+X</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:t> and continues with a much longer secondary clause spanning across page boundaries in multi-model climate simulations.</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+        assert_eq!(
+            extract_locate_needle(p_long_tail).as_deref(),
+            Some("Greenhouse gas forcing drives expansion")
+        );
+
+        let p_cjk_long_tail = concat!(
+            r#"<w:p>"#,
+            r#"<w:r><w:t>热带对流层温度梯度变化</w:t></w:r>"#,
+            r#"<m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:t>进一步导致了跨半球能量输送与哈德莱环流在过去四十年中的显著减弱，这一结果在多模式集合平均中高度一致。</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+        assert_eq!(
+            extract_locate_needle(p_cjk_long_tail).as_deref(),
+            Some("热带对流层温度梯度变化")
+        );
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_396_locate");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("scoped_locate.docx");
+        apply_new(&doc_path, "blank", "a4", Some("Scoped Locate"), None, false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Introductory common phrase on page one.</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Shared 64-character opening prefix across tropical Pacific ocean basins and initial baseline notes.</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Later paragraph with common phrase followed by unique paragraph two context.</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Shared 64-character opening prefix across tropical Pacific ocean basins and distinct later continuation.</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Tail ends with common phrase</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &doc_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        struct RecordingLocateBridge {
+            seen_queries: RefCell<Vec<String>>,
+        }
+        impl WordBridge for RecordingLocateBridge {
+            fn is_live(&self) -> bool {
+                true
+            }
+            fn save_and_close(&self, _doc_path: &Path) -> Result<bool, BridgeError> {
+                Ok(false)
+            }
+            fn reopen(&self, _doc_path: &Path) -> Result<(), BridgeError> {
+                Ok(())
+            }
+            fn locate_phrase(
+                &self,
+                _doc_path: &Path,
+                phrase: &str,
+            ) -> Result<Option<PageLine>, BridgeError> {
+                self.seen_queries.borrow_mut().push(phrase.to_string());
+                Ok(Some(PageLine { page: 5, line: 3 }))
+            }
+            fn export_pdf(&self, _doc_path: &Path, _out_pdf: &Path) -> Result<(), BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+            fn sync_fields(&self, _doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+        }
+
+        let bridge = RecordingLocateBridge {
+            seen_queries: RefCell::new(Vec::new()),
+        };
+
+        // 1. Query absent from p2 (even though present in p0) must NOT call global Word Find.
+        let p2_only = ScopeQuery {
+            paras: vec!["p2".to_string()],
+            ..Default::default()
+        };
+        cmd_locate_with_scope_and_bridge(
+            &doc_path,
+            Some("on page one"),
+            None,
+            &p2_only,
+            true,
+            Some(&bridge),
+        )
+        .unwrap();
+        assert!(
+            bridge.seen_queries.borrow().is_empty(),
+            "mismatched --para + --query must not search Word globally"
+        );
+
+        // 2. Query present in both p0 and p2 must forward-extend to unique p2 tail starting at query.
+        cmd_locate_with_scope_and_bridge(
+            &doc_path,
+            Some("common phrase"),
+            None,
+            &p2_only,
+            true,
+            Some(&bridge),
+        )
+        .unwrap();
+        let queries = bridge.seen_queries.borrow().clone();
+        assert_eq!(queries.len(), 1);
+        assert!(
+            queries[0].starts_with("common phrase followed by unique"),
+            "expected forward-extended unique needle, got: {}",
+            queries[0]
+        );
+
+        // 3. Query at very end of p4 matching p0 with no unique trailing context must error cleanly.
+        let p4_only = ScopeQuery {
+            paras: vec!["p4".to_string()],
+            ..Default::default()
+        };
+        let ambig_err = cmd_locate_with_scope_and_bridge(
+            &doc_path,
+            Some("common phrase"),
+            None,
+            &p4_only,
+            true,
+            Some(&bridge),
+        )
+        .unwrap_err();
+        assert!(
+            ambig_err.contains("p0") && ambig_err.contains("p4"),
+            "{ambig_err}"
+        );
+
+        // 4. --para p3 without --query extends past 64-char prefix shared with p1.
+        let p3_only = ScopeQuery {
+            paras: vec!["p3".to_string()],
+            ..Default::default()
+        };
+        cmd_locate_with_scope_and_bridge(&doc_path, None, None, &p3_only, true, Some(&bridge))
+            .unwrap();
+        let queries = bridge.seen_queries.borrow().clone();
+        assert_eq!(queries.len(), 2);
+        assert!(
+            queries[1].contains("distinct later"),
+            "expected disambiguated >64-char needle for p3, got: {}",
+            queries[1]
+        );
     }
 
     #[test]

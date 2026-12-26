@@ -704,6 +704,8 @@ fn applescript_locate_needle_block() -> String {
                                     end try
                                     if rEnd > rStart then
                                         try
+                                            -- collapse range returns a new text range per Word.sdef; capture it so multi-page matches report their starting page/line.
+                                            set myRange to collapse range myRange direction collapse start
                                             set pStr to (get range information myRange information type active end adjusted page number) as string
                                             set lStr to (get range information myRange information type first character line number) as string
                                             set pInt to pStr as integer
@@ -748,9 +750,9 @@ fn applescript_locate_needle_block() -> String {
                                 end if
                                 if rEnd > rStart then
                                     set anyMutatedSel to true
-                                    set selection end of sel to rEnd
+                                    set selection end of sel to rStart
                                     set selection start of sel to rStart
-                                    set selection end of sel to rEnd
+                                    set selection end of sel to rStart
                                     set pStr to (get selection information sel information type active end adjusted page number) as string
                                     set lStr to (get selection information sel information type first character line number) as string
                                     set pInt to 0
@@ -786,6 +788,9 @@ fn applescript_locate_needle_block() -> String {
                                             set hitEnd to (selection end of sel) as integer
                                         end try
                                         if hitEnd > hitStart then
+                                            set selection end of sel to hitStart
+                                            set selection start of sel to hitStart
+                                            set selection end of sel to hitStart
                                             set pStr to (get selection information sel information type active end adjusted page number) as string
                                             set lStr to (get selection information sel information type first character line number) as string
                                             set pInt to 0
@@ -1922,6 +1927,28 @@ mod tests {
         assert!(script.contains("find object of sel"));
         assert!(script.contains("selection start of sel"));
         assert!(script.contains("selection end of sel"));
+        assert!(script.contains("set myRange to collapse range myRange direction collapse start"));
+        assert!(script.contains("set selection end of sel to rStart"));
+        assert!(script.contains("set selection start of sel to rStart"));
+        assert!(script.contains("set selection end of sel to hitStart"));
+        assert!(script.contains("set selection start of sel to hitStart"));
+        let collapse_idx = script
+            .find("set myRange to collapse range myRange direction collapse start")
+            .unwrap();
+        let range_info_idx = script.find("get range information myRange").unwrap();
+        assert!(collapse_idx < range_info_idx);
+        let rstart_sel_idx = script.find("set selection start of sel to rStart").unwrap();
+        let hitstart_sel_idx = script
+            .find("set selection start of sel to hitStart")
+            .unwrap();
+        let sel_info_after_rstart = script[rstart_sel_idx..]
+            .find("get selection information sel")
+            .unwrap();
+        let sel_info_after_hitstart = script[hitstart_sel_idx..]
+            .find("get selection information sel")
+            .unwrap();
+        assert!(sel_info_after_rstart > 0);
+        assert!(sel_info_after_hitstart > 0);
         assert!(script.contains("if hitEnd > hitStart then"));
         assert!(script.contains("selection remained collapsed at start"));
 
@@ -2018,6 +2045,9 @@ mod tests {
         assert!(script.contains("clear formatting myFind"));
         assert!(script.contains("set match wildcards of myFind to false"));
         assert!(script.contains("(found of myFind) is true"));
+        assert!(script.contains("set myRange to collapse range myRange direction collapse start"));
+        assert!(script.contains("set selection start of sel to rStart"));
+        assert!(script.contains("set selection start of sel to hitStart"));
         assert!(script.contains("repeat with qIdx from 1 to (count of queryList)"));
         assert!(script.contains("if hitEnd > hitStart then"));
 
