@@ -310,16 +310,16 @@ impl<'a> Parser<'a> {
     fn parse_nary_body_inner(&mut self) -> Result<Expr, OmmlError> {
         let mut items = Vec::new();
         let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
         loop {
             self.skip_ws();
             let r = self.rest();
             if r.is_empty() {
                 break;
             }
-            if paren_depth == 0 {
+            if paren_depth == 0 && bracket_depth == 0 {
                 match self.peek() {
-                    Some('}') | Some('&') | Some(',') | Some(';') => break,
-                    Some(')') => break,
+                    Some('}') | Some('&') | Some(',') | Some(';') | Some(')') | Some(']') => break,
                     Some('+') | Some('-') | Some('=') | Some('<') | Some('>') => {
                         if !items.is_empty() {
                             break;
@@ -330,26 +330,15 @@ impl<'a> Parser<'a> {
                 }
             }
             match self.peek() {
-                Some('(') => {
-                    paren_depth += 1;
-                    let item = self.parse_scripted()?;
-                    if !matches!(&item, Expr::Seq(v) if v.is_empty()) {
-                        items.push(item);
-                    }
-                }
-                Some(')') => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    let item = self.parse_scripted()?;
-                    if !matches!(&item, Expr::Seq(v) if v.is_empty()) {
-                        items.push(item);
-                    }
-                }
-                _ => {
-                    let item = self.parse_scripted()?;
-                    if !matches!(&item, Expr::Seq(v) if v.is_empty()) {
-                        items.push(item);
-                    }
-                }
+                Some('(') => paren_depth += 1,
+                Some(')') => paren_depth = paren_depth.saturating_sub(1),
+                Some('[') => bracket_depth += 1,
+                Some(']') => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            let item = self.parse_scripted()?;
+            if !matches!(&item, Expr::Seq(v) if v.is_empty()) {
+                items.push(item);
             }
         }
         Ok(collapse_seq(items))
@@ -410,6 +399,9 @@ impl<'a> Parser<'a> {
             cur_cell.push(self.parse_scripted()?);
         }
 
+        if rows.is_empty() {
+            rows.push(vec![Expr::Seq(Vec::new())]);
+        }
         let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
         for row in &mut rows {
             while row.len() < max_cols {
@@ -470,7 +462,30 @@ impl<'a> Parser<'a> {
             cur_line.push(self.parse_scripted()?);
         }
 
+        if lines.is_empty() {
+            lines.push(Expr::Seq(Vec::new()));
+        }
         Ok(lines)
+    }
+
+    fn consume_primes(&mut self, first: char) -> String {
+        self.bump();
+        let mut primes = String::from(first);
+        let is_ascii = first == '\'';
+        while let Some(c) = self.peek() {
+            let matches_group = if is_ascii {
+                c == '\''
+            } else {
+                is_unicode_prime(c)
+            };
+            if matches_group {
+                self.bump();
+                primes.push(c);
+            } else {
+                break;
+            }
+        }
+        primes
     }
 
     fn parse_scripted(&mut self) -> Result<Expr, OmmlError> {
@@ -486,52 +501,76 @@ impl<'a> Parser<'a> {
         let mut limits_override: Option<bool> = None;
         let mut sub: Option<Expr> = None;
         let mut sup: Option<Expr> = None;
+        let mut extra_depth = 0usize;
 
-        loop {
-            self.skip_ws();
-            if starts_with_command(self.rest(), "limits") {
-                self.pos += r"\limits".len();
-                limits_override = Some(true);
-                continue;
-            }
-            if starts_with_command(self.rest(), "nolimits") {
-                self.pos += r"\nolimits".len();
-                limits_override = Some(false);
-                continue;
-            }
-            match self.peek() {
-                Some('\'') if sup.is_none() && sub.is_none() => {
-                    self.bump();
-                    let mut primes = String::from("'");
-                    while self.peek() == Some('\'') {
-                        self.bump();
-                        primes.push('\'');
-                    }
-                    base = Expr::Sup {
-                        base: Box::new(base),
-                        sup: Box::new(Expr::Run {
+        let res = (|| -> Result<Expr, OmmlError> {
+            loop {
+                self.skip_ws();
+                if starts_with_command(self.rest(), "limits") {
+                    self.pos += r"\limits".len();
+                    limits_override = Some(true);
+                    continue;
+                }
+                if starts_with_command(self.rest(), "nolimits") {
+                    self.pos += r"\nolimits".len();
+                    limits_override = Some(false);
+                    continue;
+                }
+                match self.peek() {
+                    Some(c) if c == '\'' || is_unicode_prime(c) => {
+                        if sup.is_some() {
+                            self.enter_depth()?;
+                            extra_depth += 1;
+                            base = finalize_script(
+                                base,
+                                limits_override.take(),
+                                sub.take(),
+                                sup.take(),
+                            );
+                        }
+                        let primes = self.consume_primes(c);
+                        sup = Some(Expr::Run {
                             text: primes,
                             style: self.active_style.unwrap_or(MathRunStyle::Plain),
-                        }),
-                    };
+                        });
+                    }
+                    Some('_') => {
+                        if sub.is_some() {
+                            self.enter_depth()?;
+                            extra_depth += 1;
+                            base = finalize_script(
+                                base,
+                                limits_override.take(),
+                                sub.take(),
+                                sup.take(),
+                            );
+                        }
+                        self.bump();
+                        sub = Some(self.parse_script_arg()?);
+                    }
+                    Some('^') => {
+                        if sup.is_some() {
+                            self.enter_depth()?;
+                            extra_depth += 1;
+                            base = finalize_script(
+                                base,
+                                limits_override.take(),
+                                sub.take(),
+                                sup.take(),
+                            );
+                        }
+                        self.bump();
+                        sup = Some(self.parse_script_arg()?);
+                    }
+                    _ => break,
                 }
-                Some('_') if sub.is_none() => {
-                    self.bump();
-                    sub = Some(self.parse_script_arg()?);
-                }
-                Some('^') if sup.is_none() => {
-                    self.bump();
-                    sup = Some(self.parse_script_arg()?);
-                }
-                _ => break,
             }
-        }
 
-        Ok(if limits_override == Some(true) {
-            wrap_lim_low_upp(base, sub, sup)
-        } else {
-            wrap_sub_sup(base, sub, sup)
-        })
+            Ok(finalize_script(base, limits_override, sub, sup))
+        })();
+
+        self.depth -= extra_depth;
+        res
     }
 
     fn parse_script_arg(&mut self) -> Result<Expr, OmmlError> {
@@ -1222,6 +1261,23 @@ fn is_empty_expr(expr: &Expr) -> bool {
     }
 }
 
+fn is_unicode_prime(c: char) -> bool {
+    matches!(c, '′' | '″' | '‴' | '⁗')
+}
+
+fn finalize_script(
+    base: Expr,
+    limits_override: Option<bool>,
+    sub: Option<Expr>,
+    sup: Option<Expr>,
+) -> Expr {
+    if limits_override == Some(true) {
+        wrap_lim_low_upp(base, sub, sup)
+    } else {
+        wrap_sub_sup(base, sub, sup)
+    }
+}
+
 fn wrap_sub_sup(base: Expr, sub: Option<Expr>, sup: Option<Expr>) -> Expr {
     match (sub, sup) {
         (Some(s), Some(p)) => Expr::SubSup {
@@ -1677,14 +1733,25 @@ fn emit_matrix_into(
     out.push_str("</m:mcs>");
     out.push_str(CTRL_PR);
     out.push_str("</m:mPr>");
-    for row in rows {
+    if rows.is_empty() {
         out.push_str("<m:mr>");
-        for cell in row {
-            out.push_str("<m:e>");
-            emit_into(cell, out);
-            out.push_str("</m:e>");
+        for _ in 0..col_count {
+            out.push_str("<m:e></m:e>");
         }
         out.push_str("</m:mr>");
+    } else {
+        for row in rows {
+            out.push_str("<m:mr>");
+            for cell in row {
+                out.push_str("<m:e>");
+                emit_into(cell, out);
+                out.push_str("</m:e>");
+            }
+            for _ in row.len()..col_count {
+                out.push_str("<m:e></m:e>");
+            }
+            out.push_str("</m:mr>");
+        }
     }
     out.push_str("</m:m>");
 }
@@ -1807,10 +1874,14 @@ fn emit_into(expr: &Expr, out: &mut String) {
             out.push_str("<m:eqArr><m:eqArrPr>");
             out.push_str(CTRL_PR);
             out.push_str("</m:eqArrPr>");
-            for line in lines {
-                out.push_str("<m:e>");
-                emit_into(line, out);
-                out.push_str("</m:e>");
+            if lines.is_empty() {
+                out.push_str("<m:e></m:e>");
+            } else {
+                for line in lines {
+                    out.push_str("<m:e>");
+                    emit_into(line, out);
+                    out.push_str("</m:e>");
+                }
             }
             out.push_str("</m:eqArr>");
         }
@@ -1867,13 +1938,20 @@ fn split_equation_number(input: &str) -> (&str, Option<&str>) {
     if let Some(hash_idx) = trimmed.rfind("#(")
         && trimmed.ends_with(')')
     {
-        let eq_body = trimmed[..hash_idx].trim();
-        let num = &trimmed[hash_idx + 2..trimmed.len() - 1];
-        if !eq_body.is_empty()
-            && !num.is_empty()
-            && num.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
-        {
-            return (eq_body, Some(num));
+        let backslash_count = trimmed[..hash_idx]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if backslash_count % 2 == 0 {
+            let eq_body = trimmed[..hash_idx].trim();
+            let num = &trimmed[hash_idx + 2..trimmed.len() - 1];
+            if !eq_body.is_empty()
+                && !num.is_empty()
+                && num.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+            {
+                return (eq_body, Some(num));
+            }
         }
     }
     (trimmed, None)
@@ -2574,5 +2652,128 @@ mod tests {
         assert!(multi_mid_int.contains(r#"<m:endChr m:val="]"/>"#));
         assert!(multi_mid_int.contains("</m:nary></m:e><m:e>"));
         assert!(lint_omml(&multi_mid_int).is_empty());
+    }
+
+    #[test]
+    fn compiles_nary_inside_sqrt_degree_and_tracks_bracket_depth() {
+        let sqrt_sum = compile_latex_to_omml(r"\sqrt[\sum_{i=1}^n a_i]{x}", false).unwrap();
+        assert!(sqrt_sum.contains(r#"<m:degHide m:val="0"/>"#));
+        assert!(sqrt_sum.contains("<m:deg><m:nary>"));
+        assert!(sqrt_sum.contains("<m:e><m:r>"));
+        assert!(lint_omml(&sqrt_sum).is_empty());
+
+        let sqrt_nested_brackets =
+            compile_latex_to_omml(r"\sqrt[\sum_{i=1}^n [a_i + b_i]]{x}", false).unwrap();
+        assert!(sqrt_nested_brackets.contains("<m:deg><m:nary>"));
+        assert!(sqrt_nested_brackets.contains("<m:t>[</m:t>"));
+        assert!(sqrt_nested_brackets.contains("<m:t>]</m:t>"));
+        assert!(lint_omml(&sqrt_nested_brackets).is_empty());
+
+        let xarrow_sum =
+            compile_latex_to_omml(r"\xrightarrow[\sum_{i=1}^n a_i]{f}", false).unwrap();
+        assert!(xarrow_sum.contains("<m:limLow>"));
+        assert!(xarrow_sum.contains("<m:lim><m:nary>"));
+        assert!(lint_omml(&xarrow_sum).is_empty());
+
+        let sum_bracket_body = compile_latex_to_omml(r"\sum_{i=1}^n f[i] + c", false).unwrap();
+        assert!(sum_bracket_body.contains("</m:nary><m:r>"));
+        assert!(lint_omml(&sum_bracket_body).is_empty());
+    }
+
+    #[test]
+    fn compiles_primes_with_subscripts_unicode_primes_and_chained_scripts() {
+        let u_sub_prime = compile_latex_to_omml(r"u_1'", false).unwrap();
+        let u_prime_sub = compile_latex_to_omml(r"u'_1", false).unwrap();
+        assert!(u_sub_prime.contains("<m:sSubSup>"));
+        assert_eq!(u_sub_prime, u_prime_sub);
+        assert!(u_sub_prime.contains(r#"<m:sty m:val="p"/>"#));
+        assert!(u_sub_prime.contains("<m:t>'</m:t>"));
+        assert!(!u_sub_prime.contains("</m:sSub><m:r>"));
+        assert!(lint_omml(&u_sub_prime).is_empty());
+
+        let u_sub_dprime = compile_latex_to_omml(r"u_1''", false).unwrap();
+        let u_dprime_sub = compile_latex_to_omml(r"u''_1", false).unwrap();
+        assert!(u_sub_dprime.contains("<m:sSubSup>"));
+        assert_eq!(u_sub_dprime, u_dprime_sub);
+        assert!(u_sub_dprime.contains("<m:t>''</m:t>"));
+        assert!(lint_omml(&u_sub_dprime).is_empty());
+
+        let u_uni_sub_prime = compile_latex_to_omml("u_1′", false).unwrap();
+        let u_uni_prime_sub = compile_latex_to_omml("u′_1", false).unwrap();
+        assert!(u_uni_sub_prime.contains("<m:sSubSup>"));
+        assert_eq!(u_uni_sub_prime, u_uni_prime_sub);
+        assert!(u_uni_sub_prime.contains("<m:t>′<m:t>") || u_uni_sub_prime.contains("<m:t>′"));
+        assert!(lint_omml(&u_uni_sub_prime).is_empty());
+
+        let u_uni_prime = compile_latex_to_omml("u′", false).unwrap();
+        assert!(u_uni_prime.contains("<m:sSup>"));
+        assert!(u_uni_prime.contains("′"));
+        assert!(lint_omml(&u_uni_prime).is_empty());
+
+        let chained_sup = compile_latex_to_omml(r"a^b^c", false).unwrap();
+        assert_eq!(chained_sup.matches("<m:sSup>").count(), 2);
+        assert!(!chained_sup.contains('^'));
+        assert!(lint_omml(&chained_sup).is_empty());
+
+        let chained_sub = compile_latex_to_omml(r"a_b_c", false).unwrap();
+        assert_eq!(chained_sub.matches("<m:sSub>").count(), 2);
+        assert!(!chained_sub.contains('_'));
+        assert!(lint_omml(&chained_sub).is_empty());
+
+        let prime_then_sup = compile_latex_to_omml(r"u'^2", false).unwrap();
+        assert_eq!(prime_then_sup.matches("<m:sSup>").count(), 2);
+        assert!(lint_omml(&prime_then_sup).is_empty());
+
+        let mut too_many_sups = String::from("a");
+        for _ in 0..=MAX_OMML_DEPTH {
+            too_many_sups.push_str("^b");
+        }
+        assert!(matches!(
+            compile_latex_to_omml(&too_many_sups, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn preserves_escaped_hash_before_parens_and_emits_schema_valid_empty_matrix_and_aligned() {
+        let escaped_num = compile_latex_to_omml(r"x + \#(1)", true).unwrap();
+        assert!(!escaped_num.contains("<m:eqArr>"));
+        assert!(!escaped_num.contains("<m:maxDist"));
+        assert!(escaped_num.contains("#(1)</m:t>"));
+        assert!(lint_omml(&escaped_num).is_empty());
+
+        let only_escaped = compile_latex_to_omml(r"\#(1)", true).unwrap();
+        assert!(!only_escaped.contains("<m:eqArr>"));
+        assert!(only_escaped.contains("#(1)</m:t>"));
+        assert!(lint_omml(&only_escaped).is_empty());
+
+        let double_bs_num = compile_latex_to_omml(r"x\\ #(1)", true).unwrap();
+        assert!(double_bs_num.contains("<m:eqArr>"));
+        assert!(double_bs_num.contains(r#"<m:maxDist m:val="1"/>"#));
+        assert!(lint_omml(&double_bs_num).is_empty());
+
+        let empty_pmat = compile_latex_to_omml(r"\begin{pmatrix}\end{pmatrix}", true).unwrap();
+        assert!(empty_pmat.contains("<m:m>"));
+        assert_eq!(empty_pmat.matches("<m:mr>").count(), 1);
+        assert_eq!(empty_pmat.matches("<m:e></m:e>").count(), 1);
+        assert!(lint_omml(&empty_pmat).is_empty());
+
+        let empty_arr = compile_latex_to_omml(r"\begin{array}{lcr}\end{array}", true).unwrap();
+        assert!(empty_arr.contains("<m:m>"));
+        assert_eq!(empty_arr.matches("<m:mr>").count(), 1);
+        assert_eq!(empty_arr.matches("<m:e></m:e>").count(), 3);
+        assert!(lint_omml(&empty_arr).is_empty());
+
+        let empty_aligned = compile_latex_to_omml(r"\begin{aligned}\end{aligned}", true).unwrap();
+        assert!(empty_aligned.contains("<m:eqArr>"));
+        assert_eq!(empty_aligned.matches("<m:e></m:e>").count(), 1);
+        assert!(lint_omml(&empty_aligned).is_empty());
+
+        let empty_aligned_num =
+            compile_latex_to_omml(r"\begin{aligned}\end{aligned} #(1)", true).unwrap();
+        assert_eq!(empty_aligned_num.matches("<m:eqArr>").count(), 1);
+        assert!(empty_aligned_num.contains("<m:t>#</m:t>"));
+        assert!(empty_aligned_num.contains("<m:t>1</m:t>"));
+        assert!(lint_omml(&empty_aligned_num).is_empty());
     }
 }
