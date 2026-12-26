@@ -3447,146 +3447,343 @@ fn render_csl_date(
 // Text Case, Page Range, Formatting Helpers
 // ---------------------------------------------------------------------------
 
-fn apply_text_case(input: &str, case: TextCase) -> String {
-    // Preserve `<span class="nocase">...</span>` spans verbatim while transforming outer segments.
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = rest.find("<span") {
-        let before = &rest[..idx];
-        out.push_str(&transform_case_preserving_tags(before, case));
-        let after = &rest[idx..];
-        if let Some(gt) = after.find('>')
-            && after[..gt].to_ascii_lowercase().contains("nocase")
-            && let Some(close) = after[gt..].find("</span>")
-        {
-            let end = gt + close + "</span>".len();
-            out.push_str(&after[..end]);
-            rest = &after[end..];
-            continue;
-        }
-        // Not a nocase span, advance 1 byte safely.
-        let step = after.chars().next().map_or(1, char::len_utf8);
-        out.push_str(&after[..step]);
-        rest = &after[step..];
-    }
-    out.push_str(&transform_case_preserving_tags(rest, case));
-    out
+enum CaseSegment<'a> {
+    Text(&'a str),
+    Tag(&'a str),
+    Nocase { raw: &'a str, inner_plain: String },
 }
 
-fn transform_case_preserving_tags(s: &str, case: TextCase) -> String {
-    let mut out = String::with_capacity(s.len());
+enum WordPiece<'a> {
+    Text(&'a str),
+    Tag(&'a str),
+    Nocase { raw: &'a str, inner_plain: String },
+}
+
+struct CaseWord<'a> {
+    pieces: Vec<WordPiece<'a>>,
+    trailing_ws: &'a str,
+    has_content: bool,
+}
+
+impl<'a> CaseWord<'a> {
+    fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for p in &self.pieces {
+            match p {
+                WordPiece::Text(s) => out.push_str(s),
+                WordPiece::Nocase { inner_plain, .. } => out.push_str(inner_plain),
+                WordPiece::Tag(_) => {}
+            }
+        }
+        out
+    }
+}
+
+fn tokenize_case_segments(input: &str) -> Vec<CaseSegment<'_>> {
+    let mut segs = Vec::new();
     let mut pos = 0usize;
-    let mut is_first_word = true;
-    while pos < s.len() {
-        if s.as_bytes()[pos] == b'<'
-            && let Some(rel_end) = s[pos..].find('>')
-            && s[pos + 1..pos + rel_end]
+    let bytes = input.as_bytes();
+    while pos < input.len() {
+        let rest = &input[pos..];
+        if rest.starts_with("<span")
+            && rest[5..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace() || c == '>')
+            && let Some(gt) = rest.find('>')
+            && rest[..gt].to_ascii_lowercase().contains("nocase")
+            && let Some(close) = rest[gt..].find("</span>")
+        {
+            let end = gt + close + "</span>".len();
+            let inner_plain = strip_csl_inline_html(&rest[gt + 1..gt + close]);
+            segs.push(CaseSegment::Nocase {
+                raw: &rest[..end],
+                inner_plain,
+            });
+            pos += end;
+            continue;
+        }
+        if bytes[pos] == b'<'
+            && let Some(rel_end) = rest.find('>')
+            && rest[1..rel_end]
                 .trim()
                 .trim_start_matches('/')
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic())
         {
-            out.push_str(&s[pos..pos + rel_end + 1]);
+            segs.push(CaseSegment::Tag(&rest[..rel_end + 1]));
             pos += rel_end + 1;
             continue;
         }
-        let next_tag = s[pos..].find('<').map(|rel| pos + rel).unwrap_or(s.len());
-        let chunk = if next_tag == pos {
-            // Literal `<` like `p < 0.01`
-            let end = pos + 1;
-            let c = &s[pos..end];
-            pos = end;
-            c
-        } else {
-            let c = &s[pos..next_tag];
-            pos = next_tag;
-            c
-        };
-        out.push_str(&transform_plain_text_case(chunk, case, &mut is_first_word));
+        let next_tag = rest
+            .get(1..)
+            .and_then(|s| s.find('<'))
+            .map(|rel| pos + 1 + rel)
+            .unwrap_or(input.len());
+        segs.push(CaseSegment::Text(&input[pos..next_tag]));
+        pos = next_tag;
     }
-    out
+    segs
 }
 
-fn transform_plain_text_case(s: &str, case: TextCase, is_first_word: &mut bool) -> String {
+fn split_segments_into_words<'a>(segments: Vec<CaseSegment<'a>>) -> Vec<CaseWord<'a>> {
+    let mut words: Vec<CaseWord<'a>> = Vec::new();
+    let mut cur_pieces: Vec<WordPiece<'a>> = Vec::new();
+    let mut cur_has_content = false;
+
+    for seg in segments {
+        match seg {
+            CaseSegment::Tag(t) => {
+                cur_pieces.push(WordPiece::Tag(t));
+            }
+            CaseSegment::Nocase { raw, inner_plain } => {
+                if !inner_plain.is_empty() {
+                    cur_has_content = true;
+                }
+                cur_pieces.push(WordPiece::Nocase { raw, inner_plain });
+            }
+            CaseSegment::Text(s) => {
+                let mut offset = 0usize;
+                while offset < s.len() {
+                    let sub = &s[offset..];
+                    if let Some(ws_rel) = sub.find(char::is_whitespace) {
+                        if ws_rel > 0 {
+                            cur_pieces.push(WordPiece::Text(&sub[..ws_rel]));
+                            cur_has_content = true;
+                        }
+                        let after_non_ws = &sub[ws_rel..];
+                        let ws_len = after_non_ws
+                            .char_indices()
+                            .find(|&(_, c)| !c.is_whitespace())
+                            .map(|(i, _)| i)
+                            .unwrap_or(after_non_ws.len());
+                        words.push(CaseWord {
+                            pieces: std::mem::take(&mut cur_pieces),
+                            trailing_ws: &after_non_ws[..ws_len],
+                            has_content: std::mem::take(&mut cur_has_content),
+                        });
+                        offset += ws_rel + ws_len;
+                    } else {
+                        cur_pieces.push(WordPiece::Text(sub));
+                        cur_has_content = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !cur_pieces.is_empty() {
+        words.push(CaseWord {
+            pieces: cur_pieces,
+            trailing_ws: "",
+            has_content: cur_has_content,
+        });
+    }
+    words
+}
+
+fn push_title_cased_piece(out: &mut String, s: &str, cap_next: &mut bool) {
+    for ch in s.chars() {
+        if ch.is_alphabetic() {
+            if *cap_next {
+                for uc in ch.to_uppercase() {
+                    out.push(uc);
+                }
+                *cap_next = false;
+            } else {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        } else {
+            if ch == '-' {
+                *cap_next = true;
+            }
+            out.push(ch);
+        }
+    }
+}
+
+fn apply_text_case(input: &str, case: TextCase) -> String {
+    let segments = tokenize_case_segments(input);
     match case {
-        TextCase::Lowercase => s.to_lowercase(),
-        TextCase::Uppercase => s.to_uppercase(),
+        TextCase::Lowercase => {
+            let mut out = String::with_capacity(input.len());
+            for seg in segments {
+                match seg {
+                    CaseSegment::Text(s) => out.push_str(&s.to_lowercase()),
+                    CaseSegment::Tag(t) => out.push_str(t),
+                    CaseSegment::Nocase { raw, .. } => out.push_str(raw),
+                }
+            }
+            out
+        }
+        TextCase::Uppercase => {
+            let mut out = String::with_capacity(input.len());
+            for seg in segments {
+                match seg {
+                    CaseSegment::Text(s) => out.push_str(&s.to_uppercase()),
+                    CaseSegment::Tag(t) => out.push_str(t),
+                    CaseSegment::Nocase { raw, .. } => out.push_str(raw),
+                }
+            }
+            out
+        }
         TextCase::CapitalizeFirst => {
-            let mut out = String::with_capacity(s.len());
-            for ch in s.chars() {
-                if *is_first_word && ch.is_alphabetic() {
-                    for uc in ch.to_uppercase() {
-                        out.push(uc);
+            let mut out = String::with_capacity(input.len());
+            let mut is_first_word = true;
+            for seg in segments {
+                match seg {
+                    CaseSegment::Tag(t) => out.push_str(t),
+                    CaseSegment::Nocase { raw, inner_plain } => {
+                        out.push_str(raw);
+                        if inner_plain.chars().any(char::is_alphabetic) {
+                            is_first_word = false;
+                        }
                     }
-                    *is_first_word = false;
-                } else {
-                    if ch.is_alphabetic() {
-                        *is_first_word = false;
+                    CaseSegment::Text(s) => {
+                        for ch in s.chars() {
+                            if is_first_word && ch.is_alphabetic() {
+                                for uc in ch.to_uppercase() {
+                                    out.push(uc);
+                                }
+                                is_first_word = false;
+                            } else {
+                                if ch.is_alphabetic() {
+                                    is_first_word = false;
+                                }
+                                out.push(ch);
+                            }
+                        }
                     }
-                    out.push(ch);
                 }
             }
             out
         }
         TextCase::CapitalizeAll => {
-            let mut out = String::with_capacity(s.len());
+            let mut out = String::with_capacity(input.len());
             let mut prev_sep = true;
-            for ch in s.chars() {
-                if ch.is_alphabetic() {
-                    if prev_sep {
-                        for uc in ch.to_uppercase() {
-                            out.push(uc);
+            for seg in segments {
+                match seg {
+                    CaseSegment::Tag(t) => out.push_str(t),
+                    CaseSegment::Nocase { raw, inner_plain } => {
+                        out.push_str(raw);
+                        if let Some(last) = inner_plain.chars().next_back() {
+                            prev_sep = last.is_whitespace() || last == '-';
                         }
-                    } else {
-                        out.push(ch);
                     }
-                    prev_sep = false;
-                } else {
-                    prev_sep = ch.is_whitespace() || ch == '-';
-                    out.push(ch);
+                    CaseSegment::Text(s) => {
+                        for ch in s.chars() {
+                            if ch.is_alphabetic() {
+                                if prev_sep {
+                                    for uc in ch.to_uppercase() {
+                                        out.push(uc);
+                                    }
+                                } else {
+                                    out.push(ch);
+                                }
+                                prev_sep = false;
+                            } else {
+                                prev_sep = ch.is_whitespace() || ch == '-';
+                                out.push(ch);
+                            }
+                        }
+                    }
                 }
             }
             out
         }
         TextCase::Sentence => {
-            let mut out = String::with_capacity(s.len());
-            for token in s.split_inclusive(|c: char| c.is_whitespace()) {
-                let word = token.trim_end();
-                let ws = &token[word.len()..];
-                if word.is_empty() {
-                    out.push_str(ws);
+            let words = split_segments_into_words(segments);
+            let mut out = String::with_capacity(input.len());
+            let mut is_first_word = true;
+            for w in words {
+                if !w.has_content {
+                    for p in &w.pieces {
+                        if let WordPiece::Tag(t) = p {
+                            out.push_str(t);
+                        }
+                    }
+                    out.push_str(w.trailing_ws);
                     continue;
                 }
-                let alpha_count = word.chars().filter(|c| c.is_alphabetic()).count();
+                let word_plain = w.plain_text();
+                let alpha_count = word_plain.chars().filter(|c| c.is_alphabetic()).count();
                 let all_upper = alpha_count >= 2
-                    && word
+                    && word_plain
                         .chars()
                         .filter(|c| c.is_alphabetic())
                         .all(char::is_uppercase);
-                if *is_first_word {
-                    *is_first_word = false;
+                if is_first_word {
+                    is_first_word = false;
+                    let starts_with_nocase = matches!(
+                        w.pieces.iter().find(|p| !matches!(p, WordPiece::Tag(_))),
+                        Some(WordPiece::Nocase { .. })
+                    );
                     if all_upper {
-                        out.push_str(word);
-                    } else {
-                        let mut chars = word.chars();
-                        if let Some(first) = chars.next() {
-                            for uc in first.to_uppercase() {
-                                out.push(uc);
+                        for p in &w.pieces {
+                            match p {
+                                WordPiece::Text(t) | WordPiece::Tag(t) => out.push_str(t),
+                                WordPiece::Nocase { raw, .. } => out.push_str(raw),
                             }
-                            for rest in chars {
-                                for lc in rest.to_lowercase() {
-                                    out.push(lc);
+                        }
+                    } else if starts_with_nocase {
+                        for p in &w.pieces {
+                            match p {
+                                WordPiece::Tag(t) => out.push_str(t),
+                                WordPiece::Nocase { raw, .. } => out.push_str(raw),
+                                WordPiece::Text(t) => out.push_str(&t.to_lowercase()),
+                            }
+                        }
+                    } else {
+                        let mut first_char_done = false;
+                        for p in &w.pieces {
+                            match p {
+                                WordPiece::Tag(t) => out.push_str(t),
+                                WordPiece::Nocase { raw, .. } => {
+                                    out.push_str(raw);
+                                    first_char_done = true;
+                                }
+                                WordPiece::Text(t) => {
+                                    for ch in t.chars() {
+                                        if !first_char_done {
+                                            for uc in ch.to_uppercase() {
+                                                out.push(uc);
+                                            }
+                                            first_char_done = true;
+                                        } else {
+                                            for lc in ch.to_lowercase() {
+                                                out.push(lc);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                } else if all_upper || word.chars().skip(1).any(char::is_uppercase) {
-                    out.push_str(word);
                 } else {
-                    out.push_str(&word.to_lowercase());
+                    for p in &w.pieces {
+                        match p {
+                            WordPiece::Tag(t) => out.push_str(t),
+                            WordPiece::Nocase { raw, .. } => out.push_str(raw),
+                            WordPiece::Text(t) => {
+                                let t_alpha = t.chars().filter(|c| c.is_alphabetic()).count();
+                                let t_all_upper = t_alpha >= 2
+                                    && t.chars()
+                                        .filter(|c| c.is_alphabetic())
+                                        .all(char::is_uppercase);
+                                if t_all_upper || t.chars().skip(1).any(char::is_uppercase) {
+                                    out.push_str(t);
+                                } else {
+                                    out.push_str(&t.to_lowercase());
+                                }
+                            }
+                        }
+                    }
                 }
-                out.push_str(ws);
+                out.push_str(w.trailing_ws);
             }
             out
         }
@@ -3596,51 +3793,72 @@ fn transform_plain_text_case(s: &str, case: TextCase, is_first_word: &mut bool) 
                 "nor", "of", "on", "onto", "or", "over", "so", "the", "till", "to", "up", "via",
                 "with", "yet",
             ];
-            let tokens: Vec<&str> = s.split_inclusive(|c: char| c.is_whitespace()).collect();
-            let total = tokens.len();
-            let mut out = String::with_capacity(s.len());
+            let words = split_segments_into_words(segments);
+            let last_content_idx = words.iter().rposition(|w| w.has_content);
+            let mut out = String::with_capacity(input.len());
+            let mut is_first = true;
             let mut after_colon = false;
-            for (idx, token) in tokens.iter().enumerate() {
-                let word = token.trim_end();
-                let ws = &token[word.len()..];
-                if word.is_empty() {
-                    out.push_str(ws);
+            for (idx, w) in words.iter().enumerate() {
+                if !w.has_content {
+                    for p in &w.pieces {
+                        if let WordPiece::Tag(t) = p {
+                            out.push_str(t);
+                        }
+                    }
+                    out.push_str(w.trailing_ws);
                     continue;
                 }
-                let lower = word.to_ascii_lowercase();
+                let word_plain = w.plain_text();
+                let lower = word_plain.to_ascii_lowercase();
                 let core = lower.trim_matches(|c: char| !c.is_alphanumeric());
-                let is_boundary = *is_first_word || idx + 1 == total || after_colon;
-                let has_internal_upper = word.chars().skip(1).any(char::is_uppercase);
-                if has_internal_upper {
-                    out.push_str(word);
+                let is_boundary = is_first || Some(idx) == last_content_idx || after_colon;
+                let has_nocase = w
+                    .pieces
+                    .iter()
+                    .any(|p| matches!(p, WordPiece::Nocase { .. }));
+                let word_internal_upper =
+                    !has_nocase && word_plain.chars().skip(1).any(char::is_uppercase);
+
+                if word_internal_upper {
+                    for p in &w.pieces {
+                        match p {
+                            WordPiece::Text(t) | WordPiece::Tag(t) => out.push_str(t),
+                            WordPiece::Nocase { raw, .. } => out.push_str(raw),
+                        }
+                    }
                 } else if !is_boundary && STOP_WORDS.contains(&core) {
-                    out.push_str(&word.to_lowercase());
+                    for p in &w.pieces {
+                        match p {
+                            WordPiece::Tag(t) => out.push_str(t),
+                            WordPiece::Nocase { raw, .. } => out.push_str(raw),
+                            WordPiece::Text(t) => out.push_str(&t.to_lowercase()),
+                        }
+                    }
                 } else {
                     let mut cap_next = true;
-                    for ch in word.chars() {
-                        if ch.is_alphabetic() {
-                            if cap_next {
-                                for uc in ch.to_uppercase() {
-                                    out.push(uc);
-                                }
-                                cap_next = false;
-                            } else {
-                                for lc in ch.to_lowercase() {
-                                    out.push(lc);
+                    for p in &w.pieces {
+                        match p {
+                            WordPiece::Tag(t) => out.push_str(t),
+                            WordPiece::Nocase { raw, inner_plain } => {
+                                out.push_str(raw);
+                                cap_next = inner_plain.ends_with('-');
+                            }
+                            WordPiece::Text(t) => {
+                                if t.chars().skip(1).any(char::is_uppercase) {
+                                    out.push_str(t);
+                                    cap_next = t.ends_with('-');
+                                } else {
+                                    push_title_cased_piece(&mut out, t, &mut cap_next);
                                 }
                             }
-                        } else {
-                            if ch == '-' {
-                                cap_next = true;
-                            }
-                            out.push(ch);
                         }
                     }
                 }
-                *is_first_word = false;
-                after_colon =
-                    word.ends_with(':') || word.ends_with('\u{2014}') || word.ends_with('\u{2013}');
-                out.push_str(ws);
+                is_first = false;
+                after_colon = word_plain.ends_with(':')
+                    || word_plain.ends_with('\u{2014}')
+                    || word_plain.ends_with('\u{2013}');
+                out.push_str(w.trailing_ws);
             }
             out
         }
@@ -3866,6 +4084,10 @@ struct EvalContext<'a> {
     substituted_vars: HashSet<String>,
     macro_stack: Vec<String>,
     warnings: &'a mut Vec<String>,
+    bib_subsequent_author_sub: Option<&'a str>,
+    bib_prev_author_key: Option<&'a str>,
+    bib_author_check_active: bool,
+    bib_captured_author_key: Option<String>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -4233,7 +4455,7 @@ impl<'a> EvalContext<'a> {
             _ => None,
         });
 
-        let mut rendered_vars: Vec<String> = Vec::new();
+        let mut rendered_vars: Vec<(String, String, String)> = Vec::new();
         for var in &n.variables {
             if self.substituted_vars.contains(var) {
                 continue;
@@ -4265,32 +4487,37 @@ impl<'a> EvalContext<'a> {
                 .children
                 .iter()
                 .any(|c| matches!(c, CslNamesChild::Name(_)));
-            let mut combined = String::new();
+            let mut before_name = String::new();
+            let mut after_name = String::new();
             if has_name_child {
+                let mut seen_name = false;
                 for ch in &n.children {
                     match ch {
-                        CslNamesChild::Name(_) => combined.push_str(&names_str),
+                        CslNamesChild::Name(_) => seen_name = true,
                         CslNamesChild::Label(lbl) => {
                             let mut lbl_eff = lbl.clone();
                             lbl_eff.variable = Some(var.clone());
                             let l_out = self.eval_label(&lbl_eff, Some(count > 1));
-                            combined.push_str(&l_out.text);
+                            if seen_name {
+                                after_name.push_str(&l_out.text);
+                            } else {
+                                before_name.push_str(&l_out.text);
+                            }
                         }
                         CslNamesChild::EtAl(_) => {}
                     }
                 }
             } else {
-                combined.push_str(&names_str);
                 for ch in &n.children {
                     if let CslNamesChild::Label(lbl) = ch {
                         let mut lbl_eff = lbl.clone();
                         lbl_eff.variable = Some(var.clone());
                         let l_out = self.eval_label(&lbl_eff, Some(count > 1));
-                        combined.push_str(&l_out.text);
+                        after_name.push_str(&l_out.text);
                     }
                 }
             }
-            rendered_vars.push(combined);
+            rendered_vars.push((before_name, names_str, after_name));
         }
 
         if rendered_vars.is_empty()
@@ -4309,6 +4536,9 @@ impl<'a> EvalContext<'a> {
                     other => self.eval_node(other),
                 };
                 if !sub_out.text.is_empty() {
+                    if self.bib_author_check_active {
+                        self.bib_author_check_active = false;
+                    }
                     // Mark substituted variable consumed for subsequent nodes in the same item.
                     match sub {
                         CslNode::Names(sn) => {
@@ -4346,7 +4576,46 @@ impl<'a> EvalContext<'a> {
             .as_deref()
             .or(base_inh.names_delimiter.as_deref())
             .unwrap_or("; ");
-        let joined = rendered_vars.join(delim);
+        let is_count_form = name_cfg
+            .inheritable
+            .name_form
+            .as_deref()
+            .or(base_inh.name_form.as_deref())
+            == Some("count");
+        let mut substituted_match = false;
+        if self.bib_author_check_active && !self.is_sort_key && !is_count_form {
+            let names_key = rendered_vars
+                .iter()
+                .map(|(_, names_str, _)| names_str.as_str())
+                .collect::<Vec<_>>()
+                .join(delim);
+            self.bib_captured_author_key = Some(names_key.clone());
+            self.bib_author_check_active = false;
+            if let (Some(sub_str), Some(prev)) =
+                (self.bib_subsequent_author_sub, self.bib_prev_author_key)
+                && prev == names_key
+                && !names_key.is_empty()
+            {
+                substituted_match = true;
+                if rendered_vars.len() == 1 {
+                    rendered_vars[0].1 = sub_str.to_string();
+                } else {
+                    let formatted =
+                        apply_formatting_inner(sub_str, &n.formatting, self.locale, false);
+                    return EvalOutcome {
+                        text: formatted,
+                        vars_called: true,
+                        non_empty_var: true,
+                    };
+                }
+            }
+        }
+        let _ = substituted_match;
+        let joined = rendered_vars
+            .into_iter()
+            .map(|(before, names, after)| format!("{before}{names}{after}"))
+            .collect::<Vec<_>>()
+            .join(delim);
         let formatted = apply_formatting_inner(&joined, &n.formatting, self.locale, false);
         EvalOutcome {
             text: formatted,
@@ -4734,6 +5003,10 @@ fn eval_sort_key_value(
         substituted_vars: HashSet::new(),
         macro_stack: Vec::new(),
         warnings,
+        bib_subsequent_author_sub: None,
+        bib_prev_author_key: None,
+        bib_author_check_active: false,
+        bib_captured_author_key: None,
     };
     let raw = if let Some(ref var) = key.variable {
         if matches!(var.as_str(), "author" | "editor" | "translator") {
@@ -4957,6 +5230,10 @@ impl CompiledCslStyle {
                         substituted_vars: HashSet::new(),
                         macro_stack: Vec::new(),
                         warnings: &mut warnings,
+                        bib_subsequent_author_sub: None,
+                        bib_prev_author_key: None,
+                        bib_author_check_active: false,
+                        bib_captured_author_key: None,
                     };
                     ctx.eval_node_list(&lay.nodes, None).text
                 } else {
@@ -5101,7 +5378,7 @@ impl CompiledCslStyle {
                 };
 
                 // Render each top-level node so we can handle second-field-align spacing cleanly
-                // and subsequent-author-substitute if configured.
+                // and subsequent-author-substitute inside the first <names> evaluation.
                 let mut ctx = EvalContext {
                     style: self,
                     locale: item_loc,
@@ -5115,6 +5392,10 @@ impl CompiledCslStyle {
                     substituted_vars: HashSet::new(),
                     macro_stack: Vec::new(),
                     warnings: &mut warnings,
+                    bib_subsequent_author_sub: bib.subsequent_author_substitute.as_deref(),
+                    bib_prev_author_key: prev_author_str.as_deref(),
+                    bib_author_check_active: bib.subsequent_author_substitute.is_some(),
+                    bib_captured_author_key: None,
                 };
 
                 let mut node_outputs: Vec<String> = Vec::with_capacity(lay.nodes.len());
@@ -5124,27 +5405,8 @@ impl CompiledCslStyle {
                         node_outputs.push(out);
                     }
                 }
-
-                // Subsequent-author-substitute on first primary author block if matching previous entry.
-                if let Some(ref sub_str) = bib.subsequent_author_substitute {
-                    let cur_author = self.extract_bib_author_for_substitute(
-                        &meta.item,
-                        item_loc,
-                        meta,
-                        &mut warnings,
-                    );
-                    if let (Some(prev_a), Some(cur_a)) = (&prev_author_str, &cur_author)
-                        && prev_a == cur_a
-                        && !cur_a.is_empty()
-                    {
-                        for piece in &mut node_outputs {
-                            if let Some(pos) = piece.find(cur_a.as_str()) {
-                                piece.replace_range(pos..pos + cur_a.len(), sub_str);
-                                break;
-                            }
-                        }
-                    }
-                    prev_author_str = cur_author;
+                if bib.subsequent_author_substitute.is_some() {
+                    prev_author_str = ctx.bib_captured_author_key;
                 }
 
                 // Assemble bibliography layout nodes; when `second-field-align` is set, ensure
@@ -5204,6 +5466,10 @@ impl CompiledCslStyle {
                 substituted_vars: HashSet::new(),
                 macro_stack: Vec::new(),
                 warnings,
+                bib_subsequent_author_sub: None,
+                bib_prev_author_key: None,
+                bib_author_check_active: false,
+                bib_captured_author_key: None,
             };
             let out = ctx.eval_names(names_node);
             if !out.text.is_empty() {
@@ -5230,38 +5496,6 @@ impl CompiledCslStyle {
             false,
         );
         Some(s)
-    }
-
-    fn extract_bib_author_for_substitute(
-        &self,
-        item: &Value,
-        locale: &ResolvedLocale,
-        _meta: &ItemDerivedMeta,
-        warnings: &mut Vec<String>,
-    ) -> Option<String> {
-        let persons = parse_persons_from_item(item, "author");
-        if persons.is_empty() {
-            return None;
-        }
-        let inh = self
-            .bibliography
-            .as_ref()
-            .map(|b| b.inheritable.merged_over(&self.inheritable))
-            .unwrap_or_else(|| self.inheritable.clone());
-        let (s, _) = format_name_list(
-            &persons,
-            &CslName::default(),
-            None,
-            &inh,
-            self.demote_non_dropping_particle,
-            self.initialize_with_hyphen,
-            locale,
-            false,
-            None,
-            false,
-        );
-        let _ = warnings;
-        if s.is_empty() { None } else { Some(s) }
     }
 
     fn citation_name_options_for_item(&self, item: &Value) -> CslInheritableOptions {

@@ -778,6 +778,12 @@ pub fn bib_entry_to_connector_item_with_options(
         split_cjk_names,
         &mut creators,
     );
+    append_creators_from_array(
+        csl.get("translator").and_then(Value::as_array),
+        "translator",
+        split_cjk_names,
+        &mut creators,
+    );
     if creators.is_empty() {
         let fa = entry.first_author.trim();
         if !fa.is_empty() && fa != "Unknown" {
@@ -799,8 +805,27 @@ pub fn bib_entry_to_connector_item_with_options(
         obj.insert("creators".to_string(), Value::Array(creators));
     }
 
-    if let Some(pub_title) = csl_field_str(csl, &["container-title", "publicationTitle"]) {
-        obj.insert("publicationTitle".to_string(), json!(pub_title));
+    match item_type {
+        "bookSection" => {
+            if let Some(bt) =
+                csl_field_str(csl, &["bookTitle", "container-title", "publicationTitle"])
+            {
+                obj.insert("bookTitle".to_string(), json!(bt));
+            }
+        }
+        "conferencePaper" => {
+            if let Some(pt) = csl_field_str(
+                csl,
+                &["proceedingsTitle", "container-title", "publicationTitle"],
+            ) {
+                obj.insert("proceedingsTitle".to_string(), json!(pt));
+            }
+        }
+        _ => {
+            if let Some(pub_title) = csl_field_str(csl, &["container-title", "publicationTitle"]) {
+                obj.insert("publicationTitle".to_string(), json!(pub_title));
+            }
+        }
     }
     if let Some(short) = csl_field_str(csl, &["container-title-short", "journalAbbreviation"]) {
         obj.insert("journalAbbreviation".to_string(), json!(short));
@@ -1156,11 +1181,11 @@ fn find_collection_target_id_recursive(targets: &[Value], wanted_lower: &str) ->
         let name_matches = target
             .get("name")
             .and_then(Value::as_str)
-            .is_some_and(|n| n.trim().to_ascii_lowercase() == wanted_lower);
+            .is_some_and(|n| n.trim().to_lowercase() == wanted_lower);
         let id_str = target.get("id").and_then(csl_scalar_string);
         let id_matches = id_str
             .as_deref()
-            .is_some_and(|id| id.trim().to_ascii_lowercase() == wanted_lower);
+            .is_some_and(|id| id.trim().to_lowercase() == wanted_lower);
         if name_matches || id_matches {
             if let Some(id) = id_str {
                 return Some(id);
@@ -1179,7 +1204,7 @@ fn resolve_collection_target(
     active: Option<&ZoteroConnectorCollection>,
     wanted: &str,
 ) -> Option<String> {
-    let wanted_lower = wanted.trim().to_ascii_lowercase();
+    let wanted_lower = wanted.trim().to_lowercase();
     if wanted_lower.is_empty() {
         return None;
     }
@@ -1190,11 +1215,11 @@ fn resolve_collection_target(
     if col
         .name
         .as_deref()
-        .is_some_and(|n| n.trim().to_ascii_lowercase() == wanted_lower)
+        .is_some_and(|n| n.trim().to_lowercase() == wanted_lower)
         || col
             .key
             .as_deref()
-            .is_some_and(|k| k.trim().to_ascii_lowercase() == wanted_lower)
+            .is_some_and(|k| k.trim().to_lowercase() == wanted_lower)
     {
         if let Some(id) = col.id {
             return Some(format!("C{id}"));
@@ -2590,6 +2615,30 @@ mod tests {
                 { "creatorType": "author", "firstName": "John,! Jr.", "lastName": "Doe" },
                 { "creatorType": "author", "firstName": "Ludwig", "lastName": "van Beethoven" }
             ])
+        );
+    }
+
+    #[test]
+    fn issue_429_resolve_collection_target_unicode_case_insensitive() {
+        let col = ZoteroConnectorCollection {
+            id: Some(9),
+            key: Some("ELEC9".to_string()),
+            name: Some("Électricité".to_string()),
+            library_id: Some(1),
+            library_name: Some("My Library".to_string()),
+            targets: vec![json!({
+                "id": "C9",
+                "name": "Électricité",
+                "children": [{ "id": "C10", "name": "Übersicht", "children": [] }]
+            })],
+        };
+        assert_eq!(
+            resolve_collection_target(Some(&col), "électricité").as_deref(),
+            Some("C9")
+        );
+        assert_eq!(
+            resolve_collection_target(Some(&col), "übersicht").as_deref(),
+            Some("C10")
         );
     }
 }

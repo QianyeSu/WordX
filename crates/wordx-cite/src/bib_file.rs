@@ -299,33 +299,47 @@ pub fn parse_bibtex(input: &str) -> Result<Vec<BibEntry>, CiteError> {
             continue;
         }
         let open_ch = bytes[i];
-        let close_ch = if open_ch == b'{' { b'}' } else { b')' };
         i += 1;
         let body_start = i;
-        let mut depth = 1usize;
+        let top_brace_depth = usize::from(open_ch == b'{');
+        let mut brace_depth = top_brace_depth;
+        let mut paren_depth = usize::from(open_ch == b'(');
         let mut in_quotes = false;
-        while i < bytes.len() && depth > 0 {
+        while i < bytes.len() && (brace_depth > 0 || paren_depth > 0) {
             let b = bytes[i];
             if b == b'\\' && i + 1 < bytes.len() {
                 let adv = text[i + 1..].chars().next().map_or(1, char::len_utf8);
                 i += 1 + adv;
                 continue;
             }
-            if b == b'"' && depth == 1 {
+            if b == b'"' && brace_depth == top_brace_depth {
                 in_quotes = !in_quotes;
-            } else if !in_quotes {
-                if b == open_ch {
-                    depth += 1;
-                } else if b == close_ch {
-                    depth -= 1;
-                    if depth == 0 {
+            } else if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                if in_quotes {
+                    if brace_depth > top_brace_depth {
+                        brace_depth -= 1;
+                    }
+                } else if brace_depth > 0 {
+                    brace_depth -= 1;
+                    if open_ch == b'{' && brace_depth == 0 {
+                        break;
+                    }
+                }
+            } else if !in_quotes && open_ch == b'(' && brace_depth == 0 {
+                if b == b'(' {
+                    paren_depth += 1;
+                } else if b == b')' {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
                         break;
                     }
                 }
             }
             i += 1;
         }
-        if depth != 0 {
+        if brace_depth != 0 || paren_depth != 0 {
             return Err(CiteError::BibParse(format!(
                 "unterminated @{entry_type} BibTeX entry near byte {body_start}"
             )));
@@ -1109,7 +1123,7 @@ pub fn parse_ris(input: &str) -> Result<Vec<BibEntry>, CiteError> {
 
 fn parse_ris_line(line: &str) -> Option<(&str, &str)> {
     let bytes = line.as_bytes();
-    if bytes.len() >= 6
+    if bytes.len() >= 5
         && bytes[0].is_ascii_alphanumeric()
         && bytes[1].is_ascii_alphanumeric()
         && bytes[2] == b' '
@@ -1866,8 +1880,12 @@ fn format_csl_people_bibtex(csl: &Map<String, Value>, field: &str) -> Option<Str
                     .get("literal")
                     .or_else(|| p.get("name"))
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let escaped = s.replace('{', r"\{").replace('}', r"\}");
+                        format!("{{{escaped}}}")
+                    }),
             }
         })
         .collect();
