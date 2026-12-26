@@ -1263,7 +1263,9 @@ pub fn strip_dirty_field_attrs(xml: &str) -> Result<Option<String>, SpanError> {
                         offset: ev_start,
                         detail: err.to_string(),
                     })?;
-                    if a.key.local_name().as_ref() == "dirty" {
+                    if a.key.local_name().as_ref() == "dirty"
+                        && !a.key.as_ref().starts_with("xmlns:")
+                    {
                         let decoded =
                             crate::decode_attr_value(&a).map_err(|err| SpanError::XmlParse {
                                 offset: ev_start,
@@ -1295,7 +1297,7 @@ fn collect_dirty_attr_deletes(tag: &str, base_offset: usize, patches: &mut Patch
             .rsplit_once(':')
             .map(|(_, l)| l)
             .unwrap_or(attr_name);
-        if local == "dirty" {
+        if local == "dirty" && !attr_name.starts_with("xmlns:") {
             let raw_val = &tag[val_start..val_end];
             let decoded =
                 quick_xml::escape::unescape(raw_val).unwrap_or(std::borrow::Cow::Borrowed(raw_val));
@@ -1757,6 +1759,10 @@ mod tests {
         let stripped_ns = strip_dirty_field_attrs(dirty_ns_ent).unwrap().unwrap();
         verify_well_formed_part_xml(&stripped_ns).unwrap();
         assert!(!stripped_ns.contains("dirty"));
+
+        // xmlns:dirty="true" is a namespace declaration, never a dirty field attribute.
+        let xmlns_dirty = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin" xmlns:dirty="true"/></w:r></w:p></w:body></w:document>"#;
+        assert!(strip_dirty_field_attrs(xmlns_dirty).unwrap().is_none());
 
         // 5. Duplicate disabled settings in ensure_setting_element are collapsed cleanly.
         let dup_disabled = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:trackRevisions w:val="false"/><w:trackRevisions w:val="0"/></w:settings>"#;

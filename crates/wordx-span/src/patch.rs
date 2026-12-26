@@ -222,7 +222,14 @@ fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
                     })?;
                     let key = attr.key.as_ref();
                     if let Some(prefix) = key.strip_prefix("xmlns:") {
-                        namespaces.push(prefix.to_string());
+                        let decoded =
+                            crate::decode_attr_value(&attr).map_err(|err| SpanError::XmlParse {
+                                offset: pos,
+                                detail: err.to_string(),
+                            })?;
+                        if !decoded.trim().is_empty() {
+                            namespaces.push(prefix.to_string());
+                        }
                     } else if key == "xmlns" {
                         namespaces.push(String::new());
                     } else if key == "mc:Ignorable" {
@@ -1069,5 +1076,12 @@ mod tests {
             verify_well_formed_part_xml(top_ref_after).unwrap_err(),
             SpanError::XmlParse { .. }
         ));
+
+        // 5. verify_well_formed_part_xml accepts leading UTF-8 BOM with or without <?xml?> decl.
+        let bom_with_decl =
+            "\u{FEFF}<?xml version=\"1.0\"?><w:document xmlns:w=\"urn:w\"><w:body/></w:document>";
+        verify_well_formed_part_xml(bom_with_decl).unwrap();
+        let bom_no_decl = "\u{FEFF}<w:document xmlns:w=\"urn:w\"><w:body/></w:document>";
+        verify_well_formed_part_xml(bom_no_decl).unwrap();
     }
 }
