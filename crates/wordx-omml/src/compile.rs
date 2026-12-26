@@ -517,7 +517,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 match self.peek() {
-                    Some(c) if c == '\'' || is_unicode_prime(c) => {
+                    Some(c) if is_prime_char(c) && !is_prime_expr(&base) => {
                         if sup.is_some() {
                             self.enter_depth()?;
                             extra_depth += 1;
@@ -653,9 +653,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let mapped = if ch == '-' { '−' } else { ch };
                 let default_style = if mapped.is_ascii_digit()
+                    || is_prime_char(mapped)
                     || matches!(
                         mapped,
-                        '+' | '−' | '=' | ',' | '.' | '(' | ')' | '[' | ']' | '|' | '′' | '…' | '∘'
+                        '+' | '−' | '=' | ',' | '.' | '(' | ')' | '[' | ']' | '|' | '…' | '∘'
                     ) {
                     MathRunStyle::Plain
                 } else {
@@ -1263,6 +1264,17 @@ fn is_empty_expr(expr: &Expr) -> bool {
 
 fn is_unicode_prime(c: char) -> bool {
     matches!(c, '′' | '″' | '‴' | '⁗')
+}
+
+fn is_prime_char(c: char) -> bool {
+    c == '\'' || is_unicode_prime(c)
+}
+
+fn is_prime_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Run { text, .. } if !text.is_empty() && text.chars().all(is_prime_char)
+    )
 }
 
 fn finalize_script(
@@ -2702,13 +2714,37 @@ mod tests {
         let u_uni_prime_sub = compile_latex_to_omml("u′_1", false).unwrap();
         assert!(u_uni_sub_prime.contains("<m:sSubSup>"));
         assert_eq!(u_uni_sub_prime, u_uni_prime_sub);
-        assert!(u_uni_sub_prime.contains("<m:t>′<m:t>") || u_uni_sub_prime.contains("<m:t>′"));
+        assert!(u_uni_sub_prime.contains("<m:t>′"));
         assert!(lint_omml(&u_uni_sub_prime).is_empty());
 
         let u_uni_prime = compile_latex_to_omml("u′", false).unwrap();
         assert!(u_uni_prime.contains("<m:sSup>"));
         assert!(u_uni_prime.contains("′"));
         assert!(lint_omml(&u_uni_prime).is_empty());
+
+        let u_braced_prime = compile_latex_to_omml(r"u^{'}", false).unwrap();
+        assert_eq!(u_braced_prime, compile_latex_to_omml(r"u'", false).unwrap());
+
+        let u_braced_dprime = compile_latex_to_omml(r"u^{''}", false).unwrap();
+        assert_eq!(
+            u_braced_dprime,
+            compile_latex_to_omml(r"u''", false).unwrap()
+        );
+        assert_eq!(u_braced_dprime.matches("<m:sSup>").count(), 1);
+
+        let u_braced_uni_dprime = compile_latex_to_omml("u^{′′}", false).unwrap();
+        assert_eq!(
+            u_braced_uni_dprime,
+            compile_latex_to_omml(r"u^{\prime\prime}", false).unwrap()
+        );
+        assert_eq!(u_braced_uni_dprime.matches("<m:sSup>").count(), 1);
+
+        let u_double_prime_char = compile_latex_to_omml("u″", false).unwrap();
+        assert_eq!(
+            u_double_prime_char,
+            compile_latex_to_omml("u^″", false).unwrap()
+        );
+        assert!(u_double_prime_char.contains(r#"<m:sty m:val="p"/>"#));
 
         let chained_sup = compile_latex_to_omml(r"a^b^c", false).unwrap();
         assert_eq!(chained_sup.matches("<m:sSup>").count(), 2);

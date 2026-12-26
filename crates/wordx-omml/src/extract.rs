@@ -355,7 +355,8 @@ fn script_base_needs_braces(base_node: &Node, rendered: &str) -> bool {
         Node::Elem { name, .. } => match name.as_str() {
             "m:d" | "m:acc" | "m:bar" | "m:rad" | "m:borderBox" | "m:groupChr" | "m:m" => false,
             "m:f" => frac_type(non_empty[0]) == Some("lin"),
-            "m:sSup" | "m:sSub" | "m:sSubSup" | "m:sPre" | "m:limLow" | "m:limUpp" => true,
+            "m:sSup" | "m:sSub" | "m:sSubSup" | "m:sPre" | "m:limLow" | "m:limUpp" | "m:nary"
+            | "m:func" => true,
             _ => !is_single_atom_rendered(trimmed),
         },
         Node::Text(_) => !is_single_atom_rendered(trimmed),
@@ -1621,6 +1622,29 @@ mod tests {
             compile_latex_to_omml(&u_uni_sub_prime_ext, false).unwrap(),
             u_uni_sub_prime
         );
+
+        let u_uni_dprime = compile_latex_to_omml(r"u^{\prime\prime}", false).unwrap();
+        let u_uni_dprime_ext = extract_readable_math(&u_uni_dprime);
+        assert_eq!(u_uni_dprime_ext, "u^{′′}");
+        assert_eq!(
+            compile_latex_to_omml(&u_uni_dprime_ext, false).unwrap(),
+            u_uni_dprime
+        );
+
+        let u_dbl_prime_char = compile_latex_to_omml("u″", false).unwrap();
+        let u_dbl_prime_char_ext = extract_readable_math(&u_dbl_prime_char);
+        assert_eq!(u_dbl_prime_char_ext, "u^″");
+        assert_eq!(
+            compile_latex_to_omml(&u_dbl_prime_char_ext, false).unwrap(),
+            u_dbl_prime_char
+        );
+
+        let bare_nary_sup = concat!(
+            r#"<m:oMath><m:sSup><m:e>"#,
+            r#"<m:nary><m:naryPr><m:chr m:val="∑"/><m:subHide m:val="1"/><m:supHide m:val="1"/></m:naryPr><m:e/></m:nary>"#,
+            r#"</m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>"#,
+        );
+        assert_eq!(extract_readable_math(bare_nary_sup), r"{\sum}^2");
 
         let sqrt_sum = compile_latex_to_omml(r"\sqrt[\sum_{i=1}^n a_i]{x}", false).unwrap();
         assert_eq!(
