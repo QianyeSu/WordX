@@ -55,6 +55,10 @@ pub enum PkgError {
     ZipBombLimitExceeded(String),
     #[error("invalid/unsafe ZIP part name: {0}")]
     InvalidPartName(String),
+    #[error(
+        "document is password-protected / encrypted (OLE2 EncryptedPackage); decrypt it in Word before editing with wordx"
+    )]
+    EncryptedPackage,
 }
 
 /// Convenience result alias for [`PkgError`].
@@ -645,6 +649,28 @@ fn read_batch_from_archive<R: Read + Seek>(
     Ok(())
 }
 
+fn read_prefixes_from_archive<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    targets: &[(String, usize)],
+    max_bytes: usize,
+    max_part_bytes: u64,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), PkgError> {
+    for (norm, idx) in targets {
+        let file = archive.by_index(*idx)?;
+        if file.size() > max_part_bytes {
+            return Err(PkgError::ZipBombLimitExceeded(format!(
+                "part '{norm}' declares {} bytes, exceeding max_part_bytes={max_part_bytes}",
+                file.size()
+            )));
+        }
+        let mut buf = Vec::with_capacity(max_bytes.min(file.size() as usize));
+        file.take(max_bytes as u64).read_to_end(&mut buf)?;
+        out.insert(norm.clone(), buf);
+    }
+    Ok(())
+}
+
 struct IndexedArchive {
     raw_entry_names: Option<Vec<String>>,
     has_non_normalized_names: bool,
@@ -652,10 +678,30 @@ struct IndexedArchive {
     entry_index: HashMap<String, usize>,
 }
 
+fn check_ole2_encrypted_header<R: Read + Seek>(reader: &mut R) -> Result<(), PkgError> {
+    const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    reader.seek(SeekFrom::Start(0))?;
+    let mut buf = [0u8; 8];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    if filled == buf.len() && buf == OLE2_MAGIC {
+        return Err(PkgError::EncryptedPackage);
+    }
+    Ok(())
+}
+
 fn open_archive_with_limits<R: Read + Seek>(
     mut reader: R,
     limits: &PackageLimits,
 ) -> Result<IndexedArchive, PkgError> {
+    check_ole2_encrypted_header(&mut reader)?;
     preflight_eocd_limits(&mut reader, limits)?;
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = ZipArchive::new(reader)?;
@@ -680,6 +726,7 @@ pub(crate) fn validate_docx_reader<R: Read + Seek>(
     mut reader: R,
     limits: &PackageLimits,
 ) -> Result<(), PkgError> {
+    check_ole2_encrypted_header(&mut reader)?;
     preflight_eocd_limits(&mut reader, limits)?;
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = ZipArchive::new(reader)?;
@@ -901,6 +948,58 @@ impl DocxPackage {
         Ok(out)
     }
 
+    /// Reads up to `max_bytes` leading bytes for each requested part in one archive pass,
+    /// avoiding full decompression of large media blobs.
+    pub fn read_part_prefixes_batch(
+        &self,
+        names: &[&str],
+        max_bytes: usize,
+    ) -> Result<BTreeMap<String, Vec<u8>>, PkgError> {
+        let mut out = BTreeMap::new();
+        let mut seen = HashSet::with_capacity(names.len());
+        let mut from_archive: Vec<(String, usize)> = Vec::new();
+
+        for raw in names {
+            let norm = validate_part_name(raw)?;
+            if !seen.insert(norm.clone()) || self.removed_parts.contains(&norm) {
+                continue;
+            }
+            if let Some(bytes) = self.modified_parts.get(&norm) {
+                out.insert(norm, bytes[..bytes.len().min(max_bytes)].to_vec());
+            } else if let Some(&idx) = self.entry_index.get(&norm) {
+                from_archive.push((norm, idx));
+            }
+        }
+
+        if !from_archive.is_empty() {
+            from_archive.sort_unstable_by_key(|(_, idx)| *idx);
+            match &self.source {
+                PackageSource::File(path) => {
+                    let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
+                    read_prefixes_from_archive(
+                        &mut archive,
+                        &from_archive,
+                        max_bytes,
+                        self.limits.max_part_bytes,
+                        &mut out,
+                    )?;
+                }
+                PackageSource::Bytes(bytes) => {
+                    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+                    read_prefixes_from_archive(
+                        &mut archive,
+                        &from_archive,
+                        max_bytes,
+                        self.limits.max_part_bytes,
+                        &mut out,
+                    )?;
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Reads UTF-8 XML/text content for multiple parts under a single underlying `ZipArchive` open,
     /// reflecting in-memory edits and silently skipping absent or removed parts.
     pub fn read_parts_batch_strings(
@@ -975,6 +1074,36 @@ impl DocxPackage {
         counts
             .into_iter()
             .filter_map(|(name, count)| (count > 1).then(|| (name.to_string(), count)))
+            .collect()
+    }
+
+    /// Returns groups of distinct active entry names that differ only by ASCII letter case
+    /// (e.g., `word/media/Image1.png` vs `word/media/image1.png`).
+    pub fn case_colliding_zip_entries(&self) -> Vec<Vec<String>> {
+        let source_names = self
+            .raw_entry_names
+            .as_deref()
+            .unwrap_or(&self.original_order);
+        let mut by_lower: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for name in source_names {
+            if !self.removed_parts.contains(name) {
+                by_lower
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+        for name in self.modified_parts.keys() {
+            if !self.removed_parts.contains(name) {
+                by_lower
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+        by_lower
+            .into_values()
+            .filter_map(|group| (group.len() > 1).then(|| group.into_iter().collect()))
             .collect()
     }
 
@@ -2625,5 +2754,78 @@ mod tests {
         assert_eq!(rep_edit.sha256_before.as_deref(), Some(pre_hash.as_str()));
         assert_eq!(rep_edit.sha256_after, post_hash);
         assert_ne!(rep_edit.sha256_after, pre_hash);
+    }
+
+    #[test]
+    fn encrypted_ole2_header_returns_encrypted_package_error() {
+        let mut ole2 = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ole2.extend_from_slice(&[0u8; 512]);
+        assert!(matches!(
+            DocxPackage::from_bytes(ole2.clone()),
+            Err(PkgError::EncryptedPackage)
+        ));
+
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_ole2_test");
+        let enc_path = _dir_guard.path().join("encrypted.docx");
+        fs::write(&enc_path, &ole2).unwrap();
+        assert!(matches!(
+            DocxPackage::open(&enc_path),
+            Err(PkgError::EncryptedPackage)
+        ));
+        assert!(matches!(
+            validate_docx_reader(Cursor::new(&ole2), &PackageLimits::default()),
+            Err(PkgError::EncryptedPackage)
+        ));
+        // Short non-ZIP input (< 8 bytes) falls through without failing header probe as EncryptedPackage.
+        assert!(!matches!(
+            DocxPackage::from_bytes(b"abc".to_vec()),
+            Err(PkgError::EncryptedPackage)
+        ));
+    }
+
+    #[test]
+    fn detects_case_colliding_zip_entries_and_reads_prefixes_batch() {
+        let mut pkg = DocxPackage::from_bytes(build_sample_docx_bytes(&[
+            (
+                "word/media/Image1.png",
+                b"\x89PNG\r\n\x1a\nPAYLOAD_A",
+                CompressionMethod::Stored,
+            ),
+            (
+                "word/media/image1.png",
+                b"\x89PNG\r\n\x1a\nPAYLOAD_B",
+                CompressionMethod::Deflated,
+            ),
+            (
+                "word/media/unique.png",
+                b"\x89PNG\r\n\x1a\nLONG_TRAILING_DATA",
+                CompressionMethod::Stored,
+            ),
+        ]))
+        .unwrap();
+
+        assert!(pkg.duplicate_zip_entries().is_empty());
+        assert_eq!(
+            pkg.case_colliding_zip_entries(),
+            vec![vec![
+                "word/media/Image1.png".to_string(),
+                "word/media/image1.png".to_string(),
+            ]]
+        );
+
+        let prefixes = pkg
+            .read_part_prefixes_batch(&["word/media/Image1.png", "word/media/unique.png"], 8)
+            .unwrap();
+        assert_eq!(
+            prefixes.get("word/media/Image1.png").map(Vec::as_slice),
+            Some(&b"\x89PNG\r\n\x1a\n"[..])
+        );
+        assert_eq!(
+            prefixes.get("word/media/unique.png").map(Vec::as_slice),
+            Some(&b"\x89PNG\r\n\x1a\n"[..])
+        );
+
+        pkg.remove_part("word/media/Image1.png");
+        assert!(pkg.case_colliding_zip_entries().is_empty());
     }
 }
