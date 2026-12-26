@@ -240,31 +240,61 @@ fn normalize_canonical_path(path: PathBuf) -> PathBuf {
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
 #[derive(Debug, Clone)]
 pub struct McpSandbox {
-    allowed_roots: Vec<PathBuf>,
+    read_roots: Vec<PathBuf>,
+    write_roots: Vec<PathBuf>,
     read_only: bool,
 }
 
-impl McpSandbox {
-    pub fn new(allow_dirs: &[PathBuf], read_only: bool) -> Result<Self, String> {
-        let roots_raw: Vec<PathBuf> =
-            if allow_dirs.is_empty() {
-                vec![std::env::current_dir().map_err(|e| {
-                    format!("failed resolving current directory for MCP sandbox: {e}")
-                })?]
-            } else {
-                allow_dirs.to_vec()
-            };
+fn canonicalize_sandbox_roots(flag: &str, raw_list: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut roots = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        validate_lexical_path(raw)?;
+        let canon = fs::canonicalize(raw)
+            .map_err(|e| format!("invalid {flag} '{}': {e}", raw.display()))?;
+        roots.push(normalize_canonical_path(canon));
+    }
+    Ok(roots)
+}
 
-        let mut allowed_roots = Vec::with_capacity(roots_raw.len());
-        for raw in roots_raw {
-            validate_lexical_path(&raw)?;
-            let canon = fs::canonicalize(&raw)
-                .map_err(|e| format!("invalid --allow-dir '{}': {e}", raw.display()))?;
-            allowed_roots.push(normalize_canonical_path(canon));
+impl McpSandbox {
+    #[cfg(test)]
+    pub fn new(allow_dirs: &[PathBuf], read_only: bool) -> Result<Self, String> {
+        Self::new_split(allow_dirs, &[], &[], read_only)
+    }
+
+    pub fn new_split(
+        allow_dirs: &[PathBuf],
+        allow_read_dirs: &[PathBuf],
+        allow_write_dirs: &[PathBuf],
+        read_only: bool,
+    ) -> Result<Self, String> {
+        if allow_dirs.is_empty() && allow_read_dirs.is_empty() && allow_write_dirs.is_empty() {
+            let cwd = std::env::current_dir()
+                .map_err(|e| format!("failed resolving current directory for MCP sandbox: {e}"))?;
+            let roots = canonicalize_sandbox_roots("--allow-dir", &[cwd])?;
+            return Ok(Self {
+                read_roots: roots.clone(),
+                write_roots: roots,
+                read_only,
+            });
         }
 
+        let both_roots = canonicalize_sandbox_roots("--allow-dir", allow_dirs)?;
+        let mut read_roots = both_roots.clone();
+        read_roots.extend(canonicalize_sandbox_roots(
+            "--allow-read-dir",
+            allow_read_dirs,
+        )?);
+
+        let mut write_roots = both_roots;
+        write_roots.extend(canonicalize_sandbox_roots(
+            "--allow-write-dir",
+            allow_write_dirs,
+        )?);
+
         Ok(Self {
-            allowed_roots,
+            read_roots,
+            write_roots,
             read_only,
         })
     }
@@ -273,14 +303,14 @@ impl McpSandbox {
         self.read_only
     }
 
-    fn is_in_allowed_roots(&self, canon: &Path) -> bool {
+    fn is_in_roots(roots: &[PathBuf], canon: &Path) -> bool {
         let cmp = strip_verbatim_drive_path(canon);
-        self.allowed_roots
+        roots
             .iter()
             .any(|root| cmp.starts_with(strip_verbatim_drive_path(root)))
     }
 
-    fn ancestor_is_in_allowed_roots(&self, path: &Path) -> bool {
+    fn ancestor_is_in_roots(roots: &[PathBuf], path: &Path) -> bool {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -292,7 +322,7 @@ impl McpSandbox {
         let mut cur = abs.as_path();
         loop {
             if let Ok(canon) = fs::canonicalize(cur) {
-                return self.is_in_allowed_roots(&canon);
+                return Self::is_in_roots(roots, &canon);
             }
             let Some(next) = cur.parent() else {
                 return false;
@@ -304,18 +334,26 @@ impl McpSandbox {
         }
     }
 
-    pub fn check_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
+    fn check_existing_path_in_roots(
+        roots: &[PathBuf],
+        raw: &Path,
+        scope_label: &str,
+    ) -> Result<PathBuf, String> {
         validate_lexical_path(raw)?;
         let canon =
             fs::canonicalize(raw).map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
-        if self.is_in_allowed_roots(&canon) {
+        if Self::is_in_roots(roots, &canon) {
             Ok(normalize_canonical_path(canon))
         } else {
             Err(format!(
-                "access denied: '{}' is outside allowed MCP sandbox directory",
+                "access denied: '{}' is outside allowed MCP sandbox directory ({scope_label})",
                 raw.display()
             ))
         }
+    }
+
+    pub fn check_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        Self::check_existing_path_in_roots(&self.read_roots, raw, "read")
     }
 
     fn check_target_path_in_sandbox(&self, raw: &Path) -> Result<PathBuf, String> {
@@ -327,9 +365,9 @@ impl McpSandbox {
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
-                    if !self.ancestor_is_in_allowed_roots(parent) {
+                    if !Self::ancestor_is_in_roots(&self.write_roots, parent) {
                         return Err(format!(
-                            "access denied: '{}' is outside allowed MCP sandbox directory",
+                            "access denied: '{}' is outside allowed MCP sandbox directory (write)",
                             raw.display()
                         ));
                     }
@@ -338,7 +376,7 @@ impl McpSandbox {
                         raw.display()
                     ));
                 }
-                return self.check_read_path(raw);
+                return Self::check_existing_path_in_roots(&self.write_roots, raw, "write");
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -361,9 +399,9 @@ impl McpSandbox {
         let canon_parent = match fs::canonicalize(parent) {
             Ok(p) => p,
             Err(e) => {
-                if !self.ancestor_is_in_allowed_roots(parent) {
+                if !Self::ancestor_is_in_roots(&self.write_roots, parent) {
                     return Err(format!(
-                        "access denied: '{}' is outside allowed MCP sandbox directory",
+                        "access denied: '{}' is outside allowed MCP sandbox directory (write)",
                         raw.display()
                     ));
                 }
@@ -376,9 +414,9 @@ impl McpSandbox {
         let candidate = canon_parent.join(file_name);
         match fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                if !self.is_in_allowed_roots(&canon_parent) {
+                if !Self::is_in_roots(&self.write_roots, &canon_parent) {
                     return Err(format!(
-                        "access denied: '{}' is outside allowed MCP sandbox directory",
+                        "access denied: '{}' is outside allowed MCP sandbox directory (write)",
                         raw.display()
                     ));
                 }
@@ -388,18 +426,18 @@ impl McpSandbox {
                 ));
             }
             Ok(_) => {
-                return self.check_read_path(&candidate);
+                return Self::check_existing_path_in_roots(&self.write_roots, &candidate, "write");
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(format!("cannot inspect target '{}': {e}", raw.display()));
             }
         }
-        if self.is_in_allowed_roots(&candidate) {
+        if Self::is_in_roots(&self.write_roots, &candidate) {
             Ok(normalize_canonical_path(candidate))
         } else {
             Err(format!(
-                "access denied: '{}' is outside allowed MCP sandbox directory",
+                "access denied: '{}' is outside allowed MCP sandbox directory (write)",
                 raw.display()
             ))
         }
@@ -534,6 +572,7 @@ pub struct McpOptions {
     pub toolsets: Vec<String>,
     pub untrusted_fence: bool,
     pub no_overwrite: bool,
+    pub default_author: Option<String>,
 }
 
 fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, String> {
@@ -621,23 +660,43 @@ fn mcp_commit_opts(args: &Value, cfg: &WordxConfig, dry_run: bool) -> CommitOpti
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_mcp(
     allow_dirs: &[PathBuf],
+    allow_read_dirs: &[PathBuf],
+    allow_write_dirs: &[PathBuf],
     read_only: bool,
+    author: Option<&str>,
     toolsets: &[String],
     untrusted_fence: bool,
     no_overwrite: bool,
     cfg: &WordxConfig,
 ) -> Result<(), String> {
+    let default_author = author
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let opts = McpOptions {
         toolsets: toolsets.to_vec(),
         untrusted_fence,
         no_overwrite,
+        default_author: default_author.clone(),
     };
     let _ = parse_allowed_toolsets(&opts.toolsets)?;
-    let sandbox = McpSandbox::new(allow_dirs, read_only)?;
+    let sandbox = McpSandbox::new_split(allow_dirs, allow_read_dirs, allow_write_dirs, read_only)?;
+    let fmt_roots = |roots: &[PathBuf]| -> String {
+        if roots.is_empty() {
+            "none".to_string()
+        } else {
+            roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
     eprintln!(
-        "[wordx mcp] ready (read_only={}, untrusted_fence={}, no_overwrite={}, toolsets={}, roots={})",
+        "[wordx mcp] ready (read_only={}, untrusted_fence={}, no_overwrite={}, toolsets={}, author={}, read_roots=[{}], write_roots=[{}])",
         sandbox.is_read_only(),
         opts.untrusted_fence,
         opts.no_overwrite,
@@ -646,12 +705,9 @@ pub fn cmd_mcp(
         } else {
             opts.toolsets.join(",")
         },
-        sandbox
-            .allowed_roots
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        default_author.as_deref().unwrap_or(&cfg.author),
+        fmt_roots(&sandbox.read_roots),
+        fmt_roots(&sandbox.write_roots),
     );
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -1814,6 +1870,20 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
     cfg: &WordxConfig,
 ) -> Result<(), String> {
     let allowed_toolsets = parse_allowed_toolsets(&opts.toolsets)?;
+    let default_author = opts
+        .default_author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_cfg = if let Some(ref author) = default_author {
+        let mut cloned = cfg.clone();
+        cloned.author = author.clone();
+        Some(cloned)
+    } else {
+        None
+    };
+    let session_cfg = effective_cfg.as_ref().unwrap_or(cfg);
     let mut doc_cache = McpDocCache::new();
     loop {
         let Some(raw_msg) = (match read_next_mcp_message(&mut reader) {
@@ -1936,12 +2006,13 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                     Err(msg)
                 } else {
                     let mut recorded_hashes: Option<WriteHashes> = None;
-                    let mut out = dispatch_tool_with_hashes(
+                    let mut out = dispatch_tool_with_opts(
                         name,
                         &args,
                         sandbox,
-                        cfg,
+                        session_cfg,
                         opts.no_overwrite,
+                        default_author.as_deref(),
                         &mut doc_cache,
                         &mut recorded_hashes,
                     );
@@ -2571,15 +2642,26 @@ fn dispatch_tool(
     doc_cache: &mut McpDocCache,
 ) -> Result<Value, String> {
     let mut ignored = None;
-    dispatch_tool_with_hashes(name, args, sandbox, cfg, false, doc_cache, &mut ignored)
+    dispatch_tool_with_opts(
+        name,
+        args,
+        sandbox,
+        cfg,
+        false,
+        None,
+        doc_cache,
+        &mut ignored,
+    )
 }
 
-fn dispatch_tool_with_hashes(
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tool_with_opts(
     name: &str,
     args: &Value,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
     no_overwrite: bool,
+    default_author: Option<&str>,
     doc_cache: &mut McpDocCache,
     write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
@@ -2595,6 +2677,7 @@ fn dispatch_tool_with_hashes(
             if from_md.is_some() && inline_md.is_some() {
                 return Err("specify only one of 'from_md' or 'md'".to_string());
             }
+            let creator = opt_str(args, "author").or(default_author);
             let rep = if let Some(dotx_raw) = from_dotx {
                 let dotx_path = sandbox.check_read_path(Path::new(dotx_raw))?;
                 apply_new_from_dotx(
@@ -2602,7 +2685,7 @@ fn dispatch_tool_with_hashes(
                     &dotx_path,
                     opt_bool(args, "clear_body", false),
                     opt_str(args, "title"),
-                    opt_str(args, "author"),
+                    creator,
                     opt_bool(args, "force", false),
                 )?
             } else if from_md.is_some() || inline_md.is_some() {
@@ -2619,7 +2702,7 @@ fn dispatch_tool_with_hashes(
                     preset,
                     paper,
                     opt_str(args, "title"),
-                    opt_str(args, "author"),
+                    creator,
                     opt_bool(args, "force", false),
                 )?
             } else {
@@ -2630,7 +2713,7 @@ fn dispatch_tool_with_hashes(
                     preset,
                     paper,
                     opt_str(args, "title"),
-                    opt_str(args, "author"),
+                    creator,
                     opt_bool(args, "force", false),
                 )?
             };
@@ -22216,5 +22299,198 @@ mod tests {
 
         let val = parse_body(6);
         assert_eq!(val["ok"], true);
+    }
+
+    #[test]
+    fn issue_414_split_read_write_roots_and_session_default_author() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_414_mcp");
+        let base = _dir_guard.path();
+        let read_dir = base.join("refs");
+        let write_dir = base.join("drafts");
+        fs::create_dir_all(&read_dir).unwrap();
+        fs::create_dir_all(&write_dir).unwrap();
+
+        let src_doc = read_dir.join("input.docx");
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello alpha world.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &src_doc,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Read-only root allows reads and denies writes (including existing targets),
+        // while symlink in write_dir pointing to read_dir is rejected.
+        let ro_only =
+            McpSandbox::new_split(&[], std::slice::from_ref(&read_dir), &[], false).unwrap();
+        assert!(ro_only.check_read_path(&src_doc).is_ok());
+        let ro_err = ro_only.check_write_path(&src_doc).unwrap_err();
+        assert!(
+            ro_err.contains("outside allowed MCP sandbox directory (write)"),
+            "{ro_err}"
+        );
+        assert_eq!(classify_mcp_error(&ro_err), McpErrorCode::PathDenied);
+
+        let split = McpSandbox::new_split(
+            &[],
+            std::slice::from_ref(&read_dir),
+            std::slice::from_ref(&write_dir),
+            false,
+        )
+        .unwrap();
+        assert!(split.check_read_path(&src_doc).is_ok());
+        assert!(split.check_write_path(&src_doc).is_err());
+        let out_doc = write_dir.join("edited.docx");
+        let comment_doc = write_dir.join("commented.docx");
+        assert!(split.check_write_path(&out_doc).is_ok());
+
+        #[cfg(unix)]
+        {
+            let link_in_write = write_dir.join("escape_link.docx");
+            std::os::unix::fs::symlink(&src_doc, &link_in_write).unwrap();
+            assert!(split.check_write_path(&link_in_write).is_err());
+        }
+
+        // 2. Session --author propagates to edits & new docs, is overridden by explicit author,
+        // and does not filter read-only wordx_review_list queries.
+        let opts = McpOptions {
+            default_author: Some("Session Bot".to_string()),
+            ..McpOptions::default()
+        };
+        let cfg = WordxConfig::default();
+        let src_s = src_doc.display().to_string();
+        let out_s = out_doc.display().to_string();
+        let comment_s = comment_doc.display().to_string();
+        let new_s = write_dir.join("created.docx").display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": { "file": &src_s, "output": &src_s, "para": "p0", "old": "alpha", "new": "beta", "track": true }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": { "file": &src_s, "output": &out_s, "para": "p0", "old": "alpha", "new": "beta", "track": true }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_comments_add",
+                    "arguments": { "file": &src_s, "output": &comment_s, "para": "p0", "text": "Override check", "author": "Manual Reviewer" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": { "file": &new_s, "preset": "blank" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_read",
+                    "arguments": { "file": &out_s, "view": "markup", "include_comments": true }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &split, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        // Call 1 denied (cannot write into --allow-read-dir)
+        assert_eq!(resps[0]["result"]["isError"], true);
+        assert_eq!(
+            resps[0]["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+        // Calls 2, 3, 4 succeed into --allow-write-dir
+        for i in 1..=3 {
+            assert_eq!(
+                resps[i]["result"]["isError"], false,
+                "resp[{i}]: {}",
+                resps[i]
+            );
+        }
+        // Call 5 fails read from write-only dir when write_dir is not in read_roots
+        assert_eq!(resps[4]["result"]["isError"], true);
+
+        let edited_pkg = DocxPackage::open(&out_doc).unwrap();
+        let doc_xml = edited_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("w:author=\"Session Bot\""), "{doc_xml}");
+        let comment_pkg = DocxPackage::open(&comment_doc).unwrap();
+        let comments_xml = comment_pkg.read_part_string("word/comments.xml").unwrap();
+        assert!(
+            comments_xml.contains("w:author=\"Manual Reviewer\""),
+            "{comments_xml}"
+        );
+        let created_pkg = DocxPackage::open(&write_dir.join("created.docx")).unwrap();
+        let core_xml = created_pkg.read_part_string("docProps/core.xml").unwrap();
+        assert!(
+            core_xml.contains("<dc:creator>Session Bot</dc:creator>"),
+            "{core_xml}"
+        );
+
+        // Legacy --allow-dir + --allow-read-dir: read/write inside write_dir succeeds, and
+        // wordx_review_list is NOT filtered by --author (even when session --author differs).
+        let mixed = McpSandbox::new_split(
+            std::slice::from_ref(&write_dir),
+            std::slice::from_ref(&read_dir),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert!(mixed.check_write_path(&src_doc).is_err());
+        let other_opts = McpOptions {
+            default_author: Some("Other Reviewer".to_string()),
+            ..McpOptions::default()
+        };
+        let list_req = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "wordx_review_list", "arguments": { "file": &out_s } }
+        })
+        .to_string();
+        let mut list_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(format!("{list_req}\n").as_bytes()),
+            &mut list_out,
+            &mixed,
+            &other_opts,
+            &cfg,
+        )
+        .unwrap();
+        let list_resp: Value = serde_json::from_slice(&list_out).unwrap();
+        assert_eq!(list_resp["result"]["isError"], false, "{list_resp}");
+        let list_payload: Value =
+            serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(list_payload["total"], 2, "{list_payload}");
     }
 }
