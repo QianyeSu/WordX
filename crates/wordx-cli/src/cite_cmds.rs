@@ -40,8 +40,8 @@ use wordx_review::{
 };
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunStyle, escape_xml_text, extract_editable_clusters,
-    extract_para_style_template, parse_table_structure, space_preserve_attr,
-    verify_well_formed_xml,
+    extract_para_style_template, find_body_end_insert_offset, parse_table_structure,
+    space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -1430,9 +1430,8 @@ pub fn apply_cite_bib_init(
             tpl.run_style,
         )
     } else {
-        let offset = doc_xml
-            .rfind("<w:sectPr")
-            .or_else(|| doc_xml.rfind("</w:body>"))
+        let offset = find_body_end_insert_offset(&doc_xml)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| "missing <w:sectPr> or </w:body> in word/document.xml".to_string())?;
         let run_style = idx
             .paragraphs
@@ -6081,5 +6080,42 @@ mod tests {
         assert!(bib_p.contains(r#"w:val="BodyText""#), "{bib_p}");
         assert!(!bib_p.contains("<w:sectPr"), "{bib_p}");
         assert!(!bib_p.contains("<w:pPrChange"), "{bib_p}");
+    }
+
+    #[test]
+    fn issue_394_cite_bib_init_append_ignores_sectpr_change_and_inline_sectpr() {
+        // 1. Trailing <w:sectPr> with <w:sectPrChange><w:sectPr> inserts before outer <w:sectPr>
+        let mut pkg1 = build_switch_style_fixture(false);
+        let doc1 = pkg1.read_part_string("word/document.xml").unwrap().replace(
+            "<w:sectPr/>",
+            r#"<w:sectPr><w:pgSz w:w="11906"/><w:sectPrChange w:id="9" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+        );
+        pkg1.set_part_string("word/document.xml", &doc1);
+        let rep1 = apply_cite_bib_init(&mut pkg1, None, None).unwrap();
+        assert_eq!(rep1.para_index, 2);
+        let out1 = pkg1.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&out1).unwrap();
+        let sect_start = out1.find(r#"<w:sectPr><w:pgSz w:w="11906""#).unwrap();
+        let bib_start = out1.find("ZOTERO_BIBL").unwrap();
+        assert!(bib_start < sect_start, "{out1}");
+
+        // 2. Inline <w:pPr><w:sectPr> with no trailing body <w:sectPr> appends before </w:body>
+        let mut pkg2 = build_switch_style_fixture(false);
+        let doc2 = pkg2
+            .read_part_string("word/document.xml")
+            .unwrap()
+            .replace(
+                r#"<w:p w14:paraId="11111112"><w:r><w:t>References</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="11111112"><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:r><w:t>References</w:t></w:r></w:p>"#,
+            )
+            .replace("<w:sectPr/>", "");
+        pkg2.set_part_string("word/document.xml", &doc2);
+        let rep2 = apply_cite_bib_init(&mut pkg2, None, None).unwrap();
+        assert_eq!(rep2.para_index, 2);
+        let out2 = pkg2.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&out2).unwrap();
+        let inline_sect_end = out2.find("</w:pPr>").unwrap();
+        let bib2_start = out2.find("ZOTERO_BIBL").unwrap();
+        assert!(bib2_start > inline_sect_end, "{out2}");
     }
 }

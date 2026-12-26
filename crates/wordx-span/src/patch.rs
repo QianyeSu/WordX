@@ -130,6 +130,79 @@ impl PatchSet {
     }
 }
 
+/// Finds the UTF-8 byte offset where new body-end `<w:p>` elements should be inserted
+/// in `word/document.xml` (immediately before the direct `<w:body>`-child trailing
+/// `<w:sectPr>` if present, otherwise immediately before `</w:body>`).
+///
+/// Ignores `<w:sectPr>` elements nested inside `<w:pPr>`, `<w:sectPrChange>`, or
+/// `<mc:Fallback>`, as well as XML comments and text content. Returns `Ok(None)` when
+/// no non-empty `<w:body>...</w:body>` element exists.
+pub fn find_body_end_insert_offset(doc_xml: &str) -> Result<Option<usize>, SpanError> {
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+    let mut body_depth: Option<usize> = None;
+    let mut fallback_depth = 0usize;
+    let mut trailing_sect_pr: Option<usize> = None;
+    let mut body_end_offset: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: ev_start,
+            detail: e.to_string(),
+        })?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if let Some(depth) = body_depth.as_mut() {
+                    *depth += 1;
+                    if qname == "mc:Fallback" {
+                        fallback_depth += 1;
+                    } else if *depth == 1 && fallback_depth == 0 {
+                        if qname == "w:sectPr" {
+                            trailing_sect_pr = Some(ev_start);
+                        } else if matches!(qname, "w:p" | "w:tbl" | "w:sdt") {
+                            trailing_sect_pr = None;
+                        }
+                    }
+                } else if qname == "w:body" {
+                    body_depth = Some(0);
+                }
+            }
+            Event::Empty(ref e) => {
+                if let Some(depth) = body_depth {
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    if depth == 0 && fallback_depth == 0 {
+                        if qname == "w:sectPr" {
+                            trailing_sect_pr = Some(ev_start);
+                        } else if matches!(qname, "w:p" | "w:tbl" | "w:sdt") {
+                            trailing_sect_pr = None;
+                        }
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                if let Some(depth) = body_depth.as_mut() {
+                    if *depth == 0 {
+                        body_end_offset = Some(ev_start);
+                        break;
+                    }
+                    if e.name().as_ref() == "mc:Fallback" && fallback_depth > 0 {
+                        fallback_depth -= 1;
+                    }
+                    *depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(body_end_offset.map(|end| trailing_sect_pr.unwrap_or(end)))
+}
+
 /// O(1) validation of `mc:Ignorable` prefixes against declared `xmlns:*` attributes
 /// on the root opening tag without re-parsing the entire document.
 fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
@@ -766,5 +839,43 @@ mod tests {
 
         // Fragment-compatible verify_well_formed_xml continues accepting headless <w:r>
         verify_well_formed_xml("<w:r><w:t>headless</w:t></w:r>").unwrap();
+    }
+
+    #[test]
+    fn find_body_end_insert_offset_ignores_nested_sectpr_and_fallback() {
+        // 1. Trailing <w:sectPr> containing <w:sectPrChange><w:sectPr> returns outer <w:sectPr>
+        let with_change = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906"/><w:sectPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let off1 = find_body_end_insert_offset(with_change).unwrap().unwrap();
+        assert!(with_change[off1..].starts_with(r#"<w:sectPr><w:pgSz w:w="11906""#));
+
+        // 2. No trailing body <w:sectPr>, earlier <w:pPr><w:sectPr> falls back to </w:body>
+        let inline_only = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:r><w:t>Sec 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Sec 2</w:t></w:r></w:p>"#,
+            r#"<!-- <w:sectPr/> -->"#,
+            r#"</w:body></w:document>"#,
+        );
+        let off2 = find_body_end_insert_offset(inline_only).unwrap().unwrap();
+        assert!(inline_only[off2..].starts_with("</w:body>"));
+
+        // 3. <mc:Fallback><w:sectPr/> is ignored; falls back to </w:body>
+        let with_fallback = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>C</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:sectPr/></mc:Fallback></mc:AlternateContent>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let off3 = find_body_end_insert_offset(with_fallback).unwrap().unwrap();
+        assert!(with_fallback[off3..].starts_with("</w:body>"));
+
+        // 4. Empty <w:body/> returns None
+        let empty_body = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+        assert_eq!(find_body_end_insert_offset(empty_body).unwrap(), None);
     }
 }

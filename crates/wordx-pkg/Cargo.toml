@@ -13,4 +13,5 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+wordx-span.workspace = true
 zip.workspace = true

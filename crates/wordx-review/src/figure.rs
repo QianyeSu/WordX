@@ -7,7 +7,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, decode_attr_value, escape_xml_attr,
-    extract_editable_clusters, extract_para_style_template, verify_well_formed_xml,
+    extract_editable_clusters, extract_para_style_template, find_body_end_insert_offset,
+    verify_well_formed_xml,
 };
 
 use crate::format::AlignKind;
@@ -3527,9 +3528,7 @@ pub fn insert_figure_paragraph_with_opts(
             .ok_or_else(|| ReviewError::Edit(format!("paragraph index {idx} out of range")))?;
         para.span.end
     } else {
-        doc_xml
-            .rfind("<w:sectPr")
-            .or_else(|| doc_xml.rfind("</w:body>"))
+        find_body_end_insert_offset(doc_xml)?
             .ok_or_else(|| ReviewError::Xml("missing <w:sectPr>/<w:body>".into()))?
     };
 
@@ -4935,5 +4934,46 @@ mod tests {
         assert!(cap2_p.contains(r#"w:ascii="Courier New""#), "{cap2_p}");
         assert!(cap2_p.contains(r#"w:eastAsia="仿宋""#), "{cap2_p}");
         assert!(cap2_p.contains(r#"<w:sz w:val="18"/>"#), "{cap2_p}");
+    }
+
+    #[test]
+    fn issue_394_figure_append_ignores_sectpr_change_and_inline_sectpr() {
+        let drawing = "<w:drawing><wp:inline/></w:drawing>";
+
+        // 1. Trailing <w:sectPr> with <w:sectPrChange><w:sectPr> inserts before outer <w:sectPr>
+        let doc_change = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906"/><w:sectPrChange w:id="5" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (out_change, idx_change) =
+            insert_figure_paragraph(doc_change, drawing, Some("Fig. 1"), None).unwrap();
+        assert_eq!(idx_change, 1);
+        verify_well_formed_xml(&out_change).unwrap();
+        let draw_pos = out_change.find("<w:drawing>").unwrap();
+        let sect_pos = out_change.find(r#"<w:sectPr><w:pgSz w:w="11906""#).unwrap();
+        assert!(draw_pos < sect_pos, "{out_change}");
+
+        // 2. Inline <w:pPr><w:sectPr> with no trailing body <w:sectPr> inserts before </w:body>
+        let doc_inline = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:r><w:t>Sec 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Sec 2</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let (out_inline, idx_inline) =
+            insert_figure_paragraph(doc_inline, drawing, None, None).unwrap();
+        assert_eq!(idx_inline, 2);
+        verify_well_formed_xml(&out_inline).unwrap();
+        let parsed = DocumentIndex::parse(&out_inline).unwrap();
+        assert_eq!(parsed.paragraphs.len(), 3);
+        assert!(
+            parsed.paragraphs[2]
+                .span
+                .slice(&out_inline)
+                .contains("<w:drawing>")
+        );
     }
 }

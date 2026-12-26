@@ -5,7 +5,7 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_attr,
-    extract_para_style_template, verify_well_formed_xml,
+    extract_para_style_template, find_body_end_insert_offset, verify_well_formed_xml,
 };
 
 use crate::format::TextFormatSpec;
@@ -742,9 +742,7 @@ pub fn add_list_items_with_opts(
             find_para_num_id(p_xml),
         )
     } else {
-        let off = doc_xml
-            .rfind("<w:sectPr")
-            .or_else(|| doc_xml.rfind("</w:body>"))
+        let off = find_body_end_insert_offset(doc_xml)?
             .ok_or_else(|| ReviewError::Xml("missing <w:sectPr>/<w:body>".into()))?;
         (off, index.paragraphs.len(), RunStyle::default(), None)
     };
@@ -1874,5 +1872,49 @@ mod tests {
         assert!(rpr0.find("<w:rFonts ").unwrap() < rpr0.find("<w:b/>").unwrap());
         assert!(rpr0.find("<w:b/>").unwrap() < rpr0.find("<w:color ").unwrap());
         assert!(rpr0.find("<w:color ").unwrap() < rpr0.find("<w:sz ").unwrap());
+    }
+
+    #[test]
+    fn issue_394_list_append_ignores_sectpr_change_and_inline_sectpr() {
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="styles.xml"/></Relationships>"#;
+        let items = vec![ListItemInput {
+            text: "Appended item".into(),
+            level: 0,
+        }];
+
+        // 1. Trailing <w:sectPr> with <w:sectPrChange><w:sectPr> inserts before outer <w:sectPr>
+        let doc_change = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906"/><w:sectPrChange w:id="7" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let res_change =
+            add_list_items(doc_change, None, ct, rels, None, &items, ListKind::Bullet).unwrap();
+        assert_eq!(res_change.first_para_idx, 1);
+        verify_well_formed_xml(&res_change.updated_doc_xml).unwrap();
+        let item_pos = res_change.updated_doc_xml.find("Appended item").unwrap();
+        let sect_pos = res_change
+            .updated_doc_xml
+            .find(r#"<w:sectPr><w:pgSz w:w="11906""#)
+            .unwrap();
+        assert!(item_pos < sect_pos, "{}", res_change.updated_doc_xml);
+
+        // 2. Inline <w:pPr><w:sectPr> with no trailing body <w:sectPr> inserts before </w:body>
+        let doc_inline = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:r><w:t>Sec 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Sec 2</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let res_inline =
+            add_list_items(doc_inline, None, ct, rels, None, &items, ListKind::Decimal).unwrap();
+        assert_eq!(res_inline.first_para_idx, 2);
+        verify_well_formed_xml(&res_inline.updated_doc_xml).unwrap();
+        let parsed = DocumentIndex::parse(&res_inline.updated_doc_xml).unwrap();
+        assert_eq!(parsed.paragraphs.len(), 3);
+        assert_eq!(parsed.paragraphs[2].final_text, "Appended item");
     }
 }
