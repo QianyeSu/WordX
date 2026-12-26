@@ -76,26 +76,45 @@ impl DetectedCitation {
     }
 }
 
+fn strip_addin_keyword<'a>(trimmed: &'a str, kw: &str) -> Option<&'a str> {
+    let after_addin = trimmed.strip_prefix("ADDIN")?;
+    let after_ws = after_addin.trim_start();
+    if after_ws.len() == after_addin.len() {
+        return None;
+    }
+    after_ws.strip_prefix(kw)
+}
+
+fn has_word_or_json_boundary(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == '{')
+}
+
 pub fn classify_instr(instr: &str) -> CitationKind {
     let trimmed = instr.trim();
-    if trimmed.starts_with("ADDIN ZOTERO_ITEM") {
+    if strip_addin_keyword(trimmed, "ZOTERO_ITEM").is_some_and(has_word_or_json_boundary) {
         CitationKind::ZoteroItem
-    } else if trimmed.starts_with("ADDIN ZOTERO_BIBL") {
+    } else if strip_addin_keyword(trimmed, "ZOTERO_BIBL").is_some_and(has_word_or_json_boundary) {
         CitationKind::ZoteroBibl
-    } else if trimmed.starts_with("ADDIN EN.CITE") {
+    } else if strip_addin_keyword(trimmed, "EN.CITE").is_some_and(|r| {
+        r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == '<' || c == '.')
+    }) {
         CitationKind::EndNoteCite
-    } else if trimmed.starts_with("ADDIN EN.REFLIST") {
+    } else if strip_addin_keyword(trimmed, "EN.REFLIST")
+        .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
         CitationKind::EndNoteReflist
-    } else if trimmed.starts_with("ADDIN CSL_CITATION") {
+    } else if strip_addin_keyword(trimmed, "CSL_CITATION").is_some_and(has_word_or_json_boundary) {
         CitationKind::MendeleyLegacy
-    } else if trimmed.starts_with("ADDIN NE.Ref") {
+    } else if strip_addin_keyword(trimmed, "NE.Ref").is_some() {
         CitationKind::NoteExpressRef
-    } else if trimmed.starts_with("ADDIN NE.Bib") {
+    } else if strip_addin_keyword(trimmed, "NE.Bib").is_some() {
         CitationKind::NoteExpressBib
-    } else if trimmed.starts_with("CITATION ")
-        || trimmed == "CITATION"
-        || trimmed.starts_with("BIBLIOGRAPHY ")
-        || trimmed == "BIBLIOGRAPHY"
+    } else if trimmed
+        .strip_prefix("CITATION")
+        .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        || trimmed
+            .strip_prefix("BIBLIOGRAPHY")
+            .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
     {
         CitationKind::WordBuiltIn
     } else {
@@ -135,17 +154,16 @@ pub fn extract_zotero_metadata(instr: &str) -> (Option<String>, Vec<String>) {
 }
 
 pub fn extract_zotero_json_slice(instr: &str) -> Option<&str> {
-    let after_addin = instr.trim().strip_prefix("ADDIN")?;
-    let after_ws0 = after_addin.trim_start();
-    if after_ws0.len() == after_addin.len() {
+    let rest = strip_addin_keyword(instr.trim(), "ZOTERO_ITEM")?;
+    if !has_word_or_json_boundary(rest) {
         return None;
     }
-    let rest = after_ws0.strip_prefix("ZOTERO_ITEM")?;
     let after_ws = rest.trim_start();
-    if let Some(after_csl) = after_ws.strip_prefix("CSL_CITATION")
-        && (after_csl.is_empty() || after_csl.starts_with(|c: char| c.is_whitespace() || c == '{'))
-    {
-        return Some(after_csl.trim());
+    if let Some(after_csl) = after_ws.strip_prefix("CSL_CITATION") {
+        if has_word_or_json_boundary(after_csl) {
+            return Some(after_csl.trim());
+        }
+        return None;
     }
     Some(after_ws.trim())
 }

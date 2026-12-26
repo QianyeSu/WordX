@@ -57,14 +57,6 @@ fn issue_428_scan_superscript_ignores_mendeley_sdt_rpr_change_and_move_from_and_
 
 #[test]
 fn issue_428_detect_zotero_multispace_tab_sdt_exclusions_and_innermost_textbox_para() {
-    let split_zotero = concat!(
-        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
-        r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM </w:instrText></w:r>"#,
-        r#"<w:r><w:instrText xml:space="preserve"> CSL_CITATION {"citationID":"C1","citationItems":[{"id":1,"uris":["http://zotero.org/users/1/items/KEY1"]}]} </w:instrText></w:r>"#,
-        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
-        r#"<w:r><w:t>1</w:t></w:r>"#,
-        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
-    );
     let doc = concat!(
         r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
         r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
@@ -117,7 +109,75 @@ fn issue_428_detect_zotero_multispace_tab_sdt_exclusions_and_innermost_textbox_p
     assert_eq!(detected[1].kind, CitationKind::MendeleySdt);
     assert_eq!(detected[1].display_text, "2");
     assert_eq!(detected[1].para_idx, Some(2));
-    let _ = split_zotero;
+}
+
+#[test]
+fn issue_428_classify_instr_multispace_addin_zotero_item_and_rejects_unknown_suffix() {
+    assert_eq!(
+        extract_zotero_json_slice(r#"ADDIN ZOTERO_ITEM_FOO {"a":1}"#),
+        None
+    );
+    assert_eq!(
+        extract_zotero_json_slice(r#"ADDIN ZOTERO_ITEM2 {"a":1}"#),
+        None
+    );
+
+    let doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> ADDIN </w:instrText></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> ZOTERO_ITEM   CSL_CITATION {"citationID":"C2","citationItems":[{"id":1,"uris":["http://zotero.org/users/1/items/KEY2"]}]} </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>1</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"</w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let idx = DocumentIndex::parse(doc).unwrap();
+    let val = validate_citations(doc, &idx);
+    assert!(
+        val.is_ok(),
+        "unexpected validation errors: {:?}",
+        val.errors
+    );
+    assert_eq!(val.zotero_items, 1);
+
+    let detected = detect_citations(doc, &idx);
+    assert_eq!(detected.len(), 1);
+    assert_eq!(detected[0].kind, CitationKind::ZoteroItem);
+    assert_eq!(detected[0].citation_id.as_deref(), Some("C2"));
+    assert_eq!(detected[0].item_keys, vec!["KEY2"]);
+}
+
+#[test]
+fn issue_428_scan_superscript_isolates_fld_simple_across_txbx_content() {
+    let doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+        r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+        r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>"#,
+        // p0 wraps <w:fldSimple> containing a drawing/textbox (p1) with naked superscript "17"
+        // plus a Mendeley SDT superscript "2" (ignored), while outer <w:fldSimple> run "1" must remain ignored.
+        r#"<w:p><w:fldSimple w:instr=" REF _Ref1 ">"#,
+        r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr>"#,
+        r#"<w:drawing><wp:inline><wp:docPr id="1" name="B1"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+        r#"<w:p><w:r><w:t>Claim</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>17</w:t></w:r>"#,
+        r#"<w:sdt><w:sdtPr><w:tag w:val="MENDELEY_CITATION_v3_inner"/></w:sdtPr><w:sdtContent><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:sdtContent></w:sdt>"#,
+        r#"<w:r><w:t>.</w:t></w:r></w:p>"#,
+        r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing>"#,
+        r#"<w:t>1</w:t></w:r>"#,
+        r#"</w:fldSimple></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    let idx = DocumentIndex::parse(doc).unwrap();
+    let findings = scan_superscript_findings_in_part("word/document.xml", doc, &idx);
+    let naked: Vec<(Option<usize>, &str)> = findings
+        .iter()
+        .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+        .map(|f| (f.para_idx, f.text.as_str()))
+        .collect();
+    assert_eq!(naked, vec![(Some(1), "17")], "{findings:?}");
 }
 
 #[test]

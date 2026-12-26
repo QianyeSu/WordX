@@ -1575,23 +1575,19 @@ pub fn scan_superscript_findings_in_part(
         }
     }
 
-    let mut raw_balanced: Vec<ByteSpan> = index
+    let mut balanced_field_spans: Vec<ByteSpan> = index
         .fields
         .iter()
         .filter(|f| f.balanced)
         .map(|f| f.full_span)
         .collect();
-    raw_balanced.extend(index.sdt_citation_spans.iter().copied());
-    raw_balanced.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
-    let mut balanced_field_spans: Vec<ByteSpan> = Vec::with_capacity(raw_balanced.len());
-    for sp in raw_balanced {
-        if let Some(last) = balanced_field_spans.last_mut()
-            && sp.start <= last.end
-        {
-            last.end = last.end.max(sp.end);
-            continue;
-        }
-        balanced_field_spans.push(sp);
+    balanced_field_spans.extend(index.sdt_citation_spans.iter().copied());
+    balanced_field_spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
+    let mut balanced_prefix_max_end: Vec<usize> = Vec::with_capacity(balanced_field_spans.len());
+    let mut running_max_end = 0usize;
+    for sp in &balanced_field_spans {
+        running_max_end = running_max_end.max(sp.end);
+        balanced_prefix_max_end.push(running_max_end);
     }
 
     let mut citation_field_spans: Vec<ByteSpan> = index
@@ -1630,12 +1626,19 @@ pub fn scan_superscript_findings_in_part(
     let mut active_byline_markers: HashSet<String> = HashSet::new();
     let mut last_byline_para: Option<usize> = None;
 
+    struct TxbxStoryState {
+        start: usize,
+        prev_fld_simple_depth: usize,
+        prev_math_depth: usize,
+    }
+
     let mut fallback_depth = 0usize;
     let mut ppr_depth = 0usize;
     let mut rpr_change_depth = 0usize;
     let mut math_depth = 0usize;
     let mut del_depth = 0usize;
     let mut fld_simple_depth = 0usize;
+    let mut txbx_story_stack: Vec<TxbxStoryState> = Vec::new();
     let mut run_stack: Vec<ActiveSupRun> = Vec::new();
 
     let mut flush_paragraph = |p_idx: usize, para_id: Option<String>, raw_runs: Vec<RunPiece>| {
@@ -1837,6 +1840,15 @@ pub fn scan_superscript_findings_in_part(
                         push_non_sup_barrier(&mut para_stack);
                     }
                     "w:del" | "w:moveFrom" if ppr_depth == 0 => del_depth += 1,
+                    "w:txbxContent" => {
+                        txbx_story_stack.push(TxbxStoryState {
+                            start: ev_start,
+                            prev_fld_simple_depth: fld_simple_depth,
+                            prev_math_depth: math_depth,
+                        });
+                        fld_simple_depth = 0;
+                        math_depth = 0;
+                    }
                     "w:fldSimple" => fld_simple_depth += 1,
                     "w:r" => {
                         run_stack.push(ActiveSupRun {
@@ -1956,11 +1968,23 @@ pub fn scan_superscript_findings_in_part(
                             && !r.text.is_empty()
                         {
                             let run_end = ev_end;
-                            let field_idx =
-                                balanced_field_spans.partition_point(|sp| sp.end <= r.start);
-                            let in_balanced_field = balanced_field_spans
-                                .get(field_idx)
-                                .is_some_and(|sp| sp.start <= r.start && run_end <= sp.end);
+                            let txbx_start = txbx_story_stack.last().map(|s| s.start);
+                            let upper =
+                                balanced_field_spans.partition_point(|sp| sp.start <= r.start);
+                            let mut in_balanced_field = false;
+                            for i in (0..upper).rev() {
+                                if balanced_prefix_max_end[i] < run_end {
+                                    break;
+                                }
+                                let sp = balanced_field_spans[i];
+                                if txbx_start.is_some_and(|tb| sp.start < tb) {
+                                    break;
+                                }
+                                if sp.start <= r.start && run_end <= sp.end {
+                                    in_balanced_field = true;
+                                    break;
+                                }
+                            }
                             let is_sup = r.is_superscript
                                 && !in_balanced_field
                                 && fld_simple_depth == 0
@@ -1975,6 +1999,12 @@ pub fn scan_superscript_findings_in_part(
                         }
                     }
                     "w:fldSimple" => fld_simple_depth = fld_simple_depth.saturating_sub(1),
+                    "w:txbxContent" => {
+                        if let Some(prev) = txbx_story_stack.pop() {
+                            fld_simple_depth = prev.prev_fld_simple_depth;
+                            math_depth = prev.prev_math_depth;
+                        }
+                    }
                     "w:pPr" if !para_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
                     "w:rPrChange" => rpr_change_depth = rpr_change_depth.saturating_sub(1),
                     "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
