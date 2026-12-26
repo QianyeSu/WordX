@@ -2,7 +2,7 @@ use std::io::{Cursor, Read, Write};
 
 use wordx_pkg::{DocxPackage, PkgError, resolve_rel_target_checked};
 use zip::write::{FullFileOptions, SimpleFileOptions};
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, System, ZipArchive, ZipWriter};
 
 const EMPTY_ZIP_EOCD: [u8; 22] = [
     0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -177,7 +177,16 @@ fn issue_420_leading_slash_normalization_shadowing_and_backslash_dir_mode() {
     w.write_all(b"<w:document>VALID</w:document>").unwrap();
     w.add_directory(
         r"sub\",
-        SimpleFileOptions::default().unix_permissions(0o755),
+        SimpleFileOptions::default()
+            .system(System::Unix)
+            .unix_permissions(0o755),
+    )
+    .unwrap();
+    w.add_directory(
+        r"priv\",
+        SimpleFileOptions::default()
+            .system(System::Unix)
+            .unix_permissions(0o700),
     )
     .unwrap();
     let pkg_shadow = DocxPackage::from_bytes(w.finish().unwrap().into_inner()).unwrap();
@@ -197,9 +206,16 @@ fn issue_420_leading_slash_normalization_shadowing_and_backslash_dir_mode() {
         doc.read_to_string(&mut text).unwrap();
         assert_eq!(text, "<w:document>VALID</w:document>");
     }
-    let sub_dir = ar_shadow.by_name("sub/").unwrap();
-    assert!(sub_dir.is_dir());
-    assert_eq!(sub_dir.unix_mode(), Some(0o040_755));
+    {
+        let sub_dir = ar_shadow.by_name("sub/").unwrap();
+        assert!(sub_dir.is_dir());
+        assert_eq!(sub_dir.unix_mode(), Some(0o040_755));
+    }
+    {
+        let priv_dir = ar_shadow.by_name("priv/").unwrap();
+        assert!(priv_dir.is_dir());
+        assert_eq!(priv_dir.unix_mode(), Some(0o040_700));
+    }
 }
 
 #[test]
@@ -473,13 +489,18 @@ fn issue_420_slashless_dir_entry_does_not_shadow_modified_part() {
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     w.start_file("word/document.xml", deflated).unwrap();
     w.write_all(b"<w:document><w:body/></w:document>").unwrap();
-    // Create a directory entry without trailing slash using Unix directory mode 0o040755.
-    let dir_opts = SimpleFileOptions::default().unix_permissions(0o040_755);
+    // Create a directory entry without trailing slash using Unix directory mode 0o040755 + DOS dir attr.
+    let dir_opts = SimpleFileOptions::default()
+        .system(System::Unix)
+        .external_attributes((0o040_755 << 16) | 0x10);
     w.start_file("sub", dir_opts).unwrap();
     let mut pkg = DocxPackage::from_bytes(w.finish().unwrap().into_inner()).unwrap();
+    assert!(!pkg.has_part("sub"));
+    assert!(!pkg.part_names().iter().any(|n| n == "sub"));
     pkg.set_part_bytes("sub", b"file-payload".to_vec());
     assert!(pkg.has_part("sub"));
     let (saved, _, _) = pkg.save_to_bytes().unwrap();
     let reopened = DocxPackage::from_bytes(saved).unwrap();
     assert_eq!(reopened.read_part_bytes("sub").unwrap(), b"file-payload");
+    assert!(reopened.duplicate_zip_entries().is_empty());
 }

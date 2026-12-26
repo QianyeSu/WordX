@@ -1763,13 +1763,15 @@ impl DocxPackage {
                 continue;
             }
             if is_dir {
-                if self.dir_index.get(&norm) != Some(&i) || !written_dirs.insert(norm.clone()) {
+                if self.dir_index.get(&norm) != Some(&i)
+                    || self.modified_parts.contains_key(&norm)
+                    || self.entry_index.contains_key(&norm)
+                    || !written_dirs.insert(norm.clone())
+                {
                     continue;
                 }
                 if raw_name != norm {
-                    drop(raw_file);
-                    let opts = SimpleFileOptions::default().unix_permissions(0o755);
-                    writer.add_directory(&norm, opts)?;
+                    writer.raw_copy_file_rename(raw_file, &norm)?;
                     rewritten += 1;
                 } else {
                     writer.raw_copy_file(raw_file)?;
