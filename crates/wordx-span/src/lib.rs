@@ -14,8 +14,8 @@ pub use index::{
     ParagraphSpan, RevisionStats, TableSpan, TextboxParagraphSpan, TextboxSpan,
 };
 pub use patch::{
-    OMML_NS_URI, PatchOp, PatchSet, ensure_part_xmlns, verify_well_formed_part_xml,
-    verify_well_formed_xml,
+    OMML_NS_URI, PatchOp, PatchSet, ensure_part_xmlns, find_body_end_insert_offset,
+    verify_well_formed_part_xml, verify_well_formed_xml,
 };
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
 pub use segments::{

@@ -412,7 +412,13 @@ pub fn trim_trailing_empty_para_xml(doc_xml: &str) -> String {
         return doc_xml.to_string();
     }
     let body = &doc_xml[body_start..body_end];
-    let cut_rel = body.rfind("<w:sectPr").unwrap_or(body.len());
+    let Ok(Some(cut_abs)) = wordx_span::find_body_end_insert_offset(doc_xml) else {
+        return doc_xml.to_string();
+    };
+    if cut_abs < body_start || cut_abs > body_end {
+        return doc_xml.to_string();
+    }
+    let cut_rel = cut_abs - body_start;
     let before_sect = &body[..cut_rel];
     let trimmed = before_sect.trim_end();
     let suffix_len = trimmed
@@ -1306,6 +1312,39 @@ mod tests {
         assert_eq!(
             trimmed,
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+
+        // Verify trim_trailing_empty_para_xml ignores <w:sectPrChange><w:sectPr> and inline <w:pPr><w:sectPr>
+        let with_sectpr_change = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:p/>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906"/><w:sectPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let trimmed_change = trim_trailing_empty_para_xml(with_sectpr_change);
+        assert_eq!(
+            trimmed_change,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906"/><w:sectPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            )
+        );
+
+        let with_inline_sectpr = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:r><w:t>Sec</w:t></w:r></w:p><w:p/>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let trimmed_inline = trim_trailing_empty_para_xml(with_inline_sectpr);
+        assert_eq!(
+            trimmed_inline,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:r><w:t>Sec</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            )
         );
     }
 
