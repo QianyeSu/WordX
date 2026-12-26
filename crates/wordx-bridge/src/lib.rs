@@ -1,6 +1,6 @@
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod dirty;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub mod macos;
 pub mod offline;
 #[cfg(any(target_os = "windows", test))]
@@ -12,8 +12,9 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -148,18 +149,137 @@ fn drain_pipe_capped<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Resul
     Ok(captured)
 }
 
-fn join_pipe_thread(
-    handle: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+struct PipeDrainer {
+    rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    handle: thread::JoinHandle<()>,
+}
+
+fn spawn_pipe_drainer<R: Read + Send + 'static>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> Option<PipeDrainer> {
+    let reader = reader?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let _ = tx.send(drain_pipe_capped(reader, max_bytes));
+    });
+    Some(PipeDrainer { rx, handle })
+}
+
+fn finish_pipe_drainer(
+    drainer: Option<PipeDrainer>,
+    deadline: Instant,
 ) -> Result<Vec<u8>, BridgeError> {
-    let Some(h) = handle else {
+    let Some(drainer) = drainer else {
         return Ok(Vec::new());
     };
-    match h.join() {
-        Ok(res) => res.map_err(BridgeError::Io),
-        Err(_) => Err(BridgeError::Automation(
+    let wait = deadline.saturating_duration_since(Instant::now());
+    match drainer.rx.recv_timeout(wait) {
+        Ok(res) => {
+            let _ = drainer.handle.join();
+            res.map_err(BridgeError::Io)
+        }
+        Err(RecvTimeoutError::Timeout) => Err(BridgeError::Automation(
+            "pipe drain timed out waiting for child output EOF".to_string(),
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(BridgeError::Automation(
             "pipe reader thread panicked while draining child output".to_string(),
         )),
     }
+}
+
+#[cfg(unix)]
+fn configure_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(unix)]
+fn kill_process_tree(child: &mut Child) {
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // SAFETY: `pgid` is a live positive PID/PGID captured before `child.wait()`,
+        // and `kill(-pgid, SIGKILL)` terminates the isolated process group created by
+        // `CommandExt::process_group(0)`.
+        let _ = unsafe { kill(-pgid, SIGKILL) };
+    }
+    let _ = child.kill();
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct JobGuard(*mut c_void);
+
+    impl JobGuard {
+        pub(super) fn assign(child: &Child) -> Option<Self> {
+            // SAFETY: Null security attributes and unnamed job are valid inputs for `CreateJobObjectW`.
+            let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let proc_handle = child.as_raw_handle();
+            // SAFETY: `job` is a valid handle returned by `CreateJobObjectW` and `proc_handle` is
+            // the live process handle owned by `child`.
+            let ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
+            if ok == 0 {
+                // SAFETY: `job` is a valid handle owned exclusively by this function.
+                unsafe {
+                    CloseHandle(job);
+                }
+                return None;
+            }
+            Some(Self(job))
+        }
+
+        pub(super) fn terminate(&self) {
+            // SAFETY: `self.0` is a valid job object handle owned by `JobGuard`.
+            let _ = unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid handle owned exclusively by `JobGuard`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_process_tree(child: &mut Child, job: Option<&win_job::JobGuard>) {
+    if let Some(job_guard) = job {
+        job_guard.terminate();
+    } else {
+        let mut tk = Command::new("taskkill");
+        configure_subprocess_window(&mut tk);
+        tk.args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut tk_child) = tk.spawn() {
+            let _ = tk_child.wait();
+        }
+    }
+    let _ = child.kill();
 }
 
 pub(crate) fn run_command_with_timeout(
@@ -174,20 +294,20 @@ pub(crate) fn run_command_with_timeout_and_cap(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Output, BridgeError> {
+    #[cfg(unix)]
+    configure_process_group(&mut cmd);
+
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|out| thread::spawn(move || drain_pipe_capped(out, max_bytes)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|err| thread::spawn(move || drain_pipe_capped(err, max_bytes)));
+    #[cfg(windows)]
+    let job = win_job::JobGuard::assign(&child);
+
+    let stdout_drainer = spawn_pipe_drainer(child.stdout.take(), max_bytes);
+    let stderr_drainer = spawn_pipe_drainer(child.stderr.take(), max_bytes);
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -195,6 +315,11 @@ pub(crate) fn run_command_with_timeout_and_cap(
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    #[cfg(windows)]
+                    kill_process_tree(&mut child, job.as_ref());
+                    #[cfg(unix)]
+                    kill_process_tree(&mut child);
+                    #[cfg(not(any(unix, windows)))]
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err(BridgeError::Automation(format!(
@@ -205,6 +330,11 @@ pub(crate) fn run_command_with_timeout_and_cap(
                 thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
+                #[cfg(windows)]
+                kill_process_tree(&mut child, job.as_ref());
+                #[cfg(unix)]
+                kill_process_tree(&mut child);
+                #[cfg(not(any(unix, windows)))]
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(BridgeError::Io(e));
@@ -212,16 +342,37 @@ pub(crate) fn run_command_with_timeout_and_cap(
         }
     };
 
-    // Always join both reader threads before returning so handles/threads never leak.
-    let stdout_res = join_pipe_thread(stdout_handle);
-    let stderr_res = join_pipe_thread(stderr_handle);
-
-    let status = status?;
-    Ok(Output {
-        status,
-        stdout: stdout_res?,
-        stderr: stderr_res?,
-    })
+    match status {
+        Ok(status) => {
+            let drain_deadline = deadline.max(Instant::now() + Duration::from_millis(250));
+            let map_drain_err = |err: BridgeError| match err {
+                BridgeError::Automation(ref m) if m.contains("pipe drain timed out") => {
+                    BridgeError::Automation(format!(
+                        "Word automation timed out after {}s while draining child output (dismiss any modal dialog in Microsoft Word)",
+                        timeout.as_secs()
+                    ))
+                }
+                other => other,
+            };
+            let stdout =
+                finish_pipe_drainer(stdout_drainer, drain_deadline).map_err(map_drain_err)?;
+            let stderr =
+                finish_pipe_drainer(stderr_drainer, drain_deadline).map_err(map_drain_err)?;
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Err(err) => {
+            // Brief grace window so reader threads finish cleanly when process-group/job kill
+            // closed all pipe writers, without hanging if an escaped descendant kept a pipe open.
+            let drain_deadline = Instant::now() + Duration::from_millis(100);
+            let _ = finish_pipe_drainer(stdout_drainer, drain_deadline);
+            let _ = finish_pipe_drainer(stderr_drainer, drain_deadline);
+            Err(err)
+        }
+    }
 }
 
 /// Probes whether a local Zotero Desktop Connector HTTP server is listening on `127.0.0.1:<port>`.
@@ -428,6 +579,78 @@ pub(crate) fn move_file_cross_fs(src: &Path, dst: &Path) -> Result<(), std::io::
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn word_lock_file_names(file_name: &str) -> Vec<String> {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let skip = match stem.chars().count() {
+        0..=6 => 0,
+        7 => 1,
+        _ => 2,
+    };
+    let mut names = Vec::with_capacity(2);
+    if skip > 0 {
+        let tail: String = file_name.chars().skip(skip).collect();
+        if !tail.is_empty() {
+            names.push(format!("~${tail}"));
+        }
+    }
+    let full = format!("~${file_name}");
+    if !names.contains(&full) {
+        names.push(full);
+    }
+    names
+}
+
+pub(crate) fn path_to_file_uri(path: &Path) -> String {
+    let clean = strip_windows_verbatim_prefix(&path.to_string_lossy());
+    let slash_path = clean.replace('\\', "/");
+    let mut encoded = String::with_capacity(slash_path.len() + 16);
+    for byte in slash_path.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(*byte as char)
+            }
+            b => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut encoded, "%{b:02X}");
+            }
+        }
+    }
+    if let Some(unc_rest) = encoded.strip_prefix("//") {
+        format!("file://{unc_rest}")
+    } else if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+pub(crate) fn build_libreoffice_convert_command(
+    bin: &Path,
+    profile_dir: &Path,
+    out_dir: &Path,
+    input_path: &Path,
+    convert_to: &str,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    configure_subprocess_window(&mut cmd);
+    cmd.arg("--headless")
+        .arg("--norestore")
+        .arg(format!(
+            "-env:UserInstallation={}",
+            path_to_file_uri(profile_dir)
+        ))
+        .arg("--convert-to")
+        .arg(convert_to)
+        .arg("--outdir")
+        .arg(out_dir)
+        .arg(input_path);
+    cmd
+}
+
 pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError> {
     if !doc_path.exists() {
         return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
@@ -442,17 +665,22 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
     let _guard = TempDirGuard::create_unique("wordx-lo")?;
     let tmp_dir = _guard.path().to_path_buf();
     let clean_tmp_dir = normalize_external_tool_path(&tmp_dir);
+    let profile_dir = tmp_dir.join("lo-profile");
+    fs::create_dir_all(&profile_dir)?;
+    let clean_profile_dir = normalize_external_tool_path(&profile_dir);
 
     let candidates = libreoffice_candidates();
     let mut any_binary_found = false;
     let mut last_err: Option<String> = None;
 
     for bin in candidates {
-        let mut cmd = Command::new(&bin);
-        configure_subprocess_window(&mut cmd);
-        cmd.args(["--headless", "--convert-to", "pdf", "--outdir"])
-            .arg(&clean_tmp_dir)
-            .arg(&clean_doc);
+        let cmd = build_libreoffice_convert_command(
+            &bin,
+            &clean_profile_dir,
+            &clean_tmp_dir,
+            &clean_doc,
+            "pdf",
+        );
 
         match run_command_with_timeout(cmd, PDF_RENDER_TIMEOUT) {
             Ok(out) => {
@@ -744,14 +972,19 @@ fn render_pdf_pages_soffice_fallback(
     let _guard = TempDirGuard::create_unique("wordx-pdf-png")?;
     let tmp_dir = _guard.path().to_path_buf();
     let clean_tmp_dir = normalize_external_tool_path(&tmp_dir);
+    let profile_dir = tmp_dir.join("lo-profile");
+    fs::create_dir_all(&profile_dir)?;
+    let clean_profile_dir = normalize_external_tool_path(&profile_dir);
 
     let mut last_err: Option<String> = None;
     for bin in libreoffice_candidates() {
-        let mut cmd = Command::new(&bin);
-        configure_subprocess_window(&mut cmd);
-        cmd.args(["--headless", "--convert-to", "png", "--outdir"])
-            .arg(&clean_tmp_dir)
-            .arg(clean_pdf);
+        let cmd = build_libreoffice_convert_command(
+            &bin,
+            &clean_profile_dir,
+            &clean_tmp_dir,
+            clean_pdf,
+            "png",
+        );
 
         match run_command_with_timeout(cmd, PDF_RENDER_TIMEOUT) {
             Ok(out) if out.status.success() => {
@@ -796,7 +1029,10 @@ fn render_pdf_pages_soffice_fallback(
         }
         if let Ok(rd) = fs::read_dir(&tmp_dir) {
             for entry in rd.flatten() {
-                let _ = fs::remove_file(entry.path());
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
             }
         }
     }
@@ -1125,6 +1361,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn run_command_with_timeout_kills_grandchild_holding_pipes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 15 & sleep 15"]);
+        let started = Instant::now();
+        let err = run_command_with_timeout(cmd, Duration::from_millis(120)).unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Automation(ref m) if m.contains("timed out")),
+            "unexpected timeout error: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout hung waiting for grandchild pipes: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn run_command_with_timeout_drains_large_pipes_and_caps_rss() {
         // Emit >64 KiB on both stdout and stderr concurrently to catch pipe buffer deadlocks.
         let mut large_cmd = Command::new("sh");
@@ -1308,6 +1562,67 @@ mod tests {
         assert_eq!(
             escape_ps_single("foo\u{2019}; Write-Output INJECTED #"),
             "foo\u{2019}\u{2019}; Write-Output INJECTED #"
+        );
+    }
+
+    #[test]
+    fn libreoffice_command_sets_isolated_user_installation_profile_uri() {
+        assert_eq!(
+            path_to_file_uri(Path::new("/tmp/wordx-lo/lo profile")),
+            "file:///tmp/wordx-lo/lo%20profile"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\C:\Temp\lo#profile\sub")),
+            "file:///C:/Temp/lo%23profile/sub"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new(r"\\?\unc\server\share\lo-profile")),
+            "file://server/share/lo-profile"
+        );
+
+        let cmd = build_libreoffice_convert_command(
+            Path::new("soffice"),
+            Path::new("/tmp/wordx-lo-123/lo-profile"),
+            Path::new("/tmp/wordx-lo-123"),
+            Path::new("/tmp/sample.docx"),
+            "pdf",
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--headless",
+                "--norestore",
+                "-env:UserInstallation=file:///tmp/wordx-lo-123/lo-profile",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                "/tmp/wordx-lo-123",
+                "/tmp/sample.docx",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_handles_detached_child_holding_pipes_past_deadline() {
+        // Direct child exits immediately while leaving a grandchild holding stdout/stderr open.
+        // Pipe draining must still respect the timeout instead of hanging indefinitely.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 15 & exit 0"]);
+        let started = Instant::now();
+        let err = run_command_with_timeout(cmd, Duration::from_millis(120)).unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Automation(ref m) if m.contains("timed out")),
+            "unexpected timeout error: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pipe drain hung waiting for background grandchild: {:?}",
+            started.elapsed()
         );
     }
 }
