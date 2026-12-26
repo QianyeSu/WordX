@@ -135,14 +135,19 @@ pub fn extract_zotero_metadata(instr: &str) -> (Option<String>, Vec<String>) {
 }
 
 pub fn extract_zotero_json_slice(instr: &str) -> Option<&str> {
-    let trimmed = instr.trim();
-    if let Some(rest) = trimmed.strip_prefix("ADDIN ZOTERO_ITEM CSL_CITATION") {
-        Some(rest.trim())
-    } else if let Some(rest) = trimmed.strip_prefix("ADDIN ZOTERO_ITEM") {
-        Some(rest.trim())
-    } else {
-        None
+    let after_addin = instr.trim().strip_prefix("ADDIN")?;
+    let after_ws0 = after_addin.trim_start();
+    if after_ws0.len() == after_addin.len() {
+        return None;
     }
+    let rest = after_ws0.strip_prefix("ZOTERO_ITEM")?;
+    let after_ws = rest.trim_start();
+    if let Some(after_csl) = after_ws.strip_prefix("CSL_CITATION")
+        && (after_csl.is_empty() || after_csl.starts_with(|c: char| c.is_whitespace() || c == '{'))
+    {
+        return Some(after_csl.trim());
+    }
+    Some(after_ws.trim())
 }
 
 /// Detects all citation/bibliography fields and Mendeley SDT blocks in a single XML part.
@@ -199,10 +204,7 @@ fn detect_citations_inner(
 
     for sdt_span in &index.sdt_citation_spans {
         let slice = sdt_span.slice(xml);
-        let para_idx = index
-            .paragraphs
-            .iter()
-            .position(|p| p.span.start <= sdt_span.start && sdt_span.end <= p.span.end);
+        let para_idx = innermost_enclosing_para_idx(index, *sdt_span);
         out.push(DetectedCitation {
             part: part_name.map(str::to_string),
             field_index: None,
@@ -219,23 +221,52 @@ fn detect_citations_inner(
     out
 }
 
-fn extract_plain_w_t(fragment: &str) -> String {
+pub(crate) fn innermost_enclosing_para_idx(index: &DocumentIndex, span: ByteSpan) -> Option<usize> {
+    index
+        .paragraphs
+        .iter()
+        .filter(|p| p.span.start <= span.start && span.end <= p.span.end)
+        .min_by_key(|p| p.span.end - p.span.start)
+        .map(|p| p.index)
+}
+
+pub(crate) fn extract_plain_w_t(fragment: &str) -> String {
     let mut out = String::new();
     let mut reader = quick_xml::Reader::from_str(fragment);
+    reader.config_mut().trim_text(false);
     let mut in_t = false;
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            Ok(quick_xml::events::Event::Start(ref e)) if e.name().as_ref() == "w:t" => {
-                in_t = true;
-            }
-            Ok(quick_xml::events::Event::End(ref e)) if e.name().as_ref() == "w:t" => {
-                in_t = false;
-            }
-            Ok(quick_xml::events::Event::Text(ref e)) if in_t => {
+            Ok(quick_xml::events::Event::Start(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth += 1,
+                _ if fallback_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth += 1,
+                "w:t" if del_depth == 0 => in_t = true,
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::End(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                _ if fallback_depth > 0 => {}
+                "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                "w:t" => in_t = false,
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::Text(ref e))
+                if in_t && fallback_depth == 0 && del_depth == 0 =>
+            {
                 out.push_str(&e.xml10_content());
             }
-            Ok(quick_xml::events::Event::GeneralRef(ref e)) if in_t => {
+            Ok(quick_xml::events::Event::CData(ref e))
+                if in_t && fallback_depth == 0 && del_depth == 0 =>
+            {
+                out.push_str(e.as_ref());
+            }
+            Ok(quick_xml::events::Event::GeneralRef(ref e))
+                if in_t && fallback_depth == 0 && del_depth == 0 =>
+            {
                 if let Ok(t) = wordx_span::decode_general_ref(e) {
                     out.push_str(&t);
                 }
