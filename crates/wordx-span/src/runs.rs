@@ -14,7 +14,7 @@ pub fn escape_xml_text(input: &str) -> String {
     out
 }
 
-/// Escapes XML attribute values (`&`, `<`, `>`, `"`).
+/// Escapes XML attribute values (`&`, `<`, `>`, `"`, `'`, `\r`, `\n`, `\t`).
 pub fn escape_xml_attr(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -23,6 +23,10 @@ pub fn escape_xml_attr(input: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#xD;"),
+            '\n' => out.push_str("&#xA;"),
+            '\t' => out.push_str("&#x9;"),
             _ => out.push(ch),
         }
     }
@@ -107,6 +111,7 @@ impl RunBuilder {
         self.superscript = val;
         // Avoid EastAsia font fallback on superscript minus signs (U+2212).
         if val {
+            self.subscript = false;
             self.east_asia_font = None;
         }
         self
@@ -115,6 +120,7 @@ impl RunBuilder {
     pub fn subscript(mut self, val: bool) -> Self {
         self.subscript = val;
         if val {
+            self.superscript = false;
             self.east_asia_font = None;
         }
         self
@@ -228,5 +234,28 @@ mod tests {
         assert!(
             color_pos < sz_pos && sz_pos < sz_cs_pos && sz_cs_pos < hl_pos && hl_pos < vert_pos
         );
+    }
+
+    #[test]
+    fn issue_424_escape_xml_attr_and_vert_align_mutual_exclusion() {
+        let escaped = escape_xml_attr("O'Brien & <tag>\r\n\t\"q\"");
+        assert_eq!(
+            escaped,
+            "O&apos;Brien &amp; &lt;tag&gt;&#xD;&#xA;&#x9;&quot;q&quot;"
+        );
+
+        let sub_wins = RunBuilder::new("x").superscript(true).subscript(true);
+        assert!(!sub_wins.superscript);
+        assert!(sub_wins.subscript);
+        let sub_xml = sub_wins.build_xml();
+        assert!(sub_xml.contains(r#"<w:vertAlign w:val="subscript"/>"#));
+        assert!(!sub_xml.contains("superscript"));
+
+        let sup_wins = RunBuilder::new("y").subscript(true).superscript(true);
+        assert!(sup_wins.superscript);
+        assert!(!sup_wins.subscript);
+        let sup_xml = sup_wins.build_xml();
+        assert!(sup_xml.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(!sup_xml.contains("subscript"));
     }
 }
