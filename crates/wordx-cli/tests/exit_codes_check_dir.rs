@@ -87,7 +87,7 @@ fn cli_returns_semantic_exit_codes_0_1_2_3_and_check_dir_scans_bounded() {
     assert_eq!(out_lint_err_ok.status.code(), Some(0));
 
     let mut strict_pkg = DocxPackage::open(&clean).unwrap();
-    strict_pkg.set_part_bytes("word/media/unused.png", vec![0x89, 0x50, 0x4E, 0x47]);
+    strict_pkg.set_part_bytes("word/media/unused.png", b"\x89PNG\r\n\x1a\n".to_vec());
     let ct_xml = strict_pkg.read_part_string("[Content_Types].xml").unwrap();
     if !ct_xml.contains(r#"Extension="png""#) {
         let updated_ct = ct_xml.replace(

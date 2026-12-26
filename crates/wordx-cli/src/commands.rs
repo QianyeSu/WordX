@@ -2840,6 +2840,8 @@ pub struct ValidateOut {
     pub bookmark_errors: Vec<BookmarkIssue>,
     pub part_errors: Vec<String>,
     pub duplicate_zip_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub case_colliding_zip_entries: Vec<Vec<String>>,
     pub duplicate_docpr_ids: Vec<DocPrDuplicate>,
     pub unused_media_count: usize,
     pub unused_media_bytes: u64,
@@ -3230,6 +3232,106 @@ pub fn rels_part_for_source(part_name: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevTextScope {
+    Del,
+    Ins,
+}
+
+struct TcCheckState {
+    tbl_depth: usize,
+    has_p: bool,
+    last_block_is_tbl: bool,
+}
+
+#[derive(Default)]
+struct InvariantScope {
+    rev_stack: Vec<RevTextScope>,
+    fld_depth: usize,
+    tc_stack: Vec<TcCheckState>,
+}
+
+fn check_media_magic(part: &str, prefix: &[u8]) -> Option<String> {
+    let base = part.rsplit('/').next().unwrap_or(part);
+    let (_, ext) = base.rsplit_once('.')?;
+    let ext_lower = ext.to_ascii_lowercase();
+    let ok = match ext_lower.as_str() {
+        "png" => prefix.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => prefix.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "gif" => prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a"),
+        "webp" => prefix.len() >= 12 && &prefix[0..4] == b"RIFF" && &prefix[8..12] == b"WEBP",
+        "tif" | "tiff" => {
+            prefix.starts_with(b"II*\0")
+                || prefix.starts_with(b"MM\0*")
+                || prefix.starts_with(b"II+\0")
+                || prefix.starts_with(b"MM\0+")
+        }
+        "bmp" => prefix.starts_with(b"BM"),
+        "emf" => {
+            prefix.len() >= 44
+                && prefix[0..4] == [0x01, 0x00, 0x00, 0x00]
+                && &prefix[40..44] == b" EMF"
+        }
+        "wmf" => {
+            prefix.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A])
+                || prefix.starts_with(&[0x01, 0x00, 0x09, 0x00])
+                || prefix.starts_with(&[0x02, 0x00, 0x09, 0x00])
+        }
+        "svg" => {
+            let trimmed = prefix
+                .strip_prefix(b"\xEF\xBB\xBF")
+                .unwrap_or(prefix)
+                .trim_ascii_start();
+            let head: String = trimmed
+                .iter()
+                .take(16)
+                .map(|b| (*b as char).to_ascii_lowercase())
+                .collect();
+            head.starts_with("<?xml")
+                || head.starts_with("<svg")
+                || head.starts_with("<!--")
+                || head.starts_with("<!doctype")
+        }
+        _ => return None,
+    };
+    if ok {
+        None
+    } else {
+        Some(format!(
+            "[MEDIA-MAGIC] {part}: file header does not match .{ext_lower} signature"
+        ))
+    }
+}
+
+fn check_fld_char(
+    part_name: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    scope: &mut InvariantScope,
+    errors: &mut Vec<String>,
+) {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == "w:fldCharType" || attr.key.local_name().as_ref() == "fldCharType" {
+            match attr.value.as_ref() {
+                "begin" => scope.fld_depth += 1,
+                "separate" if scope.fld_depth == 0 => errors.push(format!(
+                    "[FLD-UNBALANCED] {part_name}: <w:fldChar w:fldCharType=\"separate\"/> without matching begin"
+                )),
+                "end" => {
+                    if scope.fld_depth == 0 {
+                        errors.push(format!(
+                            "[FLD-UNBALANCED] {part_name}: <w:fldChar w:fldCharType=\"end\"/> without matching begin"
+                        ));
+                    } else {
+                        scope.fld_depth -= 1;
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+    }
+}
+
 fn validate_para_ids_and_doc_invariants(
     part_name: &str,
     xml: &str,
@@ -3239,6 +3341,7 @@ fn validate_para_ids_and_doc_invariants(
     let mut reader = Reader::from_str(xml);
     let mut seen_rev_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fallback_depth = 0usize;
+    let mut scopes = vec![InvariantScope::default()];
 
     loop {
         match reader.read_event() {
@@ -3259,6 +3362,51 @@ fn validate_para_ids_and_doc_invariants(
                     &mut seen_rev_ids,
                     errors,
                 );
+                if qn.as_ref() == "w:txbxContent" {
+                    scopes.push(InvariantScope::default());
+                    continue;
+                }
+                if let Some(scope) = scopes.last_mut() {
+                    match qn.as_ref() {
+                        "w:tc" => scope.tc_stack.push(TcCheckState {
+                            tbl_depth: 0,
+                            has_p: false,
+                            last_block_is_tbl: false,
+                        }),
+                        "w:tbl" => {
+                            if let Some(tc) = scope.tc_stack.last_mut() {
+                                if tc.tbl_depth == 0 {
+                                    tc.last_block_is_tbl = true;
+                                }
+                                tc.tbl_depth += 1;
+                            }
+                        }
+                        "w:p" => {
+                            if let Some(tc) = scope.tc_stack.last_mut() {
+                                if tc.tbl_depth == 0 {
+                                    tc.has_p = true;
+                                    tc.last_block_is_tbl = false;
+                                }
+                            }
+                        }
+                        "w:del" => scope.rev_stack.push(RevTextScope::Del),
+                        "w:ins" | "w:moveFrom" | "w:moveTo" => {
+                            scope.rev_stack.push(RevTextScope::Ins)
+                        }
+                        "w:t" if scope.rev_stack.last() == Some(&RevTextScope::Del) => {
+                            errors.push(format!(
+                                "[STRUCT-DELTEXT] {part_name}: <w:t> inside <w:del> (must use <w:delText>)"
+                            ));
+                        }
+                        "w:delText" if scope.rev_stack.last() != Some(&RevTextScope::Del) => {
+                            errors.push(format!(
+                                "[STRUCT-DELTEXT] {part_name}: <w:delText> outside <w:del>"
+                            ));
+                        }
+                        "w:fldChar" => check_fld_char(part_name, e, scope, errors),
+                        _ => {}
+                    }
+                }
             }
             Ok(Event::Empty(ref e)) => {
                 if fallback_depth > 0 {
@@ -3271,12 +3419,98 @@ fn validate_para_ids_and_doc_invariants(
                     &mut seen_rev_ids,
                     errors,
                 );
+                let qn = e.name();
+                if let Some(scope) = scopes.last_mut() {
+                    match qn.as_ref() {
+                        "w:tc" => errors.push(format!(
+                            "[STRUCT-TC-NO-P] {part_name}: empty <w:tc/> missing required trailing <w:p>"
+                        )),
+                        "w:tbl" => {
+                            if let Some(tc) = scope.tc_stack.last_mut() {
+                                if tc.tbl_depth == 0 {
+                                    tc.last_block_is_tbl = true;
+                                }
+                            }
+                        }
+                        "w:p" => {
+                            if let Some(tc) = scope.tc_stack.last_mut() {
+                                if tc.tbl_depth == 0 {
+                                    tc.has_p = true;
+                                    tc.last_block_is_tbl = false;
+                                }
+                            }
+                        }
+                        "w:t" if scope.rev_stack.last() == Some(&RevTextScope::Del) => {
+                            errors.push(format!(
+                                "[STRUCT-DELTEXT] {part_name}: <w:t/> inside <w:del> (must use <w:delText>)"
+                            ));
+                        }
+                        "w:delText" if scope.rev_stack.last() != Some(&RevTextScope::Del) => {
+                            errors.push(format!(
+                                "[STRUCT-DELTEXT] {part_name}: <w:delText/> outside <w:del>"
+                            ));
+                        }
+                        "w:fldChar" => check_fld_char(part_name, e, scope, errors),
+                        _ => {}
+                    }
+                }
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" => {
-                fallback_depth = fallback_depth.saturating_sub(1);
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:txbxContent" {
+                    if scopes.len() > 1 {
+                        if let Some(finished) = scopes.pop() {
+                            if finished.fld_depth > 0 {
+                                errors.push(format!(
+                                    "[FLD-UNBALANCED] {part_name}: {} unclosed <w:fldChar w:fldCharType=\"begin\"/> in text box",
+                                    finished.fld_depth
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(scope) = scopes.last_mut() {
+                    match qn.as_ref() {
+                        "w:tc" => {
+                            if let Some(tc) = scope.tc_stack.pop() {
+                                if !tc.has_p || tc.last_block_is_tbl {
+                                    errors.push(format!(
+                                        "[STRUCT-TC-NO-P] {part_name}: <w:tc> must end with a <w:p> paragraph"
+                                    ));
+                                }
+                            }
+                        }
+                        "w:tbl" => {
+                            if let Some(tc) = scope.tc_stack.last_mut() {
+                                tc.tbl_depth = tc.tbl_depth.saturating_sub(1);
+                            }
+                        }
+                        "w:del" | "w:moveFrom" | "w:ins" | "w:moveTo" => {
+                            let _ = scope.rev_stack.pop();
+                        }
+                        _ => {}
+                    }
+                }
             }
             Err(_) => break,
             _ => {}
+        }
+    }
+
+    if let Some(root) = scopes.first() {
+        if root.fld_depth > 0 {
+            errors.push(format!(
+                "[FLD-UNBALANCED] {part_name}: {} unclosed <w:fldChar w:fldCharType=\"begin\"/>",
+                root.fld_depth
+            ));
         }
     }
 }
@@ -3799,6 +4033,14 @@ fn build_validate_report_core(
         ));
     }
 
+    let case_colliding_zip_entries = pkg.case_colliding_zip_entries();
+    for group in &case_colliding_zip_entries {
+        part_errors.push(format!(
+            "[PKG-CASE-COLLISION] case-colliding ZIP entries: {}",
+            group.join(", ")
+        ));
+    }
+
     let mut docpr_refs: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml)];
     for (part, xml) in &decoded_parts {
         let is_docpr_part = ((part.starts_with("word/header") || part.starts_with("word/footer"))
@@ -3852,6 +4094,20 @@ fn build_validate_report_core(
     } else {
         Vec::new()
     };
+    let media_names: Vec<&str> = media_parts.iter().map(|(n, _)| n.as_str()).collect();
+    if !media_names.is_empty() {
+        match pkg.read_part_prefixes_batch(&media_names, 256) {
+            Ok(prefixes) => {
+                for name in &media_names {
+                    let prefix = prefixes.get(*name).map(Vec::as_slice).unwrap_or(&[]);
+                    if let Some(msg) = check_media_magic(name, prefix) {
+                        part_errors.push(msg);
+                    }
+                }
+            }
+            Err(e) => part_errors.push(format!("[MEDIA-MAGIC] failed reading media headers: {e}")),
+        }
+    }
     let (unused_media_parts, unused_media_bytes) = match audit_media_references(
         &media_parts,
         &xml_refs_no_ct,
@@ -3914,6 +4170,7 @@ fn build_validate_report_core(
         bookmark_errors,
         part_errors,
         duplicate_zip_entries,
+        case_colliding_zip_entries,
         duplicate_docpr_ids,
         unused_media_count,
         unused_media_bytes,
@@ -6453,8 +6710,16 @@ mod tests {
             "word/document.xml",
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Live"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p><w:sectPr/></w:body></w:document>"#,
         );
-        pkg.set_part_bytes("word/media/live.png", vec![1u8; 50]);
-        pkg.set_part_bytes("word/media/orphan.png", vec![2u8; 200]);
+        pkg.set_part_bytes("word/media/live.png", {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.resize(50, 1);
+            b
+        });
+        pkg.set_part_bytes("word/media/orphan.png", {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.resize(200, 2);
+            b
+        });
         pkg.save_atomic(
             &warn_path,
             SaveOptions {
@@ -8278,11 +8543,11 @@ mod tests {
             // Add media parts: one referenced by word/charts/chart1.xml, one unused orphan.
             pkg.set_part_bytes(
                 "word/media/chart_used.png",
-                vec![0x89, 0x50, 0x4E, 0x47, 1, 2],
+                b"\x89PNG\r\n\x1a\n\x01\x02".to_vec(),
             );
             pkg.set_part_bytes(
                 "word/media/unused_orphan.png",
-                vec![0x89, 0x50, 0x4E, 0x47, 3, 4],
+                b"\x89PNG\r\n\x1a\n\x03\x04".to_vec(),
             );
 
             // Chart part + its .rels referencing word/media/chart_used.png via ../media/...
@@ -10557,6 +10822,112 @@ mod tests {
             idx_after.paragraphs[3].final_text,
             "where E denotes relativistic energy."
         );
+    }
+
+    #[test]
+    fn issue_412_validate_structural_invariants_case_collision_and_media_magic() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_412_validate");
+        let dir = _dir_guard.path();
+
+        let make_pkg = |extra_media: &[(&str, &[u8])], doc_body: &str, ct_extra: &str| {
+            let empty_zip: Vec<u8> =
+                b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{ct_extra}<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+                ),
+            );
+            pkg.set_part_string(
+                "word/_rels/document.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">{doc_body}</w:document>"#
+                ),
+            );
+            for (name, bytes) in extra_media {
+                pkg.set_part_bytes(*name, bytes.to_vec());
+            }
+            pkg
+        };
+
+        // 1. Failing cases: empty <w:tc/>, <w:t> inside <w:del>, stray <w:delText>, unclosed fldChar,
+        // case-colliding media names, and mismatched .png magic bytes.
+        let bad_path = dir.join("bad_412.docx");
+        let bad_pkg = make_pkg(
+            &[
+                ("word/media/Pic.png", b"NOT_A_PNG_HEADER"),
+                ("word/media/pic.png", b"\x89PNG\r\n\x1a\nOK"),
+            ],
+            concat!(
+                r#"<w:body>"#,
+                r#"<w:tbl><w:tr><w:tc><w:tcPr/></w:tc></w:tr></w:tbl>"#,
+                r#"<w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>bad</w:t></w:r></w:del></w:p>"#,
+                r#"<w:p><w:r><w:delText>stray</w:delText></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body>"#,
+            ),
+            r#"<Default Extension="png" ContentType="image/png"/>"#,
+        );
+        bad_pkg
+            .save_atomic(
+                &bad_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        let bad_rep = build_validate_report(&bad_path).unwrap();
+        assert!(!bad_rep.ok);
+        let errs = bad_rep.part_errors.join("\n");
+        assert!(errs.contains("[STRUCT-TC-NO-P]"), "{errs}");
+        assert!(errs.contains("[STRUCT-DELTEXT]"), "{errs}");
+        assert!(errs.contains("[FLD-UNBALANCED]"), "{errs}");
+        assert!(errs.contains("[PKG-CASE-COLLISION]"), "{errs}");
+        assert!(errs.contains("[MEDIA-MAGIC]"), "{errs}");
+        assert_eq!(bad_rep.case_colliding_zip_entries.len(), 1);
+
+        // 2. Clean pass cases: nested table with trailing <w:p>, w:del with delText,
+        // moveFrom with <w:t>, balanced field chars, mc:Fallback ignored, and valid PNG/SVG headers.
+        let ok_path = dir.join("ok_412.docx");
+        let ok_pkg = make_pkg(
+            &[
+                ("word/media/ok.png", b"\x89PNG\r\n\x1a\nDATA"),
+                (
+                    "word/media/vec.svg",
+                    b"  <svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                ),
+            ],
+            concat!(
+                r#"<w:body>"#,
+                r#"<w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>"#,
+                r#"<w:p><w:del w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>deleted</w:delText></w:r></w:del><w:moveFrom w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>moved</w:t></w:r></w:moveFrom></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>ok</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:fldChar w:fldCharType="begin"/><w:delText>ignored</w:delText></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
+                r#"<w:sectPr/></w:body>"#,
+            ),
+            r#"<Default Extension="png" ContentType="image/png"/><Default Extension="svg" ContentType="image/svg+xml"/>"#,
+        );
+        ok_pkg
+            .save_atomic(
+                &ok_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        let ok_rep = build_validate_report(&ok_path).unwrap();
+        assert!(ok_rep.ok, "unexpected errors: {:?}", ok_rep.part_errors);
+        assert!(ok_rep.case_colliding_zip_entries.is_empty());
     }
 }
 

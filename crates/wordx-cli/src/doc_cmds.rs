@@ -4722,8 +4722,16 @@ mod tests {
         )
         .unwrap();
         let mut pkg = DocxPackage::open(&src_path).unwrap();
-        pkg.set_part_bytes("word/media/img1.png", vec![0x89u8; 128]);
-        pkg.set_part_bytes("word/media/img2.png", vec![0x89u8; 256]);
+        pkg.set_part_bytes("word/media/img1.png", {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.resize(128, 0);
+            b
+        });
+        pkg.set_part_bytes("word/media/img2.png", {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.resize(256, 0);
+            b
+        });
         pkg.set_part_string(
             "docProps/custom.xml",
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>zotero-state</vt:lpwstr></property></Properties>"#,
