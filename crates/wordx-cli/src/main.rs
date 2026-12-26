@@ -8425,7 +8425,11 @@ fn run_main() -> u8 {
         Err(err) => {
             use std::io::Write;
             let code = classify_error_exit_code(&err);
-            let _ = writeln!(std::io::stderr(), "error: {err}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "error: {}",
+                output::escape_terminal_multiline(&err)
+            );
             code
         }
     }

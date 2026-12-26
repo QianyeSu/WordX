@@ -93,17 +93,29 @@ pub fn cmd_search_with_scope(
                 serde_json::to_string_pretty(&all_hits).map_err(|e| e.to_string())?
             );
         } else if all_hits.is_empty() {
-            println!("No matches for '{pattern}'.");
+            println!(
+                "No matches for '{}'.",
+                crate::output::escape_terminal_text(pattern)
+            );
         } else {
             println!("Found {} matching paragraph(s):", all_hits.len());
             for h in all_hits {
                 let tbl = if h.in_table { " [tbl]" } else { "" };
                 let part_prefix = if is_all_parts {
-                    format!("{} ", h.part.as_deref().unwrap_or("word/document.xml"))
+                    format!(
+                        "{} ",
+                        crate::output::escape_terminal_text(
+                            h.part.as_deref().unwrap_or("word/document.xml")
+                        )
+                    )
                 } else {
                     String::new()
                 };
-                println!("[{part_prefix}p{}{tbl}] {}", h.para_idx, h.text);
+                println!(
+                    "[{part_prefix}p{}{tbl}] {}",
+                    h.para_idx,
+                    crate::output::escape_terminal_text(&h.text)
+                );
             }
         }
         return Ok(());
@@ -154,7 +166,10 @@ pub fn cmd_search_with_scope(
             serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
         );
     } else if total == 0 {
-        println!("No matches for '{pattern}'.");
+        println!(
+            "No matches for '{}'.",
+            crate::output::escape_terminal_text(pattern)
+        );
     } else {
         println!(
             "Found {total} matching paragraph(s) (showing {} from offset {eff_offset}):",
@@ -163,11 +178,20 @@ pub fn cmd_search_with_scope(
         for h in &hits {
             let tbl = if h.in_table { " [tbl]" } else { "" };
             let part_prefix = if is_all_parts {
-                format!("{} ", h.part.as_deref().unwrap_or("word/document.xml"))
+                format!(
+                    "{} ",
+                    crate::output::escape_terminal_text(
+                        h.part.as_deref().unwrap_or("word/document.xml")
+                    )
+                )
             } else {
                 String::new()
             };
-            println!("[{part_prefix}p{}{tbl}] {}", h.para_idx, h.text);
+            println!(
+                "[{part_prefix}p{}{tbl}] {}",
+                h.para_idx,
+                crate::output::escape_terminal_text(&h.text)
+            );
         }
         if has_more {
             println!(

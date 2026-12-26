@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::panic::UnwindSafe;
 use std::path::Path;
@@ -9,6 +10,60 @@ use serde_json::Value;
 use wordx_pkg::{SaveReport, sha256_file_hex};
 
 pub const EXIT_PANIC: u8 = 101;
+
+/// Returns `true` for ASCII C0/C1/DEL control chars, Unicode Bidi controls,
+/// line/paragraph separators, and Unicode tag characters that can spoof terminal output.
+pub fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+fn escape_terminal_with(s: &str, preserve_newlines_tabs: bool) -> Cow<'_, str> {
+    let needs_escape = |c: char| -> bool {
+        if preserve_newlines_tabs && (c == '\n' || c == '\t') {
+            return false;
+        }
+        is_unsafe_terminal_char(c)
+    };
+    if !s.chars().any(needs_escape) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' if preserve_newlines_tabs => out.push('\n'),
+            '\t' if preserve_newlines_tabs => out.push('\t'),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ if is_unsafe_terminal_char(c) => out.extend(c.escape_unicode()),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Escapes terminal control, Bidi override, and tag characters in single-line human CLI text.
+pub fn escape_terminal_text(s: &str) -> Cow<'_, str> {
+    escape_terminal_with(s, false)
+}
+
+/// Escapes terminal control, Bidi override, and tag characters while keeping `\n` and `\t`.
+pub fn escape_terminal_multiline(s: &str) -> Cow<'_, str> {
+    escape_terminal_with(s, true)
+}
+
+/// Escapes a path's display string for safe human terminal printing.
+pub fn escape_output_path(path: &Path) -> String {
+    escape_terminal_text(&path.display().to_string()).into_owned()
+}
 
 /// Returns `true` when an I/O error indicates the downstream pipe reader closed
 /// early (`EPIPE` on Unix; `ERROR_BROKEN_PIPE` / `ERROR_NO_DATA` on Windows).
@@ -491,5 +546,33 @@ mod tests {
         let dry_merged = attach_write_hashes(&payload, &dry).unwrap();
         assert_eq!(dry_merged["sha256_before"], disk_hash);
         assert!(dry_merged["sha256_after"].is_null());
+    }
+
+    #[test]
+    fn issue_415_terminal_escape_neutralizes_ansi_bidi_and_preserves_unicode_prose() {
+        let dirty = "ok\x1b[31mRED\x1b[0m\rspoof\nline\tcol\u{202E}rlo\u{2066}lri\u{2069}\u{009B}c1\u{E0001}tag";
+        let single = escape_terminal_text(dirty);
+        assert!(!single.contains('\x1b'));
+        assert!(!single.contains('\r'));
+        assert!(!single.contains('\n'));
+        assert!(!single.contains('\t'));
+        assert!(!single.contains('\u{202E}'));
+        assert!(!single.contains('\u{2066}'));
+        assert!(!single.contains('\u{009B}'));
+        assert!(!single.contains('\u{E0001}'));
+        assert!(single.contains("\\u{1b}[31mRED"));
+        assert!(single.contains("\\rspoof\\nline\\tcol"));
+        assert!(single.contains("\\u{202e}"));
+
+        let multi = escape_terminal_multiline("a\nb\tc\r\x1b[0m\u{202E}");
+        assert_eq!(multi, "a\nb\tc\\r\\u{1b}[0m\\u{202e}");
+
+        let clean = "Normal ASCII 中文测试 α ≤ β ± ∞ 1970–2020 −3.5";
+        assert!(matches!(escape_terminal_text(clean), Cow::Borrowed(_)));
+        assert_eq!(escape_terminal_text(clean), clean);
+        assert_eq!(
+            escape_output_path(Path::new("dir/foo\x1b[2Jbar.docx")),
+            "dir/foo\\u{1b}[2Jbar.docx"
+        );
     }
 }
