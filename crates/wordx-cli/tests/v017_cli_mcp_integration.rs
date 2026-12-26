@@ -550,3 +550,145 @@ fn mcp_e2e_50_tools_hashes_scopes_and_section_duality() {
     assert!(payload(14)["sha256_after"].as_str().is_some());
     assert!(payload(15)["sha256_after"].as_str().is_some());
 }
+
+#[test]
+fn cli_global_no_backup_suppresses_session_backup_across_write_commands() {
+    let dir = TempDirGuard::create_unique("cli_global_no_backup");
+    let doc = dir.join("paper.docx");
+    build_scoped_fixture(&doc);
+    let doc_s = doc.to_string_lossy().to_string();
+    let backup = wordx_pkg::session_backup_path(&doc);
+
+    let run_isolated = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_wordx"))
+            .env("HOME", dir.as_ref())
+            .env("APPDATA", dir.as_ref())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "wordx {:?} failed (status={}): stdout={} stderr={}",
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from wordx {:?}: {e}\nstdout={}",
+                args,
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    };
+
+    // Baseline without --no-backup creates *.backup_session.docx under default config.
+    let baseline = run_isolated(&[
+        "edit",
+        "insert-after",
+        &doc_s,
+        "--para",
+        "p0",
+        "--text",
+        "Control paragraph",
+        "--json",
+    ]);
+    assert!(baseline["sha256_after"].as_str().is_some());
+    assert!(backup.exists(), "baseline write must create session backup");
+    fs::remove_file(&backup).unwrap();
+
+    // Global --no-backup works after or before the subcommand across non-CommitArgs, batch, and former CommitArgs commands.
+    let script_path = dir.join("batch.json");
+    fs::write(
+        &script_path,
+        r#"{"ops":[{"op":"replace_text","para":"p0","old":"Updated before","new":"Batch updated"}]}"#,
+    )
+    .unwrap();
+    let script_s = script_path.to_string_lossy().to_string();
+
+    let invocations: Vec<Vec<&str>> = vec![
+        vec![
+            "edit",
+            "insert-after",
+            &doc_s,
+            "--para",
+            "p0",
+            "--text",
+            "Inserted after",
+            "--no-backup",
+            "--json",
+        ],
+        vec![
+            "edit",
+            "insert-before",
+            &doc_s,
+            "--para",
+            "p0",
+            "--text",
+            "Inserted before",
+            "--no-backup",
+            "--json",
+        ],
+        vec![
+            "--no-backup",
+            "edit",
+            "delete-para",
+            &doc_s,
+            "--para",
+            "p1",
+            "--json",
+        ],
+        vec![
+            "edit",
+            "replace-text",
+            &doc_s,
+            "--para",
+            "p0",
+            "--old",
+            "Inserted before",
+            "--new",
+            "Updated before",
+            "--no-backup",
+            "--json",
+        ],
+        vec![
+            "batch",
+            &doc_s,
+            "--script",
+            &script_s,
+            "--no-backup",
+            "--json",
+        ],
+        vec![
+            "format",
+            "para",
+            &doc_s,
+            "--all",
+            "--space-after",
+            "120tw",
+            "--no-backup",
+            "--json",
+        ],
+        vec![
+            "sanitize",
+            &doc_s,
+            "--strip-rsids",
+            "--keep-metadata",
+            "--no-backup",
+            "--json",
+        ],
+    ];
+
+    for argv in &invocations {
+        let rep = run_isolated(argv);
+        assert!(
+            rep["sha256_after"].as_str().is_some(),
+            "expected sha256_after for {argv:?}, got {rep}"
+        );
+        assert!(
+            !backup.exists(),
+            "session backup must not be created for {argv:?}"
+        );
+    }
+}
