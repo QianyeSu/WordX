@@ -238,7 +238,8 @@ pub fn extract_editable_clusters_with_opts(
 
     let mut clusters: Vec<EditableCluster> = Vec::new();
     let mut cur_runs: Vec<EditableRun> = Vec::new();
-    let mut cur_ins: Option<(usize, String, Vec<usize>)> = None; // (abs_start, open_tag, cluster_indices)
+    type InsFrame = (usize, String, Vec<usize>); // (abs_start, open_tag, cluster_indices)
+    let mut ins_stack: Vec<Option<InsFrame>> = Vec::new();
 
     let mut p_depth = 0usize;
     let mut del_depth = 0usize;
@@ -272,28 +273,30 @@ pub fn extract_editable_clusters_with_opts(
     let mut active_run: Option<ActiveRun> = None;
     let mut in_wt = false;
 
-    let flush_cluster =
-        |clusters: &mut Vec<EditableCluster>,
-         cur_runs: &mut Vec<EditableRun>,
-         cur_ins: &mut Option<(usize, String, Vec<usize>)>| {
-            if cur_runs.is_empty() {
-                return;
-            }
-            let combined_text: String = cur_runs.iter().map(|r| r.text.as_str()).collect();
-            let wrapper = cur_ins.as_ref().map(|(s, tag, _)| InsWrapperInfo {
+    let flush_cluster = |clusters: &mut Vec<EditableCluster>,
+                         cur_runs: &mut Vec<EditableRun>,
+                         ins_stack: &mut Vec<Option<InsFrame>>| {
+        if cur_runs.is_empty() {
+            return;
+        }
+        let combined_text: String = cur_runs.iter().map(|r| r.text.as_str()).collect();
+        let wrapper = ins_stack
+            .last()
+            .and_then(|frame| frame.as_ref())
+            .map(|(s, tag, _)| InsWrapperInfo {
                 ins_span: ByteSpan { start: *s, end: *s },
                 open_tag: tag.clone(),
             });
-            let idx = clusters.len();
-            clusters.push(EditableCluster {
-                runs: std::mem::take(cur_runs),
-                combined_text,
-                ins_wrapper: wrapper,
-            });
-            if let Some((_, _, indices)) = cur_ins.as_mut() {
-                indices.push(idx);
-            }
-        };
+        let idx = clusters.len();
+        clusters.push(EditableCluster {
+            runs: std::mem::take(cur_runs),
+            combined_text,
+            ins_wrapper: wrapper,
+        });
+        if let Some(Some((_, _, indices))) = ins_stack.last_mut() {
+            indices.push(idx);
+        }
+    };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -325,20 +328,20 @@ pub fn extract_editable_clusters_with_opts(
                     "w:del" | "w:moveFrom"
                         if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
                     {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         del_depth += 1;
                     }
                     "w:hyperlink" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                     }
                     "m:oMath" | "m:oMathPara"
                         if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
                     {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         math_depth += 1;
                     }
                     "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         sdt_depth += 1;
                         sdt_citation_stack.push(false);
                     }
@@ -366,33 +369,34 @@ pub fn extract_editable_clusters_with_opts(
                         }
                     }
                     "w:fldSimple" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         fld_simple_depth += 1;
                     }
                     "w:drawing" | "w:pict" | "w:object" if p_depth == 1 && ppr_depth == 0 => {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         } else {
-                            flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                         embedded_depth += 1;
                     }
-                    "w:ins"
-                        if p_depth == 1
-                            && ppr_depth == 0
+                    "w:ins" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        let editable = active_run.is_none()
                             && del_depth == 0
                             && math_depth == 0
                             && sdt_allows_edit(sdt_depth, sdt_pr_depth, &sdt_citation_stack)
                             && fld_simple_depth == 0
-                            && embedded_depth == 0
-                            && complex_field_depth == 0 =>
-                    {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
-                        cur_ins = Some((
-                            base + ev_start,
-                            para_xml[ev_start..ev_end].to_string(),
-                            Vec::new(),
-                        ));
+                            && complex_field_depth == 0;
+                        if editable {
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
+                            ins_stack.push(Some((
+                                base + ev_start,
+                                para_xml[ev_start..ev_end].to_string(),
+                                Vec::new(),
+                            )));
+                        } else {
+                            ins_stack.push(None);
+                        }
                     }
                     "w:r"
                         if p_depth == 1
@@ -471,7 +475,7 @@ pub fn extract_editable_clusters_with_opts(
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         } else {
-                            flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                     }
                     _ => {}
@@ -488,7 +492,7 @@ pub fn extract_editable_clusters_with_opts(
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else {
-                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                             }
                         }
                         "w:tag" if sdt_pr_depth > 0 && embedded_depth == 0 => {
@@ -547,13 +551,13 @@ pub fn extract_editable_clusters_with_opts(
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else {
-                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                             }
                         }
                         "w:fldSimple" | "w:del" | "w:moveFrom" | "w:hyperlink" | "m:oMath"
                             if embedded_depth == 0 =>
                         {
-                            flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                         _ => {}
                     }
@@ -595,7 +599,7 @@ pub fn extract_editable_clusters_with_opts(
                 match qn.as_ref() {
                     "w:p" => {
                         if p_depth == 1 {
-                            flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         }
                         p_depth = p_depth.saturating_sub(1);
                     }
@@ -608,7 +612,7 @@ pub fn extract_editable_clusters_with_opts(
                         del_depth = del_depth.saturating_sub(1);
                     }
                     "w:hyperlink" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                     }
                     "m:oMath" | "m:oMathPara"
                         if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 =>
@@ -624,7 +628,7 @@ pub fn extract_editable_clusters_with_opts(
                         sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
                     }
                     "w:sdt" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                         sdt_depth = sdt_depth.saturating_sub(1);
                         sdt_citation_stack.pop();
                     }
@@ -658,10 +662,10 @@ pub fn extract_editable_clusters_with_opts(
                     "w:r" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
                         if let Some(r) = active_run.take() {
                             if r.fld_begin {
-                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                                 complex_field_depth += 1;
                             } else if r.fld_end {
-                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                                 complex_field_depth = complex_field_depth.saturating_sub(1);
                             } else if complex_field_depth == 0
                                 && !r.has_barrier
@@ -678,22 +682,15 @@ pub fn extract_editable_clusters_with_opts(
                                     ins_wrapper: None,
                                 });
                             } else {
-                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                             }
                         }
                     }
-                    "w:ins"
-                        if p_depth == 1
-                            && ppr_depth == 0
-                            && del_depth == 0
-                            && math_depth == 0
-                            && sdt_allows_edit(sdt_depth, sdt_pr_depth, &sdt_citation_stack)
-                            && fld_simple_depth == 0
-                            && embedded_depth == 0
-                            && complex_field_depth == 0 =>
-                    {
-                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
-                        if let Some((abs_start, open_tag, indices)) = cur_ins.take() {
+                    "w:ins" if p_depth == 1 && ppr_depth == 0 && embedded_depth == 0 => {
+                        if matches!(ins_stack.last(), Some(Some(_))) {
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
+                        }
+                        if let Some(Some((abs_start, open_tag, indices))) = ins_stack.pop() {
                             let full_ins = ByteSpan {
                                 start: abs_start,
                                 end: base + ev_end,
@@ -717,7 +714,7 @@ pub fn extract_editable_clusters_with_opts(
         }
     }
 
-    flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+    flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
     Ok(clusters)
 }
 
@@ -2009,5 +2006,64 @@ mod tests {
                 .starts_with("<w:r><w:t>Part3</w:t></w:r>")
         );
         assert!(b2[0].span.end <= c2[0].runs[0].run_span.start);
+    }
+
+    #[test]
+    fn nested_w_ins_preserves_outer_and_inner_wrapper_boundaries() {
+        let doc = concat!(
+            r#"<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:pPr><w:pPrChange w:id="90" w:author="Old"><w:pPr><w:rPr><w:ins w:id="91" w:author="Old"/></w:rPr></w:pPr></w:pPrChange></w:pPr>"#,
+            r#"<w:ins w:id="1" w:author="Alice">"#,
+            r#"<w:r><w:t xml:space="preserve">Outer1 </w:t></w:r>"#,
+            r#"<w:ins w:id="2" w:author="Bob">"#,
+            r#"<w:r><w:t>Inner</w:t></w:r>"#,
+            r#"<w:ins w:id="3" w:author="Carol"><w:r><w:t>Deep</w:t></w:r></w:ins>"#,
+            r#"</w:ins>"#,
+            r#"<m:oMath><m:r><m:t>x</m:t></m:r><w:ins w:id="92" w:author="Ignored"><m:r><m:t>m</m:t></m:r></w:ins></m:oMath>"#,
+            r#"<w:r><w:t xml:space="preserve"> Outer2</w:t></w:r>"#,
+            r#"</w:ins>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let clusters =
+            extract_editable_clusters_with_opts(doc, idx.paragraphs[0].span, false).unwrap();
+        assert_eq!(clusters.len(), 4);
+
+        assert_eq!(clusters[0].combined_text, "Outer1 ");
+        assert_eq!(clusters[1].combined_text, "Inner");
+        assert_eq!(clusters[2].combined_text, "Deep");
+        assert_eq!(clusters[3].combined_text, " Outer2");
+
+        let outer_info = clusters[0].ins_wrapper.as_ref().unwrap();
+        assert_eq!(outer_info.open_tag, r#"<w:ins w:id="1" w:author="Alice">"#);
+        assert!(
+            outer_info
+                .ins_span
+                .slice(doc)
+                .starts_with(r#"<w:ins w:id="1""#)
+        );
+        assert!(outer_info.ins_span.slice(doc).ends_with("</w:ins>"));
+        assert_eq!(
+            clusters[3].ins_wrapper.as_ref(),
+            Some(outer_info),
+            "trailing outer cluster must retain outer <w:ins> span after inner </w:ins>"
+        );
+        assert_eq!(clusters[3].runs[0].ins_wrapper.as_ref(), Some(outer_info));
+
+        let mid_info = clusters[1].ins_wrapper.as_ref().unwrap();
+        assert_eq!(mid_info.open_tag, r#"<w:ins w:id="2" w:author="Bob">"#);
+        assert_eq!(
+            mid_info.ins_span.slice(doc),
+            r#"<w:ins w:id="2" w:author="Bob"><w:r><w:t>Inner</w:t></w:r><w:ins w:id="3" w:author="Carol"><w:r><w:t>Deep</w:t></w:r></w:ins></w:ins>"#
+        );
+
+        let deep_info = clusters[2].ins_wrapper.as_ref().unwrap();
+        assert_eq!(deep_info.open_tag, r#"<w:ins w:id="3" w:author="Carol">"#);
+        assert_eq!(
+            deep_info.ins_span.slice(doc),
+            r#"<w:ins w:id="3" w:author="Carol"><w:r><w:t>Deep</w:t></w:r></w:ins>"#
+        );
     }
 }

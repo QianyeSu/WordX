@@ -1124,6 +1124,387 @@ pub fn table_style_three_line_with_opts(
 /// to `table_idx` with explicit control over repeating header row 0 (`w:tblHeader`) and
 /// row-break protection (`w:cantSplit`). Preserves existing table/cell widths, spans, and
 /// all cell contents via `PatchSet`.
+struct TablePrSlots {
+    tbl_open_end: Option<usize>,
+    tbl_pr_span: Option<ByteSpan>,
+    tbl_grid_span: Option<ByteSpan>,
+    row_pr_slots: Vec<(usize, usize, Option<ByteSpan>)>,
+    cell_slots: Vec<CellBorderSlot>,
+}
+
+fn scan_table_pr_slots(
+    doc_xml: &str,
+    tbl_span: ByteSpan,
+    include_cells: bool,
+) -> Result<TablePrSlots, ReviewError> {
+    let base = tbl_span.start;
+    let tbl_xml = tbl_span.slice(doc_xml);
+    let mut reader = Reader::from_str(tbl_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut fallback_depth = 0usize;
+    let mut tbl_depth = 0usize;
+    let mut tbl_open_end: Option<usize> = None;
+    let mut tbl_pr_span: Option<ByteSpan> = None;
+    let mut tbl_pr_start = 0usize;
+    let mut in_tbl_pr = false;
+    let mut tbl_pr_change_depth = 0usize;
+    let mut tbl_grid_span: Option<ByteSpan> = None;
+    let mut tbl_grid_start = 0usize;
+    let mut in_tbl_grid = false;
+
+    let mut cur_row_idx: Option<usize> = None;
+    let mut next_row_idx = 0usize;
+    let mut cur_tr_open_end: Option<usize> = None;
+    let mut cur_tr_pr_span: Option<ByteSpan> = None;
+    let mut cur_tr_pr_start = 0usize;
+    let mut in_tr_pr = false;
+    let mut tr_pr_change_depth = 0usize;
+    let mut row_pr_slots: Vec<(usize, usize, Option<ByteSpan>)> = Vec::new();
+
+    let mut in_tc = false;
+    let mut cur_cell: Option<CellBorderSlot> = None;
+    let mut in_tc_pr = false;
+    let mut tc_pr_change_depth = 0usize;
+    let mut in_tc_borders = false;
+    let mut tc_borders_start = 0usize;
+    let mut cell_slots: Vec<CellBorderSlot> = Vec::new();
+    let mut para_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:tbl" {
+                    tbl_depth += 1;
+                    if tbl_depth == 1 && tbl_open_end.is_none() {
+                        tbl_open_end = Some(base + ev_end);
+                    }
+                    continue;
+                }
+                if tbl_depth != 1 {
+                    continue;
+                }
+                match qname {
+                    "w:p" if in_tc => {
+                        para_depth += 1;
+                    }
+                    "w:tblPr"
+                        if tbl_pr_span.is_none()
+                            && cur_row_idx.is_none()
+                            && !in_tbl_pr
+                            && tbl_pr_change_depth == 0 =>
+                    {
+                        in_tbl_pr = true;
+                        tbl_pr_start = base + ev_start;
+                    }
+                    "w:tblPrChange" if in_tbl_pr => {
+                        tbl_pr_change_depth += 1;
+                    }
+                    "w:tblGrid"
+                        if tbl_grid_span.is_none()
+                            && cur_row_idx.is_none()
+                            && !in_tbl_pr
+                            && tbl_pr_change_depth == 0
+                            && !in_tbl_grid =>
+                    {
+                        in_tbl_grid = true;
+                        tbl_grid_start = base + ev_start;
+                    }
+                    "w:tr" if cur_row_idx.is_none() && tbl_pr_change_depth == 0 => {
+                        cur_row_idx = Some(next_row_idx);
+                        next_row_idx += 1;
+                        cur_tr_open_end = Some(base + ev_end);
+                        cur_tr_pr_span = None;
+                        in_tr_pr = false;
+                        tr_pr_change_depth = 0;
+                        in_tc = false;
+                        para_depth = 0;
+                    }
+                    "w:trPr"
+                        if cur_row_idx.is_some()
+                            && !in_tc
+                            && cur_tr_pr_span.is_none()
+                            && !in_tr_pr
+                            && tr_pr_change_depth == 0 =>
+                    {
+                        in_tr_pr = true;
+                        cur_tr_pr_start = base + ev_start;
+                    }
+                    "w:trPrChange" if in_tr_pr => {
+                        tr_pr_change_depth += 1;
+                    }
+                    "w:tc" if cur_row_idx.is_some() && !in_tc && tr_pr_change_depth == 0 => {
+                        in_tc = true;
+                        in_tc_pr = false;
+                        tc_pr_change_depth = 0;
+                        in_tc_borders = false;
+                        para_depth = 0;
+                        if include_cells && let Some(row_idx) = cur_row_idx {
+                            cur_cell = Some(CellBorderSlot {
+                                row_idx,
+                                tc_open_end: base + ev_end,
+                                tc_pr: None,
+                            });
+                        }
+                    }
+                    "w:tcPr"
+                        if include_cells
+                            && in_tc
+                            && para_depth == 0
+                            && !in_tc_pr
+                            && tc_pr_change_depth == 0 =>
+                    {
+                        if let Some(ref mut cell) = cur_cell
+                            && cell.tc_pr.is_none()
+                        {
+                            in_tc_pr = true;
+                            cell.tc_pr = Some(PrContainerSpan::new(
+                                ByteSpan {
+                                    start: base + ev_start,
+                                    end: base + ev_end,
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                    "w:tcPrChange" if include_cells && in_tc_pr => {
+                        if tc_pr_change_depth == 0
+                            && !in_tc_borders
+                            && let Some(ref mut cell) = cur_cell
+                            && let Some(ref mut pr) = cell.tc_pr
+                            && pr.insert_before_child.is_none()
+                        {
+                            pr.insert_before_child = Some(base + ev_start);
+                        }
+                        tc_pr_change_depth += 1;
+                    }
+                    "w:tcBorders" if include_cells && in_tc_pr && tc_pr_change_depth == 0 => {
+                        in_tc_borders = true;
+                        tc_borders_start = base + ev_start;
+                    }
+                    _ if include_cells && in_tc_pr && !in_tc_borders && tc_pr_change_depth == 0 => {
+                        if let Some(ref mut cell) = cur_cell
+                            && let Some(ref mut pr) = cell.tc_pr
+                            && pr.insert_before_child.is_none()
+                            && is_post_tc_borders_child(qname)
+                        {
+                            pr.insert_before_child = Some(base + ev_start);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || tbl_depth != 1 {
+                    continue;
+                }
+                let qn = e.name();
+                let qname = qn.as_ref();
+                match qname {
+                    "w:tblPr"
+                        if tbl_pr_span.is_none()
+                            && cur_row_idx.is_none()
+                            && !in_tbl_pr
+                            && tbl_pr_change_depth == 0 =>
+                    {
+                        tbl_pr_span = Some(ByteSpan {
+                            start: base + ev_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    "w:tblGrid"
+                        if tbl_grid_span.is_none()
+                            && cur_row_idx.is_none()
+                            && !in_tbl_pr
+                            && tbl_pr_change_depth == 0
+                            && !in_tbl_grid =>
+                    {
+                        tbl_grid_span = Some(ByteSpan {
+                            start: base + ev_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    "w:trPr"
+                        if cur_row_idx.is_some()
+                            && !in_tc
+                            && cur_tr_pr_span.is_none()
+                            && !in_tr_pr
+                            && tr_pr_change_depth == 0 =>
+                    {
+                        cur_tr_pr_span = Some(ByteSpan {
+                            start: base + ev_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    "w:tcPr"
+                        if include_cells
+                            && in_tc
+                            && para_depth == 0
+                            && !in_tc_pr
+                            && tc_pr_change_depth == 0 =>
+                    {
+                        if let Some(ref mut cell) = cur_cell
+                            && cell.tc_pr.is_none()
+                        {
+                            cell.tc_pr = Some(PrContainerSpan::new(
+                                ByteSpan {
+                                    start: base + ev_start,
+                                    end: base + ev_end,
+                                },
+                                true,
+                            ));
+                        }
+                    }
+                    "w:tcBorders" if include_cells && in_tc_pr && tc_pr_change_depth == 0 => {
+                        if let Some(ref mut cell) = cur_cell
+                            && let Some(ref mut pr) = cell.tc_pr
+                        {
+                            pr.existing_borders = Some(ByteSpan {
+                                start: base + ev_start,
+                                end: base + ev_end,
+                            });
+                        }
+                    }
+                    _ if include_cells && in_tc_pr && !in_tc_borders && tc_pr_change_depth == 0 => {
+                        if let Some(ref mut cell) = cur_cell
+                            && let Some(ref mut pr) = cell.tc_pr
+                            && pr.insert_before_child.is_none()
+                            && is_post_tc_borders_child(qname)
+                        {
+                            pr.insert_before_child = Some(base + ev_start);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:tbl" {
+                    tbl_depth = tbl_depth.saturating_sub(1);
+                    continue;
+                }
+                if tbl_depth != 1 {
+                    continue;
+                }
+                match qname {
+                    "w:p" if in_tc => {
+                        para_depth = para_depth.saturating_sub(1);
+                    }
+                    "w:tblPrChange" if in_tbl_pr => {
+                        tbl_pr_change_depth = tbl_pr_change_depth.saturating_sub(1);
+                    }
+                    "w:tblPr" if in_tbl_pr && tbl_pr_change_depth == 0 => {
+                        in_tbl_pr = false;
+                        tbl_pr_span = Some(ByteSpan {
+                            start: tbl_pr_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    "w:tblGrid" if in_tbl_grid => {
+                        in_tbl_grid = false;
+                        tbl_grid_span = Some(ByteSpan {
+                            start: tbl_grid_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    "w:trPrChange" if in_tr_pr => {
+                        tr_pr_change_depth = tr_pr_change_depth.saturating_sub(1);
+                    }
+                    "w:trPr" if in_tr_pr && tr_pr_change_depth == 0 => {
+                        in_tr_pr = false;
+                        cur_tr_pr_span = Some(ByteSpan {
+                            start: cur_tr_pr_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    "w:tcBorders" if include_cells && in_tc_borders && tc_pr_change_depth == 0 => {
+                        in_tc_borders = false;
+                        if let Some(ref mut cell) = cur_cell
+                            && let Some(ref mut pr) = cell.tc_pr
+                        {
+                            pr.existing_borders = Some(ByteSpan {
+                                start: tc_borders_start,
+                                end: base + ev_end,
+                            });
+                        }
+                    }
+                    "w:tcPrChange" if include_cells && in_tc_pr => {
+                        tc_pr_change_depth = tc_pr_change_depth.saturating_sub(1);
+                    }
+                    "w:tcPr" if include_cells && in_tc_pr && tc_pr_change_depth == 0 => {
+                        in_tc_pr = false;
+                        if let Some(ref mut cell) = cur_cell
+                            && let Some(ref mut pr) = cell.tc_pr
+                        {
+                            pr.close_start = Some(base + ev_start);
+                            pr.full_span.end = base + ev_end;
+                        }
+                    }
+                    "w:tc" if in_tc => {
+                        in_tc = false;
+                        in_tc_pr = false;
+                        tc_pr_change_depth = 0;
+                        in_tc_borders = false;
+                        para_depth = 0;
+                        if include_cells && let Some(cell) = cur_cell.take() {
+                            cell_slots.push(cell);
+                        }
+                    }
+                    "w:tr" => {
+                        if let (Some(r_idx), Some(open_end)) =
+                            (cur_row_idx.take(), cur_tr_open_end.take())
+                        {
+                            row_pr_slots.push((r_idx, open_end, cur_tr_pr_span.take()));
+                        }
+                        in_tr_pr = false;
+                        tr_pr_change_depth = 0;
+                        in_tc = false;
+                        para_depth = 0;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(TablePrSlots {
+        tbl_open_end,
+        tbl_pr_span,
+        tbl_grid_span,
+        row_pr_slots,
+        cell_slots,
+    })
+}
+
+/// Applies a parameterized table border preset (`three-line`, `apa`, `ieee`, or `grid`)
+/// to `table_idx` with explicit control over repeating header row 0 (`w:tblHeader`) and
+/// row-break protection (`w:cantSplit`). Preserves existing table/cell widths, spans, and
+/// all cell contents via `PatchSet`.
 pub fn table_style_preset(
     doc_xml: &str,
     table_idx: usize,
@@ -1141,237 +1522,13 @@ pub fn table_style_preset(
     let rows = parse_table_structure(doc_xml, tbl.span)?;
     let total_rows = rows.len();
 
-    let base = tbl.span.start;
-    let tbl_xml = tbl.span.slice(doc_xml);
-    let mut reader = Reader::from_str(tbl_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut tbl_depth = 0usize;
-    let mut tbl_open_end: Option<usize> = None;
-    let mut tbl_pr_span: Option<ByteSpan> = None;
-    let mut tbl_pr_start = 0usize;
-    let mut in_tbl_pr = false;
-
-    let mut cur_row_idx: Option<usize> = None;
-    let mut next_row_idx = 0usize;
-    let mut cur_tr_open_end: Option<usize> = None;
-    let mut cur_tr_pr_span: Option<ByteSpan> = None;
-    let mut cur_tr_pr_start = 0usize;
-    let mut in_tr_pr = false;
-    let mut row_pr_slots: Vec<(usize, usize, Option<ByteSpan>)> = Vec::new();
-
-    let mut cur_cell: Option<CellBorderSlot> = None;
-    let mut in_tc_pr = false;
-    let mut in_tc_borders = false;
-    let mut tc_borders_start = 0usize;
-    let mut cell_slots: Vec<CellBorderSlot> = Vec::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                let qn = e.name();
-                if qn.as_ref() == "w:tbl" {
-                    tbl_depth += 1;
-                    if tbl_depth == 1 && tbl_open_end.is_none() {
-                        tbl_open_end = Some(base + ev_end);
-                    }
-                    continue;
-                }
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_idx.is_none() => {
-                        in_tbl_pr = true;
-                        tbl_pr_start = base + ev_start;
-                    }
-                    "w:tr" => {
-                        cur_row_idx = Some(next_row_idx);
-                        next_row_idx += 1;
-                        cur_tr_open_end = Some(base + ev_end);
-                        cur_tr_pr_span = None;
-                        in_tr_pr = false;
-                    }
-                    "w:trPr"
-                        if cur_row_idx.is_some()
-                            && cur_cell.is_none()
-                            && cur_tr_pr_span.is_none() =>
-                    {
-                        in_tr_pr = true;
-                        cur_tr_pr_start = base + ev_start;
-                    }
-                    "w:tc" => {
-                        if let Some(row_idx) = cur_row_idx {
-                            cur_cell = Some(CellBorderSlot {
-                                row_idx,
-                                tc_open_end: base + ev_end,
-                                tc_pr: None,
-                            });
-                        }
-                    }
-                    "w:tcPr" if cur_cell.is_some() => {
-                        if let Some(ref mut cell) = cur_cell {
-                            if cell.tc_pr.is_none() {
-                                in_tc_pr = true;
-                                cell.tc_pr = Some(PrContainerSpan::new(
-                                    ByteSpan {
-                                        start: base + ev_start,
-                                        end: base + ev_end,
-                                    },
-                                    false,
-                                ));
-                            }
-                        }
-                    }
-                    "w:tcBorders" if in_tc_pr => {
-                        in_tc_borders = true;
-                        tc_borders_start = base + ev_start;
-                    }
-                    _ if in_tc_pr && !in_tc_borders => {
-                        if let Some(ref mut cell) = cur_cell {
-                            if let Some(ref mut pr) = cell.tc_pr {
-                                if pr.insert_before_child.is_none()
-                                    && is_post_tc_borders_child(qn.as_ref())
-                                {
-                                    pr.insert_before_child = Some(base + ev_start);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::Empty(ref e) => {
-                if tbl_depth != 1 {
-                    continue;
-                }
-                let qn = e.name();
-                match qn.as_ref() {
-                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_idx.is_none() => {
-                        tbl_pr_span = Some(ByteSpan {
-                            start: base + ev_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:trPr"
-                        if cur_row_idx.is_some()
-                            && cur_cell.is_none()
-                            && cur_tr_pr_span.is_none() =>
-                    {
-                        cur_tr_pr_span = Some(ByteSpan {
-                            start: base + ev_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:tcPr" if cur_cell.is_some() => {
-                        if let Some(ref mut cell) = cur_cell {
-                            if cell.tc_pr.is_none() {
-                                cell.tc_pr = Some(PrContainerSpan::new(
-                                    ByteSpan {
-                                        start: base + ev_start,
-                                        end: base + ev_end,
-                                    },
-                                    true,
-                                ));
-                            }
-                        }
-                    }
-                    "w:tcBorders" if in_tc_pr => {
-                        if let Some(ref mut cell) = cur_cell {
-                            if let Some(ref mut pr) = cell.tc_pr {
-                                pr.existing_borders = Some(ByteSpan {
-                                    start: base + ev_start,
-                                    end: base + ev_end,
-                                });
-                            }
-                        }
-                    }
-                    _ if in_tc_pr && !in_tc_borders => {
-                        if let Some(ref mut cell) = cur_cell {
-                            if let Some(ref mut pr) = cell.tc_pr {
-                                if pr.insert_before_child.is_none()
-                                    && is_post_tc_borders_child(qn.as_ref())
-                                {
-                                    pr.insert_before_child = Some(base + ev_start);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::End(ref e) => {
-                let qn = e.name();
-                if qn.as_ref() == "w:tbl" {
-                    tbl_depth = tbl_depth.saturating_sub(1);
-                    continue;
-                }
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:tblPr" if in_tbl_pr => {
-                        in_tbl_pr = false;
-                        tbl_pr_span = Some(ByteSpan {
-                            start: tbl_pr_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:trPr" if in_tr_pr => {
-                        in_tr_pr = false;
-                        cur_tr_pr_span = Some(ByteSpan {
-                            start: cur_tr_pr_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:tcBorders" if in_tc_borders => {
-                        in_tc_borders = false;
-                        if let Some(ref mut cell) = cur_cell {
-                            if let Some(ref mut pr) = cell.tc_pr {
-                                pr.existing_borders = Some(ByteSpan {
-                                    start: tc_borders_start,
-                                    end: base + ev_end,
-                                });
-                            }
-                        }
-                    }
-                    "w:tcPr" if in_tc_pr => {
-                        in_tc_pr = false;
-                        if let Some(ref mut cell) = cur_cell {
-                            if let Some(ref mut pr) = cell.tc_pr {
-                                pr.close_start = Some(base + ev_start);
-                                pr.full_span.end = base + ev_end;
-                            }
-                        }
-                    }
-                    "w:tc" => {
-                        in_tc_pr = false;
-                        in_tc_borders = false;
-                        if let Some(cell) = cur_cell.take() {
-                            cell_slots.push(cell);
-                        }
-                    }
-                    "w:tr" => {
-                        if let (Some(r_idx), Some(open_end)) =
-                            (cur_row_idx.take(), cur_tr_open_end.take())
-                        {
-                            row_pr_slots.push((r_idx, open_end, cur_tr_pr_span.take()));
-                        }
-                        in_tr_pr = false;
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
+    let TablePrSlots {
+        tbl_open_end,
+        tbl_pr_span,
+        row_pr_slots,
+        cell_slots,
+        ..
+    } = scan_table_pr_slots(doc_xml, tbl.span, true)?;
 
     let tbl_insert_offset = tbl_open_end.ok_or_else(|| {
         ReviewError::Edit(format!(
@@ -2005,134 +2162,16 @@ fn extract_tbl_and_row_prs(
     doc_xml: &str,
     tbl_span: ByteSpan,
 ) -> Result<(usize, Option<ByteSpan>, Vec<(usize, Option<ByteSpan>)>), ReviewError> {
-    let base = tbl_span.start;
-    let tbl_xml = tbl_span.slice(doc_xml);
-    let mut reader = Reader::from_str(tbl_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut tbl_depth = 0usize;
-    let mut tbl_open_end: Option<usize> = None;
-    let mut tbl_pr_span: Option<ByteSpan> = None;
-    let mut tbl_pr_start = 0usize;
-    let mut in_tbl_pr = false;
-
-    let mut cur_row_open_end: Option<usize> = None;
-    let mut cur_tr_pr_span: Option<ByteSpan> = None;
-    let mut tr_pr_start = 0usize;
-    let mut in_tr_pr = false;
-    let mut in_tc = false;
-    let mut row_prs = Vec::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                let qn = e.name();
-                if qn.as_ref() == "w:tbl" {
-                    tbl_depth += 1;
-                    if tbl_depth == 1 && tbl_open_end.is_none() {
-                        tbl_open_end = Some(base + ev_end);
-                    }
-                    continue;
-                }
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_open_end.is_none() => {
-                        in_tbl_pr = true;
-                        tbl_pr_start = base + ev_start;
-                    }
-                    "w:tr" => {
-                        cur_row_open_end = Some(base + ev_end);
-                        cur_tr_pr_span = None;
-                        in_tr_pr = false;
-                        in_tc = false;
-                    }
-                    "w:trPr"
-                        if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() =>
-                    {
-                        in_tr_pr = true;
-                        tr_pr_start = base + ev_start;
-                    }
-                    "w:tc" if cur_row_open_end.is_some() => {
-                        in_tc = true;
-                    }
-                    _ => {}
-                }
-            }
-            Event::Empty(ref e) => {
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match e.name().as_ref() {
-                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_open_end.is_none() => {
-                        tbl_pr_span = Some(ByteSpan {
-                            start: base + ev_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:trPr"
-                        if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() =>
-                    {
-                        cur_tr_pr_span = Some(ByteSpan {
-                            start: base + ev_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            Event::End(ref e) => {
-                let qn = e.name();
-                if qn.as_ref() == "w:tbl" {
-                    tbl_depth = tbl_depth.saturating_sub(1);
-                    continue;
-                }
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:tblPr" if in_tbl_pr => {
-                        in_tbl_pr = false;
-                        tbl_pr_span = Some(ByteSpan {
-                            start: tbl_pr_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:trPr" if in_tr_pr => {
-                        in_tr_pr = false;
-                        cur_tr_pr_span = Some(ByteSpan {
-                            start: tr_pr_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:tc" => {
-                        in_tc = false;
-                    }
-                    "w:tr" => {
-                        if let Some(open_end) = cur_row_open_end.take() {
-                            row_prs.push((open_end, cur_tr_pr_span.take()));
-                        }
-                        in_tr_pr = false;
-                        in_tc = false;
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let open_end = tbl_open_end
+    let slots = scan_table_pr_slots(doc_xml, tbl_span, false)?;
+    let open_end = slots
+        .tbl_open_end
         .ok_or_else(|| ReviewError::Edit("failed to locate <w:tbl> opening tag".to_string()))?;
-    Ok((open_end, tbl_pr_span, row_prs))
+    let row_prs = slots
+        .row_pr_slots
+        .into_iter()
+        .map(|(_, row_open_end, tr_pr_span)| (row_open_end, tr_pr_span))
+        .collect();
+    Ok((open_end, slots.tbl_pr_span, row_prs))
 }
 
 /// Applies row properties (`<w:tblHeader/>`, `<w:cantSplit/>`), cell properties
@@ -3957,99 +3996,13 @@ pub fn table_set_col_widths(
         }
     }
 
-    // Locate <w:tblPr> and <w:tblGrid> at tbl_depth == 1.
-    let base = tbl.span.start;
-    let tbl_xml = tbl.span.slice(doc_xml);
-    let mut reader = Reader::from_str(tbl_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut tbl_depth = 0usize;
-    let mut tbl_open_end: Option<usize> = None;
-    let mut tbl_pr_start: Option<usize> = None;
-    let mut tbl_pr_span: Option<ByteSpan> = None;
-    let mut tbl_grid_span: Option<ByteSpan> = None;
-    let mut grid_start = 0usize;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                if e.name().as_ref() == "w:tbl" {
-                    tbl_depth += 1;
-                    if tbl_depth == 1 && tbl_open_end.is_none() {
-                        tbl_open_end = Some(base + ev_end);
-                    }
-                    continue;
-                }
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match e.name().as_ref() {
-                    "w:tblPr" if tbl_pr_span.is_none() => {
-                        tbl_pr_start = Some(base + ev_start);
-                    }
-                    "w:tblGrid" if tbl_grid_span.is_none() => {
-                        grid_start = base + ev_start;
-                    }
-                    "w:tr" => break,
-                    _ => {}
-                }
-            }
-            Event::Empty(ref e) => {
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match e.name().as_ref() {
-                    "w:tblPr" if tbl_pr_span.is_none() => {
-                        tbl_pr_span = Some(ByteSpan {
-                            start: base + ev_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    "w:tblGrid" if tbl_grid_span.is_none() => {
-                        tbl_grid_span = Some(ByteSpan {
-                            start: base + ev_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            Event::End(ref e) => {
-                if e.name().as_ref() == "w:tbl" {
-                    tbl_depth = tbl_depth.saturating_sub(1);
-                    continue;
-                }
-                if tbl_depth != 1 {
-                    continue;
-                }
-                match e.name().as_ref() {
-                    "w:tblPr" if tbl_pr_span.is_none() => {
-                        if let Some(start) = tbl_pr_start.take() {
-                            tbl_pr_span = Some(ByteSpan {
-                                start,
-                                end: base + ev_end,
-                            });
-                        }
-                    }
-                    "w:tblGrid" if tbl_grid_span.is_none() => {
-                        tbl_grid_span = Some(ByteSpan {
-                            start: grid_start,
-                            end: base + ev_end,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
+    // Locate <w:tblPr> and <w:tblGrid> at tbl_depth == 1 via guarded scanner.
+    let TablePrSlots {
+        tbl_open_end,
+        tbl_pr_span,
+        tbl_grid_span,
+        ..
+    } = scan_table_pr_slots(doc_xml, tbl.span, false)?;
 
     let mut patches = PatchSet::new();
     let total_width: u32 = col_widths.iter().sum();
@@ -5476,5 +5429,251 @@ mod tests {
                 r#"<w:gridCol w:w="3005"/><w:gridCol w:w="3005"/><w:gridCol w:w="3004"/>"#
             )
         );
+    }
+
+    #[test]
+    fn nested_ins_finalize_split_and_replace_text_track_preserves_wrappers() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z">"#,
+            r#"<w:r><w:t xml:space="preserve">Outer1 </w:t></w:r>"#,
+            r#"<w:ins w:id="2" w:author="Bob" w:date="2026-12-02T00:00:00Z">"#,
+            r#"<w:r><w:t>Inner target</w:t></w:r>"#,
+            r#"</w:ins>"#,
+            r#"<w:r><w:t xml:space="preserve"> Outer2</w:t></w:r>"#,
+            r#"</w:ins>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let clusters = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        assert_eq!(clusters.len(), 3);
+
+        // Verify finalize_split_ins_patch collapses boundary splits cleanly for both outer & inner.
+        let outer_ins = clusters[0].ins_wrapper.as_ref().unwrap();
+        let mut outer_patch_xml =
+            r#"</w:ins><w:del w:id="9"><w:r><w:delText>Outer1</w:delText></w:r></w:del>"#
+                .to_string();
+        let outer_span = crate::track::finalize_split_ins_patch(
+            Some(outer_ins),
+            clusters[0].runs[0].run_span.start,
+            clusters[0].runs[0].run_span.end,
+            &mut outer_patch_xml,
+            None,
+        );
+        assert_eq!(outer_span.start, outer_ins.ins_span.start);
+        assert!(!outer_patch_xml.starts_with("</w:ins>"));
+
+        let inner_ins = clusters[1].ins_wrapper.as_ref().unwrap();
+        let reopen_inner = crate::track::reopen_ins_tag_with_id(&inner_ins.open_tag, 99);
+        let mut inner_patch_xml = format!(
+            r#"</w:ins><w:del w:id="9"><w:r><w:delText>Inner target</w:delText></w:r></w:del>{reopen_inner}"#
+        );
+        let inner_span = crate::track::finalize_split_ins_patch(
+            Some(inner_ins),
+            clusters[1].runs[0].run_span.start,
+            clusters[1].runs[0].run_span.end,
+            &mut inner_patch_xml,
+            Some(&reopen_inner),
+        );
+        assert_eq!(inner_span, inner_ins.ins_span);
+        assert!(!inner_patch_xml.starts_with("</w:ins>"));
+        assert!(!inner_patch_xml.ends_with(&reopen_inner));
+
+        // Verify replace-text --track on outer lead, inner, and outer tail keeps valid XML and IDs.
+        let opts = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-03T00:00:00Z".to_string()),
+            mode: crate::RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        let (u_outer1, _) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Outer1",
+            "First",
+            false,
+            &opts,
+        )
+        .unwrap();
+        let idx1 = crate::track::assert_clean_ins_xml(&u_outer1, "nested_ins_outer1");
+        assert_eq!(idx1.paragraphs[0].final_text, "First Inner target Outer2");
+        assert!(u_outer1.contains(r#"w:author="Alice""#));
+        assert!(u_outer1.contains(r#"w:author="Bob""#));
+
+        let (u_inner, _) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Inner",
+            "Nested",
+            false,
+            &opts,
+        )
+        .unwrap();
+        let idx2 = crate::track::assert_clean_ins_xml(&u_inner, "nested_ins_inner");
+        assert_eq!(idx2.paragraphs[0].final_text, "Outer1 Nested target Outer2");
+        assert!(u_inner.contains(r#"w:author="Alice""#));
+        assert!(u_inner.contains(r#"w:author="Bob""#));
+
+        let (u_outer2, _) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Outer2",
+            "Last",
+            false,
+            &opts,
+        )
+        .unwrap();
+        let idx3 = crate::track::assert_clean_ins_xml(&u_outer2, "nested_ins_outer2");
+        assert_eq!(idx3.paragraphs[0].final_text, "Outer1 Inner target Last");
+        assert!(u_outer2.contains(r#"w:author="Alice""#));
+        assert!(u_outer2.contains(r#"w:author="Bob""#));
+    }
+
+    #[test]
+    fn table_style_preset_and_set_props_preserve_pr_change_snapshots_and_ignore_mc_fallback() {
+        let tbl_pr_change = concat!(
+            r#"<w:tblPrChange w:id="10" w:author="OldEd" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders></w:tblPr>"#,
+            r#"</w:tblPrChange>"#,
+        );
+        let tr_pr_change = concat!(
+            r#"<w:trPrChange w:id="11" w:author="OldEd" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>"#,
+            r#"</w:trPrChange>"#,
+        );
+        let tc0_pr_change = concat!(
+            r#"<w:tcPrChange w:id="12" w:author="OldEd" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:tcPr><w:tcBorders><w:top w:val="single" w:sz="24" w:space="0" w:color="FF0000"/></w:tcBorders><w:shd w:val="clear" w:color="auto" w:fill="FF0000"/></w:tcPr>"#,
+            r#"</w:tcPrChange>"#,
+        );
+        let tc1_pr_change = concat!(
+            r#"<w:tcPrChange w:id="13" w:author="OldEd" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:tcPr/>"#,
+            r#"</w:tcPrChange>"#,
+        );
+        let mc_fallback = concat!(
+            r#"<mc:AlternateContent><mc:Choice Requires="wps"><w:r><w:t>Hdr</w:t></w:r></mc:Choice>"#,
+            r#"<mc:Fallback><w:tbl><w:tblPr><w:tblW w:w="999" w:type="dxa"/></w:tblPr><w:tr><w:trPr/><w:tc><w:tcPr><w:tcBorders><w:top w:val="single"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>Fb</w:t></w:r></w:p></w:tc></w:tr></w:tbl></mc:Fallback></mc:AlternateContent>"#,
+        );
+
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:tbl>"#,
+                r#"<w:tblPr><w:tblW w:w="8000" w:type="dxa"/>{tbl_pr_change}</w:tblPr>"#,
+                r#"<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>"#,
+                r#"<w:tr><w:trPr><w:trHeight w:val="360"/>{tr_pr_change}</w:trPr>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/>{tc0_pr_change}<w:vAlign w:val="center"/></w:tcPr><w:p>{mc_fallback}</w:p></w:tc>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/><w:tcBorders><w:top w:val="single" w:sz="4"/></w:tcBorders>{tc1_pr_change}</w:tcPr><w:p><w:r><w:t>Val</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>R1C0</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>R1C1</w:t></w:r></w:p></w:tc></w:tr>"#,
+                r#"</w:tbl></w:body></w:document>"#,
+            ),
+            tbl_pr_change = tbl_pr_change,
+            tr_pr_change = tr_pr_change,
+            tc0_pr_change = tc0_pr_change,
+            tc1_pr_change = tc1_pr_change,
+            mc_fallback = mc_fallback,
+        );
+
+        // 1. table_style_preset preserves all *PrChange snapshots and ignores mc:Fallback.
+        let (styled, _) = table_style_preset(&doc, 0, TablePreset::ThreeLine, true, true).unwrap();
+        verify_well_formed_xml(&styled).unwrap();
+        wordx_span::verify_well_formed_part_xml(&styled).unwrap();
+        assert!(styled.contains(tbl_pr_change));
+        assert!(styled.contains(tr_pr_change));
+        assert!(styled.contains(tc0_pr_change));
+        assert!(styled.contains(tc1_pr_change));
+        assert!(styled.contains(mc_fallback));
+        // Live <w:tblBorders> / <w:tblHeader/> / <w:cantSplit/> / <w:tcBorders> sit before *PrChange.
+        assert!(
+            styled
+                .find("<w:tblBorders><w:top w:val=\"single\" w:sz=\"12\"")
+                .unwrap()
+                < styled.find("<w:tblPrChange").unwrap()
+        );
+        assert!(styled.find("<w:cantSplit/>").unwrap() < styled.find("<w:trPrChange").unwrap());
+        assert!(styled.find("<w:tblHeader/>").unwrap() < styled.find("<w:trPrChange").unwrap());
+        // Cell 0's newly inserted <w:tcBorders> appears right before <w:tcPrChange>, not inside it.
+        let c0_tc_pr_change_pos = styled.find(tc0_pr_change).unwrap();
+        let c0_tc_borders_pos = styled
+            .find(r#"<w:tcBorders><w:top w:val="single" w:sz="12""#)
+            .unwrap();
+        assert!(c0_tc_borders_pos < c0_tc_pr_change_pos);
+
+        // 2. table_set_props preserves all *PrChange snapshots (including self-closing <w:tblPr/> in tblPrChange).
+        let (set_out, _) = table_set_props(
+            &doc,
+            0,
+            &TablePropsSpec {
+                rows: Some(vec![0]),
+                tbl_header: Some(true),
+                cant_split: Some(true),
+                preset: Some(TablePreset::Apa),
+                cell_margins: Some(CellMarginsSpec {
+                    top: Some(80),
+                    bottom: Some(80),
+                    left: None,
+                    right: None,
+                }),
+                shading: Some(Some("EEEEEE".to_string())),
+                v_align: Some(CellVAlign::Bottom),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&set_out).unwrap();
+        wordx_span::verify_well_formed_part_xml(&set_out).unwrap();
+        assert!(set_out.contains(tbl_pr_change));
+        assert!(set_out.contains(tr_pr_change));
+        assert!(set_out.contains(tc0_pr_change));
+        assert!(set_out.contains(tc1_pr_change));
+        assert!(set_out.contains(mc_fallback));
+        assert!(set_out.contains(r#"w:fill="EEEEEE""#));
+        assert!(set_out.contains(r#"<w:vAlign w:val="bottom"/>"#));
+
+        // 3. Self-closing <w:tblPr/> inside <w:tblPrChange> + table_set_col_widths also stay intact.
+        let empty_snap_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tblPr><w:tblW w:w="6000" w:type="dxa"/><w:tblPrChange w:id="20" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:tblPr/></w:tblPrChange></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>"#,
+            r#"<w:tr><w:trPr><w:trPrChange w:id="21" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:trPr/></w:trPrChange></w:trPr>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let (empty_preset_out, _) =
+            table_style_preset(empty_snap_doc, 0, TablePreset::Grid, true, true).unwrap();
+        verify_well_formed_xml(&empty_preset_out).unwrap();
+        assert!(empty_preset_out.contains(r#"<w:tblPrChange w:id="20" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:tblPr/></w:tblPrChange>"#));
+        assert!(empty_preset_out.contains(r#"<w:trPrChange w:id="21" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:trPr/></w:trPrChange>"#));
+
+        let (empty_props_out, _) = table_set_props(
+            empty_snap_doc,
+            0,
+            &TablePropsSpec {
+                h_align: Some(TableHAlign::Center),
+                cant_split: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&empty_props_out).unwrap();
+        assert!(empty_props_out.contains(r#"<w:tblPrChange w:id="20" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:tblPr/></w:tblPrChange>"#));
+        assert!(empty_props_out.contains(r#"<w:trPrChange w:id="21" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:trPr/></w:trPrChange>"#));
+
+        let widths_out = table_set_col_widths(empty_snap_doc, 0, &[2500, 3500], false, 0).unwrap();
+        verify_well_formed_xml(&widths_out).unwrap();
+        assert!(widths_out.contains(r#"<w:tblPrChange w:id="20" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:tblPr/></w:tblPrChange>"#));
     }
 }
