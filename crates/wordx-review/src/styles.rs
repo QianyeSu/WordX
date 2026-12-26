@@ -462,83 +462,239 @@ fn find_styles_close_offset(styles_xml: &str) -> Option<usize> {
     None
 }
 
-fn build_style_ppr_inner(spec: &StyleSpec) -> String {
-    let mut out = String::new();
+fn parse_elem_attrs(raw: Option<&str>) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    if let Some(xml) = raw {
+        let mut reader = Reader::from_str(xml);
+        if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+            for attr in e.attributes().flatten() {
+                attrs.push((attr.key.as_ref().to_string(), attr.value.to_string()));
+            }
+        }
+    }
+    attrs
+}
+
+fn set_xml_attr(attrs: &mut Vec<(String, String)>, key: &str, val: String) {
+    if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == key) {
+        *existing = val;
+    } else {
+        attrs.push((key.to_string(), val));
+    }
+}
+
+fn render_empty_xml_elem(tag: &str, attrs: &[(String, String)]) -> String {
+    let mut out = format!("<{tag}");
+    for (k, v) in attrs {
+        out.push(' ');
+        out.push_str(k);
+        out.push_str(r#"=""#);
+        out.push_str(&escape_xml_attr(v));
+        out.push('"');
+    }
+    out.push_str("/>");
+    out
+}
+
+/// ECMA-376 `CT_Style` child sequence rank (`w:locked`/`w:personal*`/metadata < `w:pPr`
+/// < `w:rPr` < `w:tblPr` < `w:trPr` < `w:tcPr` < `w:tblStylePr`).
+fn style_child_rank(name: &str) -> u8 {
+    match name {
+        "w:name" => 1,
+        "w:aliases" => 2,
+        "w:basedOn" => 3,
+        "w:next" => 4,
+        "w:link" => 5,
+        "w:autoRedefine" => 6,
+        "w:hidden" => 7,
+        "w:uiPriority" => 8,
+        "w:semiHidden" => 9,
+        "w:unhideWhenUsed" => 10,
+        "w:qFormat" => 11,
+        "w:locked" => 12,
+        "w:personal" => 13,
+        "w:personalCompose" => 14,
+        "w:personalReply" => 15,
+        "w:rsid" => 16,
+        "w:pPr" => 20,
+        "w:rPr" => 21,
+        "w:tblPr" => 22,
+        "w:trPr" => 23,
+        "w:tcPr" => 24,
+        "w:tblStylePr" => 25,
+        _ => 18,
+    }
+}
+
+fn merge_style_ppr(
+    existing_ppr: Option<&str>,
+    spec: &StyleSpec,
+) -> Result<Option<String>, ReviewError> {
+    let has_updates = spec.line_spacing.is_some()
+        || spec.space_before_twips.is_some()
+        || spec.space_after_twips.is_some()
+        || spec.first_line_twips.is_some()
+        || spec.align.is_some();
+    if !has_updates {
+        return Ok(None);
+    }
+
+    let (ppr_open, mut ppr_children) = if let Some(raw) = existing_ppr {
+        parse_direct_children(raw)?
+    } else {
+        ("<w:pPr>".to_string(), Vec::new())
+    };
+
     if spec.line_spacing.is_some()
         || spec.space_before_twips.is_some()
         || spec.space_after_twips.is_some()
     {
-        let mut attrs = Vec::new();
+        let existing_spacing = ppr_children
+            .iter()
+            .find(|(n, _)| n == "w:spacing")
+            .map(|(_, r)| r.as_str());
+        let mut attrs = parse_elem_attrs(existing_spacing);
         if let Some(b) = spec.space_before_twips {
-            attrs.push(format!(r#"w:before="{b}""#));
+            set_xml_attr(&mut attrs, "w:before", b.to_string());
         }
         if let Some(a) = spec.space_after_twips {
-            attrs.push(format!(r#"w:after="{a}""#));
+            set_xml_attr(&mut attrs, "w:after", a.to_string());
         }
         if let Some(ls) = spec.line_spacing {
-            match ls {
-                LineSpacingSpec::Multiple(m) => {
-                    let val = (m * 240.0).round() as u32;
-                    attrs.push(format!(r#"w:line="{val}" w:lineRule="auto""#));
-                }
-                LineSpacingSpec::ExactPt(pt) => {
-                    let val = (pt * 20.0).round() as u32;
-                    attrs.push(format!(r#"w:line="{val}" w:lineRule="exact""#));
-                }
-                LineSpacingSpec::AtLeastPt(pt) => {
-                    let val = (pt * 20.0).round() as u32;
-                    attrs.push(format!(r#"w:line="{val}" w:lineRule="atLeast""#));
-                }
-            }
+            let (val, rule) = line_spacing_attrs(ls);
+            set_xml_attr(&mut attrs, "w:line", val);
+            set_xml_attr(&mut attrs, "w:lineRule", rule.to_string());
         }
-        out.push_str(&format!("<w:spacing {}/>", attrs.join(" ")));
+        upsert_ranked_child(
+            &mut ppr_children,
+            "w:spacing",
+            render_empty_xml_elem("w:spacing", &attrs),
+            crate::format::ppr_rank,
+        );
     }
+
     if let Some(fl) = spec.first_line_twips {
-        out.push_str(&format!(r#"<w:ind w:firstLine="{fl}"/>"#));
+        let existing_ind = ppr_children
+            .iter()
+            .find(|(n, _)| n == "w:ind")
+            .map(|(_, r)| r.as_str());
+        let mut attrs = parse_elem_attrs(existing_ind);
+        attrs.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "w:hanging" | "w:hangingChars" | "w:firstLineChars"
+            )
+        });
+        set_xml_attr(&mut attrs, "w:firstLine", fl.to_string());
+        upsert_ranked_child(
+            &mut ppr_children,
+            "w:ind",
+            render_empty_xml_elem("w:ind", &attrs),
+            crate::format::ppr_rank,
+        );
     }
+
     if let Some(al) = spec.align {
         let jc = al.as_w_val();
-        out.push_str(&format!(r#"<w:jc w:val="{jc}"/>"#));
+        upsert_ranked_child(
+            &mut ppr_children,
+            "w:jc",
+            format!(r#"<w:jc w:val="{jc}"/>"#),
+            crate::format::ppr_rank,
+        );
     }
-    out
+
+    let inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
+    if inner.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!("{ppr_open}{inner}</w:pPr>")))
+    }
 }
 
-fn build_style_rpr_inner(spec: &StyleSpec) -> Result<String, ReviewError> {
-    let mut out = String::new();
-    if spec.font.is_some() || spec.east_asia_font.is_some() {
-        let mut attrs = Vec::new();
-        if let Some(ref f) = spec.font {
-            let ef = escape_xml_attr(f);
-            attrs.push(format!(r#"w:ascii="{ef}" w:hAnsi="{ef}" w:cs="{ef}""#));
-        }
-        if let Some(ref ea) = spec.east_asia_font {
-            attrs.push(format!(r#"w:eastAsia="{}""#, escape_xml_attr(ea)));
-        }
-        out.push_str(&format!("<w:rFonts {}/>", attrs.join(" ")));
+fn merge_style_rpr(
+    existing_rpr: Option<&str>,
+    spec: &StyleSpec,
+) -> Result<Option<String>, ReviewError> {
+    let has_updates = spec.font.is_some()
+        || spec.east_asia_font.is_some()
+        || spec.bold.is_some()
+        || spec.italic.is_some()
+        || spec.color.is_some()
+        || spec.size_pt.is_some();
+    if !has_updates {
+        return Ok(None);
     }
-    if let Some(b) = spec.bold {
-        if b {
-            out.push_str("<w:b/><w:bCs/>");
+
+    let (rpr_open, mut rpr_children) = if let Some(raw) = existing_rpr {
+        parse_direct_children(raw)?
+    } else {
+        ("<w:rPr>".to_string(), Vec::new())
+    };
+
+    if spec.font.is_some() || spec.east_asia_font.is_some() {
+        let existing_rfonts = rpr_children
+            .iter()
+            .find(|(n, _)| n == "w:rFonts")
+            .map(|(_, r)| r.as_str());
+        let new_rfonts = merge_rfonts_opts(
+            existing_rfonts,
+            spec.font.as_deref(),
+            spec.east_asia_font.as_deref(),
+        );
+        upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+    }
+
+    let set_toggle = |children: &mut Vec<(String, String)>, base: &str, cs: &str, on: bool| {
+        let (b_xml, cs_xml) = if on {
+            (format!("<{base}/>"), format!("<{cs}/>"))
         } else {
-            out.push_str(r#"<w:b w:val="0"/><w:bCs w:val="0"/>"#);
-        }
+            (
+                format!(r#"<{base} w:val="0"/>"#),
+                format!(r#"<{cs} w:val="0"/>"#),
+            )
+        };
+        upsert_ranked_child(children, base, b_xml, ln_rpr_child_rank);
+        upsert_ranked_child(children, cs, cs_xml, ln_rpr_child_rank);
+    };
+
+    if let Some(b) = spec.bold {
+        set_toggle(&mut rpr_children, "w:b", "w:bCs", b);
     }
     if let Some(i) = spec.italic {
-        if i {
-            out.push_str("<w:i/><w:iCs/>");
-        } else {
-            out.push_str(r#"<w:i w:val="0"/><w:iCs w:val="0"/>"#);
-        }
+        set_toggle(&mut rpr_children, "w:i", "w:iCs", i);
     }
     if let Some(ref c) = spec.color {
         let hex = normalize_color(c)?;
-        out.push_str(&format!(r#"<w:color w:val="{}"/>"#, escape_xml_attr(&hex)));
+        upsert_ranked_child(
+            &mut rpr_children,
+            "w:color",
+            format!(r#"<w:color w:val="{}"/>"#, escape_xml_attr(&hex)),
+            ln_rpr_child_rank,
+        );
     }
     if let Some(pt) = spec.size_pt {
         let hp = pt_to_half_pt(pt);
-        out.push_str(&format!(r#"<w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>"#));
+        upsert_ranked_child(
+            &mut rpr_children,
+            "w:sz",
+            format!(r#"<w:sz w:val="{hp}"/>"#),
+            ln_rpr_child_rank,
+        );
+        upsert_ranked_child(
+            &mut rpr_children,
+            "w:szCs",
+            format!(r#"<w:szCs w:val="{hp}"/>"#),
+            ln_rpr_child_rank,
+        );
     }
-    Ok(out)
+
+    let inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
+    if inner.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!("{rpr_open}{inner}</w:rPr>")))
+    }
 }
 
 fn build_new_style_xml(spec: &StyleSpec) -> Result<String, ReviewError> {
@@ -561,13 +717,11 @@ fn build_new_style_xml(spec: &StyleSpec) -> Result<String, ReviewError> {
         ));
     }
     xml.push_str("<w:qFormat/>");
-    let ppr_inner = build_style_ppr_inner(spec);
-    if !ppr_inner.is_empty() {
-        xml.push_str(&format!("<w:pPr>{ppr_inner}</w:pPr>"));
+    if let Some(ppr) = merge_style_ppr(None, spec)? {
+        xml.push_str(&ppr);
     }
-    let rpr_inner = build_style_rpr_inner(spec)?;
-    if !rpr_inner.is_empty() {
-        xml.push_str(&format!("<w:rPr>{rpr_inner}</w:rPr>"));
+    if let Some(rpr) = merge_style_rpr(None, spec)? {
+        xml.push_str(&rpr);
     }
     xml.push_str("</w:style>");
     Ok(xml)
@@ -610,124 +764,39 @@ pub fn create_or_update_style(styles_xml: &str, spec: &StyleSpec) -> Result<Stri
 }
 
 fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<String, ReviewError> {
-    let mut reader = Reader::from_str(existing_style_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut open_tag = String::new();
-    let mut children: Vec<(String, String)> = Vec::new();
-    let mut depth = 0usize;
-    let mut child_start = 0usize;
-    let mut child_name = String::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                if depth == 0 {
-                    open_tag = existing_style_xml[ev_start..ev_end].to_string();
-                } else if depth == 1 {
-                    child_start = ev_start;
-                    child_name = e.name().as_ref().to_string();
-                }
-                depth += 1;
-            }
-            Event::Empty(ref e) => {
-                if depth == 0 && e.name().as_ref() == "w:style" {
-                    open_tag = existing_style_xml[ev_start..ev_end]
-                        .trim_end_matches("/>")
-                        .trim_end()
-                        .to_string()
-                        + ">";
-                    break;
-                } else if depth == 1 {
-                    children.push((
-                        e.name().as_ref().to_string(),
-                        existing_style_xml[ev_start..ev_end].to_string(),
-                    ));
-                }
-            }
-            Event::End(_) => {
-                if depth == 2 {
-                    children.push((
-                        std::mem::take(&mut child_name),
-                        existing_style_xml[child_start..ev_end].to_string(),
-                    ));
-                }
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-
-    fn style_child_rank(name: &str) -> u8 {
-        match name {
-            "w:name" => 1,
-            "w:aliases" => 2,
-            "w:basedOn" => 3,
-            "w:next" => 4,
-            "w:link" => 5,
-            "w:autoRedefine" => 6,
-            "w:hidden" => 7,
-            "w:uiPriority" => 8,
-            "w:semiHidden" => 9,
-            "w:unhideWhenUsed" => 10,
-            "w:qFormat" => 11,
-            "w:rsid" => 12,
-            "w:pPr" => 20,
-            "w:rPr" => 21,
-            "w:tblPr" => 22,
-            _ => 15,
-        }
-    }
-
-    fn upsert_raw(children: &mut Vec<(String, String)>, name: &str, raw: String) {
-        if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
-            *existing_raw = raw;
-        } else {
-            let rank = style_child_rank(name);
-            let pos = children
-                .iter()
-                .position(|(n, _)| style_child_rank(n) > rank)
-                .unwrap_or(children.len());
-            children.insert(pos, (name.to_string(), raw));
-        }
-    }
+    let (open_tag, mut children) = parse_direct_children(existing_style_xml)?;
 
     if let Some(ref name) = spec.name {
-        upsert_raw(
+        upsert_ranked_child(
             &mut children,
             "w:name",
             format!(r#"<w:name w:val="{}"/>"#, escape_xml_attr(name)),
+            style_child_rank,
         );
     }
     if let Some(ref base) = spec.based_on {
-        upsert_raw(
+        upsert_ranked_child(
             &mut children,
             "w:basedOn",
             format!(r#"<w:basedOn w:val="{}"/>"#, escape_xml_attr(base)),
+            style_child_rank,
         );
     }
-    let ppr_inner = build_style_ppr_inner(spec);
-    if !ppr_inner.is_empty() {
-        upsert_raw(
-            &mut children,
-            "w:pPr",
-            format!("<w:pPr>{ppr_inner}</w:pPr>"),
-        );
+
+    let existing_ppr = children
+        .iter()
+        .find(|(n, _)| n == "w:pPr")
+        .map(|(_, r)| r.as_str());
+    if let Some(merged_ppr) = merge_style_ppr(existing_ppr, spec)? {
+        upsert_ranked_child(&mut children, "w:pPr", merged_ppr, style_child_rank);
     }
-    let rpr_inner = build_style_rpr_inner(spec)?;
-    if !rpr_inner.is_empty() {
-        upsert_raw(
-            &mut children,
-            "w:rPr",
-            format!("<w:rPr>{rpr_inner}</w:rPr>"),
-        );
+
+    let existing_rpr = children
+        .iter()
+        .find(|(n, _)| n == "w:rPr")
+        .map(|(_, r)| r.as_str());
+    if let Some(merged_rpr) = merge_style_rpr(existing_rpr, spec)? {
+        upsert_ranked_child(&mut children, "w:rPr", merged_rpr, style_child_rank);
     }
 
     let inner: String = children.into_iter().map(|(_, r)| r).collect();
@@ -751,8 +820,10 @@ fn patch_para_pstyle(
     let mut ppr_span: Option<ByteSpan> = None;
     let mut ppr_is_empty = false;
     let mut ppr_open_str = String::new();
+    let mut pstyle_start: Option<usize> = None;
     let mut pstyle_span: Option<ByteSpan> = None;
     let mut ppr_depth = 0usize;
+    let mut mc_fallback_depth = 0usize;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -765,52 +836,67 @@ fn patch_para_pstyle(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if depth == 0 && qn.as_ref() == "w:p" {
-                    p_open_end = Some(para_base + ev_end);
-                } else if depth == 1 && qn.as_ref() == "w:pPr" && ppr_span.is_none() {
-                    ppr_depth = 1;
-                    ppr_open_end = Some(para_base + ev_end);
-                    ppr_span = Some(ByteSpan {
-                        start: para_base + ev_start,
-                        end: para_base + ev_end,
-                    });
-                } else if ppr_depth == 1 && qn.as_ref() == "w:pStyle" {
-                    pstyle_span = Some(ByteSpan {
-                        start: para_base + ev_start,
-                        end: para_base + ev_end,
-                    });
-                } else if ppr_depth > 0 {
-                    ppr_depth += 1;
+                if qn.as_ref() == "mc:Fallback" {
+                    mc_fallback_depth += 1;
+                } else if mc_fallback_depth == 0 {
+                    if depth == 0 && qn.as_ref() == "w:p" {
+                        p_open_end = Some(para_base + ev_end);
+                    } else if depth == 1 && qn.as_ref() == "w:pPr" && ppr_span.is_none() {
+                        ppr_depth = 1;
+                        ppr_open_end = Some(para_base + ev_end);
+                        ppr_span = Some(ByteSpan {
+                            start: para_base + ev_start,
+                            end: para_base + ev_end,
+                        });
+                    } else if ppr_depth == 1 && qn.as_ref() == "w:pStyle" {
+                        pstyle_start = Some(para_base + ev_start);
+                        ppr_depth += 1;
+                    } else if ppr_depth > 0 {
+                        ppr_depth += 1;
+                    }
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if depth == 0 && qn.as_ref() == "w:p" {
-                    p_is_empty = true;
-                    p_open_str = para_xml[ev_start..ev_end].to_string();
-                    break;
-                } else if depth == 1 && qn.as_ref() == "w:pPr" && ppr_span.is_none() {
-                    ppr_is_empty = true;
-                    ppr_open_str = para_xml[ev_start..ev_end].to_string();
-                    ppr_span = Some(ByteSpan {
-                        start: para_base + ev_start,
-                        end: para_base + ev_end,
-                    });
-                } else if ppr_depth == 1 && qn.as_ref() == "w:pStyle" {
-                    pstyle_span = Some(ByteSpan {
-                        start: para_base + ev_start,
-                        end: para_base + ev_end,
-                    });
+                if mc_fallback_depth == 0 {
+                    if depth == 0 && qn.as_ref() == "w:p" {
+                        p_is_empty = true;
+                        p_open_str = para_xml[ev_start..ev_end].to_string();
+                        break;
+                    } else if depth == 1 && qn.as_ref() == "w:pPr" && ppr_span.is_none() {
+                        ppr_is_empty = true;
+                        ppr_open_str = para_xml[ev_start..ev_end].to_string();
+                        ppr_span = Some(ByteSpan {
+                            start: para_base + ev_start,
+                            end: para_base + ev_end,
+                        });
+                    } else if ppr_depth == 1 && qn.as_ref() == "w:pStyle" {
+                        pstyle_span = Some(ByteSpan {
+                            start: para_base + ev_start,
+                            end: para_base + ev_end,
+                        });
+                    }
                 }
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if ppr_depth > 0 {
-                    if ppr_depth == 1 && e.name().as_ref() == "w:pPr" {
-                        if let Some(ref mut sp) = ppr_span {
-                            sp.end = para_base + ev_end;
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
+                } else if mc_fallback_depth == 0 && ppr_depth > 0 {
+                    if ppr_depth == 2 && qn.as_ref() == "w:pStyle" {
+                        if let Some(st) = pstyle_start.take() {
+                            pstyle_span = Some(ByteSpan {
+                                start: st,
+                                end: para_base + ev_end,
+                            });
                         }
+                    } else if ppr_depth == 1
+                        && qn.as_ref() == "w:pPr"
+                        && let Some(ref mut sp) = ppr_span
+                    {
+                        sp.end = para_base + ev_end;
                     }
                     ppr_depth -= 1;
                 }
@@ -1854,51 +1940,20 @@ pub fn sync_line_number_character_style(
         let existing = existing_span.slice(styles_xml);
         let (open_tag, mut children) = parse_direct_children(existing)?;
 
-        fn ln_style_rank(name: &str) -> u8 {
-            match name {
-                "w:name" => 1,
-                "w:aliases" => 2,
-                "w:basedOn" => 3,
-                "w:next" => 4,
-                "w:link" => 5,
-                "w:autoRedefine" => 6,
-                "w:hidden" => 7,
-                "w:uiPriority" => 8,
-                "w:semiHidden" => 9,
-                "w:unhideWhenUsed" => 10,
-                "w:qFormat" => 11,
-                "w:rsid" => 12,
-                "w:pPr" => 20,
-                "w:rPr" => 21,
-                "w:tblPr" => 22,
-                _ => 15,
-            }
-        }
-        let upsert_child = |children: &mut Vec<(String, String)>, name: &str, raw: String| {
-            if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
-                *existing_raw = raw;
-            } else {
-                let rank = ln_style_rank(name);
-                let pos = children
-                    .iter()
-                    .position(|(n, _)| ln_style_rank(n) > rank)
-                    .unwrap_or(children.len());
-                children.insert(pos, (name.to_string(), raw));
-            }
-        };
-
         if !children.iter().any(|(n, _)| n == "w:name") {
-            upsert_child(
+            upsert_ranked_child(
                 &mut children,
                 "w:name",
                 r#"<w:name w:val="line number"/>"#.to_string(),
+                style_child_rank,
             );
         }
         if !children.iter().any(|(n, _)| n == "w:basedOn") {
-            upsert_child(
+            upsert_ranked_child(
                 &mut children,
                 "w:basedOn",
                 r#"<w:basedOn w:val="DefaultParagraphFont"/>"#.to_string(),
+                style_child_rank,
             );
         }
         let existing_rpr = children
@@ -1907,7 +1962,7 @@ pub fn sync_line_number_character_style(
             .map(|(_, r)| r.as_str());
         let new_rpr = build_line_number_rpr(existing_rpr, spec)?;
         if !new_rpr.is_empty() {
-            upsert_child(&mut children, "w:rPr", new_rpr);
+            upsert_ranked_child(&mut children, "w:rPr", new_rpr, style_child_rank);
         }
         let inner: String = children.into_iter().map(|(_, r)| r).collect();
         patches.replace(existing_span, format!("{open_tag}{inner}</w:style>"));
@@ -1974,61 +2029,6 @@ pub struct HardenTocStylesReport {
     pub updated_styles: Vec<String>,
     pub created_styles: Vec<String>,
     pub dry_run: bool,
-}
-
-fn toc_ppr_child_rank(name: &str) -> u8 {
-    match name {
-        "w:pStyle" => 1,
-        "w:keepNext" => 2,
-        "w:keepLines" => 3,
-        "w:pageBreakBefore" => 4,
-        "w:framePr" => 5,
-        "w:widowControl" => 6,
-        "w:numPr" => 9,
-        "w:suppressLineNumbers" => 10,
-        "w:pBdr" => 11,
-        "w:shd" => 12,
-        "w:tabs" => 13,
-        "w:suppressAutoHyphens" => 14,
-        "w:kinsoku" => 15,
-        "w:wordWrap" => 16,
-        "w:overflowPunct" => 17,
-        "w:autoSpaceDE" => 18,
-        "w:autoSpaceDN" => 19,
-        "w:bidi" => 20,
-        "w:adjustRightInd" => 22,
-        "w:snapToGrid" => 23,
-        "w:spacing" => 24,
-        "w:ind" => 25,
-        "w:contextualSpacing" => 26,
-        "w:jc" => 28,
-        "w:outlineLvl" => 32,
-        "w:rPr" => 40,
-        "w:sectPr" => 45,
-        "w:pPrChange" => 48,
-        _ => 35,
-    }
-}
-
-fn toc_style_child_rank(name: &str) -> u8 {
-    match name {
-        "w:name" => 1,
-        "w:aliases" => 2,
-        "w:basedOn" => 3,
-        "w:next" => 4,
-        "w:link" => 5,
-        "w:autoRedefine" => 6,
-        "w:hidden" => 7,
-        "w:uiPriority" => 8,
-        "w:semiHidden" => 9,
-        "w:unhideWhenUsed" => 10,
-        "w:qFormat" => 11,
-        "w:rsid" => 12,
-        "w:pPr" => 20,
-        "w:rPr" => 21,
-        "w:tblPr" => 22,
-        _ => 15,
-    }
 }
 
 fn upsert_ranked_child(
@@ -2128,13 +2128,18 @@ fn harden_existing_toc_style_xml(
         .find(|(n, _)| n == "w:tabs")
         .map(|(_, r)| r.as_str());
     let new_tabs = build_toc_tabs_xml(existing_tabs, tab_pos)?;
-    upsert_ranked_child(&mut ppr_children, "w:tabs", new_tabs, toc_ppr_child_rank);
+    upsert_ranked_child(
+        &mut ppr_children,
+        "w:tabs",
+        new_tabs,
+        crate::format::ppr_rank,
+    );
     let ppr_inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
     upsert_ranked_child(
         &mut children,
         "w:pPr",
         format!("{ppr_open}{ppr_inner}</w:pPr>"),
-        toc_style_child_rank,
+        style_child_rank,
     );
 
     let existing_rpr = children
@@ -2157,7 +2162,7 @@ fn harden_existing_toc_style_xml(
         &mut children,
         "w:rPr",
         format!("{rpr_open}{rpr_inner}</w:rPr>"),
-        toc_style_child_rank,
+        style_child_rank,
     );
 
     let inner: String = children.into_iter().map(|(_, r)| r).collect();
@@ -2704,7 +2709,7 @@ fn harden_existing_bib_style_xml(
             &mut ppr_children,
             "w:snapToGrid",
             r#"<w:snapToGrid w:val="0"/>"#.to_string(),
-            toc_ppr_child_rank,
+            crate::format::ppr_rank,
         );
     }
 
@@ -2718,7 +2723,7 @@ fn harden_existing_bib_style_xml(
             &mut ppr_children,
             "w:spacing",
             spacing_xml,
-            toc_ppr_child_rank,
+            crate::format::ppr_rank,
         );
     }
 
@@ -2728,14 +2733,14 @@ fn harden_existing_bib_style_xml(
         .map(|(_, r)| r.as_str());
     let (ind_xml, ind_changed) = build_bib_ind_xml(existing_ind, opts.hanging_twips);
     if ind_changed {
-        upsert_ranked_child(&mut ppr_children, "w:ind", ind_xml, toc_ppr_child_rank);
+        upsert_ranked_child(&mut ppr_children, "w:ind", ind_xml, crate::format::ppr_rank);
     }
 
-    ensure_sorted_by_rank(&mut ppr_children, toc_ppr_child_rank);
+    ensure_sorted_by_rank(&mut ppr_children, crate::format::ppr_rank);
     let ppr_inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
     let new_ppr = format!("{ppr_open}{ppr_inner}</w:pPr>");
     if existing_ppr.as_deref() != Some(new_ppr.as_str()) {
-        upsert_ranked_child(&mut children, "w:pPr", new_ppr, toc_style_child_rank);
+        upsert_ranked_child(&mut children, "w:pPr", new_ppr, style_child_rank);
     }
 
     // 2. Harden <w:rPr> in strict CT_RPr order: rFonts (2) -> ... -> sz (24) -> szCs (25)
@@ -2787,10 +2792,10 @@ fn harden_existing_bib_style_xml(
     let rpr_inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
     let new_rpr = format!("{rpr_open}{rpr_inner}</w:rPr>");
     if existing_rpr.as_deref() != Some(new_rpr.as_str()) {
-        upsert_ranked_child(&mut children, "w:rPr", new_rpr, toc_style_child_rank);
+        upsert_ranked_child(&mut children, "w:rPr", new_rpr, style_child_rank);
     }
 
-    ensure_sorted_by_rank(&mut children, toc_style_child_rank);
+    ensure_sorted_by_rank(&mut children, style_child_rank);
     let inner: String = children.into_iter().map(|(_, r)| r).collect();
     Ok(format!("{open_tag}{inner}</w:style>"))
 }
@@ -3802,7 +3807,7 @@ fn patch_bib_para_ppr(
                 &mut ppr_children,
                 "w:keepNext",
                 "<w:keepNext/>".to_string(),
-                toc_ppr_child_rank,
+                crate::format::ppr_rank,
             );
             outcome.keep_next_added = true;
         }
@@ -3818,7 +3823,12 @@ fn patch_bib_para_ppr(
         if ind_changed {
             match new_ind_opt {
                 Some(new_ind) => {
-                    upsert_ranked_child(&mut ppr_children, "w:ind", new_ind, toc_ppr_child_rank);
+                    upsert_ranked_child(
+                        &mut ppr_children,
+                        "w:ind",
+                        new_ind,
+                        crate::format::ppr_rank,
+                    );
                 }
                 None => {
                     ppr_children.retain(|(n, _)| n != "w:ind");
@@ -3834,7 +3844,7 @@ fn patch_bib_para_ppr(
             .find(|(n, _)| n == "w:rPr")
             .map(|(_, r)| r.as_str());
         if let Some(new_rpr) = normalize_bib_ppr_rpr(existing_rpr, opts)? {
-            upsert_ranked_child(&mut ppr_children, "w:rPr", new_rpr, toc_ppr_child_rank);
+            upsert_ranked_child(&mut ppr_children, "w:rPr", new_rpr, crate::format::ppr_rank);
             outcome.ppr_rpr_normalized = true;
         }
     }
@@ -3845,7 +3855,7 @@ fn patch_bib_para_ppr(
         return Ok(BibPprPatchOutcome::default());
     }
 
-    ensure_sorted_by_rank(&mut ppr_children, toc_ppr_child_rank);
+    ensure_sorted_by_rank(&mut ppr_children, crate::format::ppr_rank);
     let inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
     if let Some((sp, existing_ppr)) = existing_ppr_opt {
         let new_ppr = if inner.is_empty() {
@@ -5681,5 +5691,162 @@ mod tests {
             harden_bibliography_paragraphs_with_opts(&stripped, &no_size_opts).unwrap();
         assert_eq!(stripped2, stripped);
         assert_eq!(strip_rep2.first_line_cleared, 0);
+    }
+
+    #[test]
+    fn merge_existing_style_preserves_untouched_ppr_rpr_revisions_and_ct_style_order() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1">"#,
+            r#"<w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:qFormat/>"#,
+            r#"<w:locked/><w:personal/><w:personalCompose/><w:personalReply/>"#,
+            r#"<w:pPr>"#,
+            r#"<w:keepNext/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr>"#,
+            r#"<w:pBdr><w:bottom w:val="single" w:sz="4"/></w:pBdr>"#,
+            r#"<w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs>"#,
+            r#"<w:spacing w:before="240" w:after="120"/><w:ind w:left="480" w:hanging="240"/>"#,
+            r#"<w:outlineLvl w:val="0"/>"#,
+            r#"<w:pPrChange w:id="1" w:author="A"><w:pPr><w:spacing w:before="100"/><w:jc w:val="right"/></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr>"#,
+            r#"<w:rPr>"#,
+            r#"<w:rFonts w:ascii="Calibri" w:eastAsia="宋体"/>"#,
+            r#"<w:b/><w:color w:val="1F4E79"/><w:u w:val="single"/>"#,
+            r#"<w:rPrChange w:id="2" w:author="A"><w:rPr><w:b w:val="0"/><w:color w:val="FF0000"/></w:rPr></w:rPrChange>"#,
+            r#"</w:rPr>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"><w:rsid w:val="00AA"/></mc:Choice><mc:Fallback><w:pPr><w:jc w:val="right"/></w:pPr></mc:Fallback></mc:AlternateContent>"#,
+            r#"</w:style>"#,
+            r#"<w:style w:type="table" w:styleId="TableGrid">"#,
+            r#"<w:name w:val="Table Grid"/><w:locked/><w:personal/><w:rsid w:val="00123456"/><w:customMeta/>"#,
+            r#"<w:tblPr><w:tblBorders/></w:tblPr><w:trPr><w:cantSplit/></w:trPr><w:tcPr><w:vAlign w:val="center"/></w:tcPr><w:tblStylePr w:type="firstRow"><w:rPr><w:b/></w:rPr></w:tblStylePr>"#,
+            r#"</w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let updated = create_or_update_style(
+            styles,
+            &StyleSpec {
+                style_id: "Heading1".to_string(),
+                style_type: "paragraph".to_string(),
+                font: Some("Times New Roman".to_string()),
+                italic: Some(true),
+                line_spacing: Some(LineSpacingSpec::Multiple(1.5)),
+                first_line_twips: Some(420),
+                align: Some(AlignKind::Center),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+
+        let h1_span = find_style_span(&updated, "Heading1").unwrap().unwrap();
+        let h1 = h1_span.slice(&updated);
+        // Untouched pPr children and spacing attributes preserved
+        assert!(h1.contains("<w:keepNext/>"));
+        assert!(h1.contains(r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr>"#));
+        assert!(h1.contains(r#"<w:pBdr><w:bottom w:val="single" w:sz="4"/></w:pBdr>"#));
+        assert!(h1.contains(r#"<w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs>"#));
+        assert!(h1.contains(r#"<w:outlineLvl w:val="0"/>"#));
+        assert!(h1.contains(r#"w:before="240""#));
+        assert!(h1.contains(r#"w:after="120""#));
+        assert!(h1.contains(r#"w:line="360""#));
+        assert!(h1.contains(r#"w:lineRule="auto""#));
+        assert!(h1.contains(r#"w:left="480""#));
+        assert!(h1.contains(r#"w:firstLine="420""#));
+        assert!(!h1.contains(r#"w:hanging="240""#));
+        assert!(h1.contains(r#"<w:jc w:val="center"/>"#));
+        // Untouched rPr children and eastAsia font preserved
+        assert!(h1.contains(r#"w:ascii="Times New Roman""#));
+        assert!(h1.contains(r#"w:eastAsia="宋体""#));
+        assert!(h1.contains("<w:b/>"));
+        assert!(h1.contains("<w:i/><w:iCs/>"));
+        assert!(h1.contains(r#"<w:color w:val="1F4E79"/>"#));
+        assert!(h1.contains(r#"<w:u w:val="single"/>"#));
+        // *PrChange and mc:Fallback snapshots untouched
+        assert!(h1.contains(
+            r#"<w:pPrChange w:id="1" w:author="A"><w:pPr><w:spacing w:before="100"/><w:jc w:val="right"/></w:pPr></w:pPrChange>"#
+        ));
+        assert!(h1.contains(
+            r#"<w:rPrChange w:id="2" w:author="A"><w:rPr><w:b w:val="0"/><w:color w:val="FF0000"/></w:rPr></w:rPrChange>"#
+        ));
+        assert!(h1.contains(r#"<mc:Fallback><w:pPr><w:jc w:val="right"/></w:pPr></mc:Fallback>"#));
+
+        // Strict CT_PPr and CT_RPr ordering
+        let p = |tag: &str| h1.find(tag).unwrap();
+        assert!(p("<w:keepNext/>") < p("<w:numPr>"));
+        assert!(p("<w:tabs>") < p("<w:spacing "));
+        assert!(p("<w:spacing ") < p("<w:ind "));
+        assert!(p("<w:ind ") < p(r#"<w:jc w:val="center"/>"#));
+        assert!(p(r#"<w:jc w:val="center"/>"#) < p("<w:outlineLvl "));
+        assert!(p("<w:outlineLvl ") < p("<w:pPrChange "));
+        assert!(p("</w:rPr>") < p("<mc:AlternateContent>"));
+        assert!(p("<w:rFonts ") < p("<w:b/>"));
+        assert!(p("<w:b/>") < p("<w:i/>"));
+        assert!(p("<w:iCs/>") < p("<w:color "));
+        assert!(p("<w:color ") < p("<w:u "));
+        assert!(p("<w:u ") < p("<w:rPrChange "));
+
+        // Table style: locked/personal* stay before pPr, and pPr < rPr < tblPr < trPr < tcPr < tblStylePr
+        let updated_tbl = create_or_update_style(
+            &updated,
+            &StyleSpec {
+                style_id: "TableGrid".to_string(),
+                style_type: "table".to_string(),
+                size_pt: Some(10.0),
+                align: Some(AlignKind::Left),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&updated_tbl).unwrap();
+        let tbl_span = find_style_span(&updated_tbl, "TableGrid").unwrap().unwrap();
+        let tbl = tbl_span.slice(&updated_tbl);
+        let tp = |tag: &str| tbl.find(tag).unwrap();
+        assert!(tp("<w:name ") < tp("<w:locked/>"));
+        assert!(tp("<w:locked/>") < tp("<w:personal/>"));
+        assert!(tp("<w:personal/>") < tp("<w:rsid "));
+        assert!(tp("<w:rsid ") < tp("<w:customMeta/>"));
+        assert!(tp("<w:customMeta/>") < tp("<w:pPr>"));
+        assert!(tp("<w:pPr>") < tp("<w:rPr>"));
+        assert!(tp("<w:rPr>") < tp("<w:tblPr>"));
+        assert!(tp("<w:tblPr>") < tp("<w:trPr>"));
+        assert!(tp("<w:trPr>") < tp("<w:tcPr>"));
+        assert!(tp("<w:tcPr>") < tp("<w:tblStylePr "));
+    }
+
+    #[test]
+    fn apply_paragraph_style_replaces_paired_pstyle_and_guards_ppr_change_and_fallback() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"></w:pStyle><w:jc w:val="center"/></w:pPr><w:r><w:t>Paired</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pPrChange w:id="1" w:author="Ed"><w:pPr><w:pStyle w:val="Old"></w:pStyle></w:pPr></w:pPrChange><w:pStyle w:val="Normal"></w:pStyle></w:pPr><w:r><w:t>Tracked</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback><w:pStyle w:val="FallbackStyle"/></mc:Fallback></mc:AlternateContent></w:pPr><w:r><w:t>Fallback</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let updated = apply_paragraph_style(doc, 0, 3, "BodyText").unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        let p0 = idx.paragraphs[0].span.slice(&updated);
+        assert!(!p0.contains("</w:pStyle>"));
+        assert!(
+            p0.contains(r#"<w:pPr><w:pStyle w:val="BodyText"/><w:jc w:val="center"/></w:pPr>"#)
+        );
+
+        let p1 = idx.paragraphs[1].span.slice(&updated);
+        assert!(p1.contains(
+            r#"<w:pPrChange w:id="1" w:author="Ed"><w:pPr><w:pStyle w:val="Old"></w:pStyle></w:pPr></w:pPrChange>"#
+        ));
+        assert!(p1.contains(r#"<w:pStyle w:val="BodyText"/>"#));
+        assert!(!p1.contains(r#"<w:pStyle w:val="BodyText"/></w:pStyle>"#));
+
+        let p2 = idx.paragraphs[2].span.slice(&updated);
+        assert!(p2.contains(r#"<w:pPr><w:pStyle w:val="BodyText"/><mc:AlternateContent>"#));
+        assert!(p2.contains(r#"<mc:Fallback><w:pStyle w:val="FallbackStyle"/></mc:Fallback>"#));
     }
 }
