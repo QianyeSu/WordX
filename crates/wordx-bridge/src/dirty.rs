@@ -181,6 +181,43 @@ pub(crate) fn strip_dirty_fields_xml(xml: &str) -> Option<String> {
     Some(out)
 }
 
+fn find_closing_update_fields_end(xml: &str, start: usize) -> Option<usize> {
+    const CLOSE_PREFIX: &str = "</w:updateFields";
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if xml[i..].starts_with("<!--") {
+            if let Some(end) = xml[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            return None;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[i + 9..].find("]]>") {
+                i = i + 9 + end + 3;
+                continue;
+            }
+            return None;
+        }
+        if xml[i..].starts_with(CLOSE_PREFIX) {
+            let mut j = i + CLOSE_PREFIX.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'>') {
+                return Some(j + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn strip_update_fields_xml(xml: &str) -> Option<String> {
     if !xml.contains("w:updateFields") {
         return None;
@@ -222,8 +259,8 @@ pub(crate) fn strip_update_fields_xml(xml: &str) -> Option<String> {
             };
             let remove_end = if xml[i..tag_end].ends_with("/>") {
                 tag_end
-            } else if let Some(rel_close) = xml[tag_end..].find("</w:updateFields>") {
-                tag_end + rel_close + "</w:updateFields>".len()
+            } else if let Some(close_end) = find_closing_update_fields_end(xml, tag_end) {
+                close_end
             } else {
                 tag_end
             };
@@ -401,4 +438,41 @@ pub(crate) fn assert_skips_staging_for_clean_docx(prefix: &str) {
             .unwrap()
             .is_none()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_update_fields_xml_handles_whitespace_before_closing_angle_bracket() {
+        let with_space =
+            r#"<w:settings><w:updateFields w:val="1" ></w:updateFields ></w:settings>"#;
+        assert_eq!(
+            strip_update_fields_xml(with_space).as_deref(),
+            Some("<w:settings></w:settings>")
+        );
+
+        let with_newline_and_tab = "<w:settings><w:zoom w:percent=\"100\"/><w:updateFields w:val=\"true\"\n\t></w:updateFields\n\t></w:settings>";
+        assert_eq!(
+            strip_update_fields_xml(with_newline_and_tab).as_deref(),
+            Some(r#"<w:settings><w:zoom w:percent="100"/></w:settings>"#)
+        );
+
+        let with_comment_between = r#"<w:settings><w:updateFields w:val="1"><!-- </w:updateFields> --></w:updateFields ></w:settings>"#;
+        assert_eq!(
+            strip_update_fields_xml(with_comment_between).as_deref(),
+            Some("<w:settings></w:settings>")
+        );
+
+        let unrelated_suffix =
+            r#"<w:settings><w:updateFieldsExtra w:val="1"></w:updateFieldsExtra></w:settings>"#;
+        assert_eq!(strip_update_fields_xml(unrelated_suffix), None);
+
+        let self_closing_ws = r#"<w:settings><w:updateFields w:val="true" /></w:settings>"#;
+        assert_eq!(
+            strip_update_fields_xml(self_closing_ws).as_deref(),
+            Some("<w:settings></w:settings>")
+        );
+    }
 }

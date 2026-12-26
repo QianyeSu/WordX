@@ -36,14 +36,7 @@ const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(crate) fn clean_windows_path(path: &Path) -> String {
-    let raw = path.display().to_string();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        raw
-    }
+    crate::strip_windows_verbatim_prefix(&path.display().to_string())
 }
 
 /// Decodes PowerShell stdout/stderr bytes cleanly without panicking on legacy CP936/GBK bytes.
@@ -81,10 +74,12 @@ pub(crate) fn windows_lock_file_paths(doc_path: &Path) -> Vec<PathBuf> {
         let Some(name) = doc_path.file_name().and_then(|n| n.to_str()) else {
             return Vec::new();
         };
-        return vec![
-            PathBuf::from(format!("~${name}")),
-            PathBuf::from(format!(".~{name}")),
-        ];
+        let mut paths: Vec<PathBuf> = crate::word_lock_file_names(name)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        paths.push(PathBuf::from(format!(".~{name}")));
+        return paths;
     };
     let sep = &raw[sep_idx..=sep_idx];
     let dir = &raw[..sep_idx];
@@ -92,10 +87,12 @@ pub(crate) fn windows_lock_file_paths(doc_path: &Path) -> Vec<PathBuf> {
     if name.is_empty() {
         return Vec::new();
     }
-    vec![
-        PathBuf::from(format!("{dir}{sep}~${name}")),
-        PathBuf::from(format!("{dir}{sep}.~{name}")),
-    ]
+    let mut paths: Vec<PathBuf> = crate::word_lock_file_names(name)
+        .into_iter()
+        .map(|lock_name| PathBuf::from(format!("{dir}{sep}{lock_name}")))
+        .collect();
+    paths.push(PathBuf::from(format!("{dir}{sep}.~{name}")));
+    paths
 }
 
 pub(crate) fn looks_like_onedrive_path(doc_path: &Path) -> bool {
@@ -106,6 +103,30 @@ pub(crate) fn looks_like_onedrive_path(doc_path: &Path) -> bool {
 #[cfg(test)]
 pub(crate) fn is_timeout_error(err: &BridgeError) -> bool {
     matches!(err, BridgeError::Automation(msg) if msg.contains("timed out"))
+}
+
+fn is_onedrive_or_save_lock_error(lower: &str) -> bool {
+    lower.contains("0x800a")
+        || lower.contains("save")
+        || lower.contains("permission")
+        || lower.contains("locked")
+        || lower.contains("in use")
+        || lower.contains("sharepoint")
+        || lower.contains("onedrive")
+        || lower.contains("autosave")
+}
+
+fn is_file_lock_or_sharing_error(lower: &str) -> bool {
+    lower.contains("sharing violation")
+        || lower.contains("lock violation")
+        || lower.contains("locked")
+        || lower.contains("lock file")
+        || lower.contains("in use")
+        || lower.contains("being used by another process")
+        || lower.contains("cannot access the file")
+        || lower.contains("access denied")
+        || lower.contains("access is denied")
+        || lower.contains("permission denied")
 }
 
 pub(crate) fn classify_windows_error(raw: &str, doc_path: &Path, wps_running: bool) -> BridgeError {
@@ -120,28 +141,25 @@ pub(crate) fn classify_windows_error(raw: &str, doc_path: &Path, wps_running: bo
     if lower.contains("timed out") {
         return BridgeError::Automation(trimmed.to_string());
     }
-    if wps_running
-        || lower.contains("wps")
-        || lower.contains("kingsoft")
-        || lower.contains("et.exe")
-    {
+    if lower.contains("wps") || lower.contains("kingsoft") || lower.contains("et.exe") {
         return BridgeError::Automation(format!(
             "file '{}' appears to be locked by WPS Office (wps.exe): close it in WPS Office and retry ({trimmed})",
             doc_path.display()
         ));
     }
-    if looks_like_onedrive_path(doc_path)
-        && (lower.contains("0x800a")
-            || lower.contains("save")
-            || lower.contains("permission")
-            || lower.contains("locked")
-            || lower.contains("in use")
-            || lower.contains("sharepoint")
-            || lower.contains("onedrive")
-            || lower.contains("autosave"))
+    if (looks_like_onedrive_path(doc_path) && is_onedrive_or_save_lock_error(&lower))
+        || lower.contains("onedrive")
+        || lower.contains("sharepoint")
+        || lower.contains("autosave")
     {
         return BridgeError::Automation(format!(
             "OneDrive AutoSave or cloud sync lock prevented Word automation on '{}': pause OneDrive AutoSave/sync or close the document in Word and retry ({trimmed})",
+            doc_path.display()
+        ));
+    }
+    if wps_running && is_file_lock_or_sharing_error(&lower) {
+        return BridgeError::Automation(format!(
+            "file '{}' appears to be locked by WPS Office (wps.exe): close it in WPS Office and retry ({trimmed})",
             doc_path.display()
         ));
     }
@@ -1256,6 +1274,82 @@ mod tests {
             false,
         );
         assert!(matches!(ro_err, BridgeError::Automation(ref m) if m.contains("Read-Only")));
+    }
+
+    #[test]
+    fn windows_lock_file_paths_apply_word_prefix_replacement_rule() {
+        assert_eq!(
+            windows_lock_file_paths(Path::new(r"C:\docs\paper6.docx")),
+            vec![
+                PathBuf::from(r"C:\docs\~$paper6.docx"),
+                PathBuf::from(r"C:\docs\.~paper6.docx"),
+            ]
+        );
+        assert_eq!(
+            windows_lock_file_paths(Path::new(r"C:\docs\abcdefg.docx")),
+            vec![
+                PathBuf::from(r"C:\docs\~$bcdefg.docx"),
+                PathBuf::from(r"C:\docs\~$abcdefg.docx"),
+                PathBuf::from(r"C:\docs\.~abcdefg.docx"),
+            ]
+        );
+        assert_eq!(
+            windows_lock_file_paths(Path::new(r"C:\docs\manuscript.docx")),
+            vec![
+                PathBuf::from(r"C:\docs\~$nuscript.docx"),
+                PathBuf::from(r"C:\docs\~$manuscript.docx"),
+                PathBuf::from(r"C:\docs\.~manuscript.docx"),
+            ]
+        );
+        assert_eq!(
+            windows_lock_file_paths(Path::new(r"C:\docs\气候变化影响研究.docx")),
+            vec![
+                PathBuf::from(r"C:\docs\~$变化影响研究.docx"),
+                PathBuf::from(r"C:\docs\~$气候变化影响研究.docx"),
+                PathBuf::from(r"C:\docs\.~气候变化影响研究.docx"),
+            ]
+        );
+        assert_eq!(
+            windows_lock_file_paths(Path::new("manuscript.docx")),
+            vec![
+                PathBuf::from("~$nuscript.docx"),
+                PathBuf::from("~$manuscript.docx"),
+                PathBuf::from(".~manuscript.docx"),
+            ]
+        );
+    }
+
+    #[test]
+    fn clean_windows_path_and_error_classifier_preserve_lowercase_unc_and_real_errors() {
+        assert_eq!(
+            clean_windows_path(Path::new(r"\\?\unc\server\share\paper.docx")),
+            r"\\server\share\paper.docx"
+        );
+        assert_eq!(
+            clean_windows_path(Path::new(r"\\?\Unc\server\share\paper.docx")),
+            r"\\server\share\paper.docx"
+        );
+
+        let onedrive_path = Path::new(r"C:\Researcher\OneDrive\paper.docx");
+        let od_while_wps_open = classify_windows_error("0x800A14E7 OneDrive", onedrive_path, true);
+        assert!(
+            matches!(od_while_wps_open, BridgeError::Automation(ref m) if m.contains("OneDrive") && !m.contains("wps.exe")),
+            "expected OneDrive error even when WPS is running elsewhere, got: {od_while_wps_open:?}"
+        );
+
+        let unrelated_com = classify_windows_error(
+            "0x800706BA: The RPC server is unavailable.",
+            Path::new(r"C:\docs\paper.docx"),
+            true,
+        );
+        assert!(
+            matches!(unrelated_com, BridgeError::Automation(ref m) if m.contains("0x800706BA") && !m.contains("wps.exe")),
+            "unrelated COM error must not blame wps.exe, got: {unrelated_com:?}"
+        );
+
+        let explicit_et =
+            classify_windows_error("locked by et.exe", Path::new(r"C:\docs\paper.docx"), false);
+        assert!(matches!(explicit_et, BridgeError::Automation(ref m) if m.contains("wps.exe")));
     }
 
     #[test]
