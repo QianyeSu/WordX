@@ -412,7 +412,7 @@ enum Commands {
         /// Inclusive paragraph index range (`p0..p10` or `p0-p10`)
         #[arg(long)]
         range: Option<String>,
-        /// Target OOXML part (`body`, `header1`, `footer1`, `footnotes`, `endnotes`, or `word/...`)
+        /// Target OOXML part (`body`, `all`, `header1`, `footer1`, `footnotes`, `endnotes`, `comments`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
         /// Output format (`md` or `json`)

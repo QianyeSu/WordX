@@ -930,6 +930,8 @@ fn is_false(b: &bool) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParaView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     pub index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub para_id: Option<String>,
@@ -1918,72 +1920,14 @@ fn collect_read_annotations(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_read_page(
-    pkg: &DocxPackage,
-    doc_xml: &str,
-    idx: &DocumentIndex,
-    view: ReadView,
-    slice_opts: &ReadSliceOptions<'_>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    max_chars: Option<usize>,
-    max_json_bytes: Option<usize>,
-) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
-    let (selected_paras, start_p, end_p, is_discrete): (Vec<&ParagraphSpan>, usize, usize, bool) =
-        if let Some(para_spec) = slice_opts.para {
-            if slice_opts.range.is_some() || slice_opts.section.is_some() {
-                return Err("cannot combine --para with --range or --section".to_string());
-            }
-            let selected_indices = parse_para_scope(para_spec, idx)?;
-            let sp = selected_indices.first().copied().unwrap_or(0);
-            let ep = selected_indices
-                .last()
-                .map(|last| last.saturating_add(1))
-                .unwrap_or(0);
-            let paras = selected_indices
-                .into_iter()
-                .map(|i| &idx.paragraphs[i])
-                .collect();
-            (paras, sp, ep, true)
-        } else {
-            let (sp, ep) =
-                resolve_read_para_bounds(pkg, doc_xml, idx, slice_opts.range, slice_opts.section)?;
-            let paras = if sp < ep {
-                idx.paragraphs[sp..ep].iter().collect()
-            } else {
-                Vec::new()
-            };
-            (paras, sp, ep, false)
-        };
-    build_read_page_from_selected(
-        pkg,
-        doc_xml,
-        view,
-        slice_opts,
-        selected_paras,
-        start_p,
-        end_p,
-        is_discrete,
-        limit,
-        offset,
-        max_chars,
-        max_json_bytes,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn build_read_page_with_scope(
+fn resolve_selected_read_paras_with_scope(
     pkg: &DocxPackage,
     doc_xml: &str,
     idx: &DocumentIndex,
     view: ReadView,
     slice_opts: &ReadSliceOptions<'_>,
     scope: &ScopeQuery,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    max_chars: Option<usize>,
-    max_json_bytes: Option<usize>,
-) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
+) -> Result<(Vec<ParaView>, usize, usize, bool), String> {
     let mut eff_scope = scope.clone();
     if let Some(p) = slice_opts.para {
         eff_scope.paras.push(p.to_string());
@@ -2009,17 +1953,7 @@ pub fn build_read_page_with_scope(
             include_notes: slice_opts.include_notes,
             include_comments: slice_opts.include_comments,
         };
-        return build_read_page(
-            pkg,
-            doc_xml,
-            idx,
-            view,
-            &merged_opts,
-            limit,
-            offset,
-            max_chars,
-            max_json_bytes,
-        );
+        return resolve_unscoped_read_items(pkg, doc_xml, idx, view, &merged_opts);
     }
 
     let styles_xml = if pkg.has_part("word/styles.xml") {
@@ -2046,139 +1980,67 @@ pub fn build_read_page_with_scope(
         .into_iter()
         .map(|i| &idx.paragraphs[i])
         .collect();
-    build_read_page_from_selected(
-        pkg,
-        doc_xml,
-        view,
-        slice_opts,
-        paras,
-        sp,
-        ep,
-        true,
-        limit,
-        offset,
-        max_chars,
-        max_json_bytes,
-    )
+    let items = collect_read_items_for_selected(pkg, doc_xml, view, slice_opts, paras)?;
+    Ok((items, sp, ep, true))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_read_page_from_selected(
+fn resolve_unscoped_read_items(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    view: ReadView,
+    slice_opts: &ReadSliceOptions<'_>,
+) -> Result<(Vec<ParaView>, usize, usize, bool), String> {
+    let (selected_paras, start_p, end_p, is_discrete): (Vec<&ParagraphSpan>, usize, usize, bool) =
+        if let Some(para_spec) = slice_opts.para {
+            if slice_opts.range.is_some() || slice_opts.section.is_some() {
+                return Err("cannot combine --para with --range or --section".to_string());
+            }
+            let selected_indices = parse_para_scope(para_spec, idx)?;
+            let sp = selected_indices.first().copied().unwrap_or(0);
+            let ep = selected_indices
+                .last()
+                .map(|last| last.saturating_add(1))
+                .unwrap_or(0);
+            let paras = selected_indices
+                .into_iter()
+                .map(|i| &idx.paragraphs[i])
+                .collect();
+            (paras, sp, ep, true)
+        } else {
+            let (sp, ep) =
+                resolve_read_para_bounds(pkg, doc_xml, idx, slice_opts.range, slice_opts.section)?;
+            let paras = if sp < ep {
+                idx.paragraphs[sp..ep].iter().collect()
+            } else {
+                Vec::new()
+            };
+            (paras, sp, ep, false)
+        };
+    let items = collect_read_items_for_selected(pkg, doc_xml, view, slice_opts, selected_paras)?;
+    Ok((items, start_p, end_p, is_discrete))
+}
+
+fn collect_read_items_for_selected(
     pkg: &DocxPackage,
     doc_xml: &str,
     view: ReadView,
     slice_opts: &ReadSliceOptions<'_>,
     selected_paras: Vec<&ParagraphSpan>,
-    start_p: usize,
-    end_p: usize,
-    is_discrete: bool,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    max_chars: Option<usize>,
-    max_json_bytes: Option<usize>,
-) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
+) -> Result<Vec<ParaView>, String> {
     let (notes_by_para, comments_by_para) = collect_read_annotations(
         pkg,
         doc_xml,
         slice_opts.include_notes,
         slice_opts.include_comments,
     )?;
-
-    let paginated =
-        limit.is_some() || offset.is_some() || max_chars.is_some() || max_json_bytes.is_some();
-    let eff_offset = offset.unwrap_or(0);
-    let eff_limit = limit.unwrap_or(usize::MAX);
-    let eff_max_chars = max_chars.unwrap_or(usize::MAX);
-    let eff_max_json_bytes = max_json_bytes.unwrap_or(usize::MAX);
-    let reported_max_bytes = max_json_bytes.or(max_chars).unwrap_or(0);
-
-    if !slice_opts.inline_tables {
-        let slice_total = selected_paras.len();
-        let mut out_items = Vec::new();
-        let mut chars_used = 0usize;
-        let mut bytes_used = 0usize;
-        let mut has_more = false;
-
-        for p in selected_paras.into_iter().skip(eff_offset) {
-            let p_xml = p.span.slice(doc_xml);
-            let rendered = render_paragraph_compact(p_xml, view);
-            let item_chars = rendered.chars().count();
-            let item = ParaView {
-                index: p.index,
-                para_id: p.para_id.clone(),
-                style: p.style.clone(),
-                in_table: p.in_table,
-                table_idx: p.table_idx,
-                row_idx: p.row_idx,
-                col_idx: p.col_idx,
-                has_comments: p.has_comments,
-                text: rendered,
-                notes: notes_by_para.get(&p.index).cloned().unwrap_or_default(),
-                comments: comments_by_para.get(&p.index).cloned().unwrap_or_default(),
-            };
-            let item_bytes = if max_json_bytes.is_some() {
-                serde_json::to_string(&item)
-                    .map(|s| s.len() + 1)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            if paginated
-                && !out_items.is_empty()
-                && (out_items.len() >= eff_limit
-                    || chars_used + item_chars > eff_max_chars
-                    || bytes_used + item_bytes > eff_max_json_bytes)
-            {
-                has_more = true;
-                break;
-            }
-            chars_used += item_chars;
-            bytes_used += item_bytes;
-            out_items.push(item);
-        }
-        if paginated && !has_more && eff_offset + out_items.len() < slice_total {
-            has_more = true;
-        }
-        let next_offset = if has_more {
-            Some(eff_offset + out_items.len())
-        } else {
-            None
-        };
-        let next_range = if is_discrete {
-            None
-        } else {
-            next_offset.and_then(|no| {
-                let abs_start = start_p + no;
-                let abs_last = end_p.saturating_sub(1);
-                if abs_start <= abs_last {
-                    Some(format!("p{abs_start}..p{abs_last}"))
-                } else {
-                    None
-                }
-            })
-        };
-        let page = PaginatedResult {
-            total: slice_total,
-            returned: out_items.len(),
-            offset: eff_offset,
-            limit: limit.unwrap_or(slice_total),
-            max_bytes: reported_max_bytes,
-            truncated: has_more,
-            has_more,
-            next_offset,
-            next_range,
-            items: out_items,
-        };
-        return Ok((page, start_p, end_p));
-    }
-
-    // Inline-tables mode: collapse each (table_idx, row_idx) group into a single row entry.
     let mut logical_items: Vec<ParaView> = Vec::new();
     let slice = selected_paras.as_slice();
     let mut i = 0usize;
     while i < slice.len() {
         let p = slice[i];
-        if p.in_table
+        if slice_opts.inline_tables
+            && p.in_table
             && let (Some(t_idx), Some(r_idx)) = (p.table_idx, p.row_idx)
         {
             let group_start = i;
@@ -2225,6 +2087,7 @@ fn build_read_page_from_selected(
                 .map(|(_, parts)| parts.join(" / "))
                 .collect();
             logical_items.push(ParaView {
+                part: None,
                 index: p.index,
                 para_id: p.para_id.clone(),
                 style: None,
@@ -2241,6 +2104,7 @@ fn build_read_page_from_selected(
         } else {
             let rendered = render_paragraph_compact(p.span.slice(doc_xml), view);
             logical_items.push(ParaView {
+                part: None,
                 index: p.index,
                 para_id: p.para_id.clone(),
                 style: p.style.clone(),
@@ -2256,6 +2120,27 @@ fn build_read_page_from_selected(
             i += 1;
         }
     }
+    Ok(logical_items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paginate_read_items(
+    logical_items: Vec<ParaView>,
+    start_p: usize,
+    end_p: usize,
+    is_discrete: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    max_json_bytes: Option<usize>,
+) -> PaginatedResult<ParaView> {
+    let paginated =
+        limit.is_some() || offset.is_some() || max_chars.is_some() || max_json_bytes.is_some();
+    let eff_offset = offset.unwrap_or(0);
+    let eff_limit = limit.unwrap_or(usize::MAX);
+    let eff_max_chars = max_chars.unwrap_or(usize::MAX);
+    let eff_max_json_bytes = max_json_bytes.unwrap_or(usize::MAX);
+    let reported_max_bytes = max_json_bytes.or(max_chars).unwrap_or(0);
 
     let logical_total = logical_items.len();
     let next_para_at_offset: Vec<usize> = logical_items.iter().map(|it| it.index).collect();
@@ -2299,14 +2184,14 @@ fn build_read_page_from_selected(
         next_offset.and_then(|no| {
             let next_p = next_para_at_offset.get(no).copied()?;
             let abs_last = end_p.saturating_sub(1);
-            if next_p <= abs_last {
+            if next_p <= abs_last && next_p >= start_p {
                 Some(format!("p{next_p}..p{abs_last}"))
             } else {
                 None
             }
         })
     };
-    let page = PaginatedResult {
+    PaginatedResult {
         total: logical_total,
         returned: out_items.len(),
         offset: eff_offset,
@@ -2317,8 +2202,149 @@ fn build_read_page_from_selected(
         next_offset,
         next_range,
         items: out_items,
-    };
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn build_read_page(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    view: ReadView,
+    slice_opts: &ReadSliceOptions<'_>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    max_json_bytes: Option<usize>,
+) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
+    let (logical_items, start_p, end_p, is_discrete) =
+        resolve_unscoped_read_items(pkg, doc_xml, idx, view, slice_opts)?;
+    let page = paginate_read_items(
+        logical_items,
+        start_p,
+        end_p,
+        is_discrete,
+        limit,
+        offset,
+        max_chars,
+        max_json_bytes,
+    );
     Ok((page, start_p, end_p))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_read_page_with_scope(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    view: ReadView,
+    slice_opts: &ReadSliceOptions<'_>,
+    scope: &ScopeQuery,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    max_json_bytes: Option<usize>,
+) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
+    let (logical_items, start_p, end_p, is_discrete) =
+        resolve_selected_read_paras_with_scope(pkg, doc_xml, idx, view, slice_opts, scope)?;
+    let page = paginate_read_items(
+        logical_items,
+        start_p,
+        end_p,
+        is_discrete,
+        limit,
+        offset,
+        max_chars,
+        max_json_bytes,
+    );
+    Ok((page, start_p, end_p))
+}
+
+/// Reads and paginates all OOXML story parts (`body`, `header*`, `footer*`,
+/// `footnotes`, `endnotes`, `comments`) in deterministic document order for `--part all`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_read_all_parts_page(
+    pkg: &DocxPackage,
+    view: ReadView,
+    slice_opts: &ReadSliceOptions<'_>,
+    scope: &ScopeQuery,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    max_json_bytes: Option<usize>,
+) -> Result<PaginatedResult<ParaView>, String> {
+    let parts = collect_searchable_parts(pkg);
+    let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let loaded = pkg
+        .read_parts_batch_strings(&part_refs)
+        .map_err(|e| e.to_string())?;
+    let has_section = slice_opts
+        .section
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || scope
+            .section
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+    let mut combined: Vec<ParaView> = Vec::new();
+    let mut matched_any_section = false;
+    let mut first_section_err: Option<String> = None;
+
+    for part_name in &parts {
+        let Some(part_xml) = loaded.get(part_name) else {
+            continue;
+        };
+        let p_idx = DocumentIndex::parse(part_xml).map_err(|e| e.to_string())?;
+        let is_body = part_name == "word/document.xml";
+        let part_opts = ReadSliceOptions {
+            para: slice_opts.para,
+            range: slice_opts.range,
+            section: slice_opts.section,
+            inline_tables: slice_opts.inline_tables,
+            include_notes: slice_opts.include_notes && is_body,
+            include_comments: slice_opts.include_comments && is_body,
+        };
+        match resolve_selected_read_paras_with_scope(pkg, part_xml, &p_idx, view, &part_opts, scope)
+        {
+            Ok((mut items, _, _, _)) => {
+                matched_any_section = true;
+                for it in &mut items {
+                    it.part = Some(part_name.clone());
+                }
+                combined.extend(items);
+            }
+            Err(err)
+                if has_section
+                    && (err.contains("not found") || err.contains("no heading matching")) =>
+            {
+                if first_section_err.is_none() {
+                    first_section_err = Some(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if has_section
+        && !matched_any_section
+        && let Some(err) = first_section_err
+    {
+        return Err(err);
+    }
+
+    Ok(paginate_read_items(
+        combined,
+        0,
+        0,
+        true,
+        limit,
+        offset,
+        max_chars,
+        max_json_bytes,
+    ))
 }
 
 #[cfg(test)]
@@ -2359,16 +2385,26 @@ pub fn cmd_read_with_scope(
     max_chars: Option<usize>,
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let part_path = resolve_part_path(part);
-    let doc_xml = pkg
-        .read_part_string(&part_path)
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let all_parts = part
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("all"));
     let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
 
-    let (resp, _, _) = build_read_page_with_scope(
-        &pkg, &doc_xml, &idx, view, slice_opts, scope, limit, offset, max_chars, None,
-    )?;
+    let resp = if all_parts {
+        build_read_all_parts_page(
+            &pkg, view, slice_opts, scope, limit, offset, max_chars, None,
+        )?
+    } else {
+        let part_path = resolve_part_path(part);
+        let doc_xml = pkg
+            .read_part_string(&part_path)
+            .map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let (page, _, _) = build_read_page_with_scope(
+            &pkg, &doc_xml, &idx, view, slice_opts, scope, limit, offset, max_chars, None,
+        )?;
+        page
+    };
     let has_explicit_para = slice_opts.para.is_some() || !scope.paras.is_empty();
 
     match format {
@@ -2384,6 +2420,7 @@ pub fn cmd_read_with_scope(
             }
         }
         ReadFormat::Md => {
+            let mut current_part: Option<&str> = None;
             for item in &resp.items {
                 if !has_explicit_para
                     && item.text.trim().is_empty()
@@ -2391,6 +2428,23 @@ pub fn cmd_read_with_scope(
                     && item.comments.is_empty()
                 {
                     continue;
+                }
+                if all_parts
+                    && let Some(p_name) = item.part.as_deref()
+                    && current_part != Some(p_name)
+                {
+                    if current_part.is_some()
+                        && !crate::output::write_stdout_line("")
+                            .map_err(|e| format!("stdout write error: {e}"))?
+                    {
+                        return Ok(());
+                    }
+                    if !crate::output::write_stdout_line(&format!("## [{p_name}]"))
+                        .map_err(|e| format!("stdout write error: {e}"))?
+                    {
+                        return Ok(());
+                    }
+                    current_part = Some(p_name);
                 }
                 let line = if slice_opts.inline_tables && item.in_table && item.col_idx.is_none() {
                     let t_idx = item.table_idx.unwrap_or(0);
@@ -11006,6 +11060,90 @@ mod tests {
         // JSON report remains strictly valid JSON.
         let json_str = serde_json::to_string(&rep).unwrap();
         let _: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    }
+
+    #[test]
+    fn issue_413_read_part_all_streams_all_stories_and_preserves_single_part_json() {
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Body </w:t></w:r><w:ins w:id="1" w:author="Ed"><w:r><w:t>added</w:t></w:r></w:ins></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Running Header</w:t></w:r></w:p></w:hdr>"#,
+        );
+        pkg.set_part_string(
+            "word/footer1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Page Footer</w:t></w:r></w:p></w:ftr>"#,
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>Foot text</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+        );
+        pkg.set_part_string(
+            "word/endnotes.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:r><w:t>End text</w:t></w:r></w:p></w:endnote></w:endnotes>"#,
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1" w:author="Ed"><w:p><w:r><w:t>Comment body</w:t></w:r></w:p></w:comment></w:comments>"#,
+        );
+
+        let all_page = build_read_all_parts_page(
+            &pkg,
+            ReadView::Markup,
+            &ReadSliceOptions::default(),
+            &ScopeQuery::default(),
+            Some(4),
+            Some(1),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(all_page.total, 6);
+        assert_eq!(all_page.returned, 4);
+        assert!(all_page.has_more);
+        assert_eq!(all_page.next_offset, Some(5));
+        assert_eq!(all_page.next_range, None);
+        let parts: Vec<&str> = all_page
+            .items
+            .iter()
+            .map(|i| i.part.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                "word/header1.xml",
+                "word/footer1.xml",
+                "word/footnotes.xml",
+                "word/endnotes.xml",
+            ]
+        );
+
+        // Single-part read keeps part=None and omits `"part"` in serialized JSON.
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let (single, _, _) = build_read_page_with_scope(
+            &pkg,
+            &doc_xml,
+            &idx,
+            ReadView::Final,
+            &ReadSliceOptions::default(),
+            &ScopeQuery::default(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(single.items.len(), 1);
+        assert_eq!(single.items[0].part, None);
+        let val = serde_json::to_value(&single.items[0]).unwrap();
+        assert!(val.get("part").is_none());
     }
 }
 
