@@ -7529,6 +7529,79 @@ mod tests {
     }
 
     #[test]
+    fn issue_398_diff_preview_preserves_equations_and_figure_placeholders() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_398_diff");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("math_fig.docx");
+
+        apply_new(&path, "blank", "a4", Some("Intro"), None, false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+                    r#"<w:body>"#,
+                    r#"<w:p><w:r><w:t xml:space="preserve">We compute </w:t></w:r><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath><w:r><w:t xml:space="preserve"> and </w:t></w:r><m:oMathPara><m:oMath><m:r><m:t>a+b</m:t></m:r></m:oMath></m:oMathPara><w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr>"#,
+                    r#"</w:body></w:document>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        // 1. Math-heavy text edit preserves $...$ and $$...$$ in --diff preview
+        let mut math_mod = DocxPackage::open(&path).unwrap();
+        let old_doc = math_mod.read_part_string("word/document.xml").unwrap();
+        math_mod.set_part_string(
+            "word/document.xml",
+            &old_doc.replace("We compute ", "We derive "),
+        );
+        let math_diff = build_package_diff_preview(&path, &math_mod).unwrap();
+        assert!(
+            math_diff.contains("-[p0] We compute $E=mc^2$ and $$a+b$$."),
+            "math_diff: {math_diff}"
+        );
+        assert!(
+            math_diff.contains("+[p0] We derive $E=mc^2$ and $$a+b$$."),
+            "math_diff: {math_diff}"
+        );
+
+        // 2. figure insert --diff shows +[p1] [Figure] instead of blank line
+        let png_path = dir.join("tiny.png");
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&400u32.to_be_bytes());
+        png_bytes.extend_from_slice(&200u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(&png_path, png_bytes).unwrap();
+
+        let mut fig_mod = DocxPackage::open(&path).unwrap();
+        crate::figure_cmds::apply_figure_insert(
+            &mut fig_mod,
+            &png_path,
+            Some("p0"),
+            None,
+            Some(8.0),
+            None,
+            Some("Figure 1"),
+            Some("Plot"),
+        )
+        .unwrap();
+        let fig_diff = build_package_diff_preview(&path, &fig_mod).unwrap();
+        assert!(fig_diff.contains("+[p1] [Figure]"), "fig_diff: {fig_diff}");
+        assert!(fig_diff.contains("+[p2] Figure 1"), "fig_diff: {fig_diff}");
+    }
+
+    #[test]
     fn doctor_windows_word_com_status_formatting_and_bounded_probe_work() {
         let ok_check = build_windows_word_doctor_check(true);
         assert_eq!(ok_check.name, "microsoft_word");
@@ -10510,18 +10583,20 @@ pub fn build_package_diff_preview(
                 DocumentIndex::parse(&old_xml),
                 DocumentIndex::parse(&new_xml),
             ) {
-                let old_lines: Vec<String> = old_idx
-                    .paragraphs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| format!("[p{i}] {}", p.final_text))
-                    .collect();
-                let new_lines: Vec<String> = new_idx
-                    .paragraphs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| format!("[p{i}] {}", p.final_text))
-                    .collect();
+                let format_para_lines = |xml: &str, idx: &DocumentIndex| -> Vec<String> {
+                    idx.paragraphs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            format!(
+                                "[p{i}] {}",
+                                render_paragraph_compact(p.span.slice(xml), ReadView::Final)
+                            )
+                        })
+                        .collect()
+                };
+                let old_lines = format_para_lines(&old_xml, &old_idx);
+                let new_lines = format_para_lines(&new_xml, &new_idx);
                 let d = unified_diff_lines(
                     &old_lines,
                     &new_lines,

@@ -1078,36 +1078,13 @@ impl FigureHAlign {
 }
 
 /// Computes printable text width in EMUs for the `<w:sectPr>` enclosing `target_para_idx`
-/// (`(pg_w - mar_left - mar_right) * 635`), falling back to `MAX_TEXTWIDTH_EMU` if absent.
+/// (`section_usable_width_twips * 635`, subtracting left, right, and gutter margins and
+/// falling back to `DEFAULT_USABLE_WIDTH_TWIPS * 635` when absent).
 pub fn section_textwidth_emu(doc_xml: &str, target_para_idx: Option<usize>) -> u64 {
-    let Ok(sections) = crate::layout::list_sections(doc_xml) else {
-        return MAX_TEXTWIDTH_EMU;
-    };
-    let sect = match target_para_idx {
-        Some(p_idx) => sections
-            .iter()
-            .find(|s| s.para_idx.is_none_or(|end_p| p_idx <= end_p))
-            .or_else(|| sections.last()),
-        None => sections
-            .iter()
-            .rev()
-            .find(|s| s.is_body_trailing)
-            .or_else(|| sections.last()),
-    };
-    let Some(sect) = sect else {
-        return MAX_TEXTWIDTH_EMU;
-    };
-    let (Some(pg_w), Some(left), Some(right)) =
-        (sect.width_twips, sect.margins.left, sect.margins.right)
-    else {
-        return MAX_TEXTWIDTH_EMU;
-    };
-    let usable_twips = pg_w.saturating_sub(left.saturating_add(right)) as u64;
-    if usable_twips == 0 {
-        MAX_TEXTWIDTH_EMU
-    } else {
-        usable_twips * 635
-    }
+    u64::from(crate::layout::section_usable_width_twips(
+        doc_xml,
+        target_para_idx,
+    )) * 635
 }
 
 /// Computes target `(cx_emu, cy_emu)` preserving image aspect ratio, clamping automatic
@@ -4208,9 +4185,86 @@ mod tests {
         assert_eq!(l_cx, 8_863_330);
         assert_eq!(l_cy, 4_431_665);
 
-        // Missing pgSz/pgMar falls back cleanly to MAX_TEXTWIDTH_EMU
+        // Missing pgSz/pgMar falls back cleanly to DEFAULT_USABLE_WIDTH_TWIPS * 635 (A4 default)
         let bare = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>X</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
-        assert_eq!(section_textwidth_emu(bare, Some(0)), MAX_TEXTWIDTH_EMU);
+        assert_eq!(
+            section_textwidth_emu(bare, Some(0)),
+            u64::from(crate::layout::DEFAULT_USABLE_WIDTH_TWIPS) * 635
+        );
+    }
+
+    #[test]
+    fn issue_398_section_textwidth_emu_subtracts_gutter_for_audit_insert_and_autofix() {
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&2400u32.to_be_bytes());
+        png_bytes.extend_from_slice(&1200u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        // 16.10 cm = 5_796_000 EMU (> A4 with L=1304, R=1304, gutter=284 -> 9014 twips = 5_723_890 EMU = 15.90 cm)
+        let wide_drawing = build_inline_drawing_xml(
+            "rId1",
+            5_796_000,
+            2_898_000,
+            1,
+            "GutterOverflow",
+            Some("Fig"),
+        );
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r>{wide}</w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1304" w:bottom="1440" w:left="1304" w:gutter="284"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            wide = wide_drawing,
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="media/fig.png"/></Relationships>"#;
+
+        let max_w = section_textwidth_emu(&doc, Some(0));
+        assert_eq!(max_w, 9014 * 635); // 5_723_890 EMU = 15.90 cm
+
+        let rep = audit_figures_with_opts(
+            &doc,
+            Some(rels),
+            None,
+            None,
+            &FigureAuditExtendedOptions::default(),
+            |_| Some(png_bytes.as_slice()),
+            |b| format!("len:{}", b.len()),
+        )
+        .unwrap();
+        assert_eq!(rep.margin_overflow_count, 1);
+        assert!(rep.figures[0].margin_overflow);
+        assert_eq!(rep.figures[0].printable_width_cm, Some(15.9));
+        assert!(
+            rep.figures[0]
+                .issues
+                .iter()
+                .any(|i| i.code == "FIGURE_MARGIN_OVERFLOW"
+                    && i.message.contains("16.10 cm")
+                    && i.message.contains("15.90 cm")),
+            "{:?}",
+            rep.figures[0].issues
+        );
+
+        let wide_info = inspect_image_dimensions(&png_bytes, Some("png")).unwrap();
+        let insert_info = ImageInfo {
+            format: wide_info.format,
+            width_px: wide_info.width_px,
+            height_px: wide_info.height_px,
+        };
+        let (ins_cx, ins_cy) = compute_target_emu_with_max_width(&insert_info, None, None, max_w);
+        assert_eq!(ins_cx, 5_723_890);
+        assert_eq!(ins_cy, 2_861_945);
+
+        let (fixed_doc, fix_rep) = fix_figure_margin_overflows(&doc).unwrap();
+        verify_well_formed_xml(&fixed_doc).unwrap();
+        assert!(fix_rep.modified);
+        assert_eq!(fix_rep.fixed_count, 1);
+        assert_eq!(fix_rep.items[0].new_cx_emu, 5_723_890);
+        assert_eq!(fix_rep.items[0].new_cy_emu, 2_861_945);
     }
 
     #[test]

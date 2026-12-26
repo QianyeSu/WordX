@@ -1010,6 +1010,91 @@ fn parse_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     true
 }
 
+fn apply_scanned_ppr_elem(e: &quick_xml::events::BytesStart<'_>, out: &mut ScannedParaFmt) {
+    match e.name().as_ref() {
+        "w:jc" => {
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val" {
+                    out.align = Some(a.value.to_string());
+                }
+            }
+        }
+        "w:keepNext" => out.keep_next = Some(parse_on_off(e)),
+        "w:pageBreakBefore" => out.page_break_before = Some(parse_on_off(e)),
+        "w:widowControl" => out.widow_control = Some(parse_on_off(e)),
+        "w:autoSpaceDE" => out.auto_space_de = Some(parse_on_off(e)),
+        "w:autoSpaceDN" => out.auto_space_dn = Some(parse_on_off(e)),
+        "w:kinsoku" => out.kinsoku = Some(parse_on_off(e)),
+        "w:overflowPunct" => out.overflow_punct = Some(parse_on_off(e)),
+        "w:bidi" => out.bidi = Some(parse_on_off(e)),
+        "w:suppressLineNumbers" => out.suppress_line_numbers = Some(parse_on_off(e)),
+        "w:spacing" => {
+            for a in e.attributes().flatten() {
+                match a.key.as_ref() {
+                    "w:line" => out.line = Some(a.value.to_string()),
+                    "w:lineRule" => out.line_rule = Some(a.value.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        "w:ind" => {
+            for a in e.attributes().flatten() {
+                let k = match a.key.as_ref() {
+                    "w:firstLine" => "w:firstLine",
+                    "w:firstLineChars" => "w:firstLineChars",
+                    _ => continue,
+                };
+                out.first_line = Some(format!("{k}={}", a.value));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_scanned_rpr_elem(
+    e: &quick_xml::events::BytesStart<'_>,
+    run_fonts: &mut Vec<String>,
+    run_sz: &mut Option<f32>,
+    run_color: &mut Option<String>,
+) {
+    match e.name().as_ref() {
+        "w:rFonts" => {
+            for a in e.attributes().flatten() {
+                if matches!(
+                    a.key.as_ref(),
+                    "w:ascii" | "w:hAnsi" | "w:eastAsia" | "w:cs"
+                ) {
+                    if let Ok(val) = wordx_span::decode_attr_value(&a) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            push_uniq(run_fonts, trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        "w:sz" => {
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val" {
+                    if let Ok(hp) = a.value.parse::<f32>() {
+                        *run_sz = Some(hp / 2.0);
+                    }
+                }
+            }
+        }
+        "w:color" => {
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val" {
+                    if let Ok(val) = wordx_span::decode_attr_value(&a) {
+                        *run_color = Some(val.into_owned());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan_para_formatting(
     para_xml: &str,
     font_counts: &mut BTreeMap<String, usize>,
@@ -1039,12 +1124,15 @@ fn scan_para_formatting(
 
     let mut p_depth = 0usize;
     let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
     let mut math_depth = 0usize;
     let mut del_depth = 0usize;
+    let mut fallback_depth = 0usize;
     let mut in_run = false;
-    let mut in_rpr = false;
+    let mut rpr_depth = 0usize;
+    let mut rpr_change_depth = 0usize;
     let mut run_has_wt = false;
-    let mut run_font: Option<String> = None;
+    let mut run_fonts: Vec<String> = Vec::new();
     let mut run_sz: Option<f32> = None;
     let mut run_color: Option<String> = None;
 
@@ -1054,129 +1142,97 @@ fn scan_para_formatting(
             .map_err(|e| ReviewError::Xml(e.to_string()))?;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:p" => p_depth += 1,
-                "w:pPr" if p_depth == 1 => ppr_depth += 1,
-                "m:oMath" | "m:oMathPara" => math_depth += 1,
-                "w:del" if ppr_depth == 0 => del_depth += 1,
-                "w:r" if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
-                    in_run = true;
-                    in_rpr = false;
-                    run_has_wt = false;
-                    run_font = None;
-                    run_sz = None;
-                    run_color = None;
+            Event::Start(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
                 }
-                "w:rPr" if in_run => in_rpr = true,
-                "w:t" if in_run => run_has_wt = true,
-                _ => {}
-            },
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 && !in_run => ppr_depth += 1,
+                    "w:pPrChange" if p_depth == 1 && ppr_depth > 0 => ppr_change_depth += 1,
+                    "m:oMath" | "m:oMathPara" => math_depth += 1,
+                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:r"
+                        if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
+                    {
+                        in_run = true;
+                        rpr_depth = 0;
+                        rpr_change_depth = 0;
+                        run_has_wt = false;
+                        run_fonts.clear();
+                        run_sz = None;
+                        run_color = None;
+                    }
+                    "w:rPr" if in_run => rpr_depth += 1,
+                    "w:rPrChange" if in_run && rpr_depth > 0 => rpr_change_depth += 1,
+                    "w:t" if in_run => run_has_wt = true,
+                    _ if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        apply_scanned_ppr_elem(e, &mut out);
+                    }
+                    _ if in_run && rpr_depth == 1 && rpr_change_depth == 0 => {
+                        apply_scanned_rpr_elem(e, &mut run_fonts, &mut run_sz, &mut run_color);
+                    }
+                    _ => {}
+                }
+            }
             Event::Empty(ref e) => {
-                if p_depth == 1 && ppr_depth == 1 {
-                    match e.name().as_ref() {
-                        "w:jc" => {
-                            for a in e.attributes().flatten() {
-                                if a.key.as_ref() == "w:val" {
-                                    out.align = Some(a.value.to_string());
-                                }
-                            }
-                        }
-                        "w:keepNext" => out.keep_next = Some(parse_on_off(e)),
-                        "w:pageBreakBefore" => out.page_break_before = Some(parse_on_off(e)),
-                        "w:widowControl" => out.widow_control = Some(parse_on_off(e)),
-                        "w:autoSpaceDE" => out.auto_space_de = Some(parse_on_off(e)),
-                        "w:autoSpaceDN" => out.auto_space_dn = Some(parse_on_off(e)),
-                        "w:kinsoku" => out.kinsoku = Some(parse_on_off(e)),
-                        "w:overflowPunct" => out.overflow_punct = Some(parse_on_off(e)),
-                        "w:bidi" => out.bidi = Some(parse_on_off(e)),
-                        "w:suppressLineNumbers" => {
-                            out.suppress_line_numbers = Some(parse_on_off(e))
-                        }
-                        "w:spacing" => {
-                            for a in e.attributes().flatten() {
-                                match a.key.as_ref() {
-                                    "w:line" => out.line = Some(a.value.to_string()),
-                                    "w:lineRule" => out.line_rule = Some(a.value.to_string()),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        "w:ind" => {
-                            for a in e.attributes().flatten() {
-                                let k = match a.key.as_ref() {
-                                    "w:firstLine" => "w:firstLine",
-                                    "w:firstLineChars" => "w:firstLineChars",
-                                    _ => continue,
-                                };
-                                out.first_line = Some(format!("{k}={}", a.value));
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if in_run && in_rpr {
-                    match e.name().as_ref() {
-                        "w:rFonts" => {
-                            for a in e.attributes().flatten() {
-                                if matches!(a.key.as_ref(), "w:ascii" | "w:hAnsi") {
-                                    run_font = Some(a.value.to_string());
-                                }
-                            }
-                        }
-                        "w:sz" => {
-                            for a in e.attributes().flatten() {
-                                if a.key.as_ref() == "w:val" {
-                                    if let Ok(hp) = a.value.parse::<f32>() {
-                                        run_sz = Some(hp / 2.0);
-                                    }
-                                }
-                            }
-                        }
-                        "w:color" => {
-                            for a in e.attributes().flatten() {
-                                if a.key.as_ref() == "w:val" {
-                                    run_color = Some(a.value.to_string());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 {
+                    apply_scanned_ppr_elem(e, &mut out);
+                } else if in_run && rpr_depth == 1 && rpr_change_depth == 0 {
+                    apply_scanned_rpr_elem(e, &mut run_fonts, &mut run_sz, &mut run_color);
                 } else if in_run && e.name().as_ref() == "w:t" {
                     run_has_wt = true;
                 }
             }
-            Event::End(ref e) => match e.name().as_ref() {
-                "w:p" => p_depth = p_depth.saturating_sub(1),
-                "w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
-                "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
-                "w:rPr" if in_run => in_rpr = false,
-                "w:r" if in_run => {
-                    in_run = false;
-                    if run_has_wt {
-                        if let Some(f) = run_font.take() {
-                            if let Some(cnt) = font_counts.get_mut(&f) {
-                                *cnt += 1;
-                            } else {
-                                font_counts.insert(f.clone(), 1);
+            Event::End(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    "w:pPrChange" if p_depth == 1 => {
+                        ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                    }
+                    "w:pPr" if p_depth == 1 && !in_run => ppr_depth = ppr_depth.saturating_sub(1),
+                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    "w:rPrChange" if in_run => {
+                        rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                    }
+                    "w:rPr" if in_run => rpr_depth = rpr_depth.saturating_sub(1),
+                    "w:r" if in_run => {
+                        in_run = false;
+                        rpr_depth = 0;
+                        rpr_change_depth = 0;
+                        if run_has_wt {
+                            for f in run_fonts.drain(..) {
+                                *font_counts.entry(f.clone()).or_insert(0) += 1;
+                                push_uniq(&mut out.unique_fonts, f);
                             }
-                            push_uniq(&mut out.unique_fonts, f);
-                        }
-                        if let Some(sz) = run_sz.take() {
-                            *size_pt_counts.entry(sz.to_string()).or_insert(0) += 1;
-                            push_uniq(&mut out.unique_sizes_pt, sz);
-                        }
-                        if let Some(c) = run_color.take() {
-                            if let Some(cnt) = color_counts.get_mut(&c) {
-                                *cnt += 1;
-                            } else {
-                                color_counts.insert(c.clone(), 1);
+                            if let Some(sz) = run_sz.take() {
+                                *size_pt_counts.entry(sz.to_string()).or_insert(0) += 1;
+                                push_uniq(&mut out.unique_sizes_pt, sz);
                             }
-                            push_uniq(&mut out.unique_colors, c);
+                            if let Some(c) = run_color.take() {
+                                *color_counts.entry(c.clone()).or_insert(0) += 1;
+                                push_uniq(&mut out.unique_colors, c);
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
@@ -4614,5 +4670,52 @@ mod tests {
         assert_eq!(insp.sections[1].margins.gutter, Some(567));
         assert_eq!(insp.sections[0].mirror_margins, Some(true));
         assert_eq!(insp.sections[1].even_and_odd_headers, Some(true));
+    }
+
+    #[test]
+    fn issue_398_format_inspect_reports_east_asia_cs_and_guards_rpr_change_and_fallback() {
+        let base_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t>Mixed 中英文 text</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:jc w:val="left"/><w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:jc w:val="right"/></w:pPr></w:pPrChange></w:pPr>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Georgia" w:cs="Arial"></w:rFonts><w:rPrChange w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:rPr><w:rFonts w:ascii="Comic Sans MS" w:eastAsia="KaiTi"/><w:sz w:val="40"/><w:color w:val="FF0000"/></w:rPr></w:rPrChange><w:sz w:val="24"/><w:color w:val="000000"/></w:rPr><w:t>Live</w:t></w:r>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback><w:r><w:rPr><w:rFonts w:ascii="FallbackFont"/></w:rPr><w:t>Fallback</w:t></w:r></mc:Fallback></mc:AlternateContent>"#,
+            r#"</w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx0 = DocumentIndex::parse(base_doc).unwrap();
+        let (formatted, _) = format_text(
+            base_doc,
+            &idx0,
+            &ParaScope::Single(ParaSelector::Index(0)),
+            &TextFormatSpec {
+                font: Some("Times New Roman".to_string()),
+                east_asia: Some("SimSun".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx1 = DocumentIndex::parse(&formatted).unwrap();
+        let insp = inspect_formatting(&formatted, &idx1, None).unwrap();
+
+        assert_eq!(
+            insp.paragraphs[0].fonts,
+            vec!["Times New Roman".to_string(), "SimSun".to_string()]
+        );
+        assert_eq!(insp.font_counts.get("Times New Roman"), Some(&1));
+        assert_eq!(insp.font_counts.get("SimSun"), Some(&1));
+
+        assert_eq!(insp.paragraphs[1].align.as_deref(), Some("left"));
+        assert_eq!(
+            insp.paragraphs[1].fonts,
+            vec!["Georgia".to_string(), "Arial".to_string()]
+        );
+        assert_eq!(insp.paragraphs[1].sizes_pt, vec![12.0]);
+        assert_eq!(insp.paragraphs[1].colors, vec!["000000".to_string()]);
+        assert!(!insp.font_counts.contains_key("Comic Sans MS"));
+        assert!(!insp.font_counts.contains_key("KaiTi"));
+        assert!(!insp.font_counts.contains_key("FallbackFont"));
     }
 }
