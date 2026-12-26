@@ -1,6 +1,7 @@
 mod atomic;
 pub mod scaffold;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
@@ -190,7 +191,10 @@ pub struct DocxPackage {
     source: PackageSource,
     raw_entry_names: Option<Vec<String>>,
     has_non_normalized_names: bool,
+    has_duplicate_entries: bool,
     original_order: Vec<String>,
+    dir_entries: Vec<String>,
+    dir_index: HashMap<String, usize>,
     entry_index: HashMap<String, usize>,
     modified_parts: BTreeMap<String, Vec<u8>>,
     removed_parts: BTreeSet<String>,
@@ -291,10 +295,8 @@ fn validate_archive_entry_name(raw_name: &str, is_dir: bool) -> Result<String, P
     }
     let norm = normalize_part_name(raw_name);
     if is_dir && norm.ends_with('/') {
-        let stripped = norm.trim_end_matches('/');
-        if !stripped.is_empty() {
-            validate_part_name(stripped)?;
-        }
+        let stripped = norm.strip_suffix('/').unwrap_or(&norm);
+        validate_part_name(stripped)?;
         return Ok(norm);
     }
     validate_part_name(&norm)
@@ -339,18 +341,19 @@ pub fn resolve_rel_target_checked(rels_part: &str, target: &str) -> Result<Strin
     };
 
     let rel_raw = target.trim_start_matches('/');
-    if rel_raw.is_empty() || rel_raw.ends_with('/') {
+    if rel_raw.is_empty() || rel_raw.ends_with('/') || rel_raw == "." || rel_raw.ends_with("/.") {
         return Err(PkgError::InvalidPartName(format!(
             "relationship target '{target}' in '{rels_part}' is empty or ends with '/'"
         )));
     }
     for seg in rel_raw.split('/') {
         match seg {
-            "" | "." => {
+            "" => {
                 return Err(PkgError::InvalidPartName(format!(
                     "relationship target '{target}' in '{rels_part}' contains invalid segment '{seg}'"
                 )));
             }
+            "." => {}
             ".." => {
                 if stack.pop().is_none() {
                     return Err(PkgError::InvalidPartName(format!(
@@ -381,7 +384,192 @@ struct EocdSummary {
     file_len: u64,
     entry_count: u64,
     cd_size: u64,
-    cd_offset: u64,
+    cd_abs_offset: u64,
+}
+
+fn probe_magic_at<R: Read + Seek>(
+    reader: &mut R,
+    pos: u64,
+    magic: &[u8; 4],
+) -> Result<bool, PkgError> {
+    reader.seek(SeekFrom::Start(pos))?;
+    let mut sig = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < sig.len() {
+        let n = reader.read(&mut sig[filled..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        filled += n;
+    }
+    Ok(&sig == magic)
+}
+
+fn try_read_z64_eocd_at<R: Read + Seek>(
+    reader: &mut R,
+    pos: u64,
+    locator64_abs: u64,
+    exact_end: bool,
+) -> Result<Option<(u64, u64, u64, u64)>, PkgError> {
+    if pos.saturating_add(56) > locator64_abs {
+        return Ok(None);
+    }
+    reader.seek(SeekFrom::Start(pos))?;
+    let mut z64 = [0u8; 56];
+    reader.read_exact(&mut z64)?;
+    if z64[0..4] != [0x50, 0x4b, 0x06, 0x06] {
+        return Ok(None);
+    }
+    let record_size = u64::from_le_bytes(z64[4..12].try_into().unwrap_or([0; 8]));
+    let Some(total_len) = 12u64.checked_add(record_size) else {
+        return Ok(None);
+    };
+    let Some(end_pos) = pos.checked_add(total_len) else {
+        return Ok(None);
+    };
+    if (exact_end && end_pos != locator64_abs) || end_pos > locator64_abs {
+        return Ok(None);
+    }
+    let entry_count = u64::from_le_bytes(z64[32..40].try_into().unwrap_or([0; 8]));
+    let cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
+    let cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
+    Ok(Some((pos, entry_count, cd_size, cd_offset)))
+}
+
+fn find_z64_eocd<R: Read + Seek>(
+    reader: &mut R,
+    z64_rel_off: u64,
+    locator64_abs: u64,
+) -> Result<Option<(u64, u64, u64, u64)>, PkgError> {
+    // 1. Standard 56-byte ZIP64 EOCD immediately preceding the locator (works for any SFX offset).
+    if let Some(abutting) = locator64_abs.checked_sub(56) {
+        if abutting >= z64_rel_off {
+            if let Some(found) = try_read_z64_eocd_at(reader, abutting, locator64_abs, true)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    // 2. Zero-offset (non-SFX) direct lookup.
+    if let Some(found) = try_read_z64_eocd_at(reader, z64_rel_off, locator64_abs, false)? {
+        return Ok(Some(found));
+    }
+    // 3. Bounded backwards scan for extensible ZIP64 EOCD + SFX offset.
+    const SCAN_WINDOW: u64 = 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let scan_floor = z64_rel_off.max(locator64_abs.saturating_sub(SCAN_WINDOW));
+    let mut chunk_end = locator64_abs;
+    let mut buf = Vec::new();
+    while chunk_end > scan_floor.saturating_add(55) {
+        let chunk_start = chunk_end.saturating_sub(CHUNK_SIZE as u64).max(scan_floor);
+        let read_len = usize::try_from(chunk_end - chunk_start).unwrap_or(CHUNK_SIZE);
+        buf.resize(read_len, 0);
+        reader.seek(SeekFrom::Start(chunk_start))?;
+        reader.read_exact(&mut buf)?;
+        if buf.len() >= 4 {
+            for idx in (0..=buf.len() - 4).rev() {
+                if buf[idx..idx + 4] == [0x50, 0x4b, 0x06, 0x06] {
+                    let cand = chunk_start + u64::try_from(idx).unwrap_or(0);
+                    if let Some(found) = try_read_z64_eocd_at(reader, cand, locator64_abs, true)? {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+        }
+        if chunk_start == scan_floor {
+            break;
+        }
+        chunk_end = chunk_start.saturating_add(3).min(chunk_end);
+    }
+    Ok(None)
+}
+
+fn probe_cd_start_valid<R: Read + Seek>(
+    reader: &mut R,
+    cand: u64,
+    eocd_abs: u64,
+    cd_size: u64,
+) -> Result<bool, PkgError> {
+    const CDFH_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    if cd_size < 46 || cand.saturating_add(cd_size) > eocd_abs {
+        return Ok(false);
+    }
+    reader.seek(SeekFrom::Start(cand))?;
+    let mut hdr = [0u8; 46];
+    let mut filled = 0usize;
+    while filled < hdr.len() {
+        let n = reader.read(&mut hdr[filled..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        filled += n;
+    }
+    if hdr[0..4] != CDFH_SIG {
+        return Ok(false);
+    }
+    let fname_len = u64::from(u16::from_le_bytes([hdr[28], hdr[29]]));
+    let extra_len = u64::from(u16::from_le_bytes([hdr[30], hdr[31]]));
+    let comment_len = u64::from(u16::from_le_bytes([hdr[32], hdr[33]]));
+    let entry_len = 46u64 + fname_len + extra_len + comment_len;
+    if entry_len > cd_size {
+        return Ok(false);
+    }
+    if entry_len < cd_size {
+        return probe_magic_at(reader, cand + entry_len, &CDFH_SIG);
+    }
+    Ok(true)
+}
+
+fn find_cd_abs_offset<R: Read + Seek>(
+    reader: &mut R,
+    eocd_abs: u64,
+    cd_offset_rel: u64,
+    cd_size: u64,
+) -> Result<u64, PkgError> {
+    const CDFH_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const SCAN_WINDOW: u64 = 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+    if cd_size == 0 {
+        return Ok(cd_offset_rel.min(eocd_abs));
+    }
+    if let Some(abutting) = eocd_abs.checked_sub(cd_size) {
+        if abutting >= cd_offset_rel && probe_cd_start_valid(reader, abutting, eocd_abs, cd_size)? {
+            return Ok(abutting);
+        }
+    }
+    if cd_offset_rel.saturating_add(cd_size) <= eocd_abs
+        && probe_cd_start_valid(reader, cd_offset_rel, eocd_abs, cd_size)?
+    {
+        return Ok(cd_offset_rel);
+    }
+    // Bounded backwards scan from `eocd_abs - cd_size` down to `max(cd_offset_rel, max_start - 1 MiB)`.
+    // Scanning backwards handles arbitrary-size SFX stubs with padding/ZIP64 trailers and avoids
+    // false hits on embedded ZIPs inside `word/embeddings/`.
+    let max_start = eocd_abs.saturating_sub(cd_size);
+    let scan_floor = cd_offset_rel.max(max_start.saturating_sub(SCAN_WINDOW));
+    let mut chunk_end = max_start.saturating_add(4).min(eocd_abs);
+    let mut buf = Vec::new();
+    while chunk_end > scan_floor.saturating_add(3) {
+        let chunk_start = chunk_end.saturating_sub(CHUNK_SIZE as u64).max(scan_floor);
+        let read_len = usize::try_from(chunk_end - chunk_start).unwrap_or(CHUNK_SIZE);
+        buf.resize(read_len, 0);
+        reader.seek(SeekFrom::Start(chunk_start))?;
+        reader.read_exact(&mut buf)?;
+        if buf.len() >= 4 {
+            for idx in (0..=buf.len() - 4).rev() {
+                if buf[idx..idx + 4] == CDFH_SIG {
+                    let cand = chunk_start + u64::try_from(idx).unwrap_or(0);
+                    if cand <= max_start && probe_cd_start_valid(reader, cand, eocd_abs, cd_size)? {
+                        return Ok(cand);
+                    }
+                }
+            }
+        }
+        if chunk_start == scan_floor {
+            break;
+        }
+        chunk_end = chunk_start.saturating_add(3).min(chunk_end);
+    }
+    Ok(cd_offset_rel)
 }
 
 fn read_eocd_summary<R: Read + Seek>(reader: &mut R) -> Result<Option<EocdSummary>, PkgError> {
@@ -390,8 +578,8 @@ fn read_eocd_summary<R: Read + Seek>(reader: &mut R) -> Result<Option<EocdSummar
         return Ok(None);
     }
 
-    let tail_len = file_len.min(22 + 65_535) as usize;
-    let tail_start = file_len - tail_len as u64;
+    let tail_len = usize::try_from(file_len.min(22 + 65_535)).unwrap_or(22 + 65_535);
+    let tail_start = file_len - u64::try_from(tail_len).unwrap_or(0);
     reader.seek(SeekFrom::Start(tail_start))?;
     let mut tail = vec![0u8; tail_len];
     reader.read_exact(&mut tail)?;
@@ -399,7 +587,7 @@ fn read_eocd_summary<R: Read + Seek>(reader: &mut R) -> Result<Option<EocdSummar
     let mut eocd_pos = None;
     for pos in (0..=tail_len - 22).rev() {
         if tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
-            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            let comment_len = usize::from(u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]));
             if pos + 22 + comment_len == tail_len {
                 eocd_pos = Some(pos);
                 break;
@@ -411,56 +599,67 @@ fn read_eocd_summary<R: Read + Seek>(reader: &mut R) -> Result<Option<EocdSummar
         return Ok(None);
     };
 
-    let mut entry_count = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u64;
-    let mut cd_size = u32::from_le_bytes([
+    let mut entry_count = u64::from(u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]));
+    let mut cd_size = u64::from(u32::from_le_bytes([
         tail[pos + 12],
         tail[pos + 13],
         tail[pos + 14],
         tail[pos + 15],
-    ]) as u64;
-    let mut cd_offset = u32::from_le_bytes([
+    ]));
+    let mut cd_offset = u64::from(u32::from_le_bytes([
         tail[pos + 16],
         tail[pos + 17],
         tail[pos + 18],
         tail[pos + 19],
-    ]) as u64;
+    ]));
 
-    if entry_count == u16::MAX as u64 || cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64
-    {
-        let eocd_abs = tail_start + pos as u64;
-        if eocd_abs >= 20 {
-            reader.seek(SeekFrom::Start(eocd_abs - 20))?;
-            let mut loc = [0u8; 20];
-            reader.read_exact(&mut loc)?;
-            if loc[0..4] == [0x50, 0x4b, 0x06, 0x07] {
-                let z64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap_or([0; 8]));
-                if z64_off.saturating_add(56) <= file_len {
-                    reader.seek(SeekFrom::Start(z64_off))?;
-                    let mut z64 = [0u8; 56];
-                    reader.read_exact(&mut z64)?;
-                    if z64[0..4] == [0x50, 0x4b, 0x06, 0x06] {
-                        if entry_count == u16::MAX as u64 {
-                            entry_count =
-                                u64::from_le_bytes(z64[32..40].try_into().unwrap_or([0; 8]));
-                        }
-                        if cd_size == u32::MAX as u64 {
-                            cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
-                        }
-                        if cd_offset == u32::MAX as u64 {
-                            cd_offset =
-                                u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
-                        }
-                    }
+    let eocd_abs = tail_start + u64::try_from(pos).unwrap_or(0);
+    let mut base_offset: Option<u64> = None;
+
+    // Always probe for a ZIP64 EOCD Locator immediately before EOCD, even if EOCD32 fields are
+    // below sentinel thresholds (e.g., ZIP64 archives with an SFX stub and < 65535 entries).
+    if let Some(locator64_abs) = eocd_abs.checked_sub(20) {
+        reader.seek(SeekFrom::Start(locator64_abs))?;
+        let mut loc = [0u8; 20];
+        reader.read_exact(&mut loc)?;
+        if loc[0..4] == [0x50, 0x4b, 0x06, 0x07] {
+            let z64_rel_off = u64::from_le_bytes(loc[8..16].try_into().unwrap_or([0; 8]));
+            if let Some((z64_abs, z64_entries, z64_cd_size, z64_cd_offset)) =
+                find_z64_eocd(reader, z64_rel_off, locator64_abs)?
+            {
+                if let Some(shift) = z64_abs.checked_sub(z64_rel_off) {
+                    base_offset = Some(shift);
+                }
+                if entry_count == u64::from(u16::MAX) {
+                    entry_count = z64_entries;
+                }
+                if cd_size == u64::from(u32::MAX) {
+                    cd_size = z64_cd_size;
+                }
+                if cd_offset == u64::from(u32::MAX) {
+                    cd_offset = z64_cd_offset;
                 }
             }
         }
     }
 
+    let cd_abs_offset = match base_offset {
+        Some(shift) => {
+            let cand = shift.saturating_add(cd_offset);
+            if cd_size == 0 || probe_cd_start_valid(reader, cand, eocd_abs, cd_size)? {
+                cand
+            } else {
+                find_cd_abs_offset(reader, eocd_abs, cd_offset, cd_size)?
+            }
+        }
+        None => find_cd_abs_offset(reader, eocd_abs, cd_offset, cd_size)?,
+    };
+
     Ok(Some(EocdSummary {
         file_len,
         entry_count,
         cd_size,
-        cd_offset,
+        cd_abs_offset,
     }))
 }
 
@@ -470,6 +669,13 @@ fn max_cd_bytes_for_limits(limits: &PackageLimits) -> u64 {
         .saturating_mul(4096)
         .max(1024 * 1024)
         .min(MAX_CD_BYTES)
+}
+
+pub(crate) fn max_backup_archive_bytes(limits: &PackageLimits) -> u64 {
+    limits
+        .max_total_uncompressed_bytes
+        .saturating_add(max_cd_bytes_for_limits(limits))
+        .saturating_add(64 * 1024 * 1024)
 }
 
 fn preflight_eocd_limits<R: Read + Seek>(
@@ -495,6 +701,85 @@ fn preflight_eocd_limits<R: Read + Seek>(
     Ok(())
 }
 
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn decode_cp437_cow(raw: &[u8]) -> Cow<'_, str> {
+    #[rustfmt::skip]
+    const CP437_HIGH: [char; 128] = [
+        '\u{00c7}', '\u{00fc}', '\u{00e9}', '\u{00e2}', '\u{00e4}', '\u{00e0}', '\u{00e5}', '\u{00e7}',
+        '\u{00ea}', '\u{00eb}', '\u{00e8}', '\u{00ef}', '\u{00ee}', '\u{00ec}', '\u{00c4}', '\u{00c5}',
+        '\u{00c9}', '\u{00e6}', '\u{00c6}', '\u{00f4}', '\u{00f6}', '\u{00f2}', '\u{00fb}', '\u{00f9}',
+        '\u{00ff}', '\u{00d6}', '\u{00dc}', '\u{00a2}', '\u{00a3}', '\u{00a5}', '\u{20a7}', '\u{0192}',
+        '\u{00e1}', '\u{00ed}', '\u{00f3}', '\u{00fa}', '\u{00f1}', '\u{00d1}', '\u{00aa}', '\u{00ba}',
+        '\u{00bf}', '\u{2310}', '\u{00ac}', '\u{00bd}', '\u{00bc}', '\u{00a1}', '\u{00ab}', '\u{00bb}',
+        '\u{2591}', '\u{2592}', '\u{2593}', '\u{2502}', '\u{2524}', '\u{2561}', '\u{2562}', '\u{2556}',
+        '\u{2555}', '\u{2563}', '\u{2551}', '\u{2557}', '\u{255d}', '\u{255c}', '\u{255b}', '\u{2510}',
+        '\u{2514}', '\u{2534}', '\u{252c}', '\u{251c}', '\u{2500}', '\u{253c}', '\u{255e}', '\u{255f}',
+        '\u{255a}', '\u{2554}', '\u{2569}', '\u{2566}', '\u{2560}', '\u{2550}', '\u{256c}', '\u{2567}',
+        '\u{2568}', '\u{2564}', '\u{2565}', '\u{2559}', '\u{2558}', '\u{2552}', '\u{2553}', '\u{256b}',
+        '\u{256a}', '\u{2518}', '\u{250c}', '\u{2588}', '\u{2584}', '\u{258c}', '\u{2590}', '\u{2580}',
+        '\u{03b1}', '\u{00df}', '\u{0393}', '\u{03c0}', '\u{03a3}', '\u{03c3}', '\u{00b5}', '\u{03c4}',
+        '\u{03a6}', '\u{0398}', '\u{03a9}', '\u{03b4}', '\u{221e}', '\u{03c6}', '\u{03b5}', '\u{2229}',
+        '\u{2261}', '\u{00b1}', '\u{2265}', '\u{2264}', '\u{2320}', '\u{2321}', '\u{00f7}', '\u{2248}',
+        '\u{00b0}', '\u{2219}', '\u{00b7}', '\u{221a}', '\u{207f}', '\u{00b2}', '\u{25a0}', '\u{00a0}',
+    ];
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return Cow::Borrowed(utf8);
+    }
+    let decoded: String = raw
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                char::from(b)
+            } else {
+                CP437_HIGH[usize::from(b - 0x80)]
+            }
+        })
+        .collect();
+    Cow::Owned(decoded)
+}
+
+fn decode_cd_entry_name<'a>(raw_name: &'a [u8], extra: &'a [u8]) -> Cow<'a, str> {
+    const INFOZIP_UNICODE_PATH_ID: u16 = 0x7075;
+    let mut name_crc: Option<u32> = None;
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let data_len = usize::from(u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]));
+        let data_start = pos + 4;
+        let Some(data_end) = data_start.checked_add(data_len) else {
+            break;
+        };
+        if data_end > extra.len() {
+            break;
+        }
+        if header_id == INFOZIP_UNICODE_PATH_ID && data_len >= 5 {
+            let block = &extra[data_start..data_end];
+            if block[0] == 1 {
+                let expected_crc = u32::from_le_bytes([block[1], block[2], block[3], block[4]]);
+                let actual_crc = *name_crc.get_or_insert_with(|| crc32_ieee(raw_name));
+                if expected_crc == actual_crc {
+                    if let Ok(unicode_name) = std::str::from_utf8(&block[5..]) {
+                        return Cow::Borrowed(unicode_name);
+                    }
+                }
+            }
+        }
+        pos = data_end;
+    }
+    decode_cp437_cow(raw_name)
+}
+
 fn read_raw_cd_entry_names<R: Read + Seek>(
     reader: &mut R,
     limits: &PackageLimits,
@@ -502,7 +787,8 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
     let Some(summary) = read_eocd_summary(reader)? else {
         return Ok(Vec::new());
     };
-    if summary.cd_size == 0 || summary.cd_offset.saturating_add(summary.cd_size) > summary.file_len
+    if summary.cd_size == 0
+        || summary.cd_abs_offset.saturating_add(summary.cd_size) > summary.file_len
     {
         return Ok(Vec::new());
     }
@@ -513,9 +799,15 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
             summary.cd_size, max_cd_for_limits
         )));
     }
+    let Ok(cd_size_usize) = usize::try_from(summary.cd_size) else {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "central directory size {} bytes overflows platform usize",
+            summary.cd_size
+        )));
+    };
 
-    reader.seek(SeekFrom::Start(summary.cd_offset))?;
-    let mut cd_buf = vec![0u8; summary.cd_size as usize];
+    reader.seek(SeekFrom::Start(summary.cd_abs_offset))?;
+    let mut cd_buf = vec![0u8; cd_size_usize];
     reader.read_exact(&mut cd_buf)?;
 
     let mut names = Vec::new();
@@ -530,26 +822,68 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
                 limits.max_entries
             )));
         }
-        let fname_len = u16::from_le_bytes([cd_buf[cursor + 28], cd_buf[cursor + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([cd_buf[cursor + 30], cd_buf[cursor + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([cd_buf[cursor + 32], cd_buf[cursor + 33]]) as usize;
+        let version_made_by_os = cd_buf[cursor + 5];
+        let external_attrs = u32::from_le_bytes([
+            cd_buf[cursor + 38],
+            cd_buf[cursor + 39],
+            cd_buf[cursor + 40],
+            cd_buf[cursor + 41],
+        ]);
+        let fname_len = usize::from(u16::from_le_bytes([
+            cd_buf[cursor + 28],
+            cd_buf[cursor + 29],
+        ]));
+        let extra_len = usize::from(u16::from_le_bytes([
+            cd_buf[cursor + 30],
+            cd_buf[cursor + 31],
+        ]));
+        let comment_len = usize::from(u16::from_le_bytes([
+            cd_buf[cursor + 32],
+            cd_buf[cursor + 33],
+        ]));
         let name_start = cursor + 46;
         let name_end = name_start + fname_len;
         if name_end > cd_buf.len() {
             break;
         }
-        let raw_name = String::from_utf8_lossy(&cd_buf[name_start..name_end]);
-        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let extra_end = name_end.saturating_add(extra_len).min(cd_buf.len());
+        let raw_name =
+            decode_cd_entry_name(&cd_buf[name_start..name_end], &cd_buf[name_end..extra_end]);
+        let is_attr_dir = match version_made_by_os {
+            0 => (external_attrs & 0x10) != 0,
+            _ => ((external_attrs >> 16) & 0o170_000) == 0o040_000,
+        };
+        let is_dir = is_attr_dir || raw_name.ends_with('/') || raw_name.ends_with('\\');
         names.push(validate_archive_entry_name(&raw_name, is_dir)?);
-        cursor = name_end + extra_len + comment_len;
+        cursor = name_end
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
     }
     Ok(names)
+}
+
+fn is_zip_entry_dir<R: Read>(raw_file: &zip::read::ZipFile<'_, R>, raw_name: &str) -> bool {
+    raw_file.is_dir()
+        || raw_name.ends_with('/')
+        || raw_name.ends_with('\\')
+        || raw_file
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170_000) == 0o040_000)
+}
+
+struct EntryIndexBuild {
+    original_order: Vec<String>,
+    dir_entries: Vec<String>,
+    dir_index: HashMap<String, usize>,
+    entry_index: HashMap<String, usize>,
+    has_non_normalized_names: bool,
+    has_duplicate_entries: bool,
 }
 
 fn build_entry_index<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     limits: &PackageLimits,
-) -> Result<(Vec<String>, HashMap<String, usize>, bool), PkgError> {
+) -> Result<EntryIndexBuild, PkgError> {
     const RATIO_MIN_BYTES: u64 = 1024 * 1024;
     let len = archive.len();
     if len > limits.max_entries {
@@ -559,15 +893,21 @@ fn build_entry_index<R: Read + Seek>(
         )));
     }
     let mut original_order = Vec::with_capacity(len);
+    let mut dir_entries = Vec::new();
+    let mut dir_index = HashMap::new();
     let mut entry_index = HashMap::with_capacity(len);
+    let mut exact_file_seen = HashSet::with_capacity(len);
+    let mut exact_dir_seen = HashSet::new();
+    let mut seen_all = HashSet::with_capacity(len);
     let mut has_non_normalized_names = false;
+    let mut has_duplicate_entries = false;
     let mut total_uncompressed = 0u64;
     for i in 0..len {
         let raw_file = archive.by_index_raw(i)?;
         let uncompressed = raw_file.size();
         let compressed = raw_file.compressed_size();
         let raw_name = raw_file.name()?;
-        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let is_dir = is_zip_entry_dir(&raw_file, &raw_name);
         let norm = validate_archive_entry_name(&raw_name, is_dir)?;
         if raw_name != norm {
             has_non_normalized_names = true;
@@ -595,10 +935,34 @@ fn build_entry_index<R: Read + Seek>(
             )));
         }
 
-        entry_index.entry(norm.clone()).or_insert(i);
-        original_order.push(norm);
+        if !seen_all.insert(norm.clone()) {
+            has_duplicate_entries = true;
+        }
+
+        if is_dir {
+            if raw_name == norm && exact_dir_seen.insert(norm.clone()) {
+                dir_index.insert(norm.clone(), i);
+            } else {
+                dir_index.entry(norm.clone()).or_insert(i);
+            }
+            dir_entries.push(norm);
+        } else {
+            if raw_name == norm && exact_file_seen.insert(norm.clone()) {
+                entry_index.insert(norm.clone(), i);
+            } else {
+                entry_index.entry(norm.clone()).or_insert(i);
+            }
+            original_order.push(norm);
+        }
     }
-    Ok((original_order, entry_index, has_non_normalized_names))
+    Ok(EntryIndexBuild {
+        original_order,
+        dir_entries,
+        dir_index,
+        entry_index,
+        has_non_normalized_names,
+        has_duplicate_entries,
+    })
 }
 
 fn read_bounded_zip_entry<R: Read>(
@@ -674,27 +1038,215 @@ fn read_prefixes_from_archive<R: Read + Seek>(
 struct IndexedArchive {
     raw_entry_names: Option<Vec<String>>,
     has_non_normalized_names: bool,
+    has_duplicate_entries: bool,
     original_order: Vec<String>,
+    dir_entries: Vec<String>,
+    dir_index: HashMap<String, usize>,
     entry_index: HashMap<String, usize>,
 }
 
-fn check_ole2_encrypted_header<R: Read + Seek>(reader: &mut R) -> Result<(), PkgError> {
-    const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-    reader.seek(SeekFrom::Start(0))?;
-    let mut buf = [0u8; 8];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let n = reader.read(&mut buf[filled..])?;
-        if n == 0 {
+enum Ole2Probe {
+    NotOle2,
+    Encrypted,
+    UnencryptedCfb,
+}
+
+fn cfb_dir_entry_name_matches_encrypted(entry: &[u8]) -> Option<bool> {
+    if entry.len() < 128 {
+        return None;
+    }
+    let obj_type = entry[66];
+    if !matches!(obj_type, 1 | 2 | 5) {
+        return None;
+    }
+    let name_len = usize::from(u16::from_le_bytes([entry[64], entry[65]]));
+    if !(2..=64).contains(&name_len) || name_len % 2 != 0 {
+        return None;
+    }
+    let mut name_utf16 = Vec::with_capacity(name_len / 2);
+    for pair in entry[..name_len].chunks_exact(2) {
+        let code = u16::from_le_bytes([pair[0], pair[1]]);
+        if code == 0 {
             break;
         }
+        name_utf16.push(code);
+    }
+    let decoded = String::from_utf16(&name_utf16).ok()?;
+    let is_enc = decoded.eq_ignore_ascii_case("EncryptedPackage")
+        || decoded.eq_ignore_ascii_case("EncryptionInfo");
+    Some(is_enc)
+}
+
+fn resolve_cfb_fat_sector<R: Read + Seek>(
+    reader: &mut R,
+    sector_size: usize,
+    inline_difat: &[u32; 109],
+    first_difat_sector: u32,
+    num_difat_sectors: u32,
+    fat_idx: usize,
+) -> Option<u32> {
+    const SPECIAL_SECTOR: u32 = 0xFFFF_FFFC;
+    if let Some(&sec) = inline_difat.get(fat_idx) {
+        return (sec < SPECIAL_SECTOR).then_some(sec);
+    }
+    let entries_per_difat = (sector_size / 4).checked_sub(1)?;
+    if entries_per_difat == 0 {
+        return None;
+    }
+    let rem = fat_idx - inline_difat.len();
+    let hop = rem / entries_per_difat;
+    let slot = rem % entries_per_difat;
+    let max_hops = usize::try_from(num_difat_sectors)
+        .unwrap_or(usize::MAX)
+        .min(256);
+    if hop >= max_hops {
+        return None;
+    }
+
+    let sector_bytes_u64 = u64::try_from(sector_size).ok()?;
+    let mut cur_difat = first_difat_sector;
+    let mut visited = HashSet::new();
+    for step in 0..=hop {
+        if cur_difat >= SPECIAL_SECTOR || !visited.insert(cur_difat) {
+            return None;
+        }
+        let sec_base = (u64::from(cur_difat) + 1).checked_mul(sector_bytes_u64)?;
+        if step == hop {
+            let slot_off = sec_base.checked_add(u64::try_from(slot * 4).ok()?)?;
+            reader.seek(SeekFrom::Start(slot_off)).ok()?;
+            let mut bytes = [0u8; 4];
+            reader.read_exact(&mut bytes).ok()?;
+            let fat_sec = u32::from_le_bytes(bytes);
+            return (fat_sec < SPECIAL_SECTOR).then_some(fat_sec);
+        }
+        let next_off = sec_base.checked_add(u64::try_from(entries_per_difat * 4).ok()?)?;
+        reader.seek(SeekFrom::Start(next_off)).ok()?;
+        let mut next_bytes = [0u8; 4];
+        reader.read_exact(&mut next_bytes).ok()?;
+        cur_difat = u32::from_le_bytes(next_bytes);
+    }
+    None
+}
+
+fn inspect_ole2_cfb_encryption<R: Read + Seek>(reader: &mut R) -> Result<Ole2Probe, PkgError> {
+    const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    const SPECIAL_SECTOR: u32 = 0xFFFF_FFFC;
+    const MAX_DIR_SECTORS: usize = 256;
+
+    reader.seek(SeekFrom::Start(0))?;
+    let mut hdr = [0u8; 512];
+    let mut filled = 0usize;
+    while filled < hdr.len() {
+        let n = match reader.read(&mut hdr[filled..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
         filled += n;
     }
-    reader.seek(SeekFrom::Start(0))?;
-    if filled == buf.len() && buf == OLE2_MAGIC {
-        return Err(PkgError::EncryptedPackage);
+    if filled < 8 || hdr[..8] != OLE2_MAGIC {
+        return Ok(Ole2Probe::NotOle2);
     }
-    Ok(())
+    if filled < 512 {
+        return Ok(Ole2Probe::Encrypted);
+    }
+
+    let major = u16::from_le_bytes([hdr[26], hdr[27]]);
+    let byte_order = u16::from_le_bytes([hdr[28], hdr[29]]);
+    let sector_shift = u16::from_le_bytes([hdr[30], hdr[31]]);
+    let sector_size: usize = match (major, sector_shift) {
+        (3, 9) => 512,
+        (4, 12) => 4096,
+        _ => return Ok(Ole2Probe::Encrypted),
+    };
+    if byte_order != 0xFFFE {
+        return Ok(Ole2Probe::Encrypted);
+    }
+
+    let first_dir_sector = u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]]);
+    if first_dir_sector >= SPECIAL_SECTOR {
+        return Ok(Ole2Probe::Encrypted);
+    }
+    let first_difat_sector = u32::from_le_bytes([hdr[68], hdr[69], hdr[70], hdr[71]]);
+    let num_difat_sectors = u32::from_le_bytes([hdr[72], hdr[73], hdr[74], hdr[75]]);
+
+    let mut difat = [0xFFFF_FFFFu32; 109];
+    for (idx, chunk) in hdr[76..512].chunks_exact(4).enumerate() {
+        difat[idx] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+
+    let mut sector_buf = vec![0u8; sector_size];
+    let mut visited = HashSet::new();
+    let mut cur_sector = first_dir_sector;
+    let mut saw_valid_entry = false;
+    let entries_per_fat = sector_size / 4;
+
+    for _ in 0..MAX_DIR_SECTORS {
+        if cur_sector >= SPECIAL_SECTOR || !visited.insert(cur_sector) {
+            break;
+        }
+        let Some(offset) =
+            (u64::from(cur_sector) + 1).checked_mul(u64::try_from(sector_size).unwrap_or(512))
+        else {
+            break;
+        };
+        reader.seek(SeekFrom::Start(offset))?;
+        if reader.read_exact(&mut sector_buf).is_err() {
+            break;
+        }
+        for entry in sector_buf.chunks_exact(128) {
+            if let Some(is_enc) = cfb_dir_entry_name_matches_encrypted(entry) {
+                saw_valid_entry = true;
+                if is_enc {
+                    return Ok(Ole2Probe::Encrypted);
+                }
+            }
+        }
+
+        let Ok(cur_usize) = usize::try_from(cur_sector) else {
+            break;
+        };
+        let fat_idx = cur_usize / entries_per_fat;
+        let in_fat = cur_usize % entries_per_fat;
+        let Some(fat_sector) = resolve_cfb_fat_sector(
+            reader,
+            sector_size,
+            &difat,
+            first_difat_sector,
+            num_difat_sectors,
+            fat_idx,
+        ) else {
+            break;
+        };
+        let Some(fat_sec_off) = (u64::from(fat_sector) + 1)
+            .checked_mul(u64::try_from(sector_size).unwrap_or(512))
+            .and_then(|base| base.checked_add(u64::try_from(in_fat * 4).unwrap_or(0)))
+        else {
+            break;
+        };
+        reader.seek(SeekFrom::Start(fat_sec_off))?;
+        let mut next_bytes = [0u8; 4];
+        if reader.read_exact(&mut next_bytes).is_err() {
+            break;
+        }
+        cur_sector = u32::from_le_bytes(next_bytes);
+    }
+
+    if saw_valid_entry {
+        Ok(Ole2Probe::UnencryptedCfb)
+    } else {
+        Ok(Ole2Probe::Encrypted)
+    }
+}
+
+fn check_ole2_encrypted_header<R: Read + Seek>(reader: &mut R) -> Result<(), PkgError> {
+    let probe = inspect_ole2_cfb_encryption(reader)?;
+    reader.seek(SeekFrom::Start(0))?;
+    match probe {
+        Ole2Probe::Encrypted => Err(PkgError::EncryptedPackage),
+        Ole2Probe::NotOle2 | Ole2Probe::UnencryptedCfb => Ok(()),
+    }
 }
 
 fn open_archive_with_limits<R: Read + Seek>(
@@ -706,8 +1258,7 @@ fn open_archive_with_limits<R: Read + Seek>(
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = ZipArchive::new(reader)?;
     let has_duplicate_names = archive.metadata().has_duplicate_names();
-    let (original_order, entry_index, has_non_normalized_names) =
-        build_entry_index(&mut archive, limits)?;
+    let built = build_entry_index(&mut archive, limits)?;
     let raw_entry_names = if has_duplicate_names {
         let mut inner = archive.into_inner();
         Some(read_raw_cd_entry_names(&mut inner, limits)?)
@@ -716,9 +1267,12 @@ fn open_archive_with_limits<R: Read + Seek>(
     };
     Ok(IndexedArchive {
         raw_entry_names,
-        has_non_normalized_names,
-        original_order,
-        entry_index,
+        has_non_normalized_names: built.has_non_normalized_names,
+        has_duplicate_entries: built.has_duplicate_entries,
+        original_order: built.original_order,
+        dir_entries: built.dir_entries,
+        dir_index: built.dir_index,
+        entry_index: built.entry_index,
     })
 }
 
@@ -730,8 +1284,8 @@ pub(crate) fn validate_docx_reader<R: Read + Seek>(
     preflight_eocd_limits(&mut reader, limits)?;
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = ZipArchive::new(reader)?;
-    let (_, entry_index, _) = build_entry_index(&mut archive, limits)?;
-    let Some(&doc_idx) = entry_index.get("word/document.xml") else {
+    let built = build_entry_index(&mut archive, limits)?;
+    let Some(&doc_idx) = built.entry_index.get("word/document.xml") else {
         return Err(PkgError::MissingPart("word/document.xml".to_string()));
     };
     let mut doc_entry = archive.by_index(doc_idx)?;
@@ -755,7 +1309,7 @@ fn collect_archive_part_sizes<R: Read + Seek>(
 ) -> Result<(), PkgError> {
     for (name, &idx) in entry_index {
         if !removed_parts.contains(name) && !modified_parts.contains_key(name) {
-            let file = archive.by_index(idx)?;
+            let file = archive.by_index_raw(idx)?;
             sizes.insert(name.clone(), file.size());
         }
     }
@@ -806,7 +1360,10 @@ impl DocxPackage {
             source: PackageSource::File(path),
             raw_entry_names: indexed.raw_entry_names,
             has_non_normalized_names: indexed.has_non_normalized_names,
+            has_duplicate_entries: indexed.has_duplicate_entries,
             original_order: indexed.original_order,
+            dir_entries: indexed.dir_entries,
+            dir_index: indexed.dir_index,
             entry_index: indexed.entry_index,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
@@ -826,7 +1383,10 @@ impl DocxPackage {
             source: PackageSource::Bytes(bytes),
             raw_entry_names: indexed.raw_entry_names,
             has_non_normalized_names: indexed.has_non_normalized_names,
+            has_duplicate_entries: indexed.has_duplicate_entries,
             original_order: indexed.original_order,
+            dir_entries: indexed.dir_entries,
+            dir_index: indexed.dir_index,
             entry_index: indexed.entry_index,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
@@ -1055,20 +1615,33 @@ impl DocxPackage {
     pub fn remove_part(&mut self, name: &str) {
         let norm = normalize_part_name(name);
         self.modified_parts.remove(&norm);
-        self.removed_parts.insert(norm);
+        if self.entry_index.contains_key(&norm) {
+            self.removed_parts.insert(norm);
+        }
+    }
+
+    fn all_archive_names_iter(&self) -> impl Iterator<Item = &str> {
+        let raw_opt = self.raw_entry_names.as_deref();
+        let file_iter = raw_opt
+            .unwrap_or(&self.original_order)
+            .iter()
+            .map(String::as_str);
+        let dir_iter = if raw_opt.is_some() {
+            [].iter()
+        } else {
+            self.dir_entries.iter()
+        }
+        .map(String::as_str);
+        file_iter.chain(dir_iter)
     }
 
     /// Returns normalized ZIP entry names that appear more than once in the raw Central Directory
     /// (excluding entries marked for removal), paired with their occurrence counts.
     pub fn duplicate_zip_entries(&self) -> Vec<(String, usize)> {
-        let source_names = self
-            .raw_entry_names
-            .as_deref()
-            .unwrap_or(&self.original_order);
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for name in source_names {
+        for name in self.all_archive_names_iter() {
             if !self.removed_parts.contains(name) {
-                *counts.entry(name.as_str()).or_insert(0) += 1;
+                *counts.entry(name).or_insert(0) += 1;
             }
         }
         counts
@@ -1080,17 +1653,13 @@ impl DocxPackage {
     /// Returns groups of distinct active entry names that differ only by ASCII letter case
     /// (e.g., `word/media/Image1.png` vs `word/media/image1.png`).
     pub fn case_colliding_zip_entries(&self) -> Vec<Vec<String>> {
-        let source_names = self
-            .raw_entry_names
-            .as_deref()
-            .unwrap_or(&self.original_order);
         let mut by_lower: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for name in source_names {
+        for name in self.all_archive_names_iter() {
             if !self.removed_parts.contains(name) {
                 by_lower
                     .entry(name.to_ascii_lowercase())
                     .or_default()
-                    .insert(name.clone());
+                    .insert(name.to_string());
             }
         }
         for name in self.modified_parts.keys() {
@@ -1122,12 +1691,12 @@ impl DocxPackage {
         match &self.source {
             PackageSource::File(path) => {
                 let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                let file = archive.by_index(idx)?;
+                let file = archive.by_index_raw(idx)?;
                 Ok(file.size())
             }
             PackageSource::Bytes(bytes) => {
                 let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                let file = archive.by_index(idx)?;
+                let file = archive.by_index_raw(idx)?;
                 Ok(file.size())
             }
         }
@@ -1182,17 +1751,36 @@ impl DocxPackage {
     ) -> Result<(usize, usize), PkgError> {
         let mut raw_copied = 0usize;
         let mut rewritten = 0usize;
-        let mut written_names = HashSet::with_capacity(archive.len());
+        let mut written_files = HashSet::with_capacity(archive.len());
+        let mut written_dirs = HashSet::new();
 
         for i in 0..archive.len() {
             let raw_file = archive.by_index_raw(i)?;
             let raw_name = raw_file.name()?;
-            let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+            let is_dir = is_zip_entry_dir(&raw_file, &raw_name);
             let norm = validate_archive_entry_name(&raw_name, is_dir)?;
             if self.removed_parts.contains(&norm) {
                 continue;
             }
-            if !written_names.insert(norm.clone()) {
+            if is_dir {
+                if self.dir_index.get(&norm) != Some(&i)
+                    || self.modified_parts.contains_key(&norm)
+                    || self.entry_index.contains_key(&norm)
+                    || !written_dirs.insert(norm.clone())
+                {
+                    continue;
+                }
+                if raw_name != norm {
+                    writer.raw_copy_file_rename(raw_file, &norm)?;
+                    rewritten += 1;
+                } else {
+                    writer.raw_copy_file(raw_file)?;
+                    raw_copied += 1;
+                }
+                continue;
+            }
+
+            if self.entry_index.get(&norm) != Some(&i) || !written_files.insert(norm.clone()) {
                 continue;
             }
 
@@ -1203,8 +1791,8 @@ impl DocxPackage {
                 writer.start_file(&norm, opts)?;
                 writer.write_all(new_bytes)?;
                 rewritten += 1;
-            } else if raw_name.contains('\\') {
-                // Normalize backslash entry names into valid forward-slash ZIP paths.
+            } else if raw_name != norm {
+                // Normalize backslash or leading-slash entry names into valid OOXML ZIP paths.
                 drop(raw_file);
                 let mut entry = archive.by_index(i)?;
                 let buf = read_bounded_zip_entry(&mut entry, &norm, self.limits.max_part_bytes)?;
@@ -1220,7 +1808,7 @@ impl DocxPackage {
         }
 
         for (name, data) in &self.modified_parts {
-            if !written_names.contains(name.as_str()) && !self.removed_parts.contains(name) {
+            if !written_files.contains(name.as_str()) && !self.removed_parts.contains(name) {
                 let opts =
                     SimpleFileOptions::default().compression_method(compression_for_part(name));
                 writer.start_file(name, opts)?;
@@ -1281,6 +1869,7 @@ impl DocxPackage {
     pub fn has_effective_changes(&self) -> Result<bool, PkgError> {
         if !self.removed_parts.is_empty()
             || self.raw_entry_names.is_some()
+            || self.has_duplicate_entries
             || self.entry_index.len() != self.original_order.len()
             || self.has_non_normalized_names
         {
@@ -1368,12 +1957,6 @@ impl DocxPackage {
         }
 
         let wants_backup = opts.session_backup && sha256_before.is_some();
-        #[cfg(not(windows))]
-        let backup_path = if wants_backup {
-            Some(refresh_session_backup(dest)?)
-        } else {
-            None
-        };
         #[cfg(windows)]
         let windows_backup_target = wants_backup.then(|| session_backup_path(dest));
 
@@ -1386,7 +1969,12 @@ impl DocxPackage {
         }
 
         let tmp_path = atomic::temp_path_for(dest);
-        let write_res = (|| -> Result<(usize, usize, usize, String), PkgError> {
+        #[cfg(not(windows))]
+        type WriteRes = (usize, usize, usize, String, Option<PathBuf>);
+        #[cfg(windows)]
+        type WriteRes = (usize, usize, usize, String);
+
+        let write_res = (|| -> Result<WriteRes, PkgError> {
             let tmp_file = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1400,31 +1988,67 @@ impl DocxPackage {
             let mut buf_writer = zip_writer.finish()?;
             buf_writer.flush()?;
             let mut tmp_file = buf_writer.into_inner().map_err(|e| e.into_error())?;
-            let bytes_written = tmp_file.metadata()?.len() as usize;
+            let bytes_written = usize::try_from(tmp_file.metadata()?.len()).unwrap_or(usize::MAX);
             tmp_file.rewind()?;
             let sha256_after = sha256_reader_hex(&mut tmp_file)?;
             tmp_file.sync_all()?;
             drop(tmp_file);
             // Any read File handle inside `write_to_zip` is already dropped before replacing `dest`.
             #[cfg(not(windows))]
-            atomic::replace_file_cross_platform(&tmp_path, dest)?;
+            let backup_path = if wants_backup {
+                let target_backup = session_backup_path(dest);
+                let backup_tmp = atomic::stage_file_copy_to_temp(dest, &target_backup)?;
+                if let Err(err) = atomic::replace_file_cross_platform(&tmp_path, dest) {
+                    if backup_tmp.exists() {
+                        let _ = fs::remove_file(&backup_tmp);
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = atomic::replace_file_cross_platform(&backup_tmp, &target_backup) {
+                    if backup_tmp.exists() {
+                        let _ = fs::remove_file(&backup_tmp);
+                    }
+                    return Err(err);
+                }
+                Some(target_backup)
+            } else {
+                atomic::replace_file_cross_platform(&tmp_path, dest)?;
+                None
+            };
             #[cfg(windows)]
             atomic::replace_file_with_optional_backup(
                 &tmp_path,
                 dest,
                 windows_backup_target.as_deref(),
             )?;
-            Ok((
-                bytes_written,
-                raw_copied_entries,
-                rewritten_entries,
-                sha256_after,
-            ))
+            #[cfg(not(windows))]
+            {
+                Ok((
+                    bytes_written,
+                    raw_copied_entries,
+                    rewritten_entries,
+                    sha256_after,
+                    backup_path,
+                ))
+            }
+            #[cfg(windows)]
+            {
+                Ok((
+                    bytes_written,
+                    raw_copied_entries,
+                    rewritten_entries,
+                    sha256_after,
+                ))
+            }
         })();
 
         if write_res.is_err() && tmp_path.exists() {
             let _ = fs::remove_file(&tmp_path);
         }
+        #[cfg(not(windows))]
+        let (bytes_written, raw_copied_entries, rewritten_entries, sha256_after, backup_path) =
+            write_res?;
+        #[cfg(windows)]
         let (bytes_written, raw_copied_entries, rewritten_entries, sha256_after) = write_res?;
         #[cfg(windows)]
         let backup_path = windows_backup_target;
@@ -2827,5 +3451,275 @@ mod tests {
 
         pkg.remove_part("word/media/Image1.png");
         assert!(pkg.case_colliding_zip_entries().is_empty());
+    }
+
+    #[test]
+    fn issue_420_validate_archive_entry_name_rejects_double_slashes() {
+        assert!(matches!(
+            validate_archive_entry_name("word/media//", true),
+            Err(PkgError::InvalidPartName(_))
+        ));
+        assert!(matches!(
+            validate_archive_entry_name("word//media/", true),
+            Err(PkgError::InvalidPartName(_))
+        ));
+        assert_eq!(
+            validate_archive_entry_name("word/media/", true).unwrap(),
+            "word/media/"
+        );
+    }
+
+    #[test]
+    fn issue_420_remove_part_nonexistent_is_zero_touch_and_save_atomic_preserves_backup_on_failure()
+    {
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_420_atomic");
+        let dir = _dir_guard.path().to_path_buf();
+
+        // 1. remove_part on nonexistent part is a zero-touch no-op.
+        let target = dir.join("paper.docx");
+        let v1 = build_sample_docx_bytes(&[("word/tag.txt", b"v1", CompressionMethod::Stored)]);
+        fs::write(&target, &v1).unwrap();
+        let mut pkg = DocxPackage::open(&target).unwrap();
+        pkg.remove_part("word/nonexistent.xml");
+        assert!(!pkg.has_effective_changes().unwrap());
+        let rep = pkg.save_atomic(&target, SaveOptions::default()).unwrap();
+        assert_eq!(rep.bytes_written, 0);
+        assert!(!session_backup_path(&target).exists());
+
+        // Adding then removing an in-memory part is also zero-touch.
+        pkg.set_part_bytes("word/temp.xml", b"<x/>".to_vec());
+        pkg.remove_part("word/temp.xml");
+        assert!(!pkg.has_effective_changes().unwrap());
+
+        // 2. save_atomic must NOT clobber existing backup when write_to_zip fails.
+        let src = dir.join("source.docx");
+        let dest = dir.join("dest.docx");
+        let v_dest =
+            build_sample_docx_bytes(&[("word/tag.txt", b"dest", CompressionMethod::Stored)]);
+        let v_backup = build_sample_docx_bytes(&[(
+            "word/tag.txt",
+            b"sentinel-backup",
+            CompressionMethod::Stored,
+        )]);
+        fs::write(&src, &v1).unwrap();
+        fs::write(&dest, &v_dest).unwrap();
+        let backup = session_backup_path(&dest);
+        fs::write(&backup, &v_backup).unwrap();
+
+        let mut broken_pkg = DocxPackage::open(&src).unwrap();
+        broken_pkg.set_part_bytes("word/tag.txt", b"new-content".to_vec());
+        fs::remove_file(&src).unwrap();
+
+        let err = broken_pkg
+            .save_atomic(&dest, SaveOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, PkgError::Io(_)));
+        assert_eq!(fs::read(&dest).unwrap(), v_dest);
+        assert_eq!(fs::read(&backup).unwrap(), v_backup);
+    }
+
+    #[test]
+    fn issue_420_large_sfx_zip64_without_sentinels_and_embedded_cdfh_decoy() {
+        let mut decoy_payload = vec![b'A'; 64];
+        decoy_payload.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        decoy_payload.extend_from_slice(&[0xBB; 64]);
+
+        let mut raw_dup = build_sample_docx_bytes(&[
+            (
+                "word/embeddings/decoy.bin",
+                &decoy_payload,
+                CompressionMethod::Stored,
+            ),
+            ("word/media/dup.png", b"first", CompressionMethod::Stored),
+            ("word/media/duq.png", b"second", CompressionMethod::Stored),
+        ]);
+        let needle = b"word/media/duq.png";
+        let repl = b"word/media/dup.png";
+        for i in 0..=raw_dup.len() - needle.len() {
+            if &raw_dup[i..i + needle.len()] == needle {
+                raw_dup[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+
+        let mut large_sfx_zip32 = vec![0x90u8; 1_200_000];
+        large_sfx_zip32.extend_from_slice(&raw_dup);
+        let pkg32 = DocxPackage::from_bytes(large_sfx_zip32).unwrap();
+        assert_eq!(
+            pkg32.duplicate_zip_entries(),
+            vec![("word/media/dup.png".to_string(), 2)]
+        );
+
+        // Build ZIP64 EOCD + Locator prepended by a >1 MiB SFX stub with decoy PK\x01\x02 in payload.
+        let eocd_off = raw_dup.len() - 22;
+        let cd_size =
+            u32::from_le_bytes(raw_dup[eocd_off + 12..eocd_off + 16].try_into().unwrap()) as u64;
+        let cd_offset =
+            u32::from_le_bytes(raw_dup[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as u64;
+        let entry_count =
+            u16::from_le_bytes(raw_dup[eocd_off + 10..eocd_off + 12].try_into().unwrap()) as u64;
+
+        let mut zip64_body = raw_dup[..eocd_off].to_vec();
+        let z64_rel_off = zip64_body.len() as u64;
+        let mut z64 = [0u8; 56];
+        z64[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        z64[4..12].copy_from_slice(&44u64.to_le_bytes());
+        z64[12..14].copy_from_slice(&45u16.to_le_bytes());
+        z64[14..16].copy_from_slice(&45u16.to_le_bytes());
+        z64[24..32].copy_from_slice(&entry_count.to_le_bytes());
+        z64[32..40].copy_from_slice(&entry_count.to_le_bytes());
+        z64[40..48].copy_from_slice(&cd_size.to_le_bytes());
+        z64[48..56].copy_from_slice(&cd_offset.to_le_bytes());
+        zip64_body.extend_from_slice(&z64);
+
+        let mut loc = [0u8; 20];
+        loc[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        loc[8..16].copy_from_slice(&z64_rel_off.to_le_bytes());
+        loc[16..20].copy_from_slice(&1u32.to_le_bytes());
+        zip64_body.extend_from_slice(&loc);
+
+        // Variant A: EOCD32 has non-sentinel entry_count/cd_size and cd_offset = u32::MAX.
+        let mut zip64_sentinel_off = zip64_body.clone();
+        let mut eocd_sentinel = raw_dup[eocd_off..].to_vec();
+        eocd_sentinel[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        zip64_sentinel_off.extend_from_slice(&eocd_sentinel);
+
+        let sfx_len = 1_200_000usize;
+        let mut large_sfx_zip64 = vec![0x90u8; sfx_len];
+        large_sfx_zip64.extend_from_slice(&zip64_sentinel_off);
+        let pkg64 = DocxPackage::from_bytes(large_sfx_zip64).unwrap();
+        assert_eq!(
+            pkg64.duplicate_zip_entries(),
+            vec![("word/media/dup.png".to_string(), 2)]
+        );
+
+        // Variant B: read_eocd_summary with non-sentinel EOCD32 fields + unadjusted ZIP64+SFX.
+        let mut zip64_no_sentinel = zip64_body;
+        zip64_no_sentinel.extend_from_slice(&raw_dup[eocd_off..]);
+        let mut large_sfx_nosent = vec![0x90u8; sfx_len];
+        large_sfx_nosent.extend_from_slice(&zip64_no_sentinel);
+        let summary = read_eocd_summary(&mut Cursor::new(&large_sfx_nosent))
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.cd_abs_offset, (sfx_len as u64) + cd_offset);
+        assert_eq!(summary.cd_size, cd_size);
+        assert_eq!(summary.entry_count, entry_count);
+    }
+
+    #[test]
+    fn issue_420_cfb_external_difat_chain_detects_encrypted_vs_legacy_doc() {
+        struct SparseSectorReader {
+            sectors: BTreeMap<u64, [u8; 512]>,
+            len: u64,
+            pos: u64,
+        }
+
+        impl Read for SparseSectorReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.len || buf.is_empty() {
+                    return Ok(0);
+                }
+                let sec_idx = self.pos / 512;
+                let off = (self.pos % 512) as usize;
+                let avail = (512 - off)
+                    .min(buf.len())
+                    .min((self.len - self.pos) as usize);
+                if let Some(sec) = self.sectors.get(&sec_idx) {
+                    buf[..avail].copy_from_slice(&sec[off..off + avail]);
+                } else {
+                    buf[..avail].fill(0xFF);
+                }
+                self.pos += avail as u64;
+                Ok(avail)
+            }
+        }
+
+        impl Seek for SparseSectorReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(p) => i128::from(p),
+                    SeekFrom::End(d) => i128::from(self.len) + i128::from(d),
+                    SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+                };
+                if next < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "negative seek",
+                    ));
+                }
+                self.pos = next as u64;
+                Ok(self.pos)
+            }
+        }
+
+        let make_sparse_cfb = |second_dir_stream_name: &str| -> SparseSectorReader {
+            let mut sectors: BTreeMap<u64, [u8; 512]> = BTreeMap::new();
+            // Header at sector index 0 (file offset 0)
+            let mut hdr = [0u8; 512];
+            hdr[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+            hdr[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+            hdr[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+            hdr[30..32].copy_from_slice(&9u16.to_le_bytes());
+            // Put first directory sector at sector 31_000 (requires external DIFAT: fat_idx = 242,
+            // hop 1 in 2nd external DIFAT sector when entries_per_difat = 127).
+            let dir1_hi: u32 = 31_000;
+            let dir2_hi: u32 = 31_001;
+            hdr[48..52].copy_from_slice(&dir1_hi.to_le_bytes());
+            hdr[68..72].copy_from_slice(&1u32.to_le_bytes()); // first_difat_sector = 1
+            hdr[72..76].copy_from_slice(&2u32.to_le_bytes()); // num_difat_sectors = 2
+            for slot in (76..512).step_by(4) {
+                hdr[slot..slot + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            }
+            sectors.insert(0, hdr);
+
+            // External DIFAT sector 1 (file sector 2): next = sector 2
+            let mut difat1 = [0xFFu8; 512];
+            difat1[127 * 4..128 * 4].copy_from_slice(&2u32.to_le_bytes());
+            sectors.insert(2, difat1);
+
+            let mut difat2 = [0xFFu8; 512];
+            // FAT sector for fat_idx=242 sits at sector 5
+            difat2[6 * 4..7 * 4].copy_from_slice(&5u32.to_le_bytes());
+            difat2[127 * 4..128 * 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            sectors.insert(3, difat2);
+
+            // FAT sector 5 (file sector 6): entry (31_000 % 128 = 24) -> dir2_hi; entry 25 -> ENDOFCHAIN
+            let mut fat = [0xFFu8; 512];
+            fat[24 * 4..25 * 4].copy_from_slice(&dir2_hi.to_le_bytes());
+            fat[25 * 4..26 * 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            sectors.insert(6, fat);
+
+            let write_dir_entry = |slot: &mut [u8], name: &str, obj_type: u8| {
+                let utf16: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                for (idx, unit) in utf16.iter().enumerate() {
+                    slot[idx * 2..idx * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+                }
+                slot[64..66].copy_from_slice(&((utf16.len() * 2) as u16).to_le_bytes());
+                slot[66] = obj_type;
+            };
+
+            let mut d1 = [0u8; 512];
+            write_dir_entry(&mut d1[0..128], "Root Entry", 5);
+            write_dir_entry(&mut d1[128..256], "\x06DataSpaces", 1);
+            sectors.insert(u64::from(dir1_hi) + 1, d1);
+
+            let mut d2 = [0u8; 512];
+            write_dir_entry(&mut d2[0..128], second_dir_stream_name, 2);
+            sectors.insert(u64::from(dir2_hi) + 1, d2);
+
+            SparseSectorReader {
+                sectors,
+                len: (u64::from(dir2_hi) + 2) * 512,
+                pos: 0,
+            }
+        };
+
+        let mut enc_reader = make_sparse_cfb("EncryptedPackage");
+        assert!(matches!(
+            check_ole2_encrypted_header(&mut enc_reader),
+            Err(PkgError::EncryptedPackage)
+        ));
+
+        let mut doc_reader = make_sparse_cfb("WordDocument");
+        assert!(check_ole2_encrypted_header(&mut doc_reader).is_ok());
     }
 }

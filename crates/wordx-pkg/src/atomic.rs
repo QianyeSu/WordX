@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -76,15 +76,19 @@ fn try_ficlone_cow(src_f: &fs::File, dst_f: &fs::File) -> bool {
     unsafe { ioctl(dst_f.as_raw_fd(), FICLONE, src_f.as_raw_fd()) == 0 }
 }
 
-/// Refreshes the single rolling session backup from `src` by using APFS
-/// copy-on-write (`clonefile`) on macOS or `ioctl(FICLONE)` reflink on Linux
-/// when available, otherwise streaming through a same-directory writable temp
-/// file (`File::open` + `create_new` + `io::copy` + `sync_all` + atomic replace)
-/// without copying Windows `FILE_ATTRIBUTE_READONLY` onto the temp file and with
-/// zero full-file RAM buffering.
-pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
-    let backup = session_backup_path(src);
-    let parent = backup
+/// Stages a copy of `src` into a same-directory temp file alongside `dst_for_tmp`
+/// using APFS `clonefile` on macOS or Linux `ioctl(FICLONE)` reflink when available,
+/// otherwise streaming through a 64 KiB buffer (`File::open` + `create_new` + `io::copy`
+/// + `sync_all`) without copying Windows `FILE_ATTRIBUTE_READONLY` and with zero
+/// full-file RAM buffering.
+pub(crate) fn stage_file_copy_to_temp(src: &Path, dst_for_tmp: &Path) -> Result<PathBuf, PkgError> {
+    if !fs::metadata(src)?.is_file() {
+        return Err(PkgError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("source path is not a regular file: {}", src.display()),
+        )));
+    }
+    let parent = dst_for_tmp
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -92,15 +96,10 @@ pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
         fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = temp_path_for(&backup);
+    let tmp_path = temp_path_for(dst_for_tmp);
     #[cfg(target_os = "macos")]
     if try_clonefile_cow(src, &tmp_path) {
-        let rep = replace_file_cross_platform(&tmp_path, &backup);
-        if rep.is_err() && tmp_path.exists() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        rep?;
-        return Ok(backup);
+        return Ok(tmp_path);
     }
     #[cfg(target_os = "macos")]
     if tmp_path.exists() {
@@ -129,8 +128,6 @@ pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
             std::io::copy(&mut src_f, &mut dst_f)?;
         }
         dst_f.sync_all()?;
-        drop(dst_f);
-        replace_file_cross_platform(&tmp_path, &backup)?;
         Ok(())
     })();
 
@@ -138,6 +135,19 @@ pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
         let _ = fs::remove_file(&tmp_path);
     }
     res?;
+    Ok(tmp_path)
+}
+
+/// Refreshes the single rolling session backup from `src` by staging a CoW or
+/// streamed copy into a same-directory temp file and atomically replacing `*.backup_session.docx`.
+pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
+    let backup = session_backup_path(src);
+    let tmp_path = stage_file_copy_to_temp(src, &backup)?;
+    let rep = replace_file_cross_platform(&tmp_path, &backup);
+    if rep.is_err() && tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    rep?;
     Ok(backup)
 }
 
@@ -211,14 +221,24 @@ pub fn restore_session_backup(
     }
 
     let limits = PackageLimits::default();
-    if dry_run {
-        let file = BufReader::new(fs::File::open(&backup_path)?);
-        validate_docx_reader(file, &limits)?;
-        let backup_sha256 = sha256_file_hex(&backup_path)?;
-        let backup_bytes = fs::metadata(&backup_path)?.len();
-        let (target_sha256_before, target_bytes_before) = inspect_target_state(target)?;
-        verify_expected_sha256(expected_sha256, target_sha256_before.as_deref())?;
+    let backup_bytes = fs::metadata(&backup_path)?.len();
+    let max_backup_bytes = crate::max_backup_archive_bytes(&limits);
+    if backup_bytes > max_backup_bytes {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "session backup size {backup_bytes} bytes exceeds bounded restore limit {max_backup_bytes} bytes"
+        )));
+    }
 
+    let mut backup_file = fs::File::open(&backup_path)?;
+    validate_docx_reader(BufReader::new(&mut backup_file), &limits)?;
+    backup_file.rewind()?;
+    let backup_sha256 = sha256_reader_hex(&mut backup_file)?;
+    drop(backup_file);
+
+    let (target_sha256_before, target_bytes_before) = inspect_target_state(target)?;
+    verify_expected_sha256(expected_sha256, target_sha256_before.as_deref())?;
+
+    if dry_run {
         return Ok(RestoreBackupReport {
             target: target.to_path_buf(),
             backup_path,
@@ -232,15 +252,13 @@ pub fn restore_session_backup(
         });
     }
 
-    let backup_data = fs::read(&backup_path)?;
-    validate_docx_reader(Cursor::new(backup_data.as_slice()), &limits)?;
-    let backup_sha256 = sha256_hex(&backup_data);
-    let backup_bytes = backup_data.len() as u64;
-
-    let (target_sha256_before, target_bytes_before) = inspect_target_state(target)?;
-    verify_expected_sha256(expected_sha256, target_sha256_before.as_deref())?;
-
-    write_bytes_atomic(target, &backup_data, true)?;
+    let tmp_path = stage_file_copy_to_temp(&backup_path, target)?;
+    let rep = replace_file_cross_platform(&tmp_path, target);
+    if rep.is_err() && tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    rep?;
+    strip_quarantine(target);
 
     Ok(RestoreBackupReport {
         target: target.to_path_buf(),
@@ -313,10 +331,13 @@ mod win32 {
 
     use crate::PkgError;
 
+    const ERROR_INVALID_FUNCTION: i32 = 1;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PATH_NOT_FOUND: i32 = 3;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
     const ERROR_UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
     const ERROR_UNABLE_TO_MOVE_REPLACEMENT: i32 = 1176;
     const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
@@ -457,13 +478,36 @@ mod win32 {
             _ => {}
         }
 
-        if backup.is_some() {
+        if let Some(backup_path) = backup {
             let dest_readonly = fs::metadata(dest).is_ok_and(|m| m.permissions().readonly());
             if dest_readonly {
                 return Err(PkgError::Io(err));
             }
-            super::refresh_session_backup(dest)?;
-            return replace_file_with_backup(tmp, dest, None);
+            // Stage the backup into a temp file BEFORE replacing `dest` so an existing
+            // rollback snapshot is never clobbered if the retry replacement fails.
+            let backup_tmp = super::stage_file_copy_to_temp(dest, backup_path)?;
+            let retry_res = replace_file_with_backup(tmp, dest, None);
+            if retry_res.is_err() {
+                let _ = fs::remove_file(&backup_tmp);
+                return retry_res;
+            }
+            let backup_rep = replace_file_with_backup(&backup_tmp, backup_path, None);
+            if backup_rep.is_err() && backup_tmp.exists() {
+                let _ = fs::remove_file(&backup_tmp);
+            }
+            return backup_rep;
+        }
+
+        if matches!(
+            code,
+            Some(ERROR_INVALID_FUNCTION)
+                | Some(ERROR_NOT_SUPPORTED)
+                | Some(ERROR_CALL_NOT_IMPLEMENTED)
+        ) {
+            let dest_readonly = fs::metadata(dest).is_ok_and(|m| m.permissions().readonly());
+            if !dest_readonly && !confirm_dest_locked(dest) {
+                return move_file_replace(&tmp_w, &dest_w, dest);
+            }
         }
 
         Err(PkgError::Io(err))
@@ -1607,6 +1651,30 @@ mod tests {
             PkgError::MissingPart(ref p) if p == "word/document.xml"
         ));
         assert_eq!(fs::read(&target).unwrap(), current);
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn restore_session_backup_rejects_oversized_backup_without_oom() {
+        let dir = TestDirGuard::new("restore_bounded_size");
+        let target = dir.path().join("manuscript.docx");
+        let current = build_minimal_docx("current");
+        fs::write(&target, &current).unwrap();
+
+        // Create a sparse file larger than the bounded backup archive cap (without writing GBs to disk).
+        let backup = session_backup_path(&target);
+        let f = fs::File::create(&backup).unwrap();
+        f.set_len(700 * 1024 * 1024).unwrap();
+        drop(f);
+
+        for dry_run in [true, false] {
+            let err = restore_session_backup(&target, None, dry_run).unwrap_err();
+            assert!(
+                matches!(err, PkgError::ZipBombLimitExceeded(_)),
+                "expected ZipBombLimitExceeded for oversized backup (dry_run={dry_run}), got {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), current);
+        }
         assert_eq!(count_tmp_files(dir.path()), 0);
     }
 }
