@@ -5862,50 +5862,15 @@ mod tests {
 
     #[test]
     fn switch_style_auto_fetch_installs_missing_style_and_respects_dry_run() {
-        use std::io::{Read, Write};
         use std::net::TcpListener;
 
         let dir = temp_dir("switch_auto_fetch");
         let styles_dir = dir.join("styles");
         fs::create_dir_all(&styles_dir).unwrap();
 
-        let fetched_csl = concat!(
-            r#"<?xml version="1.0" encoding="utf-8"?>"#,
-            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
-            r#"<info><title>Mock Ocean Climate Journal</title><id>https://example.org/styles/mock-ocean-climate</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
-        )
-        .as_bytes()
-        .to_vec();
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let mut total = 0usize;
-                while total < buf.len() {
-                    match stream.read(&mut buf[total..]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            total += n;
-                            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    fetched_csl.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&fetched_csl);
-                let _ = stream.flush();
-            }
-        });
 
         let in_path = dir.join("paper.docx");
         let pkg = build_switch_style_fixture(false);
@@ -5921,7 +5886,7 @@ mod tests {
 
         let repo_tpl = format!("http://127.0.0.1:{port}/styles/{{slug}}.csl");
 
-        // 1. Dry-run --auto-fetch must NOT write .csl file to disk
+        // 1. SSRF loopback repo_url MUST be rejected in both dry-run and live auto_fetch
         let dry_opts = CiteSwitchStyleOptions {
             style: "mock-ocean-climate".to_string(),
             sync_preview: true,
@@ -5932,7 +5897,7 @@ mod tests {
             dry_run: true,
             ..Default::default()
         };
-        cmd_cite_switch_style(
+        let dry_err = cmd_cite_switch_style(
             &in_path,
             None,
             &dry_opts,
@@ -5942,10 +5907,10 @@ mod tests {
             },
             false,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(dry_err.contains("non-public"), "{dry_err}");
         assert!(!styles_dir.join("mock-ocean-climate.csl").exists());
 
-        // 2. Live --auto-fetch installs .csl file and updates prefs + preview
         let live_opts = CiteSwitchStyleOptions {
             style: "mock-ocean-climate".to_string(),
             sync_preview: true,
@@ -5956,18 +5921,26 @@ mod tests {
             ..Default::default()
         };
         let mut live_pkg = DocxPackage::open(&in_path).unwrap();
+        let live_err = apply_cite_switch_style(&mut live_pkg, &live_opts).unwrap_err();
+        assert!(live_err.contains("non-public"), "{live_err}");
+        assert!(!styles_dir.join("mock-ocean-climate.csl").exists());
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "SSRF guard must reject loopback URL before connecting"
+        );
+
+        // 2. When style is already installed locally, auto_fetch skips network fetch cleanly
+        let fetched_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+            r#"<info><title>Mock Ocean Climate Journal</title><id>https://example.org/styles/mock-ocean-climate</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        );
+        fs::write(styles_dir.join("mock-ocean-climate.csl"), fetched_csl).unwrap();
         let rep = apply_cite_switch_style(&mut live_pkg, &live_opts).unwrap();
         assert!(rep.installed_in_zotero);
-        assert!(rep.auto_fetched.is_some());
+        assert!(rep.auto_fetched.is_none());
         assert_eq!(rep.slug, "mock-ocean-climate");
-        assert_eq!(
-            rep.style_id,
-            "https://example.org/styles/mock-ocean-climate"
-        );
-        assert!(styles_dir.join("mock-ocean-climate.csl").is_file());
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
-
-        handle.join().unwrap();
     }
 
     #[test]
