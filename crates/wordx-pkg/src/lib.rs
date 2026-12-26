@@ -483,6 +483,42 @@ fn find_z64_eocd<R: Read + Seek>(
     Ok(None)
 }
 
+fn probe_cd_start_valid<R: Read + Seek>(
+    reader: &mut R,
+    cand: u64,
+    eocd_abs: u64,
+    cd_size: u64,
+) -> Result<bool, PkgError> {
+    const CDFH_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    if cd_size < 46 || cand.saturating_add(cd_size) > eocd_abs {
+        return Ok(false);
+    }
+    reader.seek(SeekFrom::Start(cand))?;
+    let mut hdr = [0u8; 46];
+    let mut filled = 0usize;
+    while filled < hdr.len() {
+        let n = reader.read(&mut hdr[filled..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        filled += n;
+    }
+    if hdr[0..4] != CDFH_SIG {
+        return Ok(false);
+    }
+    let fname_len = u64::from(u16::from_le_bytes([hdr[28], hdr[29]]));
+    let extra_len = u64::from(u16::from_le_bytes([hdr[30], hdr[31]]));
+    let comment_len = u64::from(u16::from_le_bytes([hdr[32], hdr[33]]));
+    let entry_len = 46u64 + fname_len + extra_len + comment_len;
+    if entry_len > cd_size {
+        return Ok(false);
+    }
+    if entry_len < cd_size {
+        return probe_magic_at(reader, cand + entry_len, &CDFH_SIG);
+    }
+    Ok(true)
+}
+
 fn find_cd_abs_offset<R: Read + Seek>(
     reader: &mut R,
     eocd_abs: u64,
@@ -490,36 +526,48 @@ fn find_cd_abs_offset<R: Read + Seek>(
     cd_size: u64,
 ) -> Result<u64, PkgError> {
     const CDFH_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const SCAN_WINDOW: u64 = 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
     if cd_size == 0 {
         return Ok(cd_offset_rel.min(eocd_abs));
     }
     if let Some(abutting) = eocd_abs.checked_sub(cd_size) {
-        if abutting >= cd_offset_rel && probe_magic_at(reader, abutting, &CDFH_SIG)? {
+        if abutting >= cd_offset_rel && probe_cd_start_valid(reader, abutting, eocd_abs, cd_size)? {
             return Ok(abutting);
         }
     }
-    if cd_offset_rel.saturating_add(4) <= eocd_abs
-        && probe_magic_at(reader, cd_offset_rel, &CDFH_SIG)?
+    if cd_offset_rel.saturating_add(cd_size) <= eocd_abs
+        && probe_cd_start_valid(reader, cd_offset_rel, eocd_abs, cd_size)?
     {
         return Ok(cd_offset_rel);
     }
-    // Bounded forward scan in [cd_offset_rel .. eocd_abs - cd_size + 4] for SFX with trailing padding.
-    let scan_limit = eocd_abs
-        .saturating_sub(cd_size)
-        .saturating_add(4)
-        .min(eocd_abs);
-    if cd_offset_rel < scan_limit && scan_limit - cd_offset_rel <= 1024 * 1024 {
-        let len = usize::try_from(scan_limit - cd_offset_rel).unwrap_or(0);
-        if len >= 4 {
-            let mut buf = vec![0u8; len];
-            reader.seek(SeekFrom::Start(cd_offset_rel))?;
-            reader.read_exact(&mut buf)?;
-            for idx in 0..=buf.len() - 4 {
+    // Bounded backwards scan from `eocd_abs - cd_size` down to `max(cd_offset_rel, max_start - 1 MiB)`.
+    // Scanning backwards handles arbitrary-size SFX stubs with padding/ZIP64 trailers and avoids
+    // false hits on embedded ZIPs inside `word/embeddings/`.
+    let max_start = eocd_abs.saturating_sub(cd_size);
+    let scan_floor = cd_offset_rel.max(max_start.saturating_sub(SCAN_WINDOW));
+    let mut chunk_end = max_start.saturating_add(4).min(eocd_abs);
+    let mut buf = Vec::new();
+    while chunk_end > scan_floor.saturating_add(3) {
+        let chunk_start = chunk_end.saturating_sub(CHUNK_SIZE as u64).max(scan_floor);
+        let read_len = usize::try_from(chunk_end - chunk_start).unwrap_or(CHUNK_SIZE);
+        buf.resize(read_len, 0);
+        reader.seek(SeekFrom::Start(chunk_start))?;
+        reader.read_exact(&mut buf)?;
+        if buf.len() >= 4 {
+            for idx in (0..=buf.len() - 4).rev() {
                 if buf[idx..idx + 4] == CDFH_SIG {
-                    return Ok(cd_offset_rel + u64::try_from(idx).unwrap_or(0));
+                    let cand = chunk_start + u64::try_from(idx).unwrap_or(0);
+                    if cand <= max_start && probe_cd_start_valid(reader, cand, eocd_abs, cd_size)? {
+                        return Ok(cand);
+                    }
                 }
             }
         }
+        if chunk_start == scan_floor {
+            break;
+        }
+        chunk_end = chunk_start.saturating_add(3).min(chunk_end);
     }
     Ok(cd_offset_rel)
 }
@@ -568,38 +616,42 @@ fn read_eocd_summary<R: Read + Seek>(reader: &mut R) -> Result<Option<EocdSummar
     let eocd_abs = tail_start + u64::try_from(pos).unwrap_or(0);
     let mut base_offset: Option<u64> = None;
 
-    if entry_count == u64::from(u16::MAX)
-        || cd_size == u64::from(u32::MAX)
-        || cd_offset == u64::from(u32::MAX)
-    {
-        if let Some(locator64_abs) = eocd_abs.checked_sub(20) {
-            reader.seek(SeekFrom::Start(locator64_abs))?;
-            let mut loc = [0u8; 20];
-            reader.read_exact(&mut loc)?;
-            if loc[0..4] == [0x50, 0x4b, 0x06, 0x07] {
-                let z64_rel_off = u64::from_le_bytes(loc[8..16].try_into().unwrap_or([0; 8]));
-                if let Some((z64_abs, z64_entries, z64_cd_size, z64_cd_offset)) =
-                    find_z64_eocd(reader, z64_rel_off, locator64_abs)?
-                {
-                    if let Some(shift) = z64_abs.checked_sub(z64_rel_off) {
-                        base_offset = Some(shift);
-                    }
-                    if entry_count == u64::from(u16::MAX) {
-                        entry_count = z64_entries;
-                    }
-                    if cd_size == u64::from(u32::MAX) {
-                        cd_size = z64_cd_size;
-                    }
-                    if cd_offset == u64::from(u32::MAX) {
-                        cd_offset = z64_cd_offset;
-                    }
+    // Always probe for a ZIP64 EOCD Locator immediately before EOCD, even if EOCD32 fields are
+    // below sentinel thresholds (e.g., ZIP64 archives with an SFX stub and < 65535 entries).
+    if let Some(locator64_abs) = eocd_abs.checked_sub(20) {
+        reader.seek(SeekFrom::Start(locator64_abs))?;
+        let mut loc = [0u8; 20];
+        reader.read_exact(&mut loc)?;
+        if loc[0..4] == [0x50, 0x4b, 0x06, 0x07] {
+            let z64_rel_off = u64::from_le_bytes(loc[8..16].try_into().unwrap_or([0; 8]));
+            if let Some((z64_abs, z64_entries, z64_cd_size, z64_cd_offset)) =
+                find_z64_eocd(reader, z64_rel_off, locator64_abs)?
+            {
+                if let Some(shift) = z64_abs.checked_sub(z64_rel_off) {
+                    base_offset = Some(shift);
+                }
+                if entry_count == u64::from(u16::MAX) {
+                    entry_count = z64_entries;
+                }
+                if cd_size == u64::from(u32::MAX) {
+                    cd_size = z64_cd_size;
+                }
+                if cd_offset == u64::from(u32::MAX) {
+                    cd_offset = z64_cd_offset;
                 }
             }
         }
     }
 
     let cd_abs_offset = match base_offset {
-        Some(shift) => shift.saturating_add(cd_offset),
+        Some(shift) => {
+            let cand = shift.saturating_add(cd_offset);
+            if cd_size == 0 || probe_cd_start_valid(reader, cand, eocd_abs, cd_size)? {
+                cand
+            } else {
+                find_cd_abs_offset(reader, eocd_abs, cd_offset, cd_size)?
+            }
+        }
         None => find_cd_abs_offset(reader, eocd_abs, cd_offset, cd_size)?,
     };
 
@@ -797,9 +849,11 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
         let extra_end = name_end.saturating_add(extra_len).min(cd_buf.len());
         let raw_name =
             decode_cd_entry_name(&cd_buf[name_start..name_end], &cd_buf[name_end..extra_end]);
-        let is_unix_dir =
-            version_made_by_os == 3 && ((external_attrs >> 16) & 0o170_000) == 0o040_000;
-        let is_dir = is_unix_dir || raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let is_attr_dir = match version_made_by_os {
+            0 => (external_attrs & 0x10) != 0,
+            _ => ((external_attrs >> 16) & 0o170_000) == 0o040_000,
+        };
+        let is_dir = is_attr_dir || raw_name.ends_with('/') || raw_name.ends_with('\\');
         names.push(validate_archive_entry_name(&raw_name, is_dir)?);
         cursor = name_end
             .saturating_add(extra_len)
@@ -1023,6 +1077,57 @@ fn cfb_dir_entry_name_matches_encrypted(entry: &[u8]) -> Option<bool> {
     Some(is_enc)
 }
 
+fn resolve_cfb_fat_sector<R: Read + Seek>(
+    reader: &mut R,
+    sector_size: usize,
+    inline_difat: &[u32; 109],
+    first_difat_sector: u32,
+    num_difat_sectors: u32,
+    fat_idx: usize,
+) -> Option<u32> {
+    const SPECIAL_SECTOR: u32 = 0xFFFF_FFFC;
+    if let Some(&sec) = inline_difat.get(fat_idx) {
+        return (sec < SPECIAL_SECTOR).then_some(sec);
+    }
+    let entries_per_difat = (sector_size / 4).checked_sub(1)?;
+    if entries_per_difat == 0 {
+        return None;
+    }
+    let rem = fat_idx - inline_difat.len();
+    let hop = rem / entries_per_difat;
+    let slot = rem % entries_per_difat;
+    let max_hops = usize::try_from(num_difat_sectors)
+        .unwrap_or(usize::MAX)
+        .min(256);
+    if hop >= max_hops {
+        return None;
+    }
+
+    let sector_bytes_u64 = u64::try_from(sector_size).ok()?;
+    let mut cur_difat = first_difat_sector;
+    let mut visited = HashSet::new();
+    for step in 0..=hop {
+        if cur_difat >= SPECIAL_SECTOR || !visited.insert(cur_difat) {
+            return None;
+        }
+        let sec_base = (u64::from(cur_difat) + 1).checked_mul(sector_bytes_u64)?;
+        if step == hop {
+            let slot_off = sec_base.checked_add(u64::try_from(slot * 4).ok()?)?;
+            reader.seek(SeekFrom::Start(slot_off)).ok()?;
+            let mut bytes = [0u8; 4];
+            reader.read_exact(&mut bytes).ok()?;
+            let fat_sec = u32::from_le_bytes(bytes);
+            return (fat_sec < SPECIAL_SECTOR).then_some(fat_sec);
+        }
+        let next_off = sec_base.checked_add(u64::try_from(entries_per_difat * 4).ok()?)?;
+        reader.seek(SeekFrom::Start(next_off)).ok()?;
+        let mut next_bytes = [0u8; 4];
+        reader.read_exact(&mut next_bytes).ok()?;
+        cur_difat = u32::from_le_bytes(next_bytes);
+    }
+    None
+}
+
 fn inspect_ole2_cfb_encryption<R: Read + Seek>(reader: &mut R) -> Result<Ole2Probe, PkgError> {
     const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
     const SPECIAL_SECTOR: u32 = 0xFFFF_FFFC;
@@ -1063,6 +1168,8 @@ fn inspect_ole2_cfb_encryption<R: Read + Seek>(reader: &mut R) -> Result<Ole2Pro
     if first_dir_sector >= SPECIAL_SECTOR {
         return Ok(Ole2Probe::Encrypted);
     }
+    let first_difat_sector = u32::from_le_bytes([hdr[68], hdr[69], hdr[70], hdr[71]]);
+    let num_difat_sectors = u32::from_le_bytes([hdr[72], hdr[73], hdr[74], hdr[75]]);
 
     let mut difat = [0xFFFF_FFFFu32; 109];
     for (idx, chunk) in hdr[76..512].chunks_exact(4).enumerate() {
@@ -1097,13 +1204,22 @@ fn inspect_ole2_cfb_encryption<R: Read + Seek>(reader: &mut R) -> Result<Ole2Pro
             }
         }
 
-        let cur_usize = cur_sector as usize;
+        let Ok(cur_usize) = usize::try_from(cur_sector) else {
+            break;
+        };
         let fat_idx = cur_usize / entries_per_fat;
         let in_fat = cur_usize % entries_per_fat;
-        if fat_idx >= difat.len() || difat[fat_idx] >= SPECIAL_SECTOR {
+        let Some(fat_sector) = resolve_cfb_fat_sector(
+            reader,
+            sector_size,
+            &difat,
+            first_difat_sector,
+            num_difat_sectors,
+            fat_idx,
+        ) else {
             break;
-        }
-        let Some(fat_sec_off) = (u64::from(difat[fat_idx]) + 1)
+        };
+        let Some(fat_sec_off) = (u64::from(fat_sector) + 1)
             .checked_mul(u64::try_from(sector_size).unwrap_or(512))
             .and_then(|base| base.checked_add(u64::try_from(in_fat * 4).unwrap_or(0)))
         else {
@@ -1635,7 +1751,8 @@ impl DocxPackage {
     ) -> Result<(usize, usize), PkgError> {
         let mut raw_copied = 0usize;
         let mut rewritten = 0usize;
-        let mut written_names = HashSet::with_capacity(archive.len());
+        let mut written_files = HashSet::with_capacity(archive.len());
+        let mut written_dirs = HashSet::new();
 
         for i in 0..archive.len() {
             let raw_file = archive.by_index_raw(i)?;
@@ -1646,7 +1763,7 @@ impl DocxPackage {
                 continue;
             }
             if is_dir {
-                if self.dir_index.get(&norm) != Some(&i) || !written_names.insert(norm.clone()) {
+                if self.dir_index.get(&norm) != Some(&i) || !written_dirs.insert(norm.clone()) {
                     continue;
                 }
                 if raw_name != norm {
@@ -1661,7 +1778,7 @@ impl DocxPackage {
                 continue;
             }
 
-            if self.entry_index.get(&norm) != Some(&i) || !written_names.insert(norm.clone()) {
+            if self.entry_index.get(&norm) != Some(&i) || !written_files.insert(norm.clone()) {
                 continue;
             }
 
@@ -1689,7 +1806,7 @@ impl DocxPackage {
         }
 
         for (name, data) in &self.modified_parts {
-            if !written_names.contains(name.as_str()) && !self.removed_parts.contains(name) {
+            if !written_files.contains(name.as_str()) && !self.removed_parts.contains(name) {
                 let opts =
                     SimpleFileOptions::default().compression_method(compression_for_part(name));
                 writer.start_file(name, opts)?;
@@ -3861,5 +3978,233 @@ mod tests {
         assert!(matches!(err, PkgError::Io(_)));
         assert_eq!(fs::read(&dest).unwrap(), v_dest);
         assert_eq!(fs::read(&backup).unwrap(), v_backup);
+    }
+
+    #[test]
+    fn issue_420_large_sfx_zip64_without_sentinels_and_embedded_cdfh_decoy() {
+        let mut decoy_payload = vec![b'A'; 64];
+        decoy_payload.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        decoy_payload.extend_from_slice(&[0xBB; 64]);
+
+        let mut raw_dup = build_sample_docx_bytes(&[
+            (
+                "word/embeddings/decoy.bin",
+                &decoy_payload,
+                CompressionMethod::Stored,
+            ),
+            ("word/media/dup.png", b"first", CompressionMethod::Stored),
+            ("word/media/duq.png", b"second", CompressionMethod::Stored),
+        ]);
+        let needle = b"word/media/duq.png";
+        let repl = b"word/media/dup.png";
+        for i in 0..=raw_dup.len() - needle.len() {
+            if &raw_dup[i..i + needle.len()] == needle {
+                raw_dup[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+
+        let mut large_sfx_zip32 = vec![0x90u8; 1_200_000];
+        large_sfx_zip32.extend_from_slice(&raw_dup);
+        let pkg32 = DocxPackage::from_bytes(large_sfx_zip32).unwrap();
+        assert_eq!(
+            pkg32.duplicate_zip_entries(),
+            vec![("word/media/dup.png".to_string(), 2)]
+        );
+
+        // Build ZIP64 EOCD + Locator prepended by a >1 MiB SFX stub with decoy PK\x01\x02 in payload.
+        let eocd_off = raw_dup.len() - 22;
+        let cd_size =
+            u32::from_le_bytes(raw_dup[eocd_off + 12..eocd_off + 16].try_into().unwrap()) as u64;
+        let cd_offset =
+            u32::from_le_bytes(raw_dup[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as u64;
+        let entry_count =
+            u16::from_le_bytes(raw_dup[eocd_off + 10..eocd_off + 12].try_into().unwrap()) as u64;
+
+        let mut zip64_body = raw_dup[..eocd_off].to_vec();
+        let z64_rel_off = zip64_body.len() as u64;
+        let mut z64 = [0u8; 56];
+        z64[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        z64[4..12].copy_from_slice(&44u64.to_le_bytes());
+        z64[12..14].copy_from_slice(&45u16.to_le_bytes());
+        z64[14..16].copy_from_slice(&45u16.to_le_bytes());
+        z64[24..32].copy_from_slice(&entry_count.to_le_bytes());
+        z64[32..40].copy_from_slice(&entry_count.to_le_bytes());
+        z64[40..48].copy_from_slice(&cd_size.to_le_bytes());
+        z64[48..56].copy_from_slice(&cd_offset.to_le_bytes());
+        zip64_body.extend_from_slice(&z64);
+
+        let mut loc = [0u8; 20];
+        loc[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        loc[8..16].copy_from_slice(&z64_rel_off.to_le_bytes());
+        loc[16..20].copy_from_slice(&1u32.to_le_bytes());
+        zip64_body.extend_from_slice(&loc);
+
+        // Variant A: EOCD32 has non-sentinel entry_count/cd_size and cd_offset = u32::MAX.
+        let mut zip64_sentinel_off = zip64_body.clone();
+        let mut eocd_sentinel = raw_dup[eocd_off..].to_vec();
+        eocd_sentinel[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        zip64_sentinel_off.extend_from_slice(&eocd_sentinel);
+
+        let sfx_len = 1_200_000usize;
+        let mut large_sfx_zip64 = vec![0x90u8; sfx_len];
+        large_sfx_zip64.extend_from_slice(&zip64_sentinel_off);
+        let pkg64 = DocxPackage::from_bytes(large_sfx_zip64).unwrap();
+        assert_eq!(
+            pkg64.duplicate_zip_entries(),
+            vec![("word/media/dup.png".to_string(), 2)]
+        );
+
+        // Variant B: read_eocd_summary with non-sentinel EOCD32 fields + unadjusted ZIP64+SFX.
+        let mut zip64_no_sentinel = zip64_body;
+        zip64_no_sentinel.extend_from_slice(&raw_dup[eocd_off..]);
+        let mut large_sfx_nosent = vec![0x90u8; sfx_len];
+        large_sfx_nosent.extend_from_slice(&zip64_no_sentinel);
+        let summary = read_eocd_summary(&mut Cursor::new(&large_sfx_nosent))
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.cd_abs_offset, (sfx_len as u64) + cd_offset);
+        assert_eq!(summary.cd_size, cd_size);
+        assert_eq!(summary.entry_count, entry_count);
+    }
+
+    #[test]
+    fn issue_420_cfb_external_difat_chain_detects_encrypted_vs_legacy_doc() {
+        struct SparseSectorReader {
+            sectors: BTreeMap<u64, [u8; 512]>,
+            len: u64,
+            pos: u64,
+        }
+
+        impl Read for SparseSectorReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.len || buf.is_empty() {
+                    return Ok(0);
+                }
+                let sec_idx = self.pos / 512;
+                let off = (self.pos % 512) as usize;
+                let avail = (512 - off)
+                    .min(buf.len())
+                    .min((self.len - self.pos) as usize);
+                if let Some(sec) = self.sectors.get(&sec_idx) {
+                    buf[..avail].copy_from_slice(&sec[off..off + avail]);
+                } else {
+                    buf[..avail].fill(0xFF);
+                }
+                self.pos += avail as u64;
+                Ok(avail)
+            }
+        }
+
+        impl Seek for SparseSectorReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(p) => i128::from(p),
+                    SeekFrom::End(d) => i128::from(self.len) + i128::from(d),
+                    SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+                };
+                if next < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "negative seek",
+                    ));
+                }
+                self.pos = next as u64;
+                Ok(self.pos)
+            }
+        }
+
+        let make_sparse_cfb = |second_dir_stream_name: &str| -> SparseSectorReader {
+            let mut sectors: BTreeMap<u64, [u8; 512]> = BTreeMap::new();
+            // Header at sector index 0 (file offset 0)
+            let mut hdr = [0u8; 512];
+            hdr[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+            hdr[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+            hdr[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+            hdr[30..32].copy_from_slice(&9u16.to_le_bytes());
+            // Put first directory sector at sector 31_000 (requires external DIFAT: fat_idx = 242,
+            // hop 1 in 2nd external DIFAT sector when entries_per_difat = 127).
+            let dir1_hi: u32 = 31_000;
+            let dir2_hi: u32 = 31_001;
+            hdr[48..52].copy_from_slice(&dir1_hi.to_le_bytes());
+            hdr[68..72].copy_from_slice(&1u32.to_le_bytes()); // first_difat_sector = 1
+            hdr[72..76].copy_from_slice(&2u32.to_le_bytes()); // num_difat_sectors = 2
+            for slot in (76..512).step_by(4) {
+                hdr[slot..slot + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            }
+            sectors.insert(0, hdr);
+
+            // External DIFAT sector 1 (file sector 2): next = sector 2
+            let mut difat1 = [0xFFu8; 512];
+            difat1[127 * 4..128 * 4].copy_from_slice(&2u32.to_le_bytes());
+            sectors.insert(2, difat1);
+
+            let mut difat2 = [0xFFu8; 512];
+            // FAT sector for fat_idx=242 sits at sector 5
+            difat2[6 * 4..7 * 4].copy_from_slice(&5u32.to_le_bytes());
+            difat2[127 * 4..128 * 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            sectors.insert(3, difat2);
+
+            // FAT sector 5 (file sector 6): entry (31_000 % 128 = 24) -> dir2_hi; entry 25 -> ENDOFCHAIN
+            let mut fat = [0xFFu8; 512];
+            fat[24 * 4..25 * 4].copy_from_slice(&dir2_hi.to_le_bytes());
+            fat[25 * 4..26 * 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            sectors.insert(6, fat);
+
+            let write_dir_entry = |slot: &mut [u8], name: &str, obj_type: u8| {
+                let utf16: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                for (idx, unit) in utf16.iter().enumerate() {
+                    slot[idx * 2..idx * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+                }
+                slot[64..66].copy_from_slice(&((utf16.len() * 2) as u16).to_le_bytes());
+                slot[66] = obj_type;
+            };
+
+            let mut d1 = [0u8; 512];
+            write_dir_entry(&mut d1[0..128], "Root Entry", 5);
+            write_dir_entry(&mut d1[128..256], "\x06DataSpaces", 1);
+            sectors.insert(u64::from(dir1_hi) + 1, d1);
+
+            let mut d2 = [0u8; 512];
+            write_dir_entry(&mut d2[0..128], second_dir_stream_name, 2);
+            sectors.insert(u64::from(dir2_hi) + 1, d2);
+
+            SparseSectorReader {
+                sectors,
+                len: (u64::from(dir2_hi) + 2) * 512,
+                pos: 0,
+            }
+        };
+
+        let mut enc_reader = make_sparse_cfb("EncryptedPackage");
+        assert!(matches!(
+            check_ole2_encrypted_header(&mut enc_reader),
+            Err(PkgError::EncryptedPackage)
+        ));
+
+        let mut doc_reader = make_sparse_cfb("WordDocument");
+        assert!(check_ole2_encrypted_header(&mut doc_reader).is_ok());
+    }
+
+    #[test]
+    fn issue_420_slashless_dir_entry_does_not_shadow_modified_part() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut w = ZipWriter::new(&mut buf);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            w.start_file("word/document.xml", deflated).unwrap();
+            w.write_all(b"<w:document><w:body/></w:document>").unwrap();
+            // Create a directory entry without trailing slash using Unix directory mode 0o040755.
+            let dir_opts = SimpleFileOptions::default().unix_permissions(0o040_755);
+            w.start_file("sub", dir_opts).unwrap();
+            w.finish().unwrap();
+        }
+        let mut pkg = DocxPackage::from_bytes(buf.into_inner()).unwrap();
+        pkg.set_part_bytes("sub", b"file-payload".to_vec());
+        assert!(pkg.has_part("sub"));
+        let (saved, _, _) = pkg.save_to_bytes().unwrap();
+        let reopened = DocxPackage::from_bytes(saved).unwrap();
+        assert_eq!(reopened.read_part_bytes("sub").unwrap(), b"file-payload");
     }
 }
