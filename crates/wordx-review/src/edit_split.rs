@@ -233,44 +233,7 @@ fn inject_first_para_ins_marker(
     author: &str,
     date_iso: &str,
 ) -> String {
-    let top_rpr_pos = find_top_level_rpr_in_ppr(ppr_xml);
-    if top_rpr_pos.is_some() || ppr_xml.trim().is_empty() || !ppr_xml.contains("<w:pPrChange") {
-        return inject_ppr_revision_marker(ppr_xml, "ins", rev_id, author, date_iso);
-    }
-    if let Some(change_pos) = ppr_xml.find("<w:pPrChange") {
-        let staged = format!(
-            "{}<w:rPr/>{}",
-            &ppr_xml[..change_pos],
-            &ppr_xml[change_pos..]
-        );
-        return inject_ppr_revision_marker(&staged, "ins", rev_id, author, date_iso);
-    }
     inject_ppr_revision_marker(ppr_xml, "ins", rev_id, author, date_iso)
-}
-
-fn find_top_level_rpr_in_ppr(ppr_xml: &str) -> Option<usize> {
-    let mut reader = Reader::from_str(ppr_xml);
-    reader.config_mut().trim_text(false);
-    let mut depth = 0usize;
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => return None,
-            Ok(Event::Start(ref e)) => {
-                if depth == 1 && e.name().as_ref() == "w:rPr" {
-                    return Some(ev_start);
-                }
-                depth += 1;
-            }
-            Ok(Event::Empty(ref e)) if depth == 1 && e.name().as_ref() == "w:rPr" => {
-                return Some(ev_start);
-            }
-            Ok(Event::End(_)) => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
 }
 
 fn scan_paragraph_structure(para_xml: &str) -> Result<ParaScan, ReviewError> {
@@ -1766,5 +1729,58 @@ mod tests {
         .unwrap();
         let bnd_idx = crate::track::assert_clean_ins_xml(&bnd_updated, "split_boundary");
         assert_eq!(bnd_idx.revision_stats.ins_count, 2);
+    }
+
+    #[test]
+    fn split_tracked_with_ppr_change_and_sect_pr_places_ins_in_top_level_rpr() {
+        let doc = wrap_doc(concat!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906"/></w:sectPr>"#,
+            r#"<w:pPrChange w:id="9" w:author="Old" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>"#,
+            r#"</w:pPrChange></w:pPr>"#,
+            r#"<w:r><w:t>First sentence. Second sentence.</w:t></w:r></w:p>"#,
+        ));
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let (updated, _) = edit_split_paragraph(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            &SplitParaOptions {
+                anchor: Some("First sentence.".to_string()),
+                track_changes: true,
+                author: "Editor".to_string(),
+                date_iso: Some("2026-02-01T00:00:00Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let p0_end = updated.find("</w:p>").unwrap();
+        let p0 = &updated[..p0_end];
+        let p1 = &updated[p0_end..];
+        let rpr_ins_pos = p0.find("<w:rPr><w:ins ").unwrap();
+        let change_pos = p0.find("<w:pPrChange").unwrap();
+        assert!(rpr_ins_pos < change_pos, "{p0}");
+        assert!(!p0.contains("<w:sectPr"), "{p0}");
+        assert!(p0.contains(r#"<w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:pPrChange>"#));
+        assert!(p1.contains("<w:sectPr>"));
+
+        let direct = inject_first_para_ins_marker(
+            concat!(
+                r#"<w:pPr><w:pStyle w:val="Normal"/>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906"/></w:sectPr>"#,
+                r#"<w:pPrChange w:id="9" w:author="Old" w:date="2026-01-01T00:00:00Z">"#,
+                r#"<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>"#,
+                r#"</w:pPrChange></w:pPr>"#,
+            ),
+            42,
+            "Editor",
+            "2026-02-01T00:00:00Z",
+        );
+        let d_rpr = direct.find("<w:rPr><w:ins ").unwrap();
+        let d_sect = direct.find("<w:sectPr>").unwrap();
+        let d_chg = direct.find("<w:pPrChange").unwrap();
+        assert!(d_rpr < d_sect && d_sect < d_chg, "{direct}");
     }
 }
