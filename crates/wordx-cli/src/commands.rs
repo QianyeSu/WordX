@@ -4212,14 +4212,18 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
                 .unwrap_or_else(|| "doc".to_string());
             println!(
                 "  [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
-                w.field_index, w.citation_id, w.reason, w.snippet
+                w.field_index,
+                w.citation_id,
+                crate::output::escape_terminal_text(&w.reason),
+                crate::output::escape_terminal_text(&w.snippet)
             );
         }
         for w in &out.warnings {
+            let msg = crate::output::escape_terminal_text(&w.message);
             if w.kind == "ole_embeddings" {
-                println!("  [INFO] {}", w.message);
+                println!("  [INFO] {msg}");
             } else {
-                println!("  [WARNING] {}", w.message);
+                println!("  [WARNING] {msg}");
             }
         }
     } else {
@@ -4228,12 +4232,18 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
             eprintln!(
                 "  - Missing mc:Ignorable namespaces: {:?}",
                 out.missing_ignorable_prefixes
+                    .iter()
+                    .map(|p| crate::output::escape_terminal_text(p).into_owned())
+                    .collect::<Vec<_>>()
             );
         }
         for e in &out.citation_report.errors {
             eprintln!(
                 "  - Citation field {} ({:?}): {} | {}",
-                e.field_index, e.kind, e.message, e.snippet
+                e.field_index,
+                e.kind,
+                crate::output::escape_terminal_text(&e.message),
+                crate::output::escape_terminal_text(&e.snippet)
             );
         }
         for h in &out.broken_hyperlinks {
@@ -4243,7 +4253,10 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
                 .unwrap_or_else(|| "doc".to_string());
             eprintln!(
                 "  - Broken hyperlink #{} ({loc}, rId='{}', text='{}'): {}",
-                h.index, h.r_id, h.text, h.reason
+                h.index,
+                crate::output::escape_terminal_text(&h.r_id),
+                crate::output::escape_terminal_text(&h.text),
+                crate::output::escape_terminal_text(&h.reason)
             );
         }
         for b in &out.bookmark_errors {
@@ -4254,11 +4267,17 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
             let name = b.name.as_deref().unwrap_or("");
             eprintln!(
                 "  - Bookmark issue [{}] ({loc}, id='{}', name='{}'): {}",
-                b.kind, b.id, name, b.message
+                crate::output::escape_terminal_text(&b.kind),
+                crate::output::escape_terminal_text(&b.id),
+                crate::output::escape_terminal_text(name),
+                crate::output::escape_terminal_text(&b.message)
             );
         }
         for err in &out.part_errors {
-            eprintln!("  - Part error: {err}");
+            eprintln!(
+                "  - Part error: {}",
+                crate::output::escape_terminal_text(err)
+            );
         }
         for f in &out.security_audit.findings {
             if f.kind == wordx_review::SecurityThreatKind::OleEmbedding {
@@ -4267,11 +4286,14 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
             let tgt = f
                 .target
                 .as_deref()
-                .map(|t| format!(" (target='{t}')"))
+                .map(|t| format!(" (target='{}')", crate::output::escape_terminal_text(t)))
                 .unwrap_or_default();
             eprintln!(
                 "  - Security threat [{:?}] {}{}: {}",
-                f.kind, f.part, tgt, f.detail
+                f.kind,
+                crate::output::escape_terminal_text(&f.part),
+                tgt,
+                crate::output::escape_terminal_text(&f.detail)
             );
         }
         for w in &out.zotero_track_changes_hazards {
@@ -4281,11 +4303,17 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
                 .unwrap_or_else(|| "doc".to_string());
             eprintln!(
                 "  - [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
-                w.field_index, w.citation_id, w.reason, w.snippet
+                w.field_index,
+                w.citation_id,
+                crate::output::escape_terminal_text(&w.reason),
+                crate::output::escape_terminal_text(&w.snippet)
             );
         }
         for w in &out.warnings {
-            eprintln!("  - [WARNING] {}", w.message);
+            eprintln!(
+                "  - [WARNING] {}",
+                crate::output::escape_terminal_text(&w.message)
+            );
         }
     }
 
@@ -4762,7 +4790,10 @@ pub fn cmd_lint_with_scope(
                 .unwrap_or_else(|| "doc".to_string());
             let line = format!(
                 "  [{:?}] {} ({loc}): {} | {}",
-                issue.severity, issue.code, issue.message, issue.snippet
+                issue.severity,
+                crate::output::escape_terminal_text(&issue.code),
+                crate::output::escape_terminal_text(&issue.message),
+                crate::output::escape_terminal_text(&issue.snippet)
             );
             if !crate::output::write_stdout_line(&line)
                 .map_err(|e| format!("stdout write error: {e}"))?
@@ -5072,7 +5103,7 @@ pub fn cmd_check_dir(
         println!(
             "Checked {} .docx file(s) under '{}' (profile={:?}, fail_on={:?}): {} passed, {} failed, {} runtime_error.",
             rep.total_files,
-            rep.target,
+            crate::output::escape_terminal_text(&rep.target),
             rep.profile,
             rep.fail_on,
             rep.passed_files,
@@ -5080,12 +5111,15 @@ pub fn cmd_check_dir(
             rep.runtime_error_files
         );
         for f in &rep.files {
+            let p_disp = crate::output::escape_terminal_text(&f.path);
             if let Some(err) = &f.error {
-                eprintln!("  [ERROR] {}: {}", f.path, err);
+                eprintln!(
+                    "  [ERROR] {p_disp}: {}",
+                    crate::output::escape_terminal_text(err)
+                );
             } else if f.status != "passed" {
                 println!(
-                    "  [FAIL] {} (validate_ok={}, val_err={}, val_warn={}, lint_err={}, lint_warn={})",
-                    f.path,
+                    "  [FAIL] {p_disp} (validate_ok={}, val_err={}, val_warn={}, lint_err={}, lint_warn={})",
                     f.validate_ok,
                     f.validate_errors,
                     f.validate_warnings,
@@ -5093,7 +5127,7 @@ pub fn cmd_check_dir(
                     f.lint_warnings
                 );
             } else {
-                println!("  [OK] {} (lint_warn={})", f.path, f.lint_warnings);
+                println!("  [OK] {p_disp} (lint_warn={})", f.lint_warnings);
             }
         }
     }
@@ -5341,7 +5375,7 @@ pub fn cmd_cite_unlink_with_opts(
             rep.sdt_unlinked,
             rep.bookmarks_unlinked,
             rep.prefs_removed,
-            save_rep.destination.display(),
+            crate::output::escape_output_path(&save_rep.destination),
             save_rep.raw_copied_entries,
             save_rep.rewritten_entries
         );
@@ -10928,6 +10962,50 @@ mod tests {
         let ok_rep = build_validate_report(&ok_path).unwrap();
         assert!(ok_rep.ok, "unexpected errors: {:?}", ok_rep.part_errors);
         assert!(ok_rep.case_colliding_zip_entries.is_empty());
+    }
+
+    #[test]
+    fn issue_415_validate_and_lint_neutralize_terminal_controls_in_human_diagnostics() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_415_cli_diag");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("spoof.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        );
+        // Embed a Bidi RLO + missing rId inside document content.
+        pkg.set_part_string(
+            "word/document.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><w:body><w:p><w:r><w:t>Years 1990-2020 \u{202E}rtl</w:t></w:r><w:hyperlink r:id=\"rId\u{202E}Spoof\"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>",
+        );
+        pkg.save_atomic(
+            &doc_path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let rep = build_validate_report(&doc_path).unwrap();
+        assert!(!rep.ok);
+        let escaped_err = crate::output::escape_terminal_text(&rep.part_errors[0]);
+        assert!(!escaped_err.contains('\u{202E}'));
+        assert!(escaped_err.contains("\\u{202e}"));
+
+        // JSON report remains strictly valid JSON.
+        let json_str = serde_json::to_string(&rep).unwrap();
+        let _: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     }
 }
 
