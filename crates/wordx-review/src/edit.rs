@@ -4054,12 +4054,14 @@ pub(crate) fn strip_heading_layout_props(ppr_xml: &str) -> String {
 }
 
 fn should_strip_inserted_ppr_child(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    e.name().as_ref() == "w:tabs" || should_strip_heading_ppr_child(e)
+    matches!(e.name().as_ref(), "w:tabs" | "w:sectPr" | "w:pPrChange")
+        || should_strip_heading_ppr_child(e)
 }
 
-/// Strips heading layout flags, heading `<w:pStyle>` declarations, and equation/layout
-/// `<w:tabs>` stops from a cloned `<w:pPr>...</w:pPr>` fragment when inserting a sibling
-/// paragraph, collapsing an empty `<w:pPr></w:pPr>` or `<w:pPr/>` to an empty string.
+/// Strips heading layout flags, heading `<w:pStyle>` declarations, equation/layout
+/// `<w:tabs>` stops, `<w:sectPr>`, and `<w:pPrChange>` from a cloned `<w:pPr>...</w:pPr>`
+/// fragment when inserting a sibling paragraph, collapsing an empty `<w:pPr></w:pPr>` or
+/// `<w:pPr/>` to an empty string.
 pub(crate) fn strip_inserted_para_layout_props(ppr_xml: &str) -> String {
     strip_xml_children_by(ppr_xml, "w:pPr", should_strip_inserted_ppr_child, true)
         .unwrap_or_default()
@@ -4075,7 +4077,7 @@ pub fn edit_insert_paragraph(
     opts: &EditOptions,
 ) -> Result<(String, EditReport), ReviewError> {
     let para = resolve_paragraph(index, selector)?;
-    let tpl = extract_para_style_template(para.span.slice(doc_xml));
+    let tpl = wordx_span::style::extract_cloned_para_style_template(para.span.slice(doc_xml));
     let base_ppr = if opts.preserve_heading_props {
         tpl.p_pr_xml
     } else {
@@ -4134,8 +4136,150 @@ pub fn edit_insert_paragraph(
     ))
 }
 
+#[derive(Default)]
+struct PprScanInfo {
+    has_live_sect_pr: bool,
+    has_top_rpr: bool,
+    first_tail_pos: Option<usize>,
+}
+
+fn inspect_ppr_structure(ppr_xml: &str) -> PprScanInfo {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut info = PprScanInfo::default();
+    if ppr_xml.trim().is_empty() {
+        return info;
+    }
+    let mut reader = Reader::from_str(ppr_xml);
+    reader.config_mut().trim_text(false);
+    let mut elem_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut change_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        match ev {
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if elem_depth == 0 {
+                    elem_depth = 1;
+                    continue;
+                }
+                if change_depth > 0 {
+                    if qn.as_ref() == "w:pPrChange" {
+                        change_depth += 1;
+                    }
+                    elem_depth += 1;
+                    continue;
+                }
+                if elem_depth == 1 {
+                    match qn.as_ref() {
+                        "w:sectPr" => {
+                            info.has_live_sect_pr = true;
+                            info.first_tail_pos.get_or_insert(ev_start);
+                        }
+                        "w:pPrChange" => {
+                            info.first_tail_pos.get_or_insert(ev_start);
+                            change_depth += 1;
+                        }
+                        "w:rPr" => info.has_top_rpr = true,
+                        _ => {}
+                    }
+                }
+                elem_depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                if fallback_depth > 0 || change_depth > 0 || elem_depth != 1 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:sectPr" => {
+                        info.has_live_sect_pr = true;
+                        info.first_tail_pos.get_or_insert(ev_start);
+                    }
+                    "w:pPrChange" => {
+                        info.first_tail_pos.get_or_insert(ev_start);
+                    }
+                    "w:rPr" => info.has_top_rpr = true,
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" && fallback_depth > 0 {
+                    fallback_depth -= 1;
+                    continue;
+                }
+                if fallback_depth > 0 || elem_depth == 0 {
+                    continue;
+                }
+                elem_depth -= 1;
+                if change_depth > 0 && qn.as_ref() == "w:pPrChange" {
+                    change_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+fn ensure_sole_cell_para_not_deleted(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    para: &ParagraphSpan,
+) -> Result<(), ReviewError> {
+    if !para.in_table || para.in_textbox {
+        return Ok(());
+    }
+    let Some(table_idx) = para.table_idx else {
+        return Ok(());
+    };
+    let Some(tbl) = index.tables.get(table_idx) else {
+        return Ok(());
+    };
+    let rows = wordx_span::parse_table_structure(doc_xml, tbl.span)?;
+    let cell = para
+        .row_idx
+        .and_then(|ri| rows.get(ri))
+        .and_then(|r| para.col_idx.and_then(|ci| r.cells.get(ci)))
+        .filter(|c| c.paragraph_spans.contains(&para.span))
+        .or_else(|| {
+            rows.iter()
+                .flat_map(|r| r.cells.iter())
+                .find(|c| c.paragraph_spans.contains(&para.span))
+        });
+    if let Some(c) = cell
+        && c.paragraph_spans.len() <= 1
+    {
+        return Err(ReviewError::Edit(format!(
+            "refusing to delete p{} because it is the sole paragraph inside its table cell (use table set-cell to clear cell content, or --track to mark deletion)",
+            para.index
+        )));
+    }
+    Ok(())
+}
+
 /// Deletes a paragraph (or marks all its runs and paragraph break as `<w:del>` when tracked).
-/// Refuses to delete paragraphs containing Zotero/EndNote citations unless `allow_citation_delete` is set.
+///
+/// Guards against corrupting OOXML structure:
+/// - Refuses to delete paragraphs containing Zotero/EndNote citations unless `allow_citation_delete` is set.
+/// - Without `--track`, refuses to delete the sole `<w:p>` inside a `<w:tc>` table cell (ECMA-376 §17.4.66).
+/// - Without `--track`, refuses to delete a paragraph carrying a live `<w:pPr><w:sectPr>` section break.
+/// - With `--track`, expands self-closing `<w:p .../>` into `<w:p ...><w:pPr>...</w:pPr></w:p>` and preserves live `<w:sectPr>`/`<w:pPrChange>`.
 pub fn edit_delete_paragraph(
     doc_xml: &str,
     index: &DocumentIndex,
@@ -4154,8 +4298,20 @@ pub fn edit_delete_paragraph(
         }
     }
 
+    let para_slice = para.span.slice(doc_xml);
+    let p_open_end = para.span.start + para_slice.find('>').map(|i| i + 1).unwrap_or(5);
+
     let mut patches = PatchSet::new();
     if !opts.track_changes {
+        ensure_sole_cell_para_not_deleted(doc_xml, index, &para)?;
+        if let Some(ppr_end) = para.p_pr_end
+            && inspect_ppr_structure(&doc_xml[p_open_end..ppr_end]).has_live_sect_pr
+        {
+            return Err(ReviewError::Edit(format!(
+                "refusing to delete p{} because its <w:pPr> carries a live <w:sectPr> section break (use --track or edit its text instead)",
+                para.index
+            )));
+        }
         patches.delete(para.span);
         let updated = patches.apply(doc_xml)?;
         return Ok((
@@ -4171,19 +4327,29 @@ pub fn edit_delete_paragraph(
 
     let date_iso = opts.resolved_date();
     let mut tb = TrackChangeBuilder::new(&opts.author, &date_iso, index.revision_stats.max_id);
-    let tpl = extract_para_style_template(para.span.slice(doc_xml));
     let p_del_id = tb.alloc_id();
-    let new_ppr =
-        inject_ppr_revision_marker(&tpl.p_pr_xml, "del", p_del_id, &opts.author, &date_iso);
 
     if let Some(ppr_end) = para.p_pr_end {
-        let p_open_end = para.span.start
-            + para
-                .span
-                .slice(doc_xml)
-                .find('>')
-                .map(|i| i + 1)
-                .unwrap_or(5);
+        let cleaned_ppr = wordx_span::style::strip_ppr_ins_del(&doc_xml[p_open_end..ppr_end]);
+        let info = inspect_ppr_structure(&cleaned_ppr);
+        let staged_ppr = if !info.has_top_rpr
+            && let Some(tail_pos) = info.first_tail_pos
+        {
+            format!(
+                "{}<w:rPr></w:rPr>{}",
+                &cleaned_ppr[..tail_pos],
+                &cleaned_ppr[tail_pos..]
+            )
+        } else if info.has_top_rpr
+            && let Some(tail_pos) = info.first_tail_pos
+        {
+            let head = cleaned_ppr[..tail_pos].replacen("<w:rPr/>", "<w:rPr></w:rPr>", 1);
+            format!("{head}{}", &cleaned_ppr[tail_pos..])
+        } else {
+            cleaned_ppr
+        };
+        let new_ppr =
+            inject_ppr_revision_marker(&staged_ppr, "del", p_del_id, &opts.author, &date_iso);
         patches.replace(
             ByteSpan {
                 start: p_open_end,
@@ -4191,14 +4357,24 @@ pub fn edit_delete_paragraph(
             },
             new_ppr,
         );
+    } else if let Some(stripped) = para_slice.strip_suffix("/>") {
+        let new_ppr = inject_ppr_revision_marker("", "del", p_del_id, &opts.author, &date_iso);
+        patches.replace(
+            para.span,
+            format!("{}>{new_ppr}</w:p>", stripped.trim_end()),
+        );
+        let updated = patches.apply(doc_xml)?;
+        return Ok((
+            updated,
+            EditReport {
+                action: "delete_para".to_string(),
+                para_idx: para.index,
+                replacements: 1,
+                track_changes: true,
+            },
+        ));
     } else {
-        let p_open_end = para.span.start
-            + para
-                .span
-                .slice(doc_xml)
-                .find('>')
-                .map(|i| i + 1)
-                .unwrap_or(5);
+        let new_ppr = inject_ppr_revision_marker("", "del", p_del_id, &opts.author, &date_iso);
         patches.insert_at(p_open_end, new_ppr);
     }
 
@@ -6751,5 +6927,192 @@ mod tests {
             ),
             ""
         );
+    }
+
+    #[test]
+    fn issue_392_delete_para_self_closing_empty_tc_and_sectpr_guards() {
+        let opts_untracked = EditOptions::default();
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-26T00:00:00Z".to_string()),
+            ..EditOptions::default()
+        };
+
+        // 1. Tracked delete on <w:p/>, <w:p w14:paraId="..."/>, and <w:p></w:p> expands cleanly.
+        let doc_empty = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
+            r#"<w:p/>"#,
+            r#"<w:p w14:paraId="AA11BB22"/>"#,
+            r#"<w:p></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        for pidx in [0usize, 1, 2] {
+            let idx = DocumentIndex::parse(doc_empty).unwrap();
+            let (updated, _) =
+                edit_delete_paragraph(doc_empty, &idx, &ParaSelector::Index(pidx), &opts_tracked)
+                    .unwrap();
+            wordx_span::verify_well_formed_xml(&updated).unwrap();
+            assert!(!updated.contains("<w:p/><w:pPr"), "{updated}");
+            assert!(!updated.contains("AA11BB22\"/><w:pPr"), "{updated}");
+            let idx2 = DocumentIndex::parse(&updated).unwrap();
+            assert_eq!(idx2.paragraphs.len(), 3);
+            let p_xml = idx2.paragraphs[pidx].span.slice(&updated);
+            assert!(p_xml.contains("<w:pPr><w:rPr><w:del "), "{p_xml}");
+            assert!(p_xml.ends_with("</w:p>"), "{p_xml}");
+        }
+
+        // 2. Untracked delete refuses sole <w:p> in <w:tc> (including nested tables) but allows multi-para cell.
+        let doc_tbl = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>SoleCell</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>MultiA</w:t></w:r></w:p><w:p><w:r><w:t>MultiB</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>OuterSole</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>InnerSole</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_tbl = DocumentIndex::parse(doc_tbl).unwrap();
+        let err_sole =
+            edit_delete_paragraph(doc_tbl, &idx_tbl, &ParaSelector::Index(0), &opts_untracked)
+                .unwrap_err();
+        assert!(
+            err_sole.to_string().contains("sole paragraph"),
+            "{err_sole}"
+        );
+
+        // Outer cell has 1 direct <w:p> + 1 nested <w:tbl>; deleting outer <w:p> must also refuse.
+        let err_outer =
+            edit_delete_paragraph(doc_tbl, &idx_tbl, &ParaSelector::Index(3), &opts_untracked)
+                .unwrap_err();
+        assert!(
+            err_outer.to_string().contains("sole paragraph"),
+            "{err_outer}"
+        );
+
+        // Tracked delete on sole cell paragraph keeps <w:p> inside <w:tc> and succeeds.
+        let (u_tracked_sole, _) =
+            edit_delete_paragraph(doc_tbl, &idx_tbl, &ParaSelector::Index(0), &opts_tracked)
+                .unwrap();
+        wordx_span::verify_well_formed_xml(&u_tracked_sole).unwrap();
+        assert!(!u_tracked_sole.contains("<w:tc></w:tc>"));
+
+        // Multi-para cell: deleting first succeeds, then deleting remaining sole paragraph refuses.
+        let (u_multi, _) =
+            edit_delete_paragraph(doc_tbl, &idx_tbl, &ParaSelector::Index(1), &opts_untracked)
+                .unwrap();
+        let idx_multi = DocumentIndex::parse(&u_multi).unwrap();
+        let err_after = edit_delete_paragraph(
+            &u_multi,
+            &idx_multi,
+            &ParaSelector::Index(1),
+            &opts_untracked,
+        )
+        .unwrap_err();
+        assert!(
+            err_after.to_string().contains("sole paragraph"),
+            "{err_after}"
+        );
+
+        // 3. Untracked delete refuses live <w:sectPr>, while tracked delete preserves <w:sectPr> & <w:pPrChange> in CT_PPr order.
+        let doc_sect = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:sectPr><w:pgSz w:w="11906"/></w:sectPr><w:pPrChange w:id="9" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Sec break</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pPrChange w:id="10" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Old change only</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_sect = DocumentIndex::parse(doc_sect).unwrap();
+        let err_sect = edit_delete_paragraph(
+            doc_sect,
+            &idx_sect,
+            &ParaSelector::Index(0),
+            &opts_untracked,
+        )
+        .unwrap_err();
+        assert!(err_sect.to_string().contains("<w:sectPr>"), "{err_sect}");
+
+        // Historical <w:sectPr> inside <w:pPrChange> does NOT falsely trigger the live-sectPr guard.
+        let (u_hist, _) = edit_delete_paragraph(
+            doc_sect,
+            &idx_sect,
+            &ParaSelector::Index(1),
+            &opts_untracked,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_hist).unwrap();
+
+        // Tracked delete preserves live <w:sectPr> and <w:pPrChange> with <w:rPr><w:del .../></w:rPr> placed before them.
+        let (u_sect_tracked, _) =
+            edit_delete_paragraph(doc_sect, &idx_sect, &ParaSelector::Index(0), &opts_tracked)
+                .unwrap();
+        wordx_span::verify_well_formed_xml(&u_sect_tracked).unwrap();
+        let idx_st = DocumentIndex::parse(&u_sect_tracked).unwrap();
+        assert!(idx_st.revision_stats.duplicate_rev_ids.is_empty());
+        let p0_xml = idx_st.paragraphs[0].span.slice(&u_sect_tracked);
+        assert!(
+            p0_xml.contains("<w:sectPr><w:pgSz w:w=\"11906\"/></w:sectPr>"),
+            "{p0_xml}"
+        );
+        assert!(p0_xml.contains(r#"<w:pPrChange w:id="9""#), "{p0_xml}");
+        let del_pos = p0_xml.find("<w:rPr><w:del ").unwrap();
+        let sect_pos = p0_xml.find("<w:sectPr>").unwrap();
+        let chg_pos = p0_xml.find("<w:pPrChange").unwrap();
+        assert!(del_pos < sect_pos && sect_pos < chg_pos, "{p0_xml}");
+    }
+
+    #[test]
+    fn issue_392_insert_paragraph_strips_sectpr_and_ppr_change_even_when_preserving_heading_props()
+    {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:outlineLvl w:val="0"/><w:sectPr><w:pgSz w:w="11906"/></w:sectPr><w:pPrChange w:id="15" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr><w:pPrChange w:id="16" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>Sole sect</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        for preserve_heading_props in [false, true] {
+            let opts = EditOptions {
+                track_changes: true,
+                author: "Reviewer".to_string(),
+                date_iso: Some("2026-12-26T00:00:00Z".to_string()),
+                preserve_heading_props,
+                ..EditOptions::default()
+            };
+            let (u1, _) = edit_insert_paragraph(
+                doc,
+                &idx,
+                &ParaSelector::Index(0),
+                false,
+                "Inserted sibling.",
+                &opts,
+            )
+            .unwrap();
+            wordx_span::verify_well_formed_xml(&u1).unwrap();
+            let idx1 = DocumentIndex::parse(&u1).unwrap();
+            assert!(idx1.revision_stats.duplicate_rev_ids.is_empty());
+            let inserted = idx1.paragraphs[1].span.slice(&u1);
+            assert!(!inserted.contains("<w:sectPr"), "{inserted}");
+            assert!(!inserted.contains("<w:pPrChange"), "{inserted}");
+            assert_eq!(inserted.contains("Heading1"), preserve_heading_props);
+        }
+
+        // Anchor whose <w:pPr> has only <w:sectPr> and <w:pPrChange> collapses cleanly.
+        let (u2, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Index(1),
+            false,
+            "Clean body.",
+            &EditOptions::default(),
+        )
+        .unwrap();
+        let idx2 = DocumentIndex::parse(&u2).unwrap();
+        let inserted2 = idx2.paragraphs[2].span.slice(&u2);
+        assert!(inserted2.starts_with("<w:p><w:r>"), "{inserted2}");
     }
 }

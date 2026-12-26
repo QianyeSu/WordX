@@ -1421,7 +1421,8 @@ pub fn apply_cite_bib_init(
     {
         let sel = parse_flexible_para_selector(after_raw)?;
         let target = resolve_paragraph(&idx, &sel).map_err(|e| e.to_string())?;
-        let tpl = extract_para_style_template(target.span.slice(&doc_xml));
+        let tpl =
+            wordx_span::style::extract_cloned_para_style_template(target.span.slice(&doc_xml));
         (
             target.span.end,
             target.index + 1,
@@ -6047,5 +6048,38 @@ mod tests {
             "{:?}",
             rep_fb.warnings
         );
+    }
+
+    #[test]
+    fn issue_392_cite_bib_init_after_strips_sectpr_and_ppr_change() {
+        let mut pkg = build_switch_style_fixture(false);
+        let doc = pkg.read_part_string("word/document.xml").unwrap();
+        let patched_doc = doc.replace(
+            r#"<w:p w14:paraId="11111112"><w:r><w:t>References</w:t></w:r></w:p>"#,
+            concat!(
+                r#"<w:p w14:paraId="11111112">"#,
+                r#"<w:pPr><w:pStyle w:val="BodyText"/><w:sectPr><w:pgSz w:w="11906"/></w:sectPr>"#,
+                r#"<w:pPrChange w:id="42" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:pPrChange>"#,
+                r#"</w:pPr><w:r><w:t>References</w:t></w:r></w:p>"#,
+            ),
+        );
+        pkg.set_part_string("word/document.xml", &patched_doc);
+
+        let rep = apply_cite_bib_init(&mut pkg, Some("p1"), None).unwrap();
+        assert_eq!(rep.para_index, 2);
+
+        let updated = pkg.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        assert!(idx.revision_stats.duplicate_rev_ids.is_empty());
+
+        let anchor_p = idx.paragraphs[1].span.slice(&updated);
+        assert!(anchor_p.contains("<w:sectPr>"));
+        assert!(anchor_p.contains(r#"<w:pPrChange w:id="42""#));
+
+        let bib_p = idx.paragraphs[2].span.slice(&updated);
+        assert!(bib_p.contains(r#"w:val="BodyText""#), "{bib_p}");
+        assert!(!bib_p.contains("<w:sectPr"), "{bib_p}");
+        assert!(!bib_p.contains("<w:pPrChange"), "{bib_p}");
     }
 }
