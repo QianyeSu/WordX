@@ -31,10 +31,13 @@ pub struct ParaStyleTemplate {
 }
 
 fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    attr.value.to_string()
+    crate::decode_attr_value(attr)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| attr.value.to_string())
 }
 
-/// Strips `<w:ins>`/`<w:del>` and optionally `<w:pPrChange>`/`<w:sectPr>` children inside `<w:pPr>`,
+/// Strips `<w:ins>`/`<w:del>`/`<w:moveFrom>`/`<w:moveTo>` and optionally `<w:pPrChange>`/`<w:sectPr>`
+/// children inside `<w:pPr>` without mutating preserved `<w:pPrChange>` snapshots,
 /// collapsing an empty `<w:pPr></w:pPr>` or `<w:pPr/>` to an empty string when `collapse_empty` is set.
 fn strip_ppr_children(
     ppr_xml: &str,
@@ -49,13 +52,14 @@ fn strip_ppr_children(
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
     let mut elem_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
     let mut strip_target_depth: Option<usize> = None;
     let mut strip_start = 0usize;
     let mut has_remaining_child = false;
     let mut saw_root = false;
 
     let should_strip = |name: &str| -> bool {
-        matches!(name, "w:ins" | "w:del")
+        matches!(name, "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo")
             || (strip_ppr_change && name == "w:pPrChange")
             || (strip_sect_pr && name == "w:sectPr")
     };
@@ -77,17 +81,28 @@ fn strip_ppr_children(
                     elem_depth = 1;
                     continue;
                 }
+                let qn = e.name();
+                let name = qn.as_ref();
                 if strip_target_depth.is_none() {
-                    if should_strip(e.name().as_ref()) {
+                    if ppr_change_depth > 0 {
+                        if name == "w:pPrChange" {
+                            ppr_change_depth += 1;
+                        }
+                    } else if should_strip(name) {
                         strip_target_depth = Some(elem_depth);
                         strip_start = ev_start;
-                    } else if elem_depth == 1 {
-                        has_remaining_child = true;
+                    } else {
+                        if elem_depth == 1 {
+                            has_remaining_child = true;
+                        }
+                        if name == "w:pPrChange" {
+                            ppr_change_depth = 1;
+                        }
                     }
                 }
                 elem_depth += 1;
             }
-            Event::End(_) => {
+            Event::End(ref e) => {
                 if elem_depth == 0 {
                     continue;
                 }
@@ -98,6 +113,8 @@ fn strip_ppr_children(
                         start: strip_start,
                         end: ev_end,
                     });
+                } else if ppr_change_depth > 0 && e.name().as_ref() == "w:pPrChange" {
+                    ppr_change_depth -= 1;
                 }
             }
             Event::Empty(ref e) => {
@@ -111,7 +128,7 @@ fn strip_ppr_children(
                     }
                     return Ok(ppr_xml.to_string());
                 }
-                if strip_target_depth.is_some() {
+                if strip_target_depth.is_some() || ppr_change_depth > 0 {
                     continue;
                 }
                 if should_strip(e.name().as_ref()) {
@@ -126,13 +143,14 @@ fn strip_ppr_children(
             Event::Text(ref t) => {
                 if elem_depth == 1
                     && strip_target_depth.is_none()
+                    && ppr_change_depth == 0
                     && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
                 {
                     has_remaining_child = true;
                 }
             }
             Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
-                if elem_depth == 1 && strip_target_depth.is_none() {
+                if elem_depth == 1 && strip_target_depth.is_none() && ppr_change_depth == 0 {
                     has_remaining_child = true;
                 }
             }
@@ -150,31 +168,100 @@ fn strip_ppr_children(
     }
 }
 
-/// Strips `<w:ins>`, `<w:del>`, and `<w:pPrChange>` markers inside `<w:pPr>`
-/// so template paragraphs do not inherit stale revision IDs, while keeping `<w:sectPr>`
-/// intact for in-place callers (e.g., `edit_split_paragraph`).
+/// Strips `<w:ins>`, `<w:del>`, `<w:moveFrom>`, `<w:moveTo>`, and `<w:pPrChange>` markers
+/// inside `<w:pPr>` so template paragraphs do not inherit stale revision IDs, while keeping
+/// `<w:sectPr>` intact for in-place callers (e.g., `edit_split_paragraph`).
 fn strip_ppr_revisions(ppr_xml: &str) -> Result<String, SpanError> {
     strip_ppr_children(ppr_xml, true, false, false)
 }
 
-/// Strips only `<w:ins>` and `<w:del>` inside `<w:pPr>`, preserving both `<w:sectPr>`
-/// and `<w:pPrChange>` for in-place paragraph revision marking (e.g. tracked deletion).
+/// Strips only `<w:ins>`, `<w:del>`, `<w:moveFrom>`, and `<w:moveTo>` inside `<w:pPr>`,
+/// preserving both `<w:sectPr>` and `<w:pPrChange>` for in-place paragraph revision marking
+/// (e.g. tracked deletion).
 pub fn strip_ppr_ins_del(ppr_xml: &str) -> String {
     strip_ppr_children(ppr_xml, false, false, false).unwrap_or_else(|_| ppr_xml.to_string())
 }
 
-/// Strips `<w:ins>`, `<w:del>`, `<w:pPrChange>`, and `<w:sectPr>` from a `<w:pPr>` fragment
-/// so newly inserted/cloned paragraphs never duplicate section breaks or revision snapshots.
+/// Strips `<w:ins>`, `<w:del>`, `<w:moveFrom>`, `<w:moveTo>`, `<w:pPrChange>`, and `<w:sectPr>`
+/// from a `<w:pPr>` fragment so newly inserted/cloned paragraphs never duplicate section breaks
+/// or revision snapshots.
 pub fn strip_cloned_ppr_artifacts(ppr_xml: &str) -> String {
     strip_ppr_children(ppr_xml, true, true, true).unwrap_or_default()
 }
 
 /// Extracts paragraph + run template for newly inserted/cloned paragraphs, stripping
-/// `<w:ins>`, `<w:del>`, `<w:pPrChange>`, and `<w:sectPr>` from `p_pr_xml`.
+/// `<w:ins>`, `<w:del>`, `<w:moveFrom>`, `<w:moveTo>`, `<w:pPrChange>`, and `<w:sectPr>`
+/// from `p_pr_xml`.
 pub fn extract_cloned_para_style_template(para_xml: &str) -> ParaStyleTemplate {
     let mut tpl = extract_para_style_template(para_xml);
     tpl.p_pr_xml = strip_cloned_ppr_artifacts(&tpl.p_pr_xml);
     tpl
+}
+
+fn apply_rpr_style_elem(
+    qname: &str,
+    e: &quick_xml::events::BytesStart<'_>,
+    candidate_style: &mut RunStyle,
+    run_is_vert_align: &mut bool,
+) {
+    match qname {
+        "w:rFonts" => {
+            let mut ea = None;
+            for a in e.attributes().flatten() {
+                match a.key.as_ref() {
+                    "w:ascii" | "w:hAnsi" => {
+                        let v = attr_str(&a);
+                        if !v.is_empty() {
+                            candidate_style.font = v;
+                        }
+                    }
+                    "w:eastAsia" => {
+                        let v = attr_str(&a);
+                        if !v.is_empty() {
+                            ea = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if ea.is_some() {
+                candidate_style.east_asia_font = ea;
+            }
+        }
+        "w:sz" => {
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val"
+                    && let Ok(v) = attr_str(&a).trim().parse::<u16>()
+                {
+                    candidate_style.size_half_pt = v;
+                }
+            }
+        }
+        "w:color" => {
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val" {
+                    let v = attr_str(&a);
+                    if !v.eq_ignore_ascii_case("auto") && !v.is_empty() {
+                        candidate_style.color = Some(v);
+                    }
+                }
+            }
+        }
+        "w:vertAlign" => {
+            for a in e.attributes().flatten() {
+                if a.key.as_ref() == "w:val" {
+                    let val = attr_str(&a);
+                    let trimmed = val.trim();
+                    if trimmed.eq_ignore_ascii_case("superscript")
+                        || trimmed.eq_ignore_ascii_case("subscript")
+                    {
+                        *run_is_vert_align = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extracts `<w:pPr>...</w:pPr>` (with revision markers cleaned) and the dominant
@@ -184,6 +271,9 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
     reader.config_mut().trim_text(false);
 
     let mut p_pr_xml = String::new();
+    let mut p_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
     let mut ppr_depth = 0usize;
     let mut ppr_start = 0usize;
 
@@ -191,7 +281,7 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
     let mut rpr_depth = 0usize;
     let mut rpr_change_depth = 0usize;
     let mut run_is_special = false;
-    let mut run_is_super = false;
+    let mut run_is_vert_align = false;
     let mut has_wt = false;
     let mut candidate_style = RunStyle::default();
     let mut found_run_style: Option<RunStyle> = None;
@@ -207,21 +297,51 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
         match ev {
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == "w:pPr" && p_pr_xml.is_empty() {
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:p" {
+                    p_depth += 1;
+                    continue;
+                }
+                if p_depth != 1 {
+                    continue;
+                }
+                if qname == "w:pPr" && p_pr_xml.is_empty() {
                     if ppr_depth == 0 {
                         ppr_start = ev_start;
                     }
                     ppr_depth += 1;
-                } else if ppr_depth > 0 && qn.as_ref() == "w:pPr" {
+                } else if ppr_depth > 0 && qname == "w:pPr" {
                     ppr_depth += 1;
                 } else if ppr_depth == 0 {
-                    match qn.as_ref() {
+                    if matches!(qname, "w:del" | "w:moveFrom") {
+                        del_depth += 1;
+                        continue;
+                    }
+                    if del_depth > 0 {
+                        continue;
+                    }
+                    if in_run && rpr_depth > 0 && rpr_change_depth == 0 && qname != "w:rPrChange" {
+                        apply_rpr_style_elem(
+                            qname,
+                            e,
+                            &mut candidate_style,
+                            &mut run_is_vert_align,
+                        );
+                    }
+                    match qname {
                         "w:r" if found_run_style.is_none() => {
                             in_run = true;
                             rpr_depth = 0;
                             rpr_change_depth = 0;
                             run_is_special = false;
-                            run_is_super = false;
+                            run_is_vert_align = false;
                             has_wt = false;
                             candidate_style = RunStyle::default();
                         }
@@ -242,89 +362,65 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                 }
             }
             Event::Empty(ref e) => {
+                if fallback_depth > 0 || p_depth != 1 || del_depth > 0 {
+                    continue;
+                }
                 let qn = e.name();
+                let qname = qn.as_ref();
                 if ppr_depth == 0 && in_run && rpr_depth > 0 && rpr_change_depth == 0 {
-                    match qn.as_ref() {
-                        "w:rFonts" => {
-                            let mut ea = None;
-                            for a in e.attributes().flatten() {
-                                match a.key.as_ref() {
-                                    "w:ascii" | "w:hAnsi" => {
-                                        let v = attr_str(&a);
-                                        if !v.is_empty() {
-                                            candidate_style.font = v;
-                                        }
-                                    }
-                                    "w:eastAsia" => {
-                                        let v = attr_str(&a);
-                                        if !v.is_empty() {
-                                            ea = Some(v);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if ea.is_some() {
-                                candidate_style.east_asia_font = ea;
-                            }
-                        }
-                        "w:sz" => {
-                            for a in e.attributes().flatten() {
-                                if a.key.as_ref() == "w:val" {
-                                    if let Ok(v) = attr_str(&a).parse::<u16>() {
-                                        candidate_style.size_half_pt = v;
-                                    }
-                                }
-                            }
-                        }
-                        "w:color" => {
-                            for a in e.attributes().flatten() {
-                                if a.key.as_ref() == "w:val" {
-                                    let v = attr_str(&a);
-                                    if !v.eq_ignore_ascii_case("auto") && !v.is_empty() {
-                                        candidate_style.color = Some(v);
-                                    }
-                                }
-                            }
-                        }
-                        "w:vertAlign" => {
-                            for a in e.attributes().flatten() {
-                                if a.key.as_ref() == "w:val" && attr_str(&a) == "superscript" {
-                                    run_is_super = true;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    apply_rpr_style_elem(qname, e, &mut candidate_style, &mut run_is_vert_align);
                 } else if ppr_depth == 0 && in_run {
-                    if matches!(
-                        qn.as_ref(),
-                        "w:fldChar" | "w:drawing" | "w:commentReference"
-                    ) {
+                    if matches!(qname, "w:fldChar" | "w:drawing" | "w:commentReference") {
                         run_is_special = true;
-                    } else if qn.as_ref() == "w:t" {
+                    } else if qname == "w:t" {
                         has_wt = true;
                     }
                 }
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == "w:pPr" && ppr_depth > 0 {
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:p" {
+                    p_depth = p_depth.saturating_sub(1);
+                    if p_depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if p_depth != 1 {
+                    continue;
+                }
+                if qname == "w:pPr" && ppr_depth > 0 {
                     ppr_depth -= 1;
                     if ppr_depth == 0 && p_pr_xml.is_empty() {
                         let raw = &para_xml[ppr_start..ev_end];
                         p_pr_xml = strip_ppr_revisions(raw).unwrap_or_else(|_| raw.to_string());
                     }
-                } else if qn.as_ref() == "w:rPrChange" && in_run {
-                    rpr_change_depth = rpr_change_depth.saturating_sub(1);
-                } else if qn.as_ref() == "w:rPr" && in_run && rpr_change_depth == 0 {
-                    rpr_depth = rpr_depth.saturating_sub(1);
-                } else if qn.as_ref() == "w:r" && in_run {
-                    in_run = false;
-                    rpr_depth = 0;
-                    rpr_change_depth = 0;
-                    if has_wt && !run_is_special && !run_is_super && found_run_style.is_none() {
-                        found_run_style = Some(candidate_style.clone());
+                } else if ppr_depth == 0 && matches!(qname, "w:del" | "w:moveFrom") {
+                    del_depth = del_depth.saturating_sub(1);
+                } else if del_depth == 0 {
+                    if qname == "w:rPrChange" && in_run {
+                        rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                    } else if qname == "w:rPr" && in_run && rpr_change_depth == 0 {
+                        rpr_depth = rpr_depth.saturating_sub(1);
+                    } else if qname == "w:r" && in_run {
+                        in_run = false;
+                        rpr_depth = 0;
+                        rpr_change_depth = 0;
+                        if has_wt
+                            && !run_is_special
+                            && !run_is_vert_align
+                            && found_run_style.is_none()
+                        {
+                            found_run_style = Some(candidate_style.clone());
+                        }
                     }
                 }
             }
@@ -628,5 +724,60 @@ mod tests {
             inject_ppr_revision_marker(with_fallback, "ins", 5, "Alice", "2026-01-02T00:00:00Z");
         assert!(out_fb.contains(r#"<mc:Fallback><w:rPr><w:i/></w:rPr></mc:Fallback>"#));
         assert!(out_fb.find("<w:rPr><w:ins ").unwrap() < out_fb.find("<w:pPrChange").unwrap());
+    }
+
+    #[test]
+    fn issue_424_style_extracts_top_level_active_non_vertalign_and_preserves_ppr_change() {
+        // 1. Restricts to p_depth == 1 and fallback_depth == 0, skips <w:del>, <w:moveFrom>,
+        //    and <w:vertAlign w:val="subscript"/>, and decodes entities via decode_attr_value.
+        let para_xml = concat!(
+            r#"<w:p>"#,
+            r#"<mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="wps"><w:r><w:drawing><w:txbxContent><w:p><w:pPr><w:pStyle w:val="BoxStyle"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Courier New"/><w:sz w:val="16"/></w:rPr><w:t>Box</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r></mc:Choice>"#,
+            r#"<mc:Fallback><w:pPr><w:pStyle w:val="FallbackStyle"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Impact"/></w:rPr><w:t>Fb</w:t></w:r></mc:Fallback>"#,
+            r#"</mc:AlternateContent>"#,
+            r#"<w:del w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:rPr><w:rFonts w:ascii="Comic Sans MS"/><w:color w:val="FF0000"/></w:rPr><w:t>Deleted</w:t></w:r></w:del>"#,
+            r#"<w:moveFrom w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:rPr><w:rFonts w:ascii="Verdana"/><w:sz w:val="14"/></w:rPr><w:t>Moved</w:t></w:r></w:moveFrom>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Symbol"/><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Times&#x20;New&#x20;Roman" w:hAnsi="Times&#x20;New&#x20;Roman" w:eastAsia="&#x5B8B;&#x4F53;"/><w:sz w:val="24"/></w:rPr><w:t>Active</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+        let tpl = extract_para_style_template(para_xml);
+        assert_eq!(tpl.p_pr_xml, "");
+        assert_eq!(tpl.run_style.font, "Times New Roman");
+        assert_eq!(tpl.run_style.east_asia_font.as_deref(), Some("宋体"));
+        assert_eq!(tpl.run_style.size_half_pt, 24);
+        assert_eq!(tpl.run_style.color, None);
+
+        // 2. strip_ppr_children strips <w:moveFrom>/<w:moveTo> without mutating <w:pPrChange>.
+        let ppr = concat!(
+            r#"<w:pPr>"#,
+            r#"<w:rPr>"#,
+            r#"<w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"/>"#,
+            r#"<w:moveFrom w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"/>"#,
+            r#"<w:moveTo w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"/>"#,
+            r#"</w:rPr>"#,
+            r#"<w:pPrChange w:id="4" w:author="Old" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:pPr><w:rPr><w:ins w:id="9" w:author="X" w:date="2026-01-01T00:00:00Z"/><w:moveFrom w:id="10" w:author="X" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr>"#,
+            r#"</w:pPrChange>"#,
+            r#"</w:pPr>"#,
+        );
+        let kept_change = strip_ppr_ins_del(ppr);
+        assert!(
+            kept_change.starts_with(r#"<w:pPr><w:rPr></w:rPr><w:pPrChange"#),
+            "{kept_change}"
+        );
+        assert!(
+            kept_change.contains(r#"<w:ins w:id="9""#),
+            "must not mutate pPrChange: {kept_change}"
+        );
+        assert!(
+            kept_change.contains(r#"<w:moveFrom w:id="10""#),
+            "must not mutate pPrChange: {kept_change}"
+        );
+
+        let cleaned = strip_cloned_ppr_artifacts(ppr);
+        assert!(!cleaned.contains("w:moveFrom") && !cleaned.contains("w:moveTo"));
+        assert!(!cleaned.contains("w:pPrChange"));
     }
 }

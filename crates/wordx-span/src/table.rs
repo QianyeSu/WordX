@@ -38,15 +38,43 @@ pub struct TableCellSpan {
     pub text: String,
 }
 
-fn read_w_val(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
-    for attr in e.attributes().flatten() {
+fn read_w_val(
+    e: &quick_xml::events::BytesStart<'_>,
+    offset: usize,
+) -> Result<Option<String>, SpanError> {
+    for attr_res in e.attributes() {
+        let attr = attr_res.map_err(|err| SpanError::XmlParse {
+            offset,
+            detail: err.to_string(),
+        })?;
         if attr.key.as_ref() == "w:val" {
-            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(v.into_owned());
-            }
+            let v = crate::decode_attr_value(&attr).map_err(|err| SpanError::XmlParse {
+                offset,
+                detail: err.to_string(),
+            })?;
+            return Ok(Some(v.into_owned()));
         }
     }
-    None
+    Ok(None)
+}
+
+fn parse_grid_val(
+    e: &quick_xml::events::BytesStart<'_>,
+    offset: usize,
+) -> Result<Option<usize>, SpanError> {
+    Ok(read_w_val(e, offset)?.and_then(|val| val.trim().parse::<usize>().ok()))
+}
+
+fn parse_v_merge_val(
+    e: &quick_xml::events::BytesStart<'_>,
+    offset: usize,
+) -> Result<String, SpanError> {
+    let val = read_w_val(e, offset)?.unwrap_or_else(|| "continue".to_string());
+    Ok(if val.trim().eq_ignore_ascii_case("restart") {
+        "restart".to_string()
+    } else {
+        "continue".to_string()
+    })
 }
 
 /// Parses rows, cells, `<w:tcPr>` boundaries, and paragraph spans inside `table_span`
@@ -55,7 +83,11 @@ pub fn parse_table_structure(
     doc_xml: &str,
     table_span: ByteSpan,
 ) -> Result<Vec<TableRowSpan>, SpanError> {
-    if table_span.end > doc_xml.len() || table_span.start > table_span.end {
+    if table_span.end > doc_xml.len()
+        || table_span.start > table_span.end
+        || !doc_xml.is_char_boundary(table_span.start)
+        || !doc_xml.is_char_boundary(table_span.end)
+    {
         return Err(SpanError::InvalidSpan {
             start: table_span.start,
             end: table_span.end,
@@ -72,6 +104,8 @@ pub fn parse_table_structure(
     let mut tbl_depth = 0usize;
     let mut tr_depth = 0usize;
     let mut tc_depth = 0usize;
+    let mut tr_pr_depth = 0usize;
+    let mut tr_pr_change_depth = 0usize;
 
     let mut cur_row_start: Option<usize> = None;
     let mut cur_cells: Vec<TableCellSpan> = Vec::new();
@@ -88,6 +122,7 @@ pub fn parse_table_structure(
     let mut nested_tbl_start: Option<usize> = None;
     let mut cur_para_spans: Vec<ByteSpan> = Vec::new();
     let mut cur_cell_text = String::new();
+    let mut has_para_in_cell = false;
 
     let mut para_depth = 0usize;
     let mut ppr_depth = 0usize;
@@ -95,6 +130,7 @@ pub fn parse_table_structure(
     let mut in_wt = false;
     let mut del_depth = 0usize;
     let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -115,6 +151,13 @@ pub fn parse_table_structure(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 if qn.as_ref() == "w:tbl" {
                     tbl_depth += 1;
                     if tbl_depth == 2 && cur_cell_start.is_some() {
@@ -133,6 +176,24 @@ pub fn parse_table_structure(
                             cur_row_start = Some(base + ev_start);
                             cur_cells.clear();
                             cur_grid_col = 0;
+                            tr_pr_depth = 0;
+                            tr_pr_change_depth = 0;
+                        }
+                    }
+                    "w:trPr" if tr_depth == 1 && cur_row_start.is_some() && tc_depth == 0 => {
+                        tr_pr_depth += 1;
+                    }
+                    "w:trPrChange" if tr_depth == 1 && tc_depth == 0 && tr_pr_depth > 0 => {
+                        tr_pr_change_depth += 1;
+                    }
+                    "w:gridBefore"
+                        if tr_depth == 1
+                            && tc_depth == 0
+                            && tr_pr_depth == 1
+                            && tr_pr_change_depth == 0 =>
+                    {
+                        if let Some(n) = parse_grid_val(e, base + ev_start)? {
+                            cur_grid_col = cur_grid_col.saturating_add(n);
                         }
                     }
                     "w:tc" => {
@@ -149,7 +210,10 @@ pub fn parse_table_structure(
                             nested_tbl_start = None;
                             cur_para_spans.clear();
                             cur_cell_text.clear();
+                            has_para_in_cell = false;
                             ppr_depth = 0;
+                            in_wt = false;
+                            del_depth = 0;
                         }
                     }
                     "w:tcPr" if tc_depth == 1 && cur_cell_start.is_some() && para_depth == 0 => {
@@ -161,31 +225,33 @@ pub fn parse_table_structure(
                     "w:gridSpan"
                         if tc_depth == 1 && tc_pr_depth == 1 && tc_pr_change_depth == 0 =>
                     {
-                        if let Some(val) = read_w_val(e) {
-                            if let Ok(n) = val.trim().parse::<usize>() {
-                                cur_grid_span = n.max(1);
-                            }
+                        if let Some(n) = parse_grid_val(e, base + ev_start)? {
+                            cur_grid_span = n.max(1);
                         }
                     }
                     "w:vMerge" if tc_depth == 1 && tc_pr_depth == 1 && tc_pr_change_depth == 0 => {
-                        let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
-                        cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
-                            "restart".to_string()
-                        } else {
-                            "continue".to_string()
-                        });
+                        cur_v_merge = Some(parse_v_merge_val(e, base + ev_start)?);
                     }
                     "w:p" if tc_depth == 1 && cur_cell_start.is_some() => {
                         if para_depth == 0 {
                             cur_para_start = base + ev_start;
-                            if !cur_cell_text.is_empty() && !cur_cell_text.ends_with('\n') {
+                            if has_para_in_cell {
                                 cur_cell_text.push('\n');
                             }
+                            has_para_in_cell = true;
                         }
                         para_depth += 1;
                     }
                     "w:pPr" if tc_depth == 1 && cur_cell_start.is_some() && para_depth > 0 => {
                         ppr_depth += 1;
+                    }
+                    "w:br" | "w:cr"
+                        if tc_depth == 1
+                            && cur_cell_start.is_some()
+                            && del_depth == 0
+                            && ppr_depth == 0 =>
+                    {
+                        cur_cell_text.push('\n');
                     }
                     "w:tab"
                         if tc_depth == 1
@@ -214,7 +280,7 @@ pub fn parse_table_structure(
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 {
+                if fallback_depth > 0 || txbx_depth > 0 {
                     continue;
                 }
                 if e.name().as_ref() == "w:tbl" {
@@ -231,6 +297,49 @@ pub fn parse_table_structure(
                     continue;
                 }
                 match e.name().as_ref() {
+                    "w:tr" if tr_depth == 0 => {
+                        let row_idx = rows.len();
+                        rows.push(TableRowSpan {
+                            row_idx,
+                            span: ByteSpan {
+                                start: base + ev_start,
+                                end: base + ev_end,
+                            },
+                            cells: Vec::new(),
+                        });
+                    }
+                    "w:gridBefore"
+                        if tr_depth == 1
+                            && tc_depth == 0
+                            && tr_pr_depth == 1
+                            && tr_pr_change_depth == 0 =>
+                    {
+                        if let Some(n) = parse_grid_val(e, base + ev_start)? {
+                            cur_grid_col = cur_grid_col.saturating_add(n);
+                        }
+                    }
+                    "w:tc" if tr_depth == 1 && cur_row_start.is_some() && tc_depth == 0 => {
+                        let row_idx = rows.len();
+                        let col_idx = cur_cells.len();
+                        let grid_col = cur_grid_col;
+                        cur_grid_col = cur_grid_col.saturating_add(1);
+                        cur_cells.push(TableCellSpan {
+                            row_idx,
+                            col_idx,
+                            grid_col,
+                            grid_span: 1,
+                            v_merge: None,
+                            has_nested_table: false,
+                            nested_table_spans: Vec::new(),
+                            span: ByteSpan {
+                                start: base + ev_start,
+                                end: base + ev_end,
+                            },
+                            tc_pr_end: None,
+                            paragraph_spans: Vec::new(),
+                            text: String::new(),
+                        });
+                    }
                     "w:tcPr"
                         if tc_depth == 1
                             && cur_cell_start.is_some()
@@ -244,31 +353,28 @@ pub fn parse_table_structure(
                     "w:gridSpan"
                         if tc_depth == 1 && tc_pr_depth == 1 && tc_pr_change_depth == 0 =>
                     {
-                        if let Some(val) = read_w_val(e) {
-                            if let Ok(n) = val.trim().parse::<usize>() {
-                                cur_grid_span = n.max(1);
-                            }
+                        if let Some(n) = parse_grid_val(e, base + ev_start)? {
+                            cur_grid_span = n.max(1);
                         }
                     }
                     "w:vMerge" if tc_depth == 1 && tc_pr_depth == 1 && tc_pr_change_depth == 0 => {
-                        let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
-                        cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
-                            "restart".to_string()
-                        } else {
-                            "continue".to_string()
-                        });
+                        cur_v_merge = Some(parse_v_merge_val(e, base + ev_start)?);
                     }
                     "w:p" if tc_depth == 1 && cur_cell_start.is_some() && para_depth == 0 => {
-                        if !cur_cell_text.is_empty() && !cur_cell_text.ends_with('\n') {
+                        if has_para_in_cell {
                             cur_cell_text.push('\n');
                         }
+                        has_para_in_cell = true;
                         cur_para_spans.push(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
                         });
                     }
                     "w:br" | "w:cr"
-                        if tc_depth == 1 && cur_cell_start.is_some() && del_depth == 0 =>
+                        if tc_depth == 1
+                            && cur_cell_start.is_some()
+                            && del_depth == 0
+                            && ppr_depth == 0 =>
                     {
                         cur_cell_text.push('\n');
                     }
@@ -296,6 +402,7 @@ pub fn parse_table_structure(
             }
             Event::Text(ref e) => {
                 if fallback_depth == 0
+                    && txbx_depth == 0
                     && tbl_depth == 1
                     && tc_depth == 1
                     && cur_cell_start.is_some()
@@ -305,17 +412,32 @@ pub fn parse_table_structure(
                     cur_cell_text.push_str(&e.xml10_content());
                 }
             }
-            Event::GeneralRef(ref e) => {
+            Event::CData(ref e) => {
                 if fallback_depth == 0
+                    && txbx_depth == 0
                     && tbl_depth == 1
                     && tc_depth == 1
                     && cur_cell_start.is_some()
                     && in_wt
                     && del_depth == 0
                 {
-                    if let Ok(t) = crate::decode_general_ref(e) {
-                        cur_cell_text.push_str(&t);
-                    }
+                    cur_cell_text.push_str(e.as_ref());
+                }
+            }
+            Event::GeneralRef(ref e) => {
+                let t = crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
+                    offset: base + ev_start,
+                    detail: err.to_string(),
+                })?;
+                if fallback_depth == 0
+                    && txbx_depth == 0
+                    && tbl_depth == 1
+                    && tc_depth == 1
+                    && cur_cell_start.is_some()
+                    && in_wt
+                    && del_depth == 0
+                {
+                    cur_cell_text.push_str(&t);
                 }
             }
             Event::End(ref e) => {
@@ -325,6 +447,13 @@ pub fn parse_table_structure(
                     continue;
                 }
                 if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
                     continue;
                 }
                 match qn.as_ref() {
@@ -340,6 +469,12 @@ pub fn parse_table_structure(
                         tbl_depth = tbl_depth.saturating_sub(1);
                     }
                     _ if tbl_depth != 1 => {}
+                    "w:trPrChange" if tr_depth == 1 && tc_depth == 0 && tr_pr_change_depth > 0 => {
+                        tr_pr_change_depth -= 1;
+                    }
+                    "w:trPr" if tr_depth == 1 && tc_depth == 0 && tr_pr_depth > 0 => {
+                        tr_pr_depth -= 1;
+                    }
                     "w:t" if tc_depth == 1 => in_wt = false,
                     "w:del" | "w:moveFrom" if tc_depth == 1 => {
                         del_depth = del_depth.saturating_sub(1);
@@ -381,6 +516,9 @@ pub fn parse_table_structure(
                                 tc_pr_depth = 0;
                                 tc_pr_change_depth = 0;
                                 ppr_depth = 0;
+                                in_wt = false;
+                                del_depth = 0;
+                                has_para_in_cell = false;
                                 let row_idx = rows.len();
                                 let col_idx = cur_cells.len();
                                 let span_width = cur_grid_span.max(1);
@@ -424,6 +562,8 @@ pub fn parse_table_structure(
                             }
                             cur_grid_col = 0;
                             tc_depth = 0;
+                            tr_pr_depth = 0;
+                            tr_pr_change_depth = 0;
                         }
                         tr_depth = tr_depth.saturating_sub(1);
                     }
@@ -664,5 +804,91 @@ mod tests {
         assert_eq!(rows[0].cells[0].text, "CellA");
         assert_eq!(rows[0].cells[1].text, "\tCellB\tEnd");
         assert_eq!(rows[0].cells[2].text, "\tCellC");
+    }
+
+    #[test]
+    fn issue_424_table_handles_grid_before_empty_cells_rows_cdata_txbx_vmerge_and_boundaries() {
+        // 1. w:gridBefore (ignoring w:trPrChange), self-closing <w:tr/> and <w:tc/>,
+        //    paired <w:br></w:br>, trimmed <w:vMerge w:val=" restart "/>, CDATA,
+        //    preserved blank middle <w:p/>, and floating <w:txbxContent> isolation.
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:tbl>"#,
+            r#"<w:tr>"#,
+            r#"<w:trPr><w:gridBefore w:val="2"/><w:trPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:trPr><w:gridBefore w:val="5"/></w:trPr></w:trPrChange></w:trPr>"#,
+            r#"<w:tc><w:tcPr><w:vMerge w:val=" restart "/></w:tcPr><w:p><w:r><w:t><![CDATA[Cell & <1>]]></w:t><w:br></w:br><w:t>Line2</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc/>"#,
+            r#"</w:tr>"#,
+            r#"<w:tr/>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>First</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>Third</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Outer</w:t><w:drawing><wp:inline><wps:txbx><w:txbxContent><w:p><w:r><w:t>FloatText</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>FloatTbl</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:txbxContent></wps:txbx></wp:inline></w:drawing><w:t>End</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 3);
+
+        // Row 0: gridBefore=2 -> first cell at grid_col 2, second self-closing <w:tc/> at grid_col 3
+        assert_eq!(rows[0].cells.len(), 2);
+        assert_eq!(rows[0].cells[0].grid_col, 2);
+        assert_eq!(rows[0].cells[0].v_merge.as_deref(), Some("restart"));
+        assert_eq!(rows[0].cells[0].text, "Cell & <1>\nLine2");
+        assert_eq!(rows[0].cells[1].col_idx, 1);
+        assert_eq!(rows[0].cells[1].grid_col, 3);
+        assert_eq!(rows[0].cells[1].grid_span, 1);
+        assert_eq!(rows[0].cells[1].text, "");
+        assert!(rows[0].cells[1].paragraph_spans.is_empty());
+
+        // Row 1: self-closing <w:tr/>
+        assert_eq!(rows[1].row_idx, 1);
+        assert!(rows[1].cells.is_empty());
+
+        // Row 2: preserved blank middle <w:p/> and floating <w:txbxContent> isolation
+        assert_eq!(rows[2].row_idx, 2);
+        assert_eq!(rows[2].cells[0].grid_col, 0);
+        assert_eq!(rows[2].cells[0].paragraph_spans.len(), 3);
+        assert_eq!(rows[2].cells[0].text, "First\n\nThird");
+
+        assert_eq!(rows[2].cells[1].text, "OuterEnd");
+        assert_eq!(rows[2].cells[1].paragraph_spans.len(), 1);
+        assert!(!rows[2].cells[1].has_nested_table);
+        assert!(rows[2].cells[1].nested_table_spans.is_empty());
+
+        // 2. UTF-8 char-boundary safety: slicing mid-character returns InvalidSpan without panic.
+        let utf8_doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>中文</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#;
+        let mid_char = utf8_doc.find("中文").unwrap() + 1;
+        let err = parse_table_structure(
+            utf8_doc,
+            ByteSpan {
+                start: mid_char,
+                end: utf8_doc.len(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SpanError::InvalidSpan { .. }));
+
+        // 3. Invalid XML entity error propagation (both text and attribute).
+        let bad_entity_text = r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>&unknownEntity;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let err_text = parse_table_structure(
+            bad_entity_text,
+            ByteSpan {
+                start: 0,
+                end: bad_entity_text.len(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_text, SpanError::XmlParse { .. }));
+
+        let bad_entity_attr = r#"<w:tbl><w:tr><w:tc><w:tcPr><w:vMerge w:val="&unknownAttr;"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>"#;
+        let err_attr = parse_table_structure(
+            bad_entity_attr,
+            ByteSpan {
+                start: 0,
+                end: bad_entity_attr.len(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_attr, SpanError::XmlParse { .. }));
     }
 }

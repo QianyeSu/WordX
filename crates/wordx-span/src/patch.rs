@@ -120,7 +120,8 @@ impl PatchSet {
 
         if let Some(expected_root) = orig_root {
             let new_root = extract_root_open_tag(&buf);
-            if new_root.as_deref() != Some(expected_root) {
+            if new_root.map(normalize_root_open_tag) != Some(normalize_root_open_tag(expected_root))
+            {
                 return Err(SpanError::RootTagMutated);
             }
             check_root_ignorable(expected_root)?;
@@ -211,17 +212,33 @@ fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
     loop {
         let pos = reader.buffer_position() as usize;
         match reader.read_event() {
-            Ok(Event::Start(ref e)) => {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let mut namespaces: Vec<String> = Vec::new();
                 let mut ignorable_raw: Option<String> = None;
-                for attr in e.attributes().flatten() {
+                for attr_res in e.attributes() {
+                    let attr = attr_res.map_err(|err| SpanError::XmlParse {
+                        offset: pos,
+                        detail: err.to_string(),
+                    })?;
                     let key = attr.key.as_ref();
                     if let Some(prefix) = key.strip_prefix("xmlns:") {
-                        namespaces.push(prefix.to_string());
+                        let decoded =
+                            crate::decode_attr_value(&attr).map_err(|err| SpanError::XmlParse {
+                                offset: pos,
+                                detail: err.to_string(),
+                            })?;
+                        if !decoded.trim().is_empty() {
+                            namespaces.push(prefix.to_string());
+                        }
                     } else if key == "xmlns" {
                         namespaces.push(String::new());
                     } else if key == "mc:Ignorable" {
-                        ignorable_raw = Some(attr.value.to_string());
+                        let decoded =
+                            crate::decode_attr_value(&attr).map_err(|err| SpanError::XmlParse {
+                                offset: pos,
+                                detail: err.to_string(),
+                            })?;
+                        ignorable_raw = Some(decoded.into_owned());
                     }
                 }
                 if let Some(raw) = ignorable_raw {
@@ -491,9 +508,48 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
     let mut open_tags: Vec<String> = Vec::new();
     let mut ns_stack: Vec<Vec<String>> = vec![vec!["xml".to_string(), "xmlns".to_string()]];
     let mut saw_root = false;
+    let mut saw_decl = false;
+    let mut saw_misc_or_ws = false;
     loop {
         let pos = reader.buffer_position() as usize;
         match reader.read_event() {
+            Ok(Event::Decl(_)) => {
+                let at_start = pos == 0 || (pos == 3 && xml.starts_with('\u{FEFF}'));
+                if !at_start || saw_decl || saw_root || saw_misc_or_ws {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "unexpected XML declaration `<?xml ...?>` outside document start"
+                            .to_string(),
+                    });
+                }
+                saw_decl = true;
+            }
+            Ok(Event::PI(ref e)) => {
+                saw_misc_or_ws = true;
+                let target = e
+                    .as_ref()
+                    .split(|c: char| c.is_ascii_whitespace())
+                    .next()
+                    .unwrap_or("");
+                if target.eq_ignore_ascii_case("xml") {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "illegal `<?xml ...?>` processing instruction".to_string(),
+                    });
+                }
+            }
+            Ok(Event::Comment(_)) => {
+                saw_misc_or_ws = true;
+            }
+            Ok(Event::DocType(_)) => {
+                if saw_root {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "unexpected DOCTYPE after root element".to_string(),
+                    });
+                }
+                saw_misc_or_ws = true;
+            }
             Ok(Event::Start(ref e)) => {
                 if saw_root && open_tags.is_empty() {
                     return Err(SpanError::XmlParse {
@@ -545,7 +601,14 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                 }
             }
             Ok(Event::Text(ref e)) => {
+                saw_misc_or_ws = true;
                 let text = e.xml10_content();
+                if open_tags.is_empty() && !text.bytes().all(|b| b.is_ascii_whitespace()) {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "unexpected top-level text outside root element".to_string(),
+                    });
+                }
                 if text.contains("]]>") {
                     return Err(SpanError::XmlParse {
                         offset: pos,
@@ -559,7 +622,34 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                     });
                 }
             }
+            Ok(Event::CData(ref e)) => {
+                if open_tags.is_empty() {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "unexpected top-level CDATA section outside root element"
+                            .to_string(),
+                    });
+                }
+                if let Some(bad) = e
+                    .as_ref()
+                    .chars()
+                    .find(|&c| !crate::is_valid_xml_1_0_char(c))
+                {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: format!("illegal XML 1.0 character U+{:04X} in CDATA", bad as u32),
+                    });
+                }
+            }
             Ok(Event::GeneralRef(ref e)) => {
+                if open_tags.is_empty() {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail:
+                            "unexpected top-level entity/character reference outside root element"
+                                .to_string(),
+                    });
+                }
                 crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
                     offset: pos,
                     detail: err.to_string(),
@@ -580,7 +670,6 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                 }
                 break;
             }
-            Ok(_) => {}
             Err(e) => {
                 return Err(SpanError::XmlParse {
                     offset: pos,
@@ -592,15 +681,30 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
     Ok(())
 }
 
+fn normalize_root_open_tag(tag: &str) -> &str {
+    tag.strip_suffix("/>")
+        .or_else(|| tag.strip_suffix('>'))
+        .unwrap_or(tag)
+        .trim_end()
+}
+
 fn extract_root_open_tag(xml: &str) -> Option<&str> {
     let mut reader = Reader::from_str(xml);
     loop {
         let start = reader.buffer_position() as usize;
         match reader.read_event() {
-            Ok(Event::Start(ref e))
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
                 if matches!(
-                    e.name().as_ref(),
-                    "w:document" | "w:hdr" | "w:ftr" | "w:footnotes" | "w:endnotes" | "w:comments"
+                    e.local_name().as_ref(),
+                    "document"
+                        | "hdr"
+                        | "ftr"
+                        | "footnotes"
+                        | "endnotes"
+                        | "comments"
+                        | "settings"
+                        | "styles"
+                        | "numbering"
                 ) =>
             {
                 let end = reader.buffer_position() as usize;
@@ -877,5 +981,107 @@ mod tests {
         // 4. Empty <w:body/> returns None
         let empty_body = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
         assert_eq!(find_body_end_insert_offset(empty_body).unwrap(), None);
+    }
+
+    #[test]
+    fn issue_424_patch_protects_self_closing_settings_styles_numbering_ignorable_and_part_xml() {
+        // 1. Self-closing roots protect mc:Ignorable and allow clean expansion without false RootTagMutated.
+        let empty_settings = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let close_pos = empty_settings.rfind("/>").unwrap();
+        let mut expand_patch = PatchSet::new();
+        expand_patch.replace(
+            ByteSpan {
+                start: close_pos,
+                end: empty_settings.len(),
+            },
+            "><w:trackRevisions/></w:settings>",
+        );
+        let expanded = expand_patch.apply(empty_settings).unwrap();
+        assert_eq!(
+            expanded,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:trackRevisions/></w:settings>"#
+        );
+
+        let bad_empty_hdr = r#"<w:hdr xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" mc:Ignorable="w99"/>"#;
+        let empty_patch = PatchSet::new();
+        let err = empty_patch.apply(bad_empty_hdr).unwrap_err();
+        assert!(matches!(err, SpanError::IgnorableNamespacesMissing(ref m) if m == "w99"));
+
+        // 2. Decode entities in mc:Ignorable.
+        let ent_doc = r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" mc:Ignorable="w14&#x20;w15"><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p></w:body></w:document>"#;
+        let pos = ent_doc.find(">a<").unwrap() + 1;
+        let mut p = PatchSet::new();
+        p.replace(
+            ByteSpan {
+                start: pos,
+                end: pos + 1,
+            },
+            "b",
+        );
+        assert!(p.apply(ent_doc).is_ok());
+
+        // 3. Protect <w:settings>, <w:styles>, <w:numbering> roots and mc:Ignorable.
+        for root_tag in ["w:settings", "w:styles", "w:numbering"] {
+            let xml = format!(
+                r#"<{root_tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:child/></{root_tag}>"#
+            );
+            let mut mutate_root = PatchSet::new();
+            let gt = xml.find('>').unwrap();
+            mutate_root.insert_at(gt, r#" extra="1""#);
+            let err = mutate_root.apply(&xml).unwrap_err();
+            assert!(
+                matches!(err, SpanError::RootTagMutated),
+                "expected RootTagMutated for {root_tag}, got {err:?}"
+            );
+
+            let bad_ign = format!(
+                r#"<{root_tag} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" mc:Ignorable="w14"><w:child/></{root_tag}>"#
+            );
+            let err2 = PatchSet::new().apply(&bad_ign).unwrap_err();
+            assert!(
+                matches!(err2, SpanError::IgnorableNamespacesMissing(ref m) if m == "w14"),
+                "expected IgnorableNamespacesMissing for {root_tag}, got {err2:?}"
+            );
+        }
+
+        // 4. verify_well_formed_part_xml rejects mid-doc <?xml?>, top-level CDATA, and top-level GeneralRef.
+        let mid_decl = r#"<?xml version="1.0"?><w:document xmlns:w="urn:w"><?xml version="1.0"?><w:body/></w:document>"#;
+        assert!(matches!(
+            verify_well_formed_part_xml(mid_decl).unwrap_err(),
+            SpanError::XmlParse { .. }
+        ));
+
+        let top_cdata_before =
+            r#"<![CDATA[bad]]><w:document xmlns:w="urn:w"><w:body/></w:document>"#;
+        assert!(matches!(
+            verify_well_formed_part_xml(top_cdata_before).unwrap_err(),
+            SpanError::XmlParse { .. }
+        ));
+
+        let top_cdata_after =
+            r#"<w:document xmlns:w="urn:w"><w:body/></w:document><![CDATA[bad]]>"#;
+        assert!(matches!(
+            verify_well_formed_part_xml(top_cdata_after).unwrap_err(),
+            SpanError::XmlParse { .. }
+        ));
+
+        let top_ref_before = r#"&amp;<w:document xmlns:w="urn:w"><w:body/></w:document>"#;
+        assert!(matches!(
+            verify_well_formed_part_xml(top_ref_before).unwrap_err(),
+            SpanError::XmlParse { .. }
+        ));
+
+        let top_ref_after = r#"<w:document xmlns:w="urn:w"><w:body/></w:document>&#x20;"#;
+        assert!(matches!(
+            verify_well_formed_part_xml(top_ref_after).unwrap_err(),
+            SpanError::XmlParse { .. }
+        ));
+
+        // 5. verify_well_formed_part_xml accepts leading UTF-8 BOM with or without <?xml?> decl.
+        let bom_with_decl =
+            "\u{FEFF}<?xml version=\"1.0\"?><w:document xmlns:w=\"urn:w\"><w:body/></w:document>";
+        verify_well_formed_part_xml(bom_with_decl).unwrap();
+        let bom_no_decl = "\u{FEFF}<w:document xmlns:w=\"urn:w\"><w:body/></w:document>";
+        verify_well_formed_part_xml(bom_no_decl).unwrap();
     }
 }
