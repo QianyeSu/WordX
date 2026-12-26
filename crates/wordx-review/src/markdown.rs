@@ -21,7 +21,7 @@ use crate::numbering::{
     parse_numbering_lookup, upsert_numbering_definition,
 };
 use crate::sanitize::{inspect_metadata, resolve_rel_target};
-use crate::stats::{extract_inline_outline_lvl, infer_heading_level_from_name};
+use crate::stats::infer_heading_level_from_name;
 use crate::styles::resolve_style_id;
 use crate::track::TrackChangeBuilder;
 
@@ -359,7 +359,9 @@ fn parse_styles_info(styles_xml: &str) -> (HashMap<String, u8>, HashMap<String, 
                     cur_name = read_attr_val(e, "w:val");
                 }
                 "w:outlineLvl" if cur_id.is_some() => {
-                    cur_outline = read_attr_val(e, "w:val").and_then(|v| v.parse::<u8>().ok());
+                    cur_outline = read_attr_val(e, "w:val")
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                        .filter(|&v| v <= 8);
                 }
                 _ => {}
             },
@@ -368,7 +370,9 @@ fn parse_styles_info(styles_xml: &str) -> (HashMap<String, u8>, HashMap<String, 
                     cur_name = read_attr_val(e, "w:val");
                 }
                 "w:outlineLvl" if cur_id.is_some() => {
-                    cur_outline = read_attr_val(e, "w:val").and_then(|v| v.parse::<u8>().ok());
+                    cur_outline = read_attr_val(e, "w:val")
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                        .filter(|&v| v <= 8);
                 }
                 _ => {}
             },
@@ -555,6 +559,15 @@ fn parse_task_prefix(text: &str) -> Option<(bool, &str)> {
     None
 }
 
+#[inline]
+fn is_visible_in_view(view: MarkdownView, del_depth: usize, ins_depth: usize) -> bool {
+    match view {
+        MarkdownView::Final => del_depth == 0,
+        MarkdownView::Original => ins_depth == 0,
+        MarkdownView::Markup => true,
+    }
+}
+
 impl<P: MergePackageRead> ExportCtx<'_, P> {
     fn resolve_or_extract_image(&mut self, rid: &str, alt: &str) -> Result<String, ReviewError> {
         let alt_clean = if alt.trim().is_empty() {
@@ -672,6 +685,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         in_table_cell: bool,
     ) -> Result<(Option<ExportBlock>, Option<String>), ReviewError> {
         let mut style_id: Option<String> = None;
+        let mut inline_outline_lvl: Option<u8> = None;
         let mut num_id: Option<u64> = None;
         let mut ilvl: u8 = 0;
         let mut p_bdr_left = false;
@@ -706,8 +720,10 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         let mut math_depth = 0usize;
         let mut math_start = 0usize;
         let mut math_is_display = false;
+        let mut math_visible = true;
 
         let mut in_hyperlink = false;
+        let mut hyperlink_visible = true;
         let mut hyperlink_target: Option<String> = None;
         let mut hyperlink_buf = String::new();
 
@@ -760,18 +776,30 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             math_depth = 1;
                             math_start = ev_start;
                             math_is_display = true;
-                            has_non_code_rich_elems = true;
+                            math_visible = is_visible_in_view(self.opts.view, del_depth, ins_depth);
+                            if math_visible {
+                                has_non_code_rich_elems = true;
+                            }
                         }
                         "m:oMath" => {
                             math_depth = 1;
                             math_start = ev_start;
                             math_is_display = false;
-                            has_non_code_rich_elems = true;
+                            math_visible = is_visible_in_view(self.opts.view, del_depth, ins_depth);
+                            if math_visible {
+                                has_non_code_rich_elems = true;
+                            }
                         }
                         "w:pPr" if !in_run => ppr_depth += 1,
                         "w:pPrChange" if ppr_depth > 0 => ppr_change_depth += 1,
                         "w:pStyle" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             style_id = read_attr_val(e, "w:val");
+                        }
+                        "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            inline_outline_lvl = read_attr_val(e, "w:val")
+                                .and_then(|v| v.trim().parse::<u8>().ok())
+                                .filter(|&v| v <= 8)
+                                .map(|v| v + 1);
                         }
                         "w:pBdr" if ppr_depth == 1 && ppr_change_depth == 0 => in_pbdr = true,
                         "w:left" if in_pbdr && ppr_change_depth == 0 => {
@@ -797,21 +825,33 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
                         }
-                        "w:ins" if ppr_depth == 0 => {
+                        "w:ins" | "w:moveTo" if ppr_depth == 0 => {
                             ins_depth += 1;
                             if self.opts.view == MarkdownView::Markup && ins_depth == 1 {
-                                out.push_str("++");
+                                if in_hyperlink {
+                                    hyperlink_buf.push_str("++");
+                                } else {
+                                    out.push_str("++");
+                                }
                             }
                         }
-                        "w:del" if ppr_depth == 0 => {
+                        "w:del" | "w:moveFrom" if ppr_depth == 0 => {
                             del_depth += 1;
                             if self.opts.view == MarkdownView::Markup && del_depth == 1 {
-                                out.push_str("~~");
+                                if in_hyperlink {
+                                    hyperlink_buf.push_str("~~");
+                                } else {
+                                    out.push_str("~~");
+                                }
                             }
                         }
                         "w:hyperlink" if ppr_depth == 0 => {
                             in_hyperlink = true;
-                            has_non_code_rich_elems = true;
+                            hyperlink_visible =
+                                is_visible_in_view(self.opts.view, del_depth, ins_depth);
+                            if hyperlink_visible {
+                                has_non_code_rich_elems = true;
+                            }
                             hyperlink_buf.clear();
                             let rid = read_attr_val(e, "r:id");
                             let anchor = read_attr_val(e, "w:anchor");
@@ -820,12 +860,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 .or_else(|| anchor.map(|a| format!("#{a}")));
                         }
                         "w:commentReference" if ppr_depth == 0 => {
-                            let c_vis = match self.opts.view {
-                                MarkdownView::Final => del_depth == 0,
-                                MarkdownView::Original => ins_depth == 0,
-                                MarkdownView::Markup => true,
-                            };
-                            if c_vis {
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
                                 if let Some(cid) = read_attr_val(e, "w:id") {
                                     if self.emit_comment_ref(
                                         &cid,
@@ -857,7 +892,9 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         }
                         "w:drawing" | "w:pict" if in_run => {
                             drawing_depth += 1;
-                            has_non_code_rich_elems = true;
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
+                                has_non_code_rich_elems = true;
+                            }
                             pending_alt.clear();
                             pending_img_rid = None;
                         }
@@ -888,27 +925,27 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         "w:footnoteReference" if in_run => {
-                            if let Some(id) =
-                                read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                                && let Some(id) =
+                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                                && id > 0
                             {
-                                if id > 0 {
-                                    self.referenced_footnotes.insert(id);
-                                    out.push_str(&format!("[^{id}]"));
-                                    only_display_math = false;
-                                    has_non_code_rich_elems = true;
-                                }
+                                self.referenced_footnotes.insert(id);
+                                out.push_str(&format!("[^{id}]"));
+                                only_display_math = false;
+                                has_non_code_rich_elems = true;
                             }
                         }
                         "w:endnoteReference" if in_run => {
-                            if let Some(id) =
-                                read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                                && let Some(id) =
+                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                                && id > 0
                             {
-                                if id > 0 {
-                                    self.referenced_endnotes.insert(id);
-                                    out.push_str(&format!("[^e{id}]"));
-                                    only_display_math = false;
-                                    has_non_code_rich_elems = true;
-                                }
+                                self.referenced_endnotes.insert(id);
+                                out.push_str(&format!("[^e{id}]"));
+                                only_display_math = false;
+                                has_non_code_rich_elems = true;
                             }
                         }
                         _ => {}
@@ -921,6 +958,12 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                     match e.name().as_ref() {
                         "w:pStyle" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             style_id = read_attr_val(e, "w:val");
+                        }
+                        "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            inline_outline_lvl = read_attr_val(e, "w:val")
+                                .and_then(|v| v.trim().parse::<u8>().ok())
+                                .filter(|&v| v <= 8)
+                                .map(|v| v + 1);
                         }
                         "w:left" if in_pbdr && ppr_change_depth == 0 => {
                             if read_attr_val(e, "w:val").is_none_or(|v| {
@@ -973,12 +1016,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         "w:commentReference" if ppr_depth == 0 => {
-                            let c_vis = match self.opts.view {
-                                MarkdownView::Final => del_depth == 0,
-                                MarkdownView::Original => ins_depth == 0,
-                                MarkdownView::Markup => true,
-                            };
-                            if c_vis {
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
                                 if let Some(cid) = read_attr_val(e, "w:id") {
                                     if self.emit_comment_ref(
                                         &cid,
@@ -993,31 +1031,31 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         "w:footnoteReference" if in_run => {
-                            if let Some(id) =
-                                read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                                && let Some(id) =
+                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                                && id > 0
                             {
-                                if id > 0 {
-                                    self.referenced_footnotes.insert(id);
-                                    out.push_str(&format!("[^{id}]"));
-                                    only_display_math = false;
-                                    has_non_code_rich_elems = true;
-                                }
+                                self.referenced_footnotes.insert(id);
+                                out.push_str(&format!("[^{id}]"));
+                                only_display_math = false;
+                                has_non_code_rich_elems = true;
                             }
                         }
                         "w:endnoteReference" if in_run => {
-                            if let Some(id) =
-                                read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                                && let Some(id) =
+                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                                && id > 0
                             {
-                                if id > 0 {
-                                    self.referenced_endnotes.insert(id);
-                                    out.push_str(&format!("[^e{id}]"));
-                                    only_display_math = false;
-                                    has_non_code_rich_elems = true;
-                                }
+                                self.referenced_endnotes.insert(id);
+                                out.push_str(&format!("[^e{id}]"));
+                                only_display_math = false;
+                                has_non_code_rich_elems = true;
                             }
                         }
                         "w:tab" if in_run => {
-                            if del_depth == 0 || self.opts.view != MarkdownView::Final {
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
                                 out.push(' ');
                                 raw_out.push('\t');
                             }
@@ -1025,7 +1063,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         "w:br" | "w:cr" if in_run => {
                             let is_page = read_attr_val(e, "w:type")
                                 .is_some_and(|t| t.eq_ignore_ascii_case("page"));
-                            if !is_page && (del_depth == 0 || self.opts.view != MarkdownView::Final)
+                            if !is_page && is_visible_in_view(self.opts.view, del_depth, ins_depth)
                             {
                                 out.push_str("  \n");
                                 raw_out.push('\n');
@@ -1113,7 +1151,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                     }
                     if math_depth > 0 {
                         math_depth -= 1;
-                        if math_depth == 0 {
+                        if math_depth == 0 && math_visible {
                             let omml = &para_xml[math_start..ev_end];
                             let readable = extract_readable_math(omml).trim().to_string();
                             self.math_count += 1;
@@ -1124,7 +1162,11 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                     out.push_str(&format!("$${readable}$$"));
                                 } else {
                                     only_display_math = false;
-                                    out.push_str(&format!("${readable}$"));
+                                    if in_hyperlink {
+                                        hyperlink_buf.push_str(&format!("${readable}$"));
+                                    } else {
+                                        out.push_str(&format!("${readable}$"));
+                                    }
                                 }
                             }
                         }
@@ -1142,26 +1184,37 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         }
                         "w:pBdr" if ppr_change_depth == 0 => in_pbdr = false,
                         "w:numPr" if ppr_change_depth == 0 => in_num_pr = false,
-                        "w:ins" if ppr_depth == 0 => {
+                        "w:ins" | "w:moveTo" if ppr_depth == 0 => {
                             if self.opts.view == MarkdownView::Markup && ins_depth == 1 {
-                                out.push_str("++");
+                                if in_hyperlink {
+                                    hyperlink_buf.push_str("++");
+                                } else {
+                                    out.push_str("++");
+                                }
                             }
                             ins_depth = ins_depth.saturating_sub(1);
                         }
-                        "w:del" if ppr_depth == 0 => {
+                        "w:del" | "w:moveFrom" if ppr_depth == 0 => {
                             if self.opts.view == MarkdownView::Markup && del_depth == 1 {
-                                out.push_str("~~");
+                                if in_hyperlink {
+                                    hyperlink_buf.push_str("~~");
+                                } else {
+                                    out.push_str("~~");
+                                }
                             }
                             del_depth = del_depth.saturating_sub(1);
                         }
                         "w:hyperlink" if ppr_depth == 0 => {
                             in_hyperlink = false;
-                            only_display_math = false;
-                            let link_md = match hyperlink_target.take() {
-                                Some(tgt) => format!("[{hyperlink_buf}]({tgt})"),
-                                None => hyperlink_buf.clone(),
-                            };
-                            out.push_str(&link_md);
+                            let target = hyperlink_target.take();
+                            if hyperlink_visible {
+                                only_display_math = false;
+                                let link_md = match target {
+                                    Some(tgt) => format!("[{hyperlink_buf}]({tgt})"),
+                                    None => hyperlink_buf.clone(),
+                                };
+                                out.push_str(&link_md);
+                            }
                             hyperlink_buf.clear();
                         }
                         "w:r" if in_run => {
@@ -1190,12 +1243,15 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         "w:drawing" | "w:pict" if drawing_depth > 0 => {
                             drawing_depth -= 1;
                             if drawing_depth == 0 {
-                                if let Some(rid) = pending_img_rid.take() {
+                                if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                                    && let Some(rid) = pending_img_rid.take()
+                                {
                                     let img_md =
                                         self.resolve_or_extract_image(&rid, &pending_alt)?;
                                     out.push_str(&img_md);
                                     only_display_math = false;
                                 }
+                                pending_img_rid = None;
                                 pending_alt.clear();
                             }
                         }
@@ -1240,15 +1296,14 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
             return Ok((Some(ExportBlock::DisplayMath(last_display_latex)), jc_val));
         }
 
-        // Heading detection: outlineLvl -> styles.xml -> styleId alias heuristic.
-        let inline_lvl = extract_inline_outline_lvl(para_xml).map(|v| v + 1);
+        // Heading detection: inline outlineLvl -> styles.xml -> styleId alias heuristic.
         let style_lvl = style_id.as_deref().and_then(|sid| {
             self.style_headings
                 .get(sid)
                 .copied()
                 .or_else(|| infer_heading_level_from_name(sid))
         });
-        if let Some(lvl) = inline_lvl.or(style_lvl) {
+        if let Some(lvl) = inline_outline_lvl.or(style_lvl) {
             return Ok((
                 Some(ExportBlock::Heading(lvl.clamp(1, 6), trimmed.to_string())),
                 jc_val,
@@ -3102,6 +3157,14 @@ fn compile_md_inline_to_ooxml(
                 buf.push_str(&RunBuilder::from_style(&literal, base_style).build_xml());
             }
             MdInline::Link { label, url } => {
+                let trimmed_url = url.trim();
+                if let Some(anchor) = trimmed_url.strip_prefix('#') {
+                    if anchor.is_empty() {
+                        return Err(ReviewError::Edit("hyperlink anchor cannot be empty".into()));
+                    }
+                } else {
+                    crate::hyperlinks::validate_external_hyperlink_url(trimmed_url)?;
+                }
                 let mut rb = RunBuilder::from_style(&label, base_style).color("0563C1");
                 rb.east_asia_font = base_style.east_asia_font.clone();
                 let mut rpr = rb.build_rpr_xml();
@@ -3110,7 +3173,7 @@ fn compile_md_inline_to_ooxml(
                 let esc_lbl = escape_xml_text(&label);
                 let run_xml = format!("<w:r>{rpr}<w:t{sp}>{esc_lbl}</w:t></w:r>");
                 if let Some(ref mut lc) = links {
-                    if let Some(anchor) = url.strip_prefix('#') {
+                    if let Some(anchor) = trimmed_url.strip_prefix('#') {
                         flush_buf(&mut buf, &mut out, &mut track)?;
                         let wrapped = match track.as_deref_mut() {
                             Some(tb) => tb.wrap_insertion(&run_xml)?,
@@ -3127,7 +3190,7 @@ fn compile_md_inline_to_ooxml(
                         lc.new_rels.push(format!(
                             r#"<Relationship Id="{}" Type="{HYPERLINK_REL_TYPE}" Target="{}" TargetMode="External"/>"#,
                             escape_xml_attr(&rid),
-                            escape_xml_attr(&url),
+                            escape_xml_attr(trimmed_url),
                         ));
                         let wrapped = match track.as_deref_mut() {
                             Some(tb) => tb.wrap_insertion(&run_xml)?,
@@ -3312,50 +3375,192 @@ fn build_footnotes_xml_from_notes(
 }
 
 fn is_empty_placeholder_para(p_xml: &str) -> bool {
-    !p_xml.contains("<w:t")
-        && !p_xml.contains("<w:delText")
-        && !p_xml.contains("<w:drawing")
-        && !p_xml.contains("<w:pict")
-        && !p_xml.contains("<m:oMath")
-        && !p_xml.contains("<w:sectPr")
-        && !p_xml.contains("<w:fldChar")
-        && !p_xml.contains("<w:footnoteReference")
-        && !p_xml.contains("<w:endnoteReference")
+    let mut reader = Reader::from_str(p_xml);
+    reader.config_mut().trim_text(false);
+    let mut in_text = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return true,
+            Err(_) => return false,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "w:t" => in_text = true,
+                "w:delText"
+                | "w:drawing"
+                | "w:pict"
+                | "w:object"
+                | "w:altChunk"
+                | "m:oMath"
+                | "m:oMathPara"
+                | "w:sectPr"
+                | "w:fldChar"
+                | "w:fldSimple"
+                | "w:instrText"
+                | "w:delInstrText"
+                | "w:footnoteReference"
+                | "w:endnoteReference"
+                | "w:commentReference"
+                | "w:commentRangeStart"
+                | "w:commentRangeEnd"
+                | "w:bookmarkStart"
+                | "w:bookmarkEnd"
+                | "w:br"
+                | "w:cr"
+                | "w:sym"
+                | "w:noBreakHyphen"
+                | "w:softHyphen"
+                | "w:ins"
+                | "w:del"
+                | "w:moveFrom"
+                | "w:moveTo" => return false,
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if matches!(
+                    e.name().as_ref(),
+                    "w:delText"
+                        | "w:drawing"
+                        | "w:pict"
+                        | "w:object"
+                        | "w:altChunk"
+                        | "m:oMath"
+                        | "m:oMathPara"
+                        | "w:sectPr"
+                        | "w:fldChar"
+                        | "w:fldSimple"
+                        | "w:instrText"
+                        | "w:delInstrText"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference"
+                        | "w:commentReference"
+                        | "w:commentRangeStart"
+                        | "w:commentRangeEnd"
+                        | "w:bookmarkStart"
+                        | "w:bookmarkEnd"
+                        | "w:br"
+                        | "w:cr"
+                        | "w:sym"
+                        | "w:noBreakHyphen"
+                        | "w:softHyphen"
+                        | "w:ins"
+                        | "w:del"
+                        | "w:moveFrom"
+                        | "w:moveTo"
+                ) {
+                    return false;
+                }
+            }
+            Ok(Event::Text(ref e)) if in_text => {
+                if !e.xml10_content().trim().is_empty() {
+                    return false;
+                }
+            }
+            Ok(Event::CData(ref e)) if in_text => {
+                if !e.as_ref().trim().is_empty() {
+                    return false;
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if in_text => {
+                if wordx_span::decode_general_ref(e).is_ok_and(|t| !t.trim().is_empty()) {
+                    return false;
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:t" => {
+                in_text = false;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn upsert_core_prop_elem(core_xml: &str, tag: &str, value: &str) -> String {
     let escaped = escape_xml_text(value.trim());
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    if let Some(start) = core_xml.find(&open) {
-        let next_b = core_xml.as_bytes().get(start + open.len()).copied();
-        if matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
-            if let Some(rel_gt) = core_xml[start..].find('>') {
-                let tag_end = start + rel_gt + 1;
-                if core_xml[start..tag_end].trim_end().ends_with("/>") {
-                    let mut out = String::with_capacity(core_xml.len() + escaped.len());
-                    out.push_str(&core_xml[..start]);
-                    out.push_str(&format!("<{tag}>{escaped}</{tag}>"));
-                    out.push_str(&core_xml[tag_end..]);
-                    return out;
-                }
-                if let Some(rel_close) = core_xml[tag_end..].find(&close) {
-                    let close_end = tag_end + rel_close + close.len();
-                    let mut out = String::with_capacity(core_xml.len() + escaped.len());
-                    out.push_str(&core_xml[..start]);
-                    out.push_str(&format!("<{tag}>{escaped}</{tag}>"));
-                    out.push_str(&core_xml[close_end..]);
-                    return out;
+    let mut reader = Reader::from_str(core_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut depth = 0usize;
+    let mut root_qname: Option<String> = None;
+    let mut root_end_pos: Option<usize> = None;
+    let mut target_inner_start: Option<usize> = None;
+    let mut target_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(ev) => ev,
+            Err(_) => return core_xml.to_string(),
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                if depth == 1 {
+                    root_qname = Some(e.name().as_ref().to_string());
+                } else if depth == 2 && target_inner_start.is_none() && e.name().as_ref() == tag {
+                    target_inner_start = Some(ev_end);
+                    target_depth = depth;
                 }
             }
+            Event::Empty(ref e) => {
+                if depth == 0 {
+                    let qn = e.name();
+                    let rq = qn.as_ref();
+                    if let Some(slash) = core_xml[ev_start..ev_end].rfind("/>") {
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start + slash,
+                                end: ev_end,
+                            },
+                            format!(">\n  <{tag}>{escaped}</{tag}>\n</{rq}>"),
+                        );
+                        return patches
+                            .apply(core_xml)
+                            .unwrap_or_else(|_| core_xml.to_string());
+                    }
+                } else if depth == 1 && target_inner_start.is_none() && e.name().as_ref() == tag {
+                    patches.replace(
+                        ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        format!("<{tag}>{escaped}</{tag}>"),
+                    );
+                    return patches
+                        .apply(core_xml)
+                        .unwrap_or_else(|_| core_xml.to_string());
+                }
+            }
+            Event::End(_) => {
+                if let Some(inner_start) = target_inner_start
+                    && depth == target_depth
+                {
+                    patches.replace(
+                        ByteSpan {
+                            start: inner_start,
+                            end: ev_start,
+                        },
+                        escaped,
+                    );
+                    return patches
+                        .apply(core_xml)
+                        .unwrap_or_else(|_| core_xml.to_string());
+                }
+                if depth == 1 {
+                    root_end_pos = Some(ev_start);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
         }
     }
-    if let Some(close_root) = core_xml.rfind("</cp:coreProperties>") {
-        let mut out = String::with_capacity(core_xml.len() + escaped.len() + 32);
-        out.push_str(&core_xml[..close_root]);
-        out.push_str(&format!("  <{tag}>{escaped}</{tag}>\n"));
-        out.push_str(&core_xml[close_root..]);
-        return out;
+
+    if let Some(pos) = root_end_pos {
+        let _ = root_qname;
+        patches.insert_at(pos, format!("  <{tag}>{escaped}</{tag}>\n"));
+        return patches
+            .apply(core_xml)
+            .unwrap_or_else(|_| core_xml.to_string());
     }
     core_xml.to_string()
 }
@@ -3886,6 +4091,62 @@ fn compile_markdown_blocks(
     })
 }
 
+fn tc_needs_trailing_para(doc_xml: &str, insert_offset: usize) -> bool {
+    let mut reader = Reader::from_str(doc_xml);
+    let mut tc_depths: Vec<usize> = Vec::new();
+    let mut depth = 0usize;
+    let mut target_tc_depth: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(ev) => ev,
+        };
+        if ev_start >= insert_offset && target_tc_depth.is_none() {
+            let Some(d) = tc_depths.last().copied() else {
+                return false;
+            };
+            target_tc_depth = Some(d);
+        }
+        match ev {
+            Event::Start(ref e) => {
+                depth += 1;
+                if let Some(target_d) = target_tc_depth
+                    && depth == target_d + 1
+                    && e.name().as_ref() == "w:p"
+                {
+                    return false;
+                }
+                if e.name().as_ref() == "w:tc" {
+                    tc_depths.push(depth);
+                }
+            }
+            Event::Empty(ref e) => {
+                if let Some(target_d) = target_tc_depth
+                    && depth == target_d
+                    && e.name().as_ref() == "w:p"
+                {
+                    return false;
+                }
+            }
+            Event::End(ref e) => {
+                if let Some(target_d) = target_tc_depth
+                    && depth == target_d
+                    && e.name().as_ref() == "w:tc"
+                {
+                    return true;
+                }
+                if e.name().as_ref() == "w:tc" {
+                    tc_depths.pop();
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_markdown_core_ext(
     doc_xml: &str,
@@ -3908,7 +4169,9 @@ fn append_markdown_core_ext(
     ReviewError,
 > {
     let idx = DocumentIndex::parse(doc_xml)?;
-    let (insert_offset, base_run_style, base_ppr) = if let Some(ref sel_str) = opts.base.after {
+    let (insert_offset, after_in_table, base_run_style, base_ppr) = if let Some(ref sel_str) =
+        opts.base.after
+    {
         let sel = parse_flex_para_selector(sel_str)?;
         let p = resolve_paragraph(&idx, &sel)?;
         if p.in_textbox {
@@ -3919,7 +4182,7 @@ fn append_markdown_core_ext(
         }
         let tpl = extract_para_style_template(p.span.slice(doc_xml));
         let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
-        (p.span.end, tpl.run_style, base_ppr)
+        (p.span.end, p.in_table, tpl.run_style, base_ppr)
     } else {
         let slots = find_body_section_slots(doc_xml)?;
         let pos = if let Some(trailing) = slots.last().filter(|s| s.is_body_trailing) {
@@ -3936,7 +4199,7 @@ fn append_markdown_core_ext(
             .map(|p| extract_para_style_template(p.span.slice(doc_xml)))
             .unwrap_or_default();
         let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
-        (pos, tpl.run_style, base_ppr)
+        (pos, false, tpl.run_style, base_ppr)
     };
 
     let max_doc_fn_id = max_footnote_id_in_xml(doc_xml, "w:footnoteReference");
@@ -3958,9 +4221,17 @@ fn append_markdown_core_ext(
         return Ok((doc_xml.to_string(), None, None, None, None, compiled.report));
     }
 
+    let mut xml_out = compiled.xml_out;
+    if after_in_table
+        && xml_out.ends_with("</w:tbl>")
+        && tc_needs_trailing_para(doc_xml, insert_offset)
+    {
+        xml_out.push_str("<w:p/>");
+    }
+
     let mut target_doc = doc_xml.to_string();
     let mut adj_offset = insert_offset;
-    if compiled.xml_out.contains("<m:") {
+    if xml_out.contains("<m:") {
         let before = target_doc.len();
         target_doc = ensure_doc_xmlns(
             &target_doc,
@@ -3969,7 +4240,7 @@ fn append_markdown_core_ext(
         )?;
         adj_offset += target_doc.len().saturating_sub(before);
     }
-    if compiled.xml_out.contains("r:id=") {
+    if xml_out.contains("r:id=") {
         let before = target_doc.len();
         target_doc = ensure_doc_xmlns(
             &target_doc,
@@ -3999,9 +4270,9 @@ fn append_markdown_core_ext(
 
     let mut patches = PatchSet::new();
     if let Some(span) = replace_span {
-        patches.replace(span, compiled.xml_out);
+        patches.replace(span, xml_out);
     } else {
-        patches.insert_at(adj_offset, compiled.xml_out);
+        patches.insert_at(adj_offset, xml_out);
     }
 
     let updated_doc = patches.apply(&target_doc)?;
@@ -5158,5 +5429,29 @@ mod tests {
         assert!(!md.contains("~~"), "{md}");
         assert!(!md.contains("<sup>"), "{md}");
         assert!(!md.contains('`'), "{md}");
+    }
+
+    #[test]
+    fn issue_430_empty_placeholder_para_and_upsert_core_prop_handle_xml_edges() {
+        assert!(is_empty_placeholder_para(
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr></w:p>"#
+        ));
+        assert!(!is_empty_placeholder_para(
+            r#"<w:p><w:r><w:t>Text</w:t></w:r></w:p>"#
+        ));
+        let core = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+            r#"<!-- <dc:title>fake</dc:title> -->"#,
+            r#"<dc:title>Old</dc:title>"#,
+            r#"<dc:description xml:lang="a>b">OldDesc</dc:description>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let u1 = upsert_core_prop_elem(core, "dc:title", "New Title");
+        let u2 = upsert_core_prop_elem(&u1, "dc:description", "NewDesc");
+        verify_well_formed_xml(&u2).unwrap();
+        assert!(u2.contains("<!-- <dc:title>fake</dc:title> -->"));
+        assert!(u2.contains("<dc:title>New Title</dc:title>"));
+        assert!(u2.contains(r#"<dc:description xml:lang="a>b">NewDesc</dc:description>"#));
     }
 }
