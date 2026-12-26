@@ -450,22 +450,7 @@ fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> Option<String> 
 }
 
 fn slug_from_uri_or_path(uri: &str, path: Option<&Path>) -> String {
-    if let Some(p) = path
-        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-    {
-        let t = stem.trim();
-        if !t.is_empty() {
-            return t.to_string();
-        }
-    }
-    uri.trim()
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or(uri)
-        .trim_end_matches(".csl")
-        .trim()
-        .to_string()
+    crate::csl_styles::slug_from_id_or_path(uri, path)
 }
 
 fn parse_bool_attr(val: &str) -> Option<bool> {
@@ -1567,13 +1552,30 @@ fn parse_bibliography_section(
     Ok(sec)
 }
 
-fn find_parent_csl_file(
+fn find_parent_csl_file_with_ambient(
     parent_href: &str,
     styles_dir: Option<&Path>,
     child_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let parent_slug = slug_from_uri_or_path(parent_href, None);
-    let target_name = format!("{parent_slug}.csl");
+    allow_ambient_fallback: bool,
+    ambient_dir_override: Option<&Path>,
+) -> Result<Option<PathBuf>, CiteError> {
+    let trimmed_href = parent_href.trim();
+    let href_no_frag = trimmed_href.split('#').next().unwrap_or(trimmed_href);
+    let href_no_query = href_no_frag.split('?').next().unwrap_or(href_no_frag);
+    if trimmed_href.is_empty()
+        || trimmed_href.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        || href_no_query.contains('\\')
+        || href_no_query.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(CiteError::BibParse(format!(
+            "unsafe independent-parent CSL reference '{parent_href}'"
+        )));
+    }
+
+    let parent_slug = slug_from_uri_or_path(trimmed_href, None);
+    let safe_slug = crate::csl_styles::validate_safe_csl_slug(&parent_slug)?;
+    let target_name = format!("{safe_slug}.csl");
+
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = styles_dir {
         search_dirs.push(d.to_path_buf());
@@ -1583,19 +1585,54 @@ fn find_parent_csl_file(
     {
         search_dirs.push(d.to_path_buf());
     }
-    if let Some(d) = discover_zotero_styles_dir(None, None)
-        && !search_dirs.iter().any(|existing| existing == &d)
-    {
-        search_dirs.push(d);
+    if allow_ambient_fallback {
+        let ambient = ambient_dir_override
+            .map(Path::to_path_buf)
+            .or_else(|| discover_zotero_styles_dir(None, None));
+        if let Some(d) = ambient
+            && !search_dirs.iter().any(|existing| existing == &d)
+        {
+            search_dirs.push(d);
+        }
     }
 
     for dir in &search_dirs {
         let candidate = dir.join(&target_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        if fs::symlink_metadata(&candidate).is_err() {
+            continue;
         }
+        let canon_dir = fs::canonicalize(dir)?;
+        let canon_cand = fs::canonicalize(&candidate).map_err(|err| {
+            CiteError::BibParse(format!(
+                "unsafe independent-parent CSL target '{safe_slug}': {err}"
+            ))
+        })?;
+        if !canon_cand.starts_with(&canon_dir)
+            || canon_cand.parent() != Some(canon_dir.as_path())
+            || !canon_cand.is_file()
+        {
+            return Err(CiteError::BibParse(format!(
+                "unsafe independent-parent CSL target '{safe_slug}' resolves outside styles directory"
+            )));
+        }
+        return Ok(Some(canon_cand));
     }
-    None
+    Ok(None)
+}
+
+fn find_parent_csl_file(
+    parent_href: &str,
+    styles_dir: Option<&Path>,
+    child_dir: Option<&Path>,
+    allow_ambient_fallback: bool,
+) -> Result<Option<PathBuf>, CiteError> {
+    find_parent_csl_file_with_ambient(
+        parent_href,
+        styles_dir,
+        child_dir,
+        allow_ambient_fallback,
+        None,
+    )
 }
 
 impl CompiledCslStyle {
@@ -1605,18 +1642,25 @@ impl CompiledCslStyle {
     }
 
     /// Compiles a CSL 1.0.2 stylesheet from a file path, resolving `<link rel="independent-parent"/>`
-    /// from `styles_dir`, the file's parent directory, or the discovered Zotero styles directory.
+    /// from `styles_dir`, the file's parent directory, or (when `styles_dir` is `None`) the
+    /// discovered Zotero styles directory.
     pub fn from_file(path: &Path, styles_dir: Option<&Path>) -> Result<Self, CiteError> {
-        Self::from_file_depth(path, styles_dir, 0)
+        Self::from_file_depth(path, styles_dir, 0, styles_dir.is_none())
     }
 
-    fn from_file_depth(
-        path: &Path,
+    /// Compiles a CSL 1.0.2 stylesheet from a file path inside a sandbox, disabling ambient
+    /// host `discover_zotero_styles_dir` fallback even when `styles_dir` is `None`.
+    pub fn from_file_sandboxed(path: &Path, styles_dir: Option<&Path>) -> Result<Self, CiteError> {
+        Self::from_file_depth(path, styles_dir, 0, false)
+    }
+
+    fn resolve_dependent_parent(
+        mut parsed: Self,
         styles_dir: Option<&Path>,
+        child_dir: Option<&Path>,
         depth: usize,
+        allow_ambient_fallback: bool,
     ) -> Result<Self, CiteError> {
-        let xml = fs::read_to_string(path)?;
-        let parsed = Self::parse_xml_with_path(&xml, Some(path))?;
         if let Some(ref parent_href) = parsed.independent_parent {
             if depth >= MAX_PARENT_DEPTH {
                 return Err(CiteError::BibParse(format!(
@@ -1629,14 +1673,24 @@ impl CompiledCslStyle {
                     .as_ref()
                     .is_some_and(|b| b.layouts.iter().any(|l| !l.nodes.is_empty()));
             if !has_own_body {
-                let parent_path = find_parent_csl_file(parent_href, styles_dir, path.parent())
-                    .ok_or_else(|| {
-                        CiteError::BibParse(format!(
-                            "dependent CSL style '{}' requires independent-parent '{}' which was not found in styles_dir",
-                            parsed.slug, parent_href
-                        ))
-                    })?;
-                let mut parent = Self::from_file_depth(&parent_path, styles_dir, depth + 1)?;
+                let parent_path = find_parent_csl_file(
+                    parent_href,
+                    styles_dir,
+                    child_dir,
+                    allow_ambient_fallback,
+                )?
+                .ok_or_else(|| {
+                    CiteError::BibParse(format!(
+                        "dependent CSL style '{}' requires independent-parent '{}' which was not found in styles_dir",
+                        parsed.slug, parent_href
+                    ))
+                })?;
+                let mut parent = Self::from_file_depth(
+                    &parent_path,
+                    styles_dir,
+                    depth + 1,
+                    allow_ambient_fallback,
+                )?;
                 parent.id = parsed.id;
                 parent.title = parsed.title;
                 parent.slug = parsed.slug;
@@ -1650,44 +1704,44 @@ impl CompiledCslStyle {
                     parent.locales.extend(parsed.locales);
                 }
                 parent.independent_parent = Some(parent_href.clone());
-                parent.parse_warnings.extend(parsed.parse_warnings);
+                parent.parse_warnings.append(&mut parsed.parse_warnings);
                 return Ok(parent);
             }
         }
         Ok(parsed)
     }
 
+    fn from_file_depth(
+        path: &Path,
+        styles_dir: Option<&Path>,
+        depth: usize,
+        allow_ambient_fallback: bool,
+    ) -> Result<Self, CiteError> {
+        let xml = fs::read_to_string(path)?;
+        let parsed = Self::parse_xml_with_path(&xml, Some(path))?;
+        Self::resolve_dependent_parent(
+            parsed,
+            styles_dir,
+            path.parent(),
+            depth,
+            allow_ambient_fallback,
+        )
+    }
+
     /// Parses a CSL 1.0.2 XML string and resolves `<link rel="independent-parent"/>` if `styles_dir` is given.
     pub fn from_str_with_dir(xml: &str, styles_dir: Option<&Path>) -> Result<Self, CiteError> {
         let parsed = Self::parse_xml_with_path(xml, None)?;
-        if let Some(ref parent_href) = parsed.independent_parent {
-            let has_own_body = parsed.citation.layouts.iter().any(|l| !l.nodes.is_empty())
-                || parsed
-                    .bibliography
-                    .as_ref()
-                    .is_some_and(|b| b.layouts.iter().any(|l| !l.nodes.is_empty()));
-            if !has_own_body {
-                let parent_path = find_parent_csl_file(parent_href, styles_dir, None).ok_or_else(
-                    || {
-                        CiteError::BibParse(format!(
-                            "dependent CSL style '{}' requires independent-parent '{}' which was not found",
-                            parsed.slug, parent_href
-                        ))
-                    },
-                )?;
-                let mut parent = Self::from_file_depth(&parent_path, styles_dir, 1)?;
-                parent.id = parsed.id;
-                parent.title = parsed.title;
-                parent.slug = parsed.slug;
-                if parsed.default_locale.is_some() {
-                    parent.default_locale = parsed.default_locale;
-                }
-                parent.independent_parent = Some(parent_href.clone());
-                parent.parse_warnings.extend(parsed.parse_warnings);
-                return Ok(parent);
-            }
-        }
-        Ok(parsed)
+        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, styles_dir.is_none())
+    }
+
+    /// Parses a CSL 1.0.2 XML string inside a sandbox, disabling ambient host Zotero
+    /// `styles_dir` fallback even when `styles_dir` is `None`.
+    pub fn from_str_with_dir_sandboxed(
+        xml: &str,
+        styles_dir: Option<&Path>,
+    ) -> Result<Self, CiteError> {
+        let parsed = Self::parse_xml_with_path(xml, None)?;
+        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, false)
     }
 
     fn parse_xml_with_path(xml: &str, file_path: Option<&Path>) -> Result<Self, CiteError> {
@@ -6291,5 +6345,115 @@ mod tests {
             asc_doc.bibliography,
             vec!["Year BCE.", "Year 2020.", "Year 2024.", "Undated."]
         );
+    }
+
+    #[test]
+    fn dependent_parent_rejects_backslash_traversal_and_blocks_ambient_fallback_in_sandbox() {
+        let dir = crate::TempDirGuard::create_unique("csl_dep_sandbox");
+        let sandbox_dir = dir.path().join("sandbox");
+        let ambient_dir = dir.path().join("ambient");
+        fs::create_dir_all(&sandbox_dir).unwrap();
+        fs::create_dir_all(&ambient_dir).unwrap();
+
+        fs::write(ambient_dir.join("nature.csl"), nature_like_csl()).unwrap();
+        fs::write(dir.path().join("secret.csl"), nature_like_csl()).unwrap();
+
+        // 1. Backslash traversal `..\..\secret` and forward `../secret` in parent href MUST be rejected
+        for evil_href in [
+            r"http://example.org/..\..\secret",
+            r"..\..\secret",
+            "http://example.org/foo/../secret",
+            "http://example.org/..",
+            "http://example.org/.hidden",
+        ] {
+            let child_path = sandbox_dir.join("evil-dep.csl");
+            fs::write(
+                &child_path,
+                format!(
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0">
+  <info>
+    <title>Evil Dep</title>
+    <id>http://www.zotero.org/styles/evil-dep</id>
+    <link rel="independent-parent" href="{evil_href}"/>
+  </info>
+</style>"#
+                ),
+            )
+            .unwrap();
+            let err = CompiledCslStyle::from_file_sandboxed(&child_path, Some(&sandbox_dir))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unsafe"),
+                "expected unsafe parent error for '{evil_href}', got: {err}"
+            );
+            assert_eq!(
+                slug_from_uri_or_path(r"http://example.org/..\..\secret", None),
+                "secret"
+            );
+        }
+
+        // 2. Sandboxed lookup does NOT fall back to ambient Zotero dir even when styles_dir is None
+        let dep_nature = sandbox_dir.join("dep-nature.csl");
+        fs::write(
+            &dep_nature,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0">
+  <info>
+    <title>Dep Nature</title>
+    <id>http://www.zotero.org/styles/dep-nature</id>
+    <link rel="independent-parent" href="http://www.zotero.org/styles/nature"/>
+  </info>
+</style>"#,
+        )
+        .unwrap();
+
+        let non_sandboxed = find_parent_csl_file_with_ambient(
+            "http://www.zotero.org/styles/nature",
+            None,
+            Some(&sandbox_dir),
+            true,
+            Some(&ambient_dir),
+        )
+        .unwrap();
+        assert_eq!(non_sandboxed.is_some(), true);
+
+        let sandboxed_no_dir = find_parent_csl_file_with_ambient(
+            "http://www.zotero.org/styles/nature",
+            None,
+            Some(&sandbox_dir),
+            false,
+            Some(&ambient_dir),
+        )
+        .unwrap();
+        assert!(sandboxed_no_dir.is_none());
+
+        let sandboxed_with_dir = find_parent_csl_file_with_ambient(
+            "http://www.zotero.org/styles/nature",
+            Some(&sandbox_dir),
+            Some(&sandbox_dir),
+            false,
+            Some(&ambient_dir),
+        )
+        .unwrap();
+        assert!(sandboxed_with_dir.is_none());
+
+        // 3. Symlink parent pointing outside styles_dir MUST be rejected
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                ambient_dir.join("nature.csl"),
+                sandbox_dir.join("nature.csl"),
+            )
+            .unwrap();
+            let err = CompiledCslStyle::from_file_sandboxed(&dep_nature, Some(&sandbox_dir))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("outside styles directory"),
+                "expected symlink escape error, got: {err}"
+            );
+        }
     }
 }

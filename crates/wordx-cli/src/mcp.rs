@@ -48,14 +48,15 @@ use crate::cite_cmds::{
     apply_cite_edit_with_specs_in_library_with_opts, apply_cite_export_bib,
     apply_cite_import_with_opts, apply_cite_inject_with_bbt_and_library, apply_cite_merge,
     apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_relink, apply_cite_remove,
-    apply_cite_repair_with_options, apply_cite_styles_fetch, apply_cite_styles_info,
-    apply_cite_styles_install, apply_cite_styles_list, apply_cite_styles_remove,
-    apply_cite_styles_search, apply_cite_styles_search_remote, apply_cite_switch_style,
-    apply_cite_sync_itemdata, apply_cite_sync_preview_with_csl, apply_cite_unformat_endnote,
-    apply_cite_upgrade_temp_in_library, build_inject_item_specs, list_zotero_libraries,
-    parse_author_case, parse_citation_mode, parse_csl_json_items_str, parse_preview_cite_style,
-    read_csl_json_items_file, resolve_bib_export_format, resolve_inject_display_and_locator_label,
-    search_citations_data_with_bbt_and_library, search_citations_data_with_bbt_library_and_wal,
+    apply_cite_repair_with_options, apply_cite_styles_info, apply_cite_styles_install,
+    apply_cite_styles_list, apply_cite_styles_remove, apply_cite_styles_search,
+    apply_cite_styles_search_remote, apply_cite_switch_style, apply_cite_sync_itemdata,
+    apply_cite_sync_preview_with_compiled_csl, apply_cite_sync_preview_with_csl,
+    apply_cite_unformat_endnote, apply_cite_upgrade_temp_in_library, build_inject_item_specs,
+    list_zotero_libraries, parse_author_case, parse_citation_mode, parse_csl_json_items_str,
+    parse_preview_cite_style, read_csl_json_items_file, resolve_bib_export_format,
+    resolve_inject_display_and_locator_label, search_citations_data_with_bbt_and_library,
+    search_citations_data_with_bbt_library_and_wal,
 };
 use crate::commands::{
     CommitOptions, LintSummary, ReadSliceOptions, ReadView, StatsCliReport, apply_cite_unlink,
@@ -1356,6 +1357,17 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
     }
 }
 
+fn tool_disallowed_in_read_only(name: &str, args: &Value) -> bool {
+    if tool_is_mutating(name, args) {
+        return true;
+    }
+    name == "wordx_cite_sync_preview"
+        && opt_str(args, "action") == Some("styles_search")
+        && (opt_bool(args, "remote", false)
+            || opt_str(args, "index_url").is_some_and(|s| !s.trim().is_empty())
+            || opt_bool(args, "allow_http", false))
+}
+
 fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value) {
     if !tool_is_mutating(name, args) || opt_bool(args, "dry_run", false) {
         return;
@@ -1422,17 +1434,56 @@ fn collect_sandbox_cross_docs(
 }
 
 fn overwrite_denied_message(dest: &Path, server_policy: bool) -> String {
+    let display = wordx_cite::redact_home_path(&dest.display().to_string());
     if server_policy {
         format!(
-            "access denied: output '{}' already exists (--no-overwrite prevents overwriting)",
-            dest.display()
+            "access denied: output '{display}' already exists (--no-overwrite prevents overwriting)"
         )
     } else {
         format!(
-            "access denied: output '{}' already exists (overwrite=false prevents overwriting)",
-            dest.display()
+            "access denied: output '{display}' already exists (overwrite=false prevents overwriting)"
         )
     }
+}
+
+fn resolve_mcp_styles_dir_for_write(args: &Value, sandbox: &McpSandbox) -> Result<PathBuf, String> {
+    match opt_str(args, "styles_dir") {
+        Some(d) => sandbox.check_write_path(Path::new(d)),
+        None => {
+            let discovered =
+                wordx_cite::discover_zotero_styles_dir(None, None).ok_or_else(|| {
+                    "unable to determine CSL styles directory; pass styles_dir".to_string()
+                })?;
+            sandbox.check_write_path(&discovered)
+        }
+    }
+}
+
+fn validate_mcp_remote_csl_url(
+    raw_url: &str,
+    allow_http: bool,
+    is_template: bool,
+) -> Result<(), String> {
+    let candidate = if is_template && raw_url.contains("{slug}") {
+        raw_url.replace("{slug}", "sample")
+    } else {
+        raw_url.to_string()
+    };
+    wordx_cite::csl_styles::validate_remote_csl_url(&candidate, allow_http)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn check_csl_slug_overwrite(
+    styles_dir: &Path,
+    slug: &str,
+    server_policy: bool,
+) -> Result<(), String> {
+    let dest = styles_dir.join(format!("{slug}.csl"));
+    if dest.exists() || fs::symlink_metadata(&dest).is_ok() {
+        return Err(overwrite_denied_message(&dest, server_policy));
+    }
+    Ok(())
 }
 
 fn check_split_overwrite_policy(
@@ -1660,25 +1711,71 @@ fn check_output_overwrite_policy(
         }
     }
 
-    if name == "wordx_cite_sync_preview" && opt_str(args, "action") == Some("styles_install") {
-        if let Some(csl_raw) = opt_str(args, "csl_file").filter(|s| !s.is_empty()) {
-            let csl_file = sandbox.check_read_path(Path::new(csl_raw))?;
-            let styles_dir = match opt_str(args, "styles_dir") {
-                Some(d) => sandbox.check_write_path(Path::new(d))?,
-                None => {
-                    let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
-                        .ok_or_else(|| {
-                            "unable to determine Zotero styles directory; pass styles_dir"
-                                .to_string()
-                        })?;
-                    sandbox.check_write_path(&discovered)?
+    if name == "wordx_cite_sync_preview" {
+        match opt_str(args, "action") {
+            Some("styles_install") => {
+                if let Some(csl_raw) = opt_str(args, "csl_file").filter(|s| !s.is_empty()) {
+                    let csl_file = sandbox.check_read_path(Path::new(csl_raw))?;
+                    let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
+                    let dry_rep = apply_cite_styles_install(&csl_file, Some(&styles_dir), true)?;
+                    if dry_rep.overwrote_existing {
+                        let dest = styles_dir.join(format!("{}.csl", dry_rep.style.slug));
+                        return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+                    }
+                    check_csl_slug_overwrite(&styles_dir, &dry_rep.style.slug, opts.no_overwrite)?;
                 }
-            };
-            let dry_rep = apply_cite_styles_install(&csl_file, Some(&styles_dir), true)?;
-            if dry_rep.overwrote_existing {
-                let dest = styles_dir.join(format!("{}.csl", dry_rep.style.slug));
-                return Err(overwrite_denied_message(&dest, opts.no_overwrite));
             }
+            Some("styles_fetch") => {
+                if let Some(slug_raw) = opt_str(args, "slug_or_url")
+                    .or_else(|| opt_str(args, "style"))
+                    .or_else(|| opt_str(args, "slug"))
+                {
+                    let checked_ref = validate_mcp_style_ref(slug_raw, sandbox)?;
+                    let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
+                    if let Some(expected_slug) = wordx_cite::csl_styles::expected_csl_fetch_slug(
+                        &checked_ref,
+                        opt_str(args, "source"),
+                    )
+                    .map_err(|e| e.to_string())?
+                    {
+                        check_csl_slug_overwrite(&styles_dir, &expected_slug, opts.no_overwrite)?;
+                    }
+                    if let Ok(resolved) =
+                        wordx_cite::resolve_journal_style(&checked_ref, Some(&styles_dir))
+                    {
+                        check_csl_slug_overwrite(&styles_dir, &resolved.slug, opts.no_overwrite)?;
+                    }
+                }
+            }
+            Some("switch_style") if opt_bool(args, "auto_fetch", false) => {
+                if let Some(style_raw) = opt_str(args, "style").filter(|s| !s.is_empty()) {
+                    let style_checked = validate_mcp_style_ref(style_raw, sandbox)?;
+                    let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
+                    let would_fetch = match wordx_cite::resolve_journal_style(
+                        &style_checked,
+                        Some(&styles_dir),
+                    ) {
+                        Ok(r) => !r.installed,
+                        Err(_) => true,
+                    };
+                    if would_fetch {
+                        if let Some(expected_slug) =
+                            wordx_cite::csl_styles::expected_csl_fetch_slug(
+                                &style_checked,
+                                opt_str(args, "source"),
+                            )
+                            .map_err(|e| e.to_string())?
+                        {
+                            check_csl_slug_overwrite(
+                                &styles_dir,
+                                &expected_slug,
+                                opts.no_overwrite,
+                            )?;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1831,9 +1928,9 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                     Err(format!(
                         "tool '{name}' is disabled by active --toolset filter"
                     ))
-                } else if sandbox.is_read_only() && tool_is_mutating(name, &args) {
+                } else if sandbox.is_read_only() && tool_disallowed_in_read_only(name, &args) {
                     Err(format!(
-                        "MCP server is running in --read-only mode; mutating call to '{name}' is denied"
+                        "MCP server is running in --read-only mode; call to '{name}' is denied"
                     ))
                 } else if let Err(msg) = check_output_overwrite_policy(name, &args, sandbox, opts) {
                     Err(msg)
@@ -1844,6 +1941,7 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                         &args,
                         sandbox,
                         cfg,
+                        opts.no_overwrite,
                         &mut doc_cache,
                         &mut recorded_hashes,
                     );
@@ -2473,7 +2571,7 @@ fn dispatch_tool(
     doc_cache: &mut McpDocCache,
 ) -> Result<Value, String> {
     let mut ignored = None;
-    dispatch_tool_with_hashes(name, args, sandbox, cfg, doc_cache, &mut ignored)
+    dispatch_tool_with_hashes(name, args, sandbox, cfg, false, doc_cache, &mut ignored)
 }
 
 fn dispatch_tool_with_hashes(
@@ -2481,6 +2579,7 @@ fn dispatch_tool_with_hashes(
     args: &Value,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
+    no_overwrite: bool,
     doc_cache: &mut McpDocCache,
     write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
@@ -7129,7 +7228,23 @@ fn dispatch_tool_with_hashes(
                         Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
                         None => None,
                     };
-                    if opt_bool(args, "remote", false) {
+                    let remote = opt_bool(args, "remote", false);
+                    let index_url = opt_str(args, "index_url").map(str::to_string);
+                    let allow_http = opt_bool(args, "allow_http", false);
+                    if sandbox.is_read_only()
+                        && (remote
+                            || index_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+                            || allow_http)
+                    {
+                        return Err(
+                            "MCP server is running in --read-only mode; remote CSL search is disabled"
+                                .to_string(),
+                        );
+                    }
+                    if remote {
+                        if let Some(ref idx) = index_url {
+                            validate_mcp_remote_csl_url(idx, allow_http, false)?;
+                        }
                         let limit = args
                             .get("limit")
                             .and_then(Value::as_u64)
@@ -7137,8 +7252,8 @@ fn dispatch_tool_with_hashes(
                             .unwrap_or(50);
                         let remote_opts = wordx_cite::CslRemoteSearchOptions {
                             source: opt_str(args, "source").map(str::to_string),
-                            index_url: opt_str(args, "index_url").map(str::to_string),
-                            allow_http: opt_bool(args, "allow_http", false),
+                            index_url,
+                            allow_http,
                             limit,
                             configured_sources: cfg.to_csl_source_overrides(),
                         };
@@ -7167,19 +7282,9 @@ fn dispatch_tool_with_hashes(
                 "styles_install" => {
                     let csl_file =
                         sandbox.check_read_path(Path::new(req_str(args, "csl_file")?))?;
-                    let styles_dir = match opt_str(args, "styles_dir") {
-                        Some(d) => Some(sandbox.check_write_path(Path::new(d))?),
-                        None => {
-                            let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
-                                .ok_or_else(|| {
-                                    "unable to determine Zotero styles directory; pass styles_dir"
-                                        .to_string()
-                                })?;
-                            Some(sandbox.check_write_path(&discovered)?)
-                        }
-                    };
+                    let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
                     let dry_run = opt_bool(args, "dry_run", false);
-                    let rep = apply_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run)?;
+                    let rep = apply_cite_styles_install(&csl_file, Some(&styles_dir), dry_run)?;
                     *write_hashes = Some(WriteHashes {
                         sha256_before: None,
                         sha256_after: None,
@@ -7192,27 +7297,32 @@ fn dispatch_tool_with_hashes(
                         .or_else(|| opt_str(args, "slug"))
                         .ok_or_else(|| "missing required 'slug_or_url' parameter".to_string())?;
                     let checked_ref = validate_mcp_style_ref(slug_or_url, sandbox)?;
-                    let styles_dir = match opt_str(args, "styles_dir") {
-                        Some(d) => Some(sandbox.check_write_path(Path::new(d))?),
-                        None => {
-                            let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
-                                .ok_or_else(|| {
-                                    "unable to determine CSL styles directory; pass styles_dir"
-                                        .to_string()
-                                })?;
-                            Some(sandbox.check_write_path(&discovered)?)
-                        }
-                    };
+                    let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
                     let dry_run = opt_bool(args, "dry_run", false);
+                    let allow_http = opt_bool(args, "allow_http", false);
+                    let repo_url = opt_str(args, "repo_url").map(str::to_string);
+                    if let Some(ref repo) = repo_url {
+                        validate_mcp_remote_csl_url(repo, allow_http, true)?;
+                    }
+                    let ref_low = checked_ref.to_ascii_lowercase();
+                    if ref_low.starts_with("http://") || ref_low.starts_with("https://") {
+                        validate_mcp_remote_csl_url(&checked_ref, allow_http, false)?;
+                    }
                     let fetch_opts = wordx_cite::CslFetchOptions {
                         source: opt_str(args, "source").map(str::to_string),
-                        repo_url: opt_str(args, "repo_url").map(str::to_string),
-                        allow_http: opt_bool(args, "allow_http", false),
+                        repo_url,
+                        allow_http,
                         dry_run,
                         configured_sources: cfg.to_csl_source_overrides(),
                     };
-                    let rep =
-                        apply_cite_styles_fetch(&checked_ref, styles_dir.as_deref(), &fetch_opts)?;
+                    let effective_no_overwrite = no_overwrite || !opt_bool(args, "overwrite", true);
+                    let rep = wordx_cite::csl_styles::fetch_csl_style_with_overwrite(
+                        &checked_ref,
+                        Some(&styles_dir),
+                        &fetch_opts,
+                        effective_no_overwrite,
+                    )
+                    .map_err(|e| e.to_string())?;
                     *write_hashes = Some(WriteHashes {
                         sha256_before: None,
                         sha256_after: None,
@@ -7224,19 +7334,9 @@ fn dispatch_tool_with_hashes(
                         .or_else(|| opt_str(args, "style_ref"))
                         .or_else(|| opt_str(args, "style"))
                         .ok_or_else(|| "missing required 'slug' parameter".to_string())?;
-                    let styles_dir = match opt_str(args, "styles_dir") {
-                        Some(d) => Some(sandbox.check_write_path(Path::new(d))?),
-                        None => {
-                            let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
-                                .ok_or_else(|| {
-                                    "unable to determine CSL styles directory; pass styles_dir"
-                                        .to_string()
-                                })?;
-                            Some(sandbox.check_write_path(&discovered)?)
-                        }
-                    };
+                    let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
                     let dry_run = opt_bool(args, "dry_run", false);
-                    let rep = apply_cite_styles_remove(slug, styles_dir.as_deref(), dry_run)?;
+                    let rep = apply_cite_styles_remove(slug, Some(&styles_dir), dry_run)?;
                     *write_hashes = Some(WriteHashes {
                         sha256_before: None,
                         sha256_after: None,
@@ -7389,17 +7489,36 @@ fn dispatch_tool_with_hashes(
                         None => None,
                     };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_sync_preview_with_csl(
-                        &mut pkg,
-                        mode,
-                        csl_ref.as_deref(),
-                        styles_dir.as_deref(),
-                        wordx_cite::SyncPreviewOptions {
-                            with_bib,
-                            bilingual,
-                            author_case,
-                        },
-                    )?;
+                    let sync_opts = wordx_cite::SyncPreviewOptions {
+                        with_bib,
+                        bilingual,
+                        author_case,
+                    };
+                    let rep = if let Some(ref raw_csl) = csl_ref {
+                        let csl_path = Path::new(raw_csl);
+                        if csl_path.is_file() {
+                            let compiled = wordx_cite::CompiledCslStyle::from_file_sandboxed(
+                                csl_path,
+                                styles_dir.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            apply_cite_sync_preview_with_compiled_csl(
+                                &mut pkg, &compiled, sync_opts,
+                            )?
+                        } else {
+                            let effective_styles_dir =
+                                styles_dir.or_else(|| input.parent().map(Path::to_path_buf));
+                            apply_cite_sync_preview_with_csl(
+                                &mut pkg,
+                                mode,
+                                Some(raw_csl.as_str()),
+                                effective_styles_dir.as_deref(),
+                                sync_opts,
+                            )?
+                        }
+                    } else {
+                        apply_cite_sync_preview_with_csl(&mut pkg, mode, None, None, sync_opts)?
+                    };
                     let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -7633,6 +7752,18 @@ fn dispatch_tool_with_hashes(
                     let style_raw = req_str(args, "style")?;
                     let style_checked = validate_mcp_style_ref(style_raw, sandbox)?;
                     let auto_fetch = opt_bool(args, "auto_fetch", false);
+                    let allow_http = opt_bool(args, "allow_http", false);
+                    let repo_url = opt_str(args, "repo_url").map(str::to_string);
+                    let source = opt_str(args, "source").map(str::to_string);
+                    if auto_fetch {
+                        if let Some(ref repo) = repo_url {
+                            validate_mcp_remote_csl_url(repo, allow_http, true)?;
+                        }
+                        let s_low = style_checked.to_ascii_lowercase();
+                        if s_low.starts_with("http://") || s_low.starts_with("https://") {
+                            validate_mcp_remote_csl_url(&style_checked, allow_http, false)?;
+                        }
+                    }
                     let styles_dir = match opt_str(args, "styles_dir") {
                         Some(d) => {
                             if auto_fetch {
@@ -7643,14 +7774,17 @@ fn dispatch_tool_with_hashes(
                         }
                         None => {
                             if auto_fetch {
-                                let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
-                                    .ok_or_else(|| {
-                                        "unable to determine CSL styles directory; pass styles_dir"
-                                            .to_string()
-                                    })?;
-                                Some(sandbox.check_write_path(&discovered)?)
+                                Some(resolve_mcp_styles_dir_for_write(args, sandbox)?)
                             } else {
-                                None
+                                let style_path = Path::new(&style_checked);
+                                Some(
+                                    style_path
+                                        .parent()
+                                        .filter(|_| style_path.is_file())
+                                        .or_else(|| input.parent())
+                                        .unwrap_or(Path::new("."))
+                                        .to_path_buf(),
+                                )
                             }
                         }
                     };
@@ -7659,6 +7793,35 @@ fn dispatch_tool_with_hashes(
                         .unwrap_or_else(|| input.clone());
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
+                    let effective_no_overwrite = no_overwrite || !opt_bool(args, "overwrite", true);
+                    let mut pre_fetched: Option<wordx_cite::StyleFetchReport> = None;
+                    if auto_fetch && !dry_run && effective_no_overwrite {
+                        let needs_fetch = match wordx_cite::resolve_journal_style(
+                            &style_checked,
+                            styles_dir.as_deref(),
+                        ) {
+                            Ok(r) => !r.installed,
+                            Err(_) => true,
+                        };
+                        if needs_fetch {
+                            let fetch_opts = wordx_cite::CslFetchOptions {
+                                source: source.clone(),
+                                repo_url: repo_url.clone(),
+                                allow_http,
+                                dry_run: false,
+                                configured_sources: cfg.to_csl_source_overrides(),
+                            };
+                            pre_fetched = Some(
+                                wordx_cite::csl_styles::fetch_csl_style_with_overwrite(
+                                    &style_checked,
+                                    styles_dir.as_deref(),
+                                    &fetch_opts,
+                                    true,
+                                )
+                                .map_err(|e| e.to_string())?,
+                            );
+                        }
+                    }
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let switch_opts = CiteSwitchStyleOptions {
                         style: style_checked,
@@ -7668,14 +7831,17 @@ fn dispatch_tool_with_hashes(
                         init_bib_after: opt_str(args, "init_bib_after").map(str::to_string),
                         styles_dir,
                         auto_fetch,
-                        source: opt_str(args, "source").map(str::to_string),
-                        repo_url: opt_str(args, "repo_url").map(str::to_string),
-                        allow_http: opt_bool(args, "allow_http", false),
+                        source,
+                        repo_url,
+                        allow_http,
                         configured_sources: cfg.to_csl_source_overrides(),
                         dry_run,
                     };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let mut rep = apply_cite_switch_style(&mut pkg, &switch_opts)?;
+                    if rep.auto_fetched.is_none() && pre_fetched.is_some() {
+                        rep.auto_fetched = pre_fetched;
+                    }
                     let sr = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -15008,7 +15174,6 @@ mod tests {
 
     #[test]
     fn mcp_cite_styles_fetch_remote_search_remove_and_readonly_block() {
-        use std::io::{Read, Write};
         use std::net::TcpListener;
 
         assert_eq!(tool_definitions().len(), 50);
@@ -15018,74 +15183,36 @@ mod tests {
         let styles_dir = dir.join("styles");
         fs::create_dir_all(&styles_dir).unwrap();
 
-        let csl_bytes = concat!(
-            r#"<?xml version="1.0" encoding="utf-8"?>"#,
-            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
-            r#"<info><title>MCP Mock Style</title><id>https://example.org/styles/mcp-mock</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        let csl_path = dir.join("mcp-mock.csl");
+        fs::write(
+            &csl_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+                r#"<info><title>MCP Mock Style</title><id>https://example.org/styles/mcp-mock</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
         )
-        .as_bytes()
-        .to_vec();
-        let index_bytes = serde_json::json!([
-            {
-                "title": "MCP Mock Style",
-                "name": "mcp-mock",
-                "href": "https://example.org/styles/mcp-mock",
-                "categories": ["numeric"]
-            }
-        ])
-        .to_string()
-        .into_bytes();
+        .unwrap();
+
+        let doc_path = dir.join("paper.docx");
+        create_doc_with_para(&doc_path, "Paper", "Intro");
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut req_buf = [0u8; 4096];
-                let mut total = 0usize;
-                while total < req_buf.len() {
-                    match stream.read(&mut req_buf[total..]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            total += n;
-                            if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let req_str = String::from_utf8_lossy(&req_buf[..total]);
-                let path = req_str
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let body = if path == "/styles.json" {
-                    &index_bytes
-                } else {
-                    &csl_bytes
-                };
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(body);
-                let _ = stream.flush();
-            }
-        });
 
         let sd = styles_dir.display().to_string();
+        let cf = csl_path.display().to_string();
+        let doc_s = doc_path.display().to_string();
         let repo_tpl = format!("http://127.0.0.1:{port}/styles/{{slug}}.csl");
         let idx_url = format!("http://127.0.0.1:{port}/styles.json");
         let cfg = WordxConfig::default();
 
-        // 1. Read-only mode MUST block styles_fetch and styles_remove
+        // 1. Read-only mode MUST block styles_fetch, styles_remove, and remote styles_search,
+        // while still allowing local styles_search.
         let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
         let ro_reqs = format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_fetch", "slug_or_url": "mcp-mock", "styles_dir": &sd, "repo_url": &repo_tpl, "allow_http": true } }
@@ -15093,6 +15220,18 @@ mod tests {
             json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_remove", "slug": "mcp-mock", "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_search", "query": "mcp", "remote": true, "index_url": "https://www.zotero.org/styles-files/styles.json", "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_search", "query": "mcp", "index_url": &idx_url, "allow_http": true, "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_search", "query": "gbt7714", "styles_dir": &sd } }
             }),
         );
         let mut ro_out = Vec::new();
@@ -15109,13 +15248,21 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(ro_resps[0]["result"]["isError"], true);
-        assert_eq!(ro_resps[1]["result"]["isError"], true);
+        assert_eq!(ro_resps.len(), 5);
+        for r in &ro_resps[..4] {
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            assert_eq!(
+                r["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{r}"
+            );
+        }
+        assert_eq!(ro_resps[4]["result"]["isError"], false, "{}", ro_resps[4]);
 
-        // 2. Read-write sandbox executes styles_fetch -> styles_search (remote) -> styles_remove
+        // 2. Read-write sandbox blocks SSRF targets in styles_fetch, styles_search (remote), and
+        // switch_style (auto_fetch) without touching the loopback listener, while local install/search/remove work.
         let rw_sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let rw_reqs = format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_fetch", "slug_or_url": "mcp-mock", "styles_dir": &sd, "repo_url": &repo_tpl, "allow_http": true } }
@@ -15126,6 +15273,22 @@ mod tests {
             }),
             json!({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_search", "query": "mcp", "remote": true, "index_url": "http://169.254.169.254/latest/meta-data/", "allow_http": true, "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "switch_style", "file": &doc_s, "style": "mcp-mock", "auto_fetch": true, "repo_url": &repo_tpl, "allow_http": true, "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_install", "csl_file": &cf, "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_search", "query": "mcp", "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                 "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_remove", "slug": "mcp-mock", "styles_dir": &sd } }
             }),
         );
@@ -15143,12 +15306,16 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
-        assert_eq!(rw_resps[1]["result"]["isError"], false, "{}", rw_resps[1]);
-        assert_eq!(rw_resps[2]["result"]["isError"], false, "{}", rw_resps[2]);
+        assert_eq!(rw_resps.len(), 7);
+        for r in &rw_resps[..4] {
+            assert_eq!(r["result"]["isError"], true, "{r}");
+        }
+        assert_eq!(rw_resps[4]["result"]["isError"], false, "{}", rw_resps[4]);
+        assert_eq!(rw_resps[5]["result"]["isError"], false, "{}", rw_resps[5]);
+        assert_eq!(rw_resps[6]["result"]["isError"], false, "{}", rw_resps[6]);
 
         let search_v: Value = serde_json::from_str(
-            rw_resps[1]["result"]["content"][0]["text"]
+            rw_resps[5]["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap(),
         )
@@ -15156,8 +15323,166 @@ mod tests {
         assert_eq!(search_v["total_matches"], 1);
         assert_eq!(search_v["matches"][0]["installed"], true);
         assert!(!styles_dir.join("mcp-mock.csl").exists());
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "SSRF guard must reject loopback URL before connecting"
+        );
+    }
 
-        handle.join().unwrap();
+    #[test]
+    fn mcp_csl_overwrite_policy_and_dependent_parent_sandbox() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_sec");
+        let dir = _dir_guard.path().to_path_buf();
+        let sandbox_dir = dir.join("sandbox");
+        let styles_dir = sandbox_dir.join("styles");
+        let outside_dir = dir.join("outside");
+        fs::create_dir_all(&styles_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let existing_csl = styles_dir.join("nature.csl");
+        let sentinel = b"SENTINEL-NATURE-CSL";
+        fs::write(&existing_csl, sentinel).unwrap();
+
+        let incoming_dir = sandbox_dir.join("incoming");
+        fs::create_dir_all(&incoming_dir).unwrap();
+        let incoming_csl = incoming_dir.join("nature.csl");
+        fs::write(
+            &incoming_csl,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">"#,
+                r#"<info><title>Nature</title><id>http://www.zotero.org/styles/nature</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+
+        let outside_parent = outside_dir.join("secret.csl");
+        fs::write(
+            &outside_parent,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">"#,
+                r#"<info><title>Secret</title><id>http://www.zotero.org/styles/secret</id><category citation-format="numeric"/></info><citation><layout><text variable="citation-number"/></layout></citation></style>"#,
+            ),
+        )
+        .unwrap();
+
+        let evil_dep = styles_dir.join("evil-dep.csl");
+        fs::write(
+            &evil_dep,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0">"#,
+                r#"<info><title>Evil Dep</title><id>http://www.zotero.org/styles/evil-dep</id>"#,
+                r#"<link rel="independent-parent" href="http://example.org/..\..\secret"/>"#,
+                r#"</info></style>"#,
+            ),
+        )
+        .unwrap();
+
+        let doc_path = sandbox_dir.join("paper.docx");
+        create_doc_with_para(&doc_path, "Paper", "Intro");
+        let fresh_doc = sandbox_dir.join("fresh.docx");
+
+        let sd = styles_dir.display().to_string();
+        let incoming_s = incoming_csl.display().to_string();
+        let doc_s = doc_path.display().to_string();
+        let fresh_s = fresh_doc.display().to_string();
+        let evil_s = evil_dep.display().to_string();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&sandbox_dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. Per-call overwrite=false and server --no-overwrite block styles_fetch, styles_install,
+        // and switch_style (auto_fetch=true) on existing <styles_dir>/<slug>.csl.
+        let reqs_ow = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_fetch", "slug_or_url": "nature", "styles_dir": &sd, "overwrite": false } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_install", "csl_file": &incoming_s, "styles_dir": &sd, "overwrite": false } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "switch_style", "file": &doc_s, "output": &fresh_s, "style": "https://www.zotero.org/styles/nature.csl", "auto_fetch": true, "styles_dir": &sd, "overwrite": false } }
+            }),
+        );
+        let mut out1 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs_ow.as_bytes()),
+            &mut out1,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps1: Vec<Value> = String::from_utf8(out1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps1.len(), 3);
+        for r in &resps1 {
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            assert_eq!(
+                r["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{r}"
+            );
+        }
+        assert_eq!(fs::read(&existing_csl).unwrap(), sentinel);
+
+        // Server-level no_overwrite=true blocks even when overwrite=true, and sync rejects ..\..\secret.
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let reqs_server = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_fetch", "slug_or_url": "https://www.zotero.org/styles/nature.csl", "styles_dir": &sd, "overwrite": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "switch_style", "file": &doc_s, "output": &fresh_s, "style": "https://www.zotero.org/styles/nature.csl", "auto_fetch": true, "styles_dir": &sd, "overwrite": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "sync", "file": &doc_s, "output": &fresh_s, "csl": &evil_s } }
+            }),
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs_server.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps2: Vec<Value> = String::from_utf8(out2)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps2.len(), 3);
+        assert_eq!(resps2[0]["result"]["isError"], true, "{}", resps2[0]);
+        assert_eq!(
+            resps2[0]["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{}",
+            resps2[0]
+        );
+        assert_eq!(resps2[1]["result"]["isError"], true, "{}", resps2[1]);
+        assert_eq!(
+            resps2[1]["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{}",
+            resps2[1]
+        );
+        assert_eq!(resps2[2]["result"]["isError"], true, "{}", resps2[2]);
+        assert_eq!(fs::read(&existing_csl).unwrap(), sentinel);
     }
 
     #[test]

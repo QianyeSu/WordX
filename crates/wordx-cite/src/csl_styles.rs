@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -537,7 +538,7 @@ fn local_name(raw: &str) -> &str {
     }
 }
 
-fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String {
+pub(crate) fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String {
     if let Some(p) = file_path {
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
             let trimmed = stem.trim();
@@ -546,12 +547,18 @@ fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String {
             }
         }
     }
-    id.trim()
-        .trim_end_matches('/')
-        .rsplit('/')
+    let no_frag = id.split('#').next().unwrap_or(id);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let tail = no_query
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(id)
-        .trim_end_matches(".csl")
+        .unwrap_or(no_query)
+        .trim();
+    tail.strip_suffix(".csl")
+        .or_else(|| tail.strip_suffix(".CSL"))
+        .unwrap_or(tail)
         .trim()
         .to_string()
 }
@@ -1311,7 +1318,7 @@ pub fn get_csl_style_info(
     )))
 }
 
-fn validate_safe_csl_slug(raw_slug: &str) -> Result<String, CiteError> {
+pub(crate) fn validate_safe_csl_slug(raw_slug: &str) -> Result<String, CiteError> {
     let trimmed = raw_slug.trim();
     let clean = trimmed
         .strip_suffix(".csl")
@@ -1340,11 +1347,18 @@ fn write_csl_bytes_atomic(
     dest_dir: &Path,
     slug: &str,
     dry_run: bool,
+    no_overwrite: bool,
 ) -> Result<(PathBuf, bool), CiteError> {
     let dest_path = dest_dir.join(format!("{slug}.csl"));
-    let overwrote_existing = dest_path.exists();
+    let overwrote_existing = dest_path.exists() || fs::symlink_metadata(&dest_path).is_ok();
 
     if !dry_run {
+        if no_overwrite && overwrote_existing {
+            return Err(CiteError::BibParse(format!(
+                "access denied: output '{}' already exists (--no-overwrite / overwrite=false prevents overwriting)",
+                redact_home_path(&dest_path.display().to_string())
+            )));
+        }
         fs::create_dir_all(dest_dir)?;
         let tmp_name = format!(".{slug}.{}.tmp.csl", std::process::id());
         let tmp_path = dest_dir.join(tmp_name);
@@ -1389,7 +1403,7 @@ pub fn install_csl_style(
     })?;
     let bytes = fs::read(csl_file)?;
     let (dest_path, overwrote_existing) =
-        write_csl_bytes_atomic(&bytes, &dest_dir, &slug, dry_run)?;
+        write_csl_bytes_atomic(&bytes, &dest_dir, &slug, dry_run, false)?;
 
     let dest_redacted = redact_home_path(&dest_path.display().to_string());
     style.path = Some(dest_redacted.clone());
@@ -1499,7 +1513,163 @@ pub fn remove_csl_style(
     })
 }
 
-fn validate_remote_url(raw_url: &str, allow_http: bool) -> Result<String, CiteError> {
+const MAX_REMOTE_REDIRS: usize = 5;
+
+#[cfg(test)]
+thread_local! {
+    static ALLOW_LOOPBACK_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_loopback_allowed_in_test() -> bool {
+    #[cfg(test)]
+    {
+        ALLOW_LOOPBACK_IN_TESTS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRemoteUrl {
+    normalized_url: String,
+    is_https: bool,
+    host_for_dns: String,
+    port: u16,
+    literal_ip: Option<IpAddr>,
+}
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    let is_this_net = o[0] == 0;
+    let is_ietf_proto = o[0] == 192 && o[1] == 0 && o[2] == 0;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_reserved = o[0] >= 240;
+    !(v4.is_unspecified()
+        || is_this_net
+        || v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || is_cgnat
+        || is_ietf_proto
+        || is_benchmark
+        || is_reserved)
+}
+
+fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    if v6.to_ipv4_mapped().is_some() {
+        return false;
+    }
+    let seg = v6.segments();
+    // Reject unspecified (::), loopback (::1), and deprecated IPv4-compatible (::a.b.c.d).
+    if seg[..6] == [0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    if v6.is_unspecified()
+        || v6.is_loopback()
+        || v6.is_multicast()
+        || v6.is_unique_local()
+        || v6.is_unicast_link_local()
+    {
+        return false;
+    }
+    // Require global unicast 2000::/3 (rejects site-local fec0::/10, NAT64 64:ff9b::/96, discard 100::/64, etc.).
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Reject documentation (2001:db8::/32, 3fff::/20), Teredo (2001::/32), benchmarking (2001:2::/48).
+    if (seg[0] == 0x2001 && (seg[1] == 0x0db8 || seg[1] == 0 || (seg[1] == 2 && seg[2] == 0)))
+        || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0)
+    {
+        return false;
+    }
+    // Reject 6to4 (2002::/16) wrapping non-public IPv4.
+    if seg[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        );
+        return is_public_ipv4(embedded);
+    }
+    true
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_ip_allowed(ip: IpAddr, allow_loopback_test: bool) -> bool {
+    if is_public_ip(ip) {
+        return true;
+    }
+    allow_loopback_test && ip.is_loopback()
+}
+
+fn is_disallowed_hostname(host_norm: &str) -> bool {
+    let low = host_norm.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "localhost"
+            | "localhost.localdomain"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "broadcasthost"
+            | "local"
+            | "internal"
+            | "localdomain"
+            | "home.arpa"
+            | "metadata"
+            | "metadata.google.internal"
+    ) || low.ends_with(".localhost")
+        || low.ends_with(".localhost.localdomain")
+        || low.ends_with(".local")
+        || low.ends_with(".internal")
+        || low.ends_with(".localdomain")
+        || low.ends_with(".home.arpa")
+}
+
+fn is_obfuscated_numeric_ipv4(host_norm: &str) -> bool {
+    let labels: Vec<&str> = host_norm.split('.').collect();
+    if labels.is_empty() || labels.len() > 4 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && (label.bytes().all(|b| b.is_ascii_digit())
+                || ((label.starts_with("0x") || label.starts_with("0X"))
+                    && label.len() > 2
+                    && label[2..].bytes().all(|b| b.is_ascii_hexdigit())))
+    })
+}
+
+fn parse_valid_port(port_str: &str, raw_url: &str) -> Result<u16, CiteError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CiteError::BibParse(format!(
+            "invalid port in remote CSL URL '{raw_url}'"
+        )));
+    }
+    port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| CiteError::BibParse(format!("invalid port in remote CSL URL '{raw_url}'")))
+}
+
+fn parse_and_validate_remote_url(
+    raw_url: &str,
+    allow_http: bool,
+    allow_loopback_test: bool,
+) -> Result<ParsedRemoteUrl, CiteError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err(CiteError::BibParse("empty remote CSL URL".to_string()));
@@ -1509,25 +1679,221 @@ fn validate_remote_url(raw_url: &str, allow_http: bool) -> Result<String, CiteEr
             "invalid whitespace or control character in remote URL '{trimmed}'"
         )));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Ok(trimmed.to_string());
-    }
-    if lower.starts_with("http://") {
-        if allow_http {
-            return Ok(trimmed.to_string());
+    let (is_https, after_scheme, default_port) = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        (true, &trimmed[8..], 443u16)
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        if !allow_http {
+            return Err(CiteError::BibParse(format!(
+                "refusing insecure http:// URL '{trimmed}' without --allow-http"
+            )));
         }
+        (false, &trimmed[7..], 80u16)
+    } else {
         return Err(CiteError::BibParse(format!(
-            "refusing insecure http:// URL '{trimmed}' without --allow-http"
+            "unsupported remote URL scheme in '{trimmed}' (expected https:// or http:// with --allow-http)"
+        )));
+    };
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('%')
+    {
+        return Err(CiteError::BibParse(format!(
+            "invalid authority in remote CSL URL '{trimmed}'"
         )));
     }
-    Err(CiteError::BibParse(format!(
-        "unsupported remote URL scheme in '{trimmed}' (expected https:// or http:// with --allow-http)"
-    )))
+
+    if authority.starts_with('[') {
+        let Some(close_idx) = authority.find(']') else {
+            return Err(CiteError::BibParse(format!(
+                "unclosed IPv6 host in remote CSL URL '{trimmed}'"
+            )));
+        };
+        let host_inner = &authority[1..close_idx];
+        let rest = &authority[close_idx + 1..];
+        if host_inner.is_empty() || host_inner.contains('%') {
+            return Err(CiteError::BibParse(format!(
+                "invalid IPv6 host in remote CSL URL '{trimmed}'"
+            )));
+        }
+        let v6: Ipv6Addr = host_inner.parse().map_err(|_| {
+            CiteError::BibParse(format!(
+                "invalid IPv6 address in remote CSL URL '{trimmed}'"
+            ))
+        })?;
+        let port = if rest.is_empty() {
+            default_port
+        } else if let Some(p_str) = rest.strip_prefix(':') {
+            parse_valid_port(p_str, trimmed)?
+        } else {
+            return Err(CiteError::BibParse(format!(
+                "invalid host/port syntax in remote CSL URL '{trimmed}'"
+            )));
+        };
+        let ip = IpAddr::V6(v6);
+        if !is_ip_allowed(ip, allow_loopback_test) {
+            return Err(CiteError::BibParse(format!(
+                "refusing remote CSL URL '{trimmed}': non-public IPv6 address {ip} is disallowed"
+            )));
+        }
+        return Ok(ParsedRemoteUrl {
+            normalized_url: trimmed.to_string(),
+            is_https,
+            host_for_dns: v6.to_string(),
+            port,
+            literal_ip: Some(ip),
+        });
+    }
+
+    if authority.contains('[') || authority.contains(']') {
+        return Err(CiteError::BibParse(format!(
+            "invalid host brackets in remote CSL URL '{trimmed}'"
+        )));
+    }
+    let (host_raw, port) = if let Some((h, p_str)) = authority.split_once(':') {
+        if p_str.contains(':') {
+            return Err(CiteError::BibParse(format!(
+                "invalid host/port syntax in remote CSL URL '{trimmed}'"
+            )));
+        }
+        (h, parse_valid_port(p_str, trimmed)?)
+    } else {
+        (authority, default_port)
+    };
+    let host_norm = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    if host_norm.is_empty()
+        || host_norm.starts_with('.')
+        || host_norm.ends_with('.')
+        || host_norm.contains("..")
+    {
+        return Err(CiteError::BibParse(format!(
+            "invalid hostname in remote CSL URL '{trimmed}'"
+        )));
+    }
+    if is_disallowed_hostname(host_norm) {
+        return Err(CiteError::BibParse(format!(
+            "refusing remote CSL URL '{trimmed}': local/internal hostname '{host_norm}' is disallowed"
+        )));
+    }
+    if let Ok(v4) = host_norm.parse::<Ipv4Addr>() {
+        let ip = IpAddr::V4(v4);
+        if !is_ip_allowed(ip, allow_loopback_test) {
+            return Err(CiteError::BibParse(format!(
+                "refusing remote CSL URL '{trimmed}': non-public IPv4 address {ip} is disallowed"
+            )));
+        }
+        return Ok(ParsedRemoteUrl {
+            normalized_url: trimmed.to_string(),
+            is_https,
+            host_for_dns: v4.to_string(),
+            port,
+            literal_ip: Some(ip),
+        });
+    }
+    if is_obfuscated_numeric_ipv4(host_norm) {
+        return Err(CiteError::BibParse(format!(
+            "refusing remote CSL URL '{trimmed}': non-canonical numeric host '{host_norm}' is disallowed"
+        )));
+    }
+
+    Ok(ParsedRemoteUrl {
+        normalized_url: trimmed.to_string(),
+        is_https,
+        host_for_dns: host_norm.to_string(),
+        port,
+        literal_ip: None,
+    })
+}
+
+fn resolve_public_pin_ip(
+    parsed: &ParsedRemoteUrl,
+    allow_loopback_test: bool,
+) -> Result<Option<IpAddr>, CiteError> {
+    if let Some(ip) = parsed.literal_ip {
+        if !is_ip_allowed(ip, allow_loopback_test) {
+            return Err(CiteError::BibParse(format!(
+                "refusing remote CSL URL '{}': non-public IP {ip} is disallowed",
+                parsed.normalized_url
+            )));
+        }
+        return Ok(None);
+    }
+    let addrs: Vec<IpAddr> = (parsed.host_for_dns.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|err| {
+            CiteError::Connector(format!(
+                "DNS resolution failed for '{}': {err}",
+                parsed.host_for_dns
+            ))
+        })?
+        .map(|sa| sa.ip())
+        .collect();
+    if addrs.is_empty() {
+        return Err(CiteError::Connector(format!(
+            "DNS resolution returned no addresses for '{}'",
+            parsed.host_for_dns
+        )));
+    }
+    for &ip in &addrs {
+        if !is_ip_allowed(ip, allow_loopback_test) {
+            return Err(CiteError::BibParse(format!(
+                "refusing remote CSL URL '{}': host '{}' resolved to non-public IP {ip}",
+                parsed.normalized_url, parsed.host_for_dns
+            )));
+        }
+    }
+    let chosen = addrs
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| addrs.first().copied());
+    Ok(chosen)
+}
+
+/// Validates a remote CSL URL against SSRF and scheme rules (`https://`, or `http://`
+/// only when `allow_http` is `true`, rejecting loopback, link-local, RFC1918, ULA, CGNAT,
+/// unspecified, multicast, IPv4-mapped IPv6, and localhost aliases).
+pub fn validate_remote_csl_url(raw_url: &str, allow_http: bool) -> Result<String, CiteError> {
+    validate_remote_url(raw_url, allow_http)
+}
+
+fn validate_remote_url(raw_url: &str, allow_http: bool) -> Result<String, CiteError> {
+    let parsed = parse_and_validate_remote_url(raw_url, allow_http, is_loopback_allowed_in_test())?;
+    Ok(parsed.normalized_url)
+}
+
+fn parse_curl_meta_and_body(stdout: &[u8]) -> Option<(&[u8], u16, String)> {
+    const META_PREFIX: &[u8] = b"\n__WORDX_CURL_META__:";
+    let pos = stdout
+        .windows(META_PREFIX.len())
+        .rposition(|w| w == META_PREFIX)?;
+    let body = &stdout[..pos];
+    let meta_str = std::str::from_utf8(&stdout[pos + META_PREFIX.len()..]).ok()?;
+    if meta_str.contains('\n') || meta_str.contains('\r') {
+        return None;
+    }
+    let (code_str, redir_str) = meta_str.split_once('\t')?;
+    let code = code_str.trim().parse::<u16>().ok()?;
+    Some((body, code, redir_str.trim().to_string()))
+}
+
+fn next_hop_allow_http(allow_http: bool, started_https: bool) -> bool {
+    allow_http && !started_https
 }
 
 fn curl_fetch_bytes(url: &str, allow_http: bool, max_bytes: usize) -> Result<Vec<u8>, CiteError> {
-    let checked_url = validate_remote_url(url, allow_http)?;
+    let allow_loopback_test = is_loopback_allowed_in_test();
     let max_filesize_arg = max_bytes.to_string();
 
     #[cfg(windows)]
@@ -1535,53 +1901,129 @@ fn curl_fetch_bytes(url: &str, allow_http: bool, max_bytes: usize) -> Result<Vec
     #[cfg(not(windows))]
     const CURL_BIN: &str = "curl";
 
-    let mut cmd = Command::new(CURL_BIN);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.args([
-        "--silent",
-        "--show-error",
-        "--fail",
-        "--location",
-        "--max-time",
-        "20",
-        "--max-filesize",
-        &max_filesize_arg,
-        &checked_url,
-    ]);
+    let mut current_url = url.to_string();
+    let mut started_https = false;
 
-    let output = cmd.output().map_err(|err| {
-        CiteError::Connector(format!(
-            "failed to invoke {CURL_BIN} for '{checked_url}': {err}"
-        ))
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            format!("exit status {}", output.status)
+    for hop in 0..=MAX_REMOTE_REDIRS {
+        let hop_allow_http = if hop == 0 {
+            allow_http
         } else {
-            stderr
+            next_hop_allow_http(allow_http, started_https)
         };
-        return Err(CiteError::Connector(format!(
-            "remote CSL fetch failed for '{checked_url}': {detail}"
-        )));
+        let parsed =
+            parse_and_validate_remote_url(&current_url, hop_allow_http, allow_loopback_test)?;
+        if hop == 0 {
+            started_https = parsed.is_https;
+        }
+        let pin_ip = resolve_public_pin_ip(&parsed, allow_loopback_test)?;
+        let proto_arg = if parsed.is_https {
+            "=https"
+        } else {
+            "=http,https"
+        };
+        let proto_redir_arg = if started_https || !allow_http {
+            "=https"
+        } else {
+            "=http,https"
+        };
+
+        let mut cmd = Command::new(CURL_BIN);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        // Do not pass `--location` so `curl` cannot follow redirects to private/loopback IPs
+        // without Rust-side SSRF validation and `--resolve` DNS pinning on every hop.
+        cmd.args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--proto",
+            proto_arg,
+            "--proto-redir",
+            proto_redir_arg,
+            "--max-redirs",
+            "5",
+            "--max-time",
+            "20",
+            "--max-filesize",
+            &max_filesize_arg,
+            "--write-out",
+            "\n__WORDX_CURL_META__:%{http_code}\t%{redirect_url}",
+        ]);
+        if let Some(ip) = pin_ip {
+            cmd.args([
+                "--resolve",
+                &format!("{}:{}:{}", parsed.host_for_dns, parsed.port, ip),
+            ]);
+        }
+        cmd.arg(&parsed.normalized_url);
+
+        let output = cmd.output().map_err(|err| {
+            CiteError::Connector(format!(
+                "failed to invoke {CURL_BIN} for '{}': {err}",
+                parsed.normalized_url
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            };
+            return Err(CiteError::Connector(format!(
+                "remote CSL fetch failed for '{}': {detail}",
+                parsed.normalized_url
+            )));
+        }
+        let Some((body, http_code, redirect_url)) = parse_curl_meta_and_body(&output.stdout) else {
+            return Err(CiteError::Connector(format!(
+                "remote CSL fetch returned malformed response metadata for '{}'",
+                parsed.normalized_url
+            )));
+        };
+        if (300..400).contains(&http_code) {
+            if hop >= MAX_REMOTE_REDIRS {
+                return Err(CiteError::Connector(format!(
+                    "remote CSL fetch exceeded maximum redirects ({MAX_REMOTE_REDIRS})"
+                )));
+            }
+            if redirect_url.is_empty() {
+                return Err(CiteError::Connector(format!(
+                    "remote CSL fetch returned HTTP {http_code} without permitted Location for '{}'",
+                    parsed.normalized_url
+                )));
+            }
+            current_url = redirect_url;
+            continue;
+        }
+        if !(200..300).contains(&http_code) {
+            return Err(CiteError::Connector(format!(
+                "remote CSL fetch returned unexpected HTTP {http_code} for '{}'",
+                parsed.normalized_url
+            )));
+        }
+        if body.len() > max_bytes {
+            return Err(CiteError::BibParse(format!(
+                "remote payload from '{}' exceeds {} byte limit",
+                parsed.normalized_url, max_bytes
+            )));
+        }
+        if body.is_empty() {
+            return Err(CiteError::BibParse(format!(
+                "remote payload from '{}' is empty",
+                parsed.normalized_url
+            )));
+        }
+        return Ok(body.to_vec());
     }
-    if output.stdout.len() > max_bytes {
-        return Err(CiteError::BibParse(format!(
-            "remote payload from '{checked_url}' exceeds {} byte limit",
-            max_bytes
-        )));
-    }
-    if output.stdout.is_empty() {
-        return Err(CiteError::BibParse(format!(
-            "remote payload from '{checked_url}' is empty"
-        )));
-    }
-    Ok(output.stdout)
+
+    Err(CiteError::Connector(format!(
+        "remote CSL fetch exceeded maximum redirects ({MAX_REMOTE_REDIRS})"
+    )))
 }
 
 fn find_configured_source<'a>(
@@ -1721,6 +2163,33 @@ fn derive_safe_installed_slug(
     }
 }
 
+/// Predicts the target `<slug>` filename stem that `fetch_csl_style` will install for
+/// `slug_or_url` (when determinable before download).
+pub fn expected_csl_fetch_slug(
+    slug_or_url: &str,
+    source: Option<&str>,
+) -> Result<Option<String>, CiteError> {
+    let raw = slug_or_url.trim();
+    if raw.is_empty() {
+        return Err(CiteError::BibParse("empty style slug or URL".to_string()));
+    }
+    let low = raw.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return Ok(url_tail_slug_hint(raw));
+    }
+    if raw.contains("://") {
+        return Err(CiteError::BibParse(format!(
+            "unsupported remote URL scheme in '{raw}' (expected https:// or http:// with --allow-http)"
+        )));
+    }
+    let safe_slug = validate_safe_csl_slug(raw)?;
+    let source_name = non_empty_opt(source).unwrap_or_else(|| "zotero".to_string());
+    Ok(Some(canonical_slug_for_remote_fetch(
+        &safe_slug,
+        &source_name,
+    )))
+}
+
 /// Fetches a `.csl` style from a direct URL, named source (`zotero`, `csl-cn`, or configured
 /// `[csl_sources.<name>]`), or `--repo-url` template, validates its XML header (`<style>` + `<info>`
 /// + `<id>` + `<title>`), and atomically installs it into `<styles_dir>/<slug>.csl`.
@@ -1729,12 +2198,23 @@ pub fn fetch_csl_style(
     styles_dir: Option<&Path>,
     opts: &CslFetchOptions,
 ) -> Result<StyleFetchReport, CiteError> {
+    fetch_csl_style_with_overwrite(slug_or_url, styles_dir, opts, false)
+}
+
+/// Fetches and installs a `.csl` style like [`fetch_csl_style`], optionally enforcing
+/// `no_overwrite` against `<styles_dir>/<slug>.csl` after resolving the installed slug.
+pub fn fetch_csl_style_with_overwrite(
+    slug_or_url: &str,
+    styles_dir: Option<&Path>,
+    opts: &CslFetchOptions,
+    no_overwrite: bool,
+) -> Result<StyleFetchReport, CiteError> {
     let raw = slug_or_url.trim();
     if raw.is_empty() {
         return Err(CiteError::BibParse("empty style slug or URL".to_string()));
     }
     let env_repo = std::env::var("WORDX_CSL_REPO_URL").ok();
-    fetch_csl_style_with_env(raw, styles_dir, opts, env_repo.as_deref())
+    fetch_csl_style_with_env(raw, styles_dir, opts, env_repo.as_deref(), no_overwrite)
 }
 
 pub(crate) fn fetch_csl_style_with_env(
@@ -1742,6 +2222,7 @@ pub(crate) fn fetch_csl_style_with_env(
     styles_dir: Option<&Path>,
     opts: &CslFetchOptions,
     env_repo_url: Option<&str>,
+    no_overwrite: bool,
 ) -> Result<StyleFetchReport, CiteError> {
     let low = raw.to_ascii_lowercase();
     let (source_label, fetch_url, fallback_slug_hint) = if low.starts_with("http://")
@@ -1788,7 +2269,7 @@ pub(crate) fn fetch_csl_style_with_env(
     style.builtin_aliases = catalog_aliases_for(&install_slug, &style.id);
 
     let (dest_path, overwrote_existing) =
-        write_csl_bytes_atomic(&bytes, &dest_dir, &install_slug, opts.dry_run)?;
+        write_csl_bytes_atomic(&bytes, &dest_dir, &install_slug, opts.dry_run, no_overwrite)?;
     let dest_redacted = redact_home_path(&dest_path.display().to_string());
     style.path = Some(dest_redacted.clone());
     style.installed = !opts.dry_run || overwrote_existing;
@@ -2504,6 +2985,7 @@ mod tests {
         // 3. repo_url template fetch
         // 4. HTML rejection
         // 5. styles.json remote search
+        let _loopback_guard = LoopbackTestGuard::enable();
         let (port, handle) = spawn_mock_http_server(
             vec![
                 ("/direct/custom-hydro.csl", "200 OK", custom_csl),
@@ -2786,6 +3268,7 @@ mod tests {
         // 3. csl-cn GitHub Contents API search (CJK query)
         // 4. csl-cn GitHub Contents API search (ASCII query)
         // 5. csl-cn percent-encoded CJK slug fetch
+        let _loopback_guard = LoopbackTestGuard::enable();
         let (port, handle) = spawn_mock_http_server(
             vec![
                 ("/large-styles.json", "200 OK", large_index_bytes),
@@ -2904,5 +3387,294 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(outside_file.is_file());
+    }
+
+    struct LoopbackTestGuard {
+        prev: bool,
+    }
+
+    impl LoopbackTestGuard {
+        fn enable() -> Self {
+            let prev = ALLOW_LOOPBACK_IN_TESTS.with(|c| {
+                let old = c.get();
+                c.set(true);
+                old
+            });
+            Self { prev }
+        }
+    }
+
+    impl Drop for LoopbackTestGuard {
+        fn drop(&mut self) {
+            ALLOW_LOOPBACK_IN_TESTS.with(|c| c.set(self.prev));
+        }
+    }
+
+    #[test]
+    fn remote_csl_ssrf_url_validation_rejects_non_public_targets() {
+        let dir = temp_test_dir("ssrf_validate");
+        let blocked = [
+            // Loopback
+            "http://127.0.0.1/styles.json",
+            "https://127.0.0.1:8443/styles.json",
+            "https://127.255.255.254/styles.json",
+            "http://[::1]:8080/styles.json",
+            "https://[::1]/styles.json",
+            // Link-local & cloud metadata
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/styles.json",
+            "https://[fe80::1%eth0]/styles.json",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            // Private RFC1918 & IPv6 ULA
+            "https://10.0.0.1/styles.json",
+            "https://172.16.0.1/styles.json",
+            "https://172.31.255.254/styles.json",
+            "https://192.168.1.1/styles.json",
+            "https://[fc00::1]/styles.json",
+            "https://[fd12:3456:789a::1]/styles.json",
+            // CGNAT, unspecified, multicast, documentation
+            "https://100.64.0.1/styles.json",
+            "https://100.127.255.254/styles.json",
+            "https://0.0.0.0/styles.json",
+            "https://[::]/styles.json",
+            "https://224.0.0.1/styles.json",
+            "https://[ff02::1]/styles.json",
+            "https://[2001:db8::1]/styles.json",
+            // IPv4-mapped & IPv4-compatible IPv6
+            "https://[::ffff:127.0.0.1]/styles.json",
+            "https://[::ffff:169.254.169.254]/styles.json",
+            "https://[::ffff:7f00:1]/styles.json",
+            "https://[::ffff:8.8.8.8]/styles.json",
+            "https://[::127.0.0.1]/styles.json",
+            // Localhost aliases & obfuscated IPv4
+            "http://localhost/styles.json",
+            "https://localhost./styles.json",
+            "https://sub.localhost/styles.json",
+            "https://localhost.localdomain/styles.json",
+            "https://ip6-localhost/styles.json",
+            "https://host.internal/styles.json",
+            "https://2130706433/styles.json",
+            "https://0x7f000001/styles.json",
+            "https://0177.0.0.1/styles.json",
+            "https://127.1/styles.json",
+            // Authority smuggling, ports, schemes
+            "https://www.zotero.org@127.0.0.1/styles.json",
+            "https://www.zotero.org\\@127.0.0.1/styles.json",
+            "https://www.zotero.org:0/styles.json",
+            "https://www.zotero.org:99999/styles.json",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379/_INFO",
+            "dict://127.0.0.1:11211/stats",
+        ];
+
+        for bad in blocked {
+            assert!(
+                validate_remote_csl_url(bad, true).is_err(),
+                "expected SSRF rejection for '{bad}'"
+            );
+            assert!(
+                fetch_csl_style(
+                    bad,
+                    Some(dir.path()),
+                    &CslFetchOptions {
+                        allow_http: true,
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+                "expected fetch_csl_style rejection for '{bad}'"
+            );
+        }
+
+        // Public HTTPS URL passes syntactic SSRF validation, while HTTP requires allow_http.
+        assert!(validate_remote_csl_url("https://www.zotero.org/styles/nature", false).is_ok());
+        assert!(validate_remote_csl_url("http://www.zotero.org/styles/nature", false).is_err());
+        assert!(validate_remote_csl_url("http://www.zotero.org/styles/nature", true).is_ok());
+        assert!(validate_remote_csl_url("https://93.184.216.34/styles.json", false).is_ok());
+        assert!(
+            validate_remote_csl_url(
+                "https://[2606:2800:220:1:248:1893:25c8:1946]/styles.json",
+                false
+            )
+            .is_ok()
+        );
+        assert!(!next_hop_allow_http(true, true));
+        assert!(next_hop_allow_http(true, false));
+        assert!(!next_hop_allow_http(false, false));
+    }
+
+    #[test]
+    fn curl_fetch_blocks_ssrf_redirects_and_excessive_hops_and_enforces_no_overwrite() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = temp_test_dir("redirect_ssrf");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        let valid_csl = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+            r#"<info><title>Redirected Style</title><id>https://example.org/styles/redir-target</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        )
+        .as_bytes()
+        .to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            // Serve 13 requests covering SSRF redirects, non-HTTP redirects, >5 hop loop,
+            // valid 1-hop redirect, and dynamic-URL no_overwrite test.
+            for _ in 0..13 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let mut total = 0usize;
+                while total < req_buf.len() {
+                    match stream.read(&mut req_buf[total..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n;
+                            if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..total]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, location, body): (&str, Option<String>, &[u8]) = match path {
+                    "/redir-metadata" => (
+                        "302 Found",
+                        Some("http://169.254.169.254/latest/meta-data/".to_string()),
+                        b"",
+                    ),
+                    "/redir-private" => (
+                        "302 Found",
+                        Some("https://10.0.0.1/secret.csl".to_string()),
+                        b"",
+                    ),
+                    "/redir-file" => ("302 Found", Some("file:///etc/passwd".to_string()), b""),
+                    "/redir-gopher" => (
+                        "302 Found",
+                        Some("gopher://example.org:70/1".to_string()),
+                        b"",
+                    ),
+                    "/redir-loop" => (
+                        "302 Found",
+                        Some(format!("http://127.0.0.1:{port}/redir-loop")),
+                        b"",
+                    ),
+                    "/redir-ok" => (
+                        "302 Found",
+                        Some(format!("http://127.0.0.1:{port}/download?id=42")),
+                        b"",
+                    ),
+                    "/download?id=42" => ("200 OK", None, &valid_csl),
+                    _ => ("404 Not Found", None, b"not found"),
+                };
+                let mut hdr = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+                if let Some(loc) = location {
+                    hdr.push_str(&format!("Location: {loc}\r\n"));
+                }
+                hdr.push_str("Connection: close\r\n\r\n");
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let _loopback_guard = LoopbackTestGuard::enable();
+
+        // 1. Redirect to link-local metadata 169.254.169.254 is blocked
+        let err_meta = curl_fetch_bytes(
+            &format!("http://127.0.0.1:{port}/redir-metadata"),
+            true,
+            MAX_REMOTE_CSL_BYTES,
+        )
+        .unwrap_err();
+        assert!(err_meta.to_string().contains("non-public"), "{err_meta}");
+
+        // 2. Redirect to RFC1918 private IP is blocked
+        let err_priv = curl_fetch_bytes(
+            &format!("http://127.0.0.1:{port}/redir-private"),
+            true,
+            MAX_REMOTE_CSL_BYTES,
+        )
+        .unwrap_err();
+        assert!(err_priv.to_string().contains("non-public"), "{err_priv}");
+
+        // 3. Redirect to file:// and gopher:// are blocked
+        assert!(
+            curl_fetch_bytes(
+                &format!("http://127.0.0.1:{port}/redir-file"),
+                true,
+                MAX_REMOTE_CSL_BYTES,
+            )
+            .is_err()
+        );
+        assert!(
+            curl_fetch_bytes(
+                &format!("http://127.0.0.1:{port}/redir-gopher"),
+                true,
+                MAX_REMOTE_CSL_BYTES,
+            )
+            .is_err()
+        );
+
+        // 4. Exceeding 5 redirect hops is blocked (consumes 6 requests: hop 0..=5)
+        let err_loop = curl_fetch_bytes(
+            &format!("http://127.0.0.1:{port}/redir-loop"),
+            true,
+            MAX_REMOTE_CSL_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_loop.to_string().contains("maximum redirects"),
+            "{err_loop}"
+        );
+
+        // 5. Valid 1-hop redirect installs style (consumes 2 requests)
+        let fetched = fetch_csl_style_with_overwrite(
+            &format!("http://127.0.0.1:{port}/redir-ok"),
+            Some(&styles_dir),
+            &CslFetchOptions {
+                allow_http: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(fetched.style.slug, "redir-target");
+        assert!(styles_dir.join("redir-target.csl").is_file());
+
+        // 6. Re-fetching via opaque URL whose XML <id> resolves to existing slug refuses overwrite
+        let sentinel = b"SENTINEL-KEEP-CSL";
+        fs::write(styles_dir.join("redir-target.csl"), sentinel).unwrap();
+        let ow_err = fetch_csl_style_with_overwrite(
+            &format!("http://127.0.0.1:{port}/download?id=42"),
+            Some(&styles_dir),
+            &CslFetchOptions {
+                allow_http: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(ow_err.to_string().contains("already exists"), "{ow_err}");
+        assert_eq!(
+            fs::read(styles_dir.join("redir-target.csl")).unwrap(),
+            sentinel
+        );
+
+        handle.join().unwrap();
     }
 }
