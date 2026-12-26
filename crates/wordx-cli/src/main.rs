@@ -915,12 +915,21 @@ enum Commands {
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
-        /// Sandbox directory root(s) allowed for MCP file access (repeatable; defaults to current dir)
+        /// Sandbox directory root(s) allowed for MCP file reads and writes (repeatable; defaults to current dir if no root flags are given)
         #[arg(long = "allow-dir")]
         allow_dirs: Vec<PathBuf>,
+        /// Read-only sandbox directory root(s) allowed for MCP file reads (repeatable)
+        #[arg(long = "allow-read-dir")]
+        allow_read_dirs: Vec<PathBuf>,
+        /// Writable sandbox directory root(s) allowed for MCP file writes (repeatable)
+        #[arg(long = "allow-write-dir")]
+        allow_write_dirs: Vec<PathBuf>,
         /// Disable all mutating MCP tools (allow read/inspect/validate/lint only)
         #[arg(long)]
         read_only: bool,
+        /// Default Track Changes / comment author name for this MCP session
+        #[arg(long)]
+        author: Option<String>,
         /// Comma-separated MCP toolsets to expose (`core`, `cite`, `xref`, `review`, `layout`, `all`)
         #[arg(long = "toolset", value_delimiter = ',')]
         toolsets: Vec<String>,
@@ -8384,13 +8393,19 @@ fn run_main() -> u8 {
         }
         Commands::Mcp {
             allow_dirs,
+            allow_read_dirs,
+            allow_write_dirs,
             read_only,
+            author,
             toolsets,
             untrusted_fence,
             no_overwrite,
         } => mcp::cmd_mcp(
             &allow_dirs,
+            &allow_read_dirs,
+            &allow_write_dirs,
             read_only,
+            author.as_deref(),
             &toolsets,
             untrusted_fence,
             no_overwrite,
@@ -8564,11 +8579,38 @@ mod tests {
                         ..
                     }
                 ));
+                let split_cli = Cli::try_parse_from([
+                    "wordx",
+                    "mcp",
+                    "--allow-read-dir",
+                    "refs",
+                    "--allow-write-dir",
+                    "out",
+                    "--author",
+                    "Review Bot",
+                ])
+                .unwrap();
+                match split_cli.command {
+                    Commands::Mcp {
+                        allow_dirs,
+                        allow_read_dirs,
+                        allow_write_dirs,
+                        author,
+                        ..
+                    } => {
+                        assert!(allow_dirs.is_empty());
+                        assert_eq!(allow_read_dirs, vec![PathBuf::from("refs")]);
+                        assert_eq!(allow_write_dirs, vec![PathBuf::from("out")]);
+                        assert_eq!(author.as_deref(), Some("Review Bot"));
+                    }
+                    _ => panic!("expected Commands::Mcp"),
+                }
                 let default_cli = Cli::try_parse_from(["wordx", "mcp"]).unwrap();
                 assert!(matches!(
                     default_cli.command,
                     Commands::Mcp {
                         no_overwrite: false,
+                        author: None,
                         ..
                     }
                 ));
