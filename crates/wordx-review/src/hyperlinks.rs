@@ -1036,13 +1036,17 @@ pub fn validate_hyperlinks(doc_xml: &str, rels_xml: &str) -> Vec<BrokenHyperlink
     for item in items {
         let Some(rid) = item.r_id else {
             if item.broken {
+                let reason = if item.anchor.is_some() {
+                    "<w:hyperlink> has an empty w:anchor attribute and no r:id".to_string()
+                } else {
+                    "<w:hyperlink> is missing both r:id and w:anchor attributes".to_string()
+                };
                 broken.push(BrokenHyperlink {
                     index: item.index,
                     r_id: String::new(),
                     text: item.text,
                     para_idx: item.para_idx,
-                    reason: "<w:hyperlink> is missing both r:id and w:anchor attributes"
-                        .to_string(),
+                    reason,
                 });
             }
             continue;

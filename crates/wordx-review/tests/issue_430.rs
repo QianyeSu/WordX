@@ -454,11 +454,12 @@ fn hyperlinks_list_update_and_validate_handle_del_movefrom_txbx_nested_and_ridle
             .contains(r#"<w:hyperlink r:id="rId4"><w:r><w:t>Inner</w:t></w:r></w:hyperlink>"#)
     );
 
-    // validate_hyperlinks flags rId-less & blank-anchor hyperlinks, not valid anchor Sec1
     let broken = validate_hyperlinks(doc, rels);
     assert_eq!(broken.len(), 2);
     assert_eq!(broken[0].text, "NoRidNoAnchor");
+    assert!(broken[0].reason.contains("missing both"));
     assert_eq!(broken[1].text, "BlankAnchor");
+    assert!(broken[1].reason.contains("empty w:anchor"));
 }
 
 #[test]
@@ -643,4 +644,86 @@ fn markdown_export_fixes_outline_lvl_9_heading_shift_and_view_filtering() {
     )
     .unwrap();
     assert_eq!(tab_orig.markdown.trim(), "A B");
+}
+
+#[test]
+fn issue_430_edge_cases_percent23_inline_outline9_override_and_hyperlink_inlines() {
+    assert_eq!(
+        wordx_review::resolve_rel_target("word/document.xml", "media/fig%231.png#frag"),
+        "word/media/fig#1.png"
+    );
+    assert_eq!(
+        wordx_review::resolve_rel_target(
+            "word/document.xml",
+            "media/sub/..%2F%E4%B8%AD%E6%96%87.png"
+        ),
+        "word/media/中文.png"
+    );
+
+    let styles = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="Heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="DemotedStyle"><w:name w:val="Heading 1"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="Heading 2"/><w:pPr><w:outlineLvl w:val="9"/><w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:pPrChange></w:pPr></w:style>"#,
+        r#"</w:styles>"#,
+    );
+    let doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Demoted Heading</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="DemotedStyle"/></w:pPr><w:r><w:t>Demoted Style</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Demoted Alias Heading</w:t></w:r></w:p>"#,
+        r#"<w:p><w:hyperlink r:id="rId1"><w:r><w:t>Part</w:t><w:tab/><w:t>Two</w:t><w:footnoteReference w:id="1"/></w:r></w:hyperlink></w:p>"#,
+        r#"</w:body><w:sectPr/></w:document>"#,
+    );
+    let rels = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/t" TargetMode="External"/>"#,
+        r#"</Relationships>"#,
+    );
+    let footnotes = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:footnote>"#,
+        r#"</w:footnotes>"#,
+    );
+    let pkg = MemPkg::new()
+        .with_str("word/document.xml", doc)
+        .with_str("word/styles.xml", styles)
+        .with_str("word/_rels/document.xml.rels", rels)
+        .with_str("word/footnotes.xml", footnotes);
+    let res = export_markdown(
+        &pkg,
+        &ExportMarkdownOptions {
+            view: MarkdownView::Final,
+            frontmatter: false,
+            extract_media_prefix: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        !res.markdown.contains("# Demoted Heading"),
+        "{}",
+        res.markdown
+    );
+    assert!(
+        !res.markdown.contains("# Demoted Style"),
+        "{}",
+        res.markdown
+    );
+    assert!(
+        !res.markdown.contains("## Demoted Alias Heading")
+            && !res.markdown.contains("# Demoted Alias Heading")
+            && res.markdown.contains("Demoted Alias Heading"),
+        "{}",
+        res.markdown
+    );
+    assert!(
+        res.markdown
+            .contains("[Part Two[^1]](https://example.org/t)"),
+        "{}",
+        res.markdown
+    );
 }

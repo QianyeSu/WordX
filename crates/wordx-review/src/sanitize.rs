@@ -1198,8 +1198,7 @@ fn percent_decode_uri(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn resolve_rel_target_raw(owner_part: &str, target: &str) -> String {
-    let no_frag = target.split('#').next().unwrap_or(target);
+fn resolve_rel_target_no_frag(owner_part: &str, no_frag: &str) -> String {
     let clean = no_frag.replace('\\', "/");
     let mut segs: Vec<&str> = Vec::new();
     if !clean.starts_with('/') && !owner_part.is_empty() {
@@ -1223,11 +1222,16 @@ fn resolve_rel_target_raw(owner_part: &str, target: &str) -> String {
     segs.join("/")
 }
 
+fn resolve_rel_target_raw(owner_part: &str, target: &str) -> String {
+    let no_frag = target.split('#').next().unwrap_or(target);
+    resolve_rel_target_no_frag(owner_part, no_frag)
+}
+
 /// Resolves a relationship `Target` relative to `owner_part` into a normalized archive path.
 pub fn resolve_rel_target(owner_part: &str, target: &str) -> String {
     let no_frag = target.split('#').next().unwrap_or(target);
     let decoded = percent_decode_uri(no_frag);
-    resolve_rel_target_raw(owner_part, &decoded)
+    resolve_rel_target_no_frag(owner_part, &decoded)
 }
 
 /// Collects all relationship IDs (`r:id`, `r:embed`, `r:link`, `r:*`, `o:relid`) referenced in an XML part.

@@ -334,7 +334,9 @@ fn classify_style_role(style_type: &str, name_or_id: &str) -> Option<StyleBlockR
     None
 }
 
-fn parse_styles_info(styles_xml: &str) -> (HashMap<String, u8>, HashMap<String, StyleBlockRole>) {
+fn parse_styles_info(
+    styles_xml: &str,
+) -> (HashMap<String, Option<u8>>, HashMap<String, StyleBlockRole>) {
     let mut headings = HashMap::new();
     let mut roles = HashMap::new();
     let mut reader = Reader::from_str(styles_xml);
@@ -343,7 +345,8 @@ fn parse_styles_info(styles_xml: &str) -> (HashMap<String, u8>, HashMap<String, 
     let mut cur_id: Option<String> = None;
     let mut cur_type = String::new();
     let mut cur_name: Option<String> = None;
-    let mut cur_outline: Option<u8> = None;
+    let mut cur_outline: Option<Option<u8>> = None;
+    let mut ppr_change_depth = 0usize;
 
     loop {
         match reader.read_event() {
@@ -354,49 +357,71 @@ fn parse_styles_info(styles_xml: &str) -> (HashMap<String, u8>, HashMap<String, 
                     cur_type = read_attr_val(e, "w:type").unwrap_or_default();
                     cur_name = None;
                     cur_outline = None;
+                    ppr_change_depth = 0;
                 }
-                "w:name" if cur_id.is_some() => {
+                "w:pPrChange" if cur_id.is_some() => {
+                    ppr_change_depth += 1;
+                }
+                "w:name" if cur_id.is_some() && ppr_change_depth == 0 => {
                     cur_name = read_attr_val(e, "w:val");
                 }
-                "w:outlineLvl" if cur_id.is_some() => {
-                    cur_outline = read_attr_val(e, "w:val")
-                        .and_then(|v| v.trim().parse::<u8>().ok())
-                        .filter(|&v| v <= 8);
+                "w:outlineLvl" if cur_id.is_some() && ppr_change_depth == 0 => {
+                    if let Some(v) =
+                        read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                    {
+                        cur_outline = Some((v <= 8).then_some(v + 1));
+                    }
                 }
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                "w:name" if cur_id.is_some() => {
+                "w:name" if cur_id.is_some() && ppr_change_depth == 0 => {
                     cur_name = read_attr_val(e, "w:val");
                 }
-                "w:outlineLvl" if cur_id.is_some() => {
-                    cur_outline = read_attr_val(e, "w:val")
-                        .and_then(|v| v.trim().parse::<u8>().ok())
-                        .filter(|&v| v <= 8);
+                "w:outlineLvl" if cur_id.is_some() && ppr_change_depth == 0 => {
+                    if let Some(v) =
+                        read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                    {
+                        cur_outline = Some((v <= 8).then_some(v + 1));
+                    }
                 }
                 _ => {}
             },
-            Ok(Event::End(ref e)) if e.name().as_ref() == "w:style" => {
-                if let Some(sid) = cur_id.take() {
-                    let lvl = cur_outline
-                        .map(|v| v + 1)
-                        .or_else(|| cur_name.as_deref().and_then(infer_heading_level_from_name))
-                        .or_else(|| infer_heading_level_from_name(&sid));
-                    if let Some(l) = lvl {
-                        headings.insert(sid.clone(), l);
-                    }
-                    let role = cur_name
-                        .as_deref()
-                        .and_then(|n| classify_style_role(&cur_type, n))
-                        .or_else(|| classify_style_role(&cur_type, &sid));
-                    if let Some(r) = role {
-                        roles.insert(sid, r);
-                    }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "w:pPrChange" if ppr_change_depth > 0 => {
+                    ppr_change_depth -= 1;
                 }
-                cur_type.clear();
-                cur_name = None;
-                cur_outline = None;
-            }
+                "w:style" => {
+                    if let Some(sid) = cur_id.take() {
+                        match cur_outline {
+                            Some(explicit) => {
+                                headings.insert(sid.clone(), explicit);
+                            }
+                            None => {
+                                if let Some(l) = cur_name
+                                    .as_deref()
+                                    .and_then(infer_heading_level_from_name)
+                                    .or_else(|| infer_heading_level_from_name(&sid))
+                                {
+                                    headings.insert(sid.clone(), Some(l));
+                                }
+                            }
+                        }
+                        let role = cur_name
+                            .as_deref()
+                            .and_then(|n| classify_style_role(&cur_type, n))
+                            .or_else(|| classify_style_role(&cur_type, &sid));
+                        if let Some(r) = role {
+                            roles.insert(sid, r);
+                        }
+                    }
+                    cur_type.clear();
+                    cur_name = None;
+                    cur_outline = None;
+                    ppr_change_depth = 0;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -510,7 +535,7 @@ fn format_styled_segment(raw: &str, props: RunProps) -> String {
 struct ExportCtx<'a, P: MergePackageRead> {
     pkg: &'a P,
     opts: &'a ExportMarkdownOptions,
-    style_headings: &'a HashMap<String, u8>,
+    style_headings: &'a HashMap<String, Option<u8>>,
     style_roles: &'a HashMap<String, StyleBlockRole>,
     numbering_lookup: &'a NumberingLookup,
     rels_map: &'a HashMap<String, RelMeta>,
@@ -629,6 +654,35 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         true
     }
 
+    fn emit_note_ref(
+        &mut self,
+        e: &quick_xml::events::BytesStart<'_>,
+        is_endnote: bool,
+        out: &mut String,
+        hyperlink_buf: &mut String,
+        in_hyperlink: bool,
+    ) -> bool {
+        let Some(id) = read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok()) else {
+            return false;
+        };
+        if id == 0 {
+            return false;
+        }
+        let marker = if is_endnote {
+            self.referenced_endnotes.insert(id);
+            format!("[^e{id}]")
+        } else {
+            self.referenced_footnotes.insert(id);
+            format!("[^{id}]")
+        };
+        if in_hyperlink {
+            hyperlink_buf.push_str(&marker);
+        } else {
+            out.push_str(&marker);
+        }
+        true
+    }
+
     #[inline]
     fn apply_rpr_tag_props(
         &self,
@@ -685,7 +739,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         in_table_cell: bool,
     ) -> Result<(Option<ExportBlock>, Option<String>), ReviewError> {
         let mut style_id: Option<String> = None;
-        let mut inline_outline_lvl: Option<u8> = None;
+        let mut inline_outline_lvl: Option<Option<u8>> = None;
         let mut num_id: Option<u64> = None;
         let mut ilvl: u8 = 0;
         let mut p_bdr_left = false;
@@ -796,10 +850,11 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             style_id = read_attr_val(e, "w:val");
                         }
                         "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            inline_outline_lvl = read_attr_val(e, "w:val")
-                                .and_then(|v| v.trim().parse::<u8>().ok())
-                                .filter(|&v| v <= 8)
-                                .map(|v| v + 1);
+                            if let Some(v) =
+                                read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                            {
+                                inline_outline_lvl = Some((v <= 8).then_some(v + 1));
+                            }
                         }
                         "w:pBdr" if ppr_depth == 1 && ppr_change_depth == 0 => in_pbdr = true,
                         "w:left" if in_pbdr && ppr_change_depth == 0 => {
@@ -924,26 +979,16 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 }
                             }
                         }
-                        "w:footnoteReference" if in_run => {
+                        "w:footnoteReference" | "w:endnoteReference" if in_run => {
                             if is_visible_in_view(self.opts.view, del_depth, ins_depth)
-                                && let Some(id) =
-                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
-                                && id > 0
+                                && self.emit_note_ref(
+                                    e,
+                                    e.name().as_ref() == "w:endnoteReference",
+                                    &mut out,
+                                    &mut hyperlink_buf,
+                                    in_hyperlink,
+                                )
                             {
-                                self.referenced_footnotes.insert(id);
-                                out.push_str(&format!("[^{id}]"));
-                                only_display_math = false;
-                                has_non_code_rich_elems = true;
-                            }
-                        }
-                        "w:endnoteReference" if in_run => {
-                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
-                                && let Some(id) =
-                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
-                                && id > 0
-                            {
-                                self.referenced_endnotes.insert(id);
-                                out.push_str(&format!("[^e{id}]"));
                                 only_display_math = false;
                                 has_non_code_rich_elems = true;
                             }
@@ -960,10 +1005,11 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             style_id = read_attr_val(e, "w:val");
                         }
                         "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            inline_outline_lvl = read_attr_val(e, "w:val")
-                                .and_then(|v| v.trim().parse::<u8>().ok())
-                                .filter(|&v| v <= 8)
-                                .map(|v| v + 1);
+                            if let Some(v) =
+                                read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                            {
+                                inline_outline_lvl = Some((v <= 8).then_some(v + 1));
+                            }
                         }
                         "w:left" if in_pbdr && ppr_change_depth == 0 => {
                             if read_attr_val(e, "w:val").is_none_or(|v| {
@@ -1030,34 +1076,28 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 }
                             }
                         }
-                        "w:footnoteReference" if in_run => {
+                        "w:footnoteReference" | "w:endnoteReference" if in_run => {
                             if is_visible_in_view(self.opts.view, del_depth, ins_depth)
-                                && let Some(id) =
-                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
-                                && id > 0
+                                && self.emit_note_ref(
+                                    e,
+                                    e.name().as_ref() == "w:endnoteReference",
+                                    &mut out,
+                                    &mut hyperlink_buf,
+                                    in_hyperlink,
+                                )
                             {
-                                self.referenced_footnotes.insert(id);
-                                out.push_str(&format!("[^{id}]"));
-                                only_display_math = false;
-                                has_non_code_rich_elems = true;
-                            }
-                        }
-                        "w:endnoteReference" if in_run => {
-                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
-                                && let Some(id) =
-                                    read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok())
-                                && id > 0
-                            {
-                                self.referenced_endnotes.insert(id);
-                                out.push_str(&format!("[^e{id}]"));
                                 only_display_math = false;
                                 has_non_code_rich_elems = true;
                             }
                         }
                         "w:tab" if in_run => {
                             if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
-                                out.push(' ');
-                                raw_out.push('\t');
+                                if in_hyperlink {
+                                    hyperlink_buf.push(' ');
+                                } else {
+                                    out.push(' ');
+                                    raw_out.push('\t');
+                                }
                             }
                         }
                         "w:br" | "w:cr" if in_run => {
@@ -1065,8 +1105,12 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 .is_some_and(|t| t.eq_ignore_ascii_case("page"));
                             if !is_page && is_visible_in_view(self.opts.view, del_depth, ins_depth)
                             {
-                                out.push_str("  \n");
-                                raw_out.push('\n');
+                                if in_hyperlink {
+                                    hyperlink_buf.push_str("  \n");
+                                } else {
+                                    out.push_str("  \n");
+                                    raw_out.push('\n');
+                                }
                             }
                         }
                         _ => {}
@@ -1248,7 +1292,11 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 {
                                     let img_md =
                                         self.resolve_or_extract_image(&rid, &pending_alt)?;
-                                    out.push_str(&img_md);
+                                    if in_hyperlink {
+                                        hyperlink_buf.push_str(&img_md);
+                                    } else {
+                                        out.push_str(&img_md);
+                                    }
                                     only_display_math = false;
                                 }
                                 pending_img_rid = None;
@@ -1297,13 +1345,17 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         }
 
         // Heading detection: inline outlineLvl -> styles.xml -> styleId alias heuristic.
-        let style_lvl = style_id.as_deref().and_then(|sid| {
-            self.style_headings
-                .get(sid)
-                .copied()
-                .or_else(|| infer_heading_level_from_name(sid))
-        });
-        if let Some(lvl) = inline_outline_lvl.or(style_lvl) {
+        let style_lvl = style_id
+            .as_deref()
+            .and_then(|sid| match self.style_headings.get(sid) {
+                Some(&explicit) => explicit,
+                None => infer_heading_level_from_name(sid),
+            });
+        let effective_lvl = match inline_outline_lvl {
+            Some(lvl) => lvl,
+            None => style_lvl,
+        };
+        if let Some(lvl) = effective_lvl {
             return Ok((
                 Some(ExportBlock::Heading(lvl.clamp(1, 6), trimmed.to_string())),
                 jc_val,
