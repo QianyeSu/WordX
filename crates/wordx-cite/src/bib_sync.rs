@@ -271,15 +271,67 @@ pub fn detect_zotero_track_changes_hazards(
 
 pub(crate) fn contains_revision_tag(xml_fragment: &str) -> bool {
     let mut reader = Reader::from_str(xml_fragment);
+    let mut fallback_depth = 0usize;
+    let mut change_depth = 0usize;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if matches!(e.name().as_ref(), "w:ins" | "w:del") {
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if change_depth > 0 {
+                    change_depth += 1;
+                    continue;
+                }
+                if matches!(
+                    qn.as_ref(),
+                    "w:rPrChange"
+                        | "w:pPrChange"
+                        | "w:trPrChange"
+                        | "w:tcPrChange"
+                        | "w:tblPrChange"
+                        | "w:tblPrExChange"
+                        | "w:sectPrChange"
+                        | "w:tblGridChange"
+                        | "w:numberingChange"
+                ) {
+                    change_depth = 1;
+                    continue;
+                }
+                if matches!(qn.as_ref(), "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo") {
+                    return true;
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 || change_depth > 0 {
+                    continue;
+                }
+                if matches!(
+                    e.name().as_ref(),
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+                ) {
                     return true;
                 }
             }
             Ok(Event::End(ref e)) => {
-                if matches!(e.name().as_ref(), "w:ins" | "w:del") {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if change_depth > 0 {
+                    change_depth -= 1;
+                    continue;
+                }
+                if matches!(qn.as_ref(), "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo") {
                     return true;
                 }
             }
@@ -488,15 +540,7 @@ pub fn mutate_zotero_citation_items_with_opts(
         });
     }
 
-    let is_superscript = payload
-        .get("properties")
-        .and_then(|p| p.get("formattedCitation"))
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.contains(r"\super"))
-        || field
-            .full_span
-            .slice(doc_xml)
-            .contains(r#"w:val="superscript""#);
+    let is_superscript = payload_wants_super(&payload, field.full_span.slice(doc_xml));
 
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("citationItems".to_string(), Value::Array(items.clone()));
@@ -544,9 +588,16 @@ pub fn mutate_zotero_citation_items_with_opts(
 
     update_payload_properties(&mut payload, &display_text, is_superscript);
 
-    let rebuilt = build_field_xml_from_payload(&payload, &display_text, is_superscript, style)?;
     let mut patches = PatchSet::new();
-    patches.replace(field.full_span, rebuilt);
+    patch_zotero_field_preserving_markers(
+        doc_xml,
+        field,
+        &payload,
+        &display_text,
+        is_superscript,
+        style,
+        &mut patches,
+    )?;
     let updated_doc_xml = patches.apply(doc_xml)?;
     verify_well_formed_xml(&updated_doc_xml)?;
 
@@ -971,9 +1022,14 @@ pub fn merge_zotero_citation_fields_in_parts(
                     "citation fields to merge must belong to the same paragraph".to_string(),
                 ));
             }
+            if f.in_revision || contains_revision_tag(f.full_span.slice(&part.xml)) {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero citation field {} overlaps Track Changes (<w:ins>/<w:del>/<w:moveFrom>/<w:moveTo>); resolve or unwrap Track Changes before merging",
+                    f.index
+                )));
+            }
         }
 
-        // Reject if any field in the selection has Track Changes conflict with an unselected sibling or encloses different revision depth.
         for pair in unique_positions.windows(2) {
             let prev = &part.zotero_fields[pair[0]].field;
             let next = &part.zotero_fields[pair[1]].field;
@@ -993,7 +1049,10 @@ pub fn merge_zotero_citation_fields_in_parts(
                 std::collections::BTreeMap::new();
             for (zf_idx, zf) in part.zotero_fields.iter().enumerate() {
                 if let (Some(p), Some(ep)) = (zf.field.para_idx, zf.field.end_para_idx) {
-                    if p == ep && !zf.field.in_revision {
+                    if p == ep
+                        && !zf.field.in_revision
+                        && !contains_revision_tag(zf.field.full_span.slice(&part.xml))
+                    {
                         by_para.entry(p).or_default().push(zf_idx);
                     }
                 }
@@ -1092,32 +1151,27 @@ pub fn merge_zotero_citation_fields_in_parts(
                 obj.insert("citationItems".to_string(), Value::Array(deduped_items));
             }
 
+            let first_slice = first.field.full_span.slice(&part.xml);
             let is_superscript = matches!(
                 style_mode,
                 PreviewCiteStyle::NatureNumeric | PreviewCiteStyle::Gbt7714Numeric
-            ) || new_payload
-                .get("properties")
-                .and_then(|p| p.get("formattedCitation"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.contains(r"\super"))
-                || first
-                    .field
-                    .full_span
-                    .slice(&part.xml)
-                    .contains(r#"w:val="superscript""#);
+            ) || payload_wants_super(&new_payload, first_slice);
 
             update_payload_properties(&mut new_payload, &first.field.display_text, is_superscript);
-            let run_style = extract_field_run_style(first.field.full_span.slice(&part.xml));
-            let rebuilt = build_field_xml_from_payload(
+            let run_style = extract_field_run_style(first_slice);
+            patch_zotero_field_preserving_markers(
+                &part.xml,
+                &first.field,
                 &new_payload,
                 &first.field.display_text,
                 is_superscript,
                 &run_style,
+                &mut patches,
             )?;
-            patches.replace(first.field.full_span, rebuilt);
 
             let mut absorbed_field_indices = Vec::new();
             let mut absorbed_citation_ids = Vec::new();
+            let empty_brefs = HashSet::new();
             for pair in group.windows(2) {
                 let prev = &part.zotero_fields[pair[0]];
                 let next = &part.zotero_fields[pair[1]];
@@ -1131,10 +1185,21 @@ pub fn merge_zotero_citation_fields_in_parts(
                 } else {
                     next.field.full_span.start
                 };
-                patches.delete(ByteSpan {
+                let (before_m, after_m) = extract_field_markers(
+                    next.field.full_span.slice(&part.xml),
+                    true,
+                    &empty_brefs,
+                    &empty_brefs,
+                );
+                let del_span = ByteSpan {
                     start: del_start,
                     end: next.field.full_span.end,
-                });
+                };
+                if before_m.is_empty() && after_m.is_empty() {
+                    patches.delete(del_span);
+                } else {
+                    patches.replace(del_span, format!("{before_m}{after_m}"));
+                }
             }
 
             total_absorbed += absorbed_field_indices.len();
@@ -1608,10 +1673,11 @@ fn sync_zotero_citation_previews_in_parts_internal(
         } else {
             None
         };
-        let cur_has_super = disp_region_opt
-            .map(|r| r.slice(part_xml))
-            .unwrap_or(field_slice)
-            .contains(r#"w:val="superscript""#);
+        let cur_has_super = has_live_superscript(
+            disp_region_opt
+                .map(|r| r.slice(part_xml))
+                .unwrap_or(field_slice),
+        );
 
         let needs_update = pf.field.display_text != plain_label
             || cur_plain != plain_label
@@ -1629,37 +1695,15 @@ fn sync_zotero_citation_previews_in_parts_internal(
                 .map(|s| s.to_string());
             let run_style = extract_field_run_style(field_slice);
             update_payload_properties(&mut pf.payload, &new_label, superscript);
-            if let (Some(disp_region), Some(sep_span)) =
-                (disp_region_opt, pf.field.separate_run_span)
-            {
-                let instr_region = ByteSpan {
-                    start: pf.field.begin_run_span.end,
-                    end: sep_span.start,
-                };
-                let json_str = serde_json::to_string(&pf.payload)?;
-                let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_str} ");
-                let instr_xml = build_chunked_instr_runs(&full_instr, &run_style);
-                let disp_xml = csl_html_to_ooxml_runs(&new_label, &run_style, superscript);
-                patch_field_run_region(
-                    part_xml,
-                    instr_region,
-                    FieldRunKind::Instr,
-                    &instr_xml,
-                    &mut part_patches[pf.part_idx],
-                )?;
-                patch_field_run_region(
-                    part_xml,
-                    disp_region,
-                    FieldRunKind::Display,
-                    &disp_xml,
-                    &mut part_patches[pf.part_idx],
-                )?;
-            } else {
-                let rebuilt =
-                    build_field_xml_from_payload(&pf.payload, &new_label, superscript, &run_style)?;
-                let replacement = preserve_markers_around_field(field_slice, rebuilt);
-                part_patches[pf.part_idx].replace(pf.field.full_span, replacement);
-            }
+            patch_zotero_field_preserving_markers(
+                part_xml,
+                &pf.field,
+                &pf.payload,
+                &new_label,
+                superscript,
+                &run_style,
+                &mut part_patches[pf.part_idx],
+            )?;
             changes.push(SyncPreviewItem {
                 part: Some(part_name.to_string()),
                 field_index: pf.field.index,
@@ -2480,12 +2524,8 @@ fn format_initials(given: &str, with_dots: bool) -> String {
         .filter(|s| !s.is_empty())
         .filter_map(|token| token.chars().next())
         .map(|ch| {
-            let up = ch.to_ascii_uppercase();
-            if with_dots {
-                format!("{up}.")
-            } else {
-                up.to_string()
-            }
+            let up: String = ch.to_uppercase().collect();
+            if with_dots { format!("{up}.") } else { up }
         })
         .collect();
     parts.join(" ")
@@ -2517,7 +2557,7 @@ fn title_case_surname_segment(seg: &str) -> String {
 
 fn format_surname_with_case(family: &str, author_case: AuthorCase) -> String {
     match author_case {
-        AuthorCase::Upper => family.to_ascii_uppercase(),
+        AuthorCase::Upper => family.to_uppercase(),
         AuthorCase::Title => {
             let mut out = String::with_capacity(family.len());
             let mut seg_start = 0usize;
@@ -2995,9 +3035,9 @@ fn collect_field_run_spans(
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
 
-    let mut in_run = false;
+    let mut run_depth = 0usize;
     let mut run_start = 0usize;
-    let mut in_rpr = false;
+    let mut rpr_depth = 0usize;
     let mut run_has_non_target = false;
     let mut target_start: Option<usize> = None;
     let mut cur_target_spans: Vec<ByteSpan> = Vec::new();
@@ -3024,19 +3064,23 @@ fn collect_field_run_spans(
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:del" => del_depth += 1,
-                    "w:r" if del_depth == 0 && !in_run => {
-                        in_run = true;
-                        run_start = ev_start;
-                        in_rpr = false;
-                        run_has_non_target = false;
-                        target_start = None;
-                        cur_target_spans.clear();
+                    "w:del" | "w:moveFrom" => del_depth += 1,
+                    "w:r" if del_depth == 0 => {
+                        if run_depth == 0 {
+                            run_start = ev_start;
+                            rpr_depth = 0;
+                            run_has_non_target = false;
+                            target_start = None;
+                            cur_target_spans.clear();
+                        } else if rpr_depth == 0 {
+                            run_has_non_target = true;
+                        }
+                        run_depth += 1;
                     }
-                    "w:rPr" if in_run && !in_rpr => {
-                        in_rpr = true;
+                    "w:rPr" if run_depth == 1 => {
+                        rpr_depth += 1;
                     }
-                    t if in_run && !in_rpr && t == target_tag => {
+                    t if run_depth == 1 && rpr_depth == 0 && t == target_tag => {
                         target_start = Some(ev_start);
                     }
                     "w:fldChar"
@@ -3048,7 +3092,7 @@ fn collect_field_run_spans(
                     | "w:object"
                     | "w:footnoteReference"
                     | "w:endnoteReference"
-                        if in_run && !in_rpr =>
+                        if run_depth == 1 && rpr_depth == 0 =>
                     {
                         run_has_non_target = true;
                     }
@@ -3056,7 +3100,7 @@ fn collect_field_run_spans(
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 || del_depth > 0 || !in_run || in_rpr {
+                if fallback_depth > 0 || del_depth > 0 || run_depth != 1 || rpr_depth > 0 {
                     continue;
                 }
                 match e.name().as_ref() {
@@ -3090,11 +3134,11 @@ fn collect_field_run_spans(
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
-                    "w:rPr" if in_run && in_rpr => {
-                        in_rpr = false;
+                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                    "w:rPr" if run_depth == 1 && rpr_depth > 0 => {
+                        rpr_depth -= 1;
                     }
-                    t if in_run && !in_rpr && t == target_tag => {
+                    t if run_depth == 1 && rpr_depth == 0 && t == target_tag => {
                         if let Some(ts) = target_start.take() {
                             cur_target_spans.push(ByteSpan {
                                 start: region.start + ts,
@@ -3102,24 +3146,26 @@ fn collect_field_run_spans(
                             });
                         }
                     }
-                    "w:r" if in_run => {
-                        if !cur_target_spans.is_empty() {
-                            if !run_has_non_target {
-                                pure_runs.push(ByteSpan {
-                                    start: region.start + run_start,
-                                    end: region.start + ev_end,
-                                });
-                            } else {
-                                if first_mixed_run_start.is_none() {
-                                    first_mixed_run_start = Some(region.start + run_start);
+                    "w:r" if run_depth > 0 => {
+                        run_depth -= 1;
+                        if run_depth == 0 {
+                            if !cur_target_spans.is_empty() {
+                                if !run_has_non_target {
+                                    pure_runs.push(ByteSpan {
+                                        start: region.start + run_start,
+                                        end: region.start + ev_end,
+                                    });
+                                } else {
+                                    if first_mixed_run_start.is_none() {
+                                        first_mixed_run_start = Some(region.start + run_start);
+                                    }
+                                    mixed_target_spans.extend(cur_target_spans.iter().copied());
                                 }
-                                mixed_target_spans.extend(cur_target_spans.iter().copied());
                             }
+                            rpr_depth = 0;
+                            target_start = None;
+                            cur_target_spans.clear();
                         }
-                        in_run = false;
-                        in_rpr = false;
-                        target_start = None;
-                        cur_target_spans.clear();
                     }
                     _ => {}
                 }
@@ -3165,16 +3211,55 @@ pub(crate) fn patch_field_run_region(
     Ok(())
 }
 
-/// Extracts `<w:commentRangeStart>`, `<w:commentRangeEnd>`, `<w:commentReference>` runs,
-/// `<w:bookmarkStart>`, and `<w:bookmarkEnd>` markers from `field_slice` and places them
-/// around `rebuilt` when a full-span field replacement (`<w:fldSimple>` or unseparated field)
-/// is required.
-pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) -> String {
+fn patch_zotero_field_preserving_markers(
+    xml: &str,
+    field: &wordx_span::FieldSpan,
+    payload: &Value,
+    display_text: &str,
+    is_superscript: bool,
+    style: &RunStyle,
+    patches: &mut PatchSet,
+) -> Result<(), CiteError> {
+    let field_slice = field.full_span.slice(xml);
+    let is_simple = is_simple_field(field_slice, field.begin_run_span, field.separate_run_span);
+    if !is_simple
+        && let (Some(sep_span), Some(end_span)) = (field.separate_run_span, field.end_run_span)
+        && field.begin_run_span.end <= sep_span.start
+        && sep_span.end <= end_span.start
+    {
+        let instr_region = ByteSpan {
+            start: field.begin_run_span.end,
+            end: sep_span.start,
+        };
+        let disp_region = ByteSpan {
+            start: sep_span.end,
+            end: end_span.start,
+        };
+        let json_str = serde_json::to_string(payload)?;
+        let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_str} ");
+        let instr_xml = build_chunked_instr_runs(&full_instr, style);
+        let disp_xml = csl_html_to_ooxml_runs(display_text, style, is_superscript);
+        patch_field_run_region(xml, instr_region, FieldRunKind::Instr, &instr_xml, patches)?;
+        patch_field_run_region(xml, disp_region, FieldRunKind::Display, &disp_xml, patches)?;
+    } else {
+        let rebuilt = build_field_xml_from_payload(payload, display_text, is_superscript, style)?;
+        let replacement = preserve_markers_around_field(field_slice, rebuilt);
+        patches.replace(field.full_span, replacement);
+    }
+    Ok(())
+}
+
+fn extract_field_markers(
+    field_slice: &str,
+    exclude_zotero_bref: bool,
+    surviving_bref_ids: &HashSet<String>,
+    removed_bref_ids: &HashSet<String>,
+) -> (String, String) {
     if !field_slice.contains("commentRange")
         && !field_slice.contains("commentReference")
         && !field_slice.contains("bookmark")
     {
-        return rebuilt;
+        return (String::new(), String::new());
     }
 
     let mut reader = Reader::from_str(field_slice);
@@ -3185,10 +3270,10 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
     let mut del_depth = 0usize;
     let mut saw_text = false;
 
-    let mut open_marker: Option<(usize, bool, bool)> = None;
-    let mut in_run = false;
+    let mut open_marker: Option<(usize, bool, bool, Option<String>, bool)> = None;
+    let mut run_depth = 0usize;
     let mut run_start = 0usize;
-    let mut in_rpr = false;
+    let mut rpr_depth = 0usize;
     let mut rpr_start = 0usize;
     let mut run_rpr: Option<&str> = None;
     let mut run_has_other = false;
@@ -3196,7 +3281,27 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
     let mut comment_ref_start: Option<usize> = None;
     let mut comment_ref_spans: Vec<ByteSpan> = Vec::new();
 
-    let mut markers: Vec<(bool, bool, String)> = Vec::new();
+    let mut zotero_bref_ids: HashSet<String> = removed_bref_ids.clone();
+    // (seen_text_yet, is_start_kind, is_bookmark_end, bookmark_id, xml)
+    let mut markers: Vec<(bool, bool, bool, Option<String>, String)> = Vec::new();
+
+    let parse_bm_start_attrs = |e: &quick_xml::events::BytesStart<'_>| -> (Option<String>, bool) {
+        let mut id = None;
+        let mut is_bref = false;
+        for attr in e.attributes().flatten() {
+            match attr.key.as_ref() {
+                "w:id" => id = Some(attr.value.to_string()),
+                "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
+                _ => {}
+            }
+        }
+        let drop_bref = exclude_zotero_bref
+            && is_bref
+            && !id
+                .as_ref()
+                .is_some_and(|bm_id| surviving_bref_ids.contains(bm_id));
+        (id, drop_bref)
+    };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -3216,46 +3321,72 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
                 if fallback_depth > 0 {
                     continue;
                 }
+                if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
+                    del_depth += 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
                 let local = e.local_name();
                 match local.as_ref() {
-                    "del" if qn.as_ref() == "w:del" => {
-                        del_depth += 1;
-                        continue;
+                    "commentRangeStart" => {
+                        open_marker = Some((ev_start, saw_text, true, None, false));
                     }
-                    _ if del_depth > 0 => continue,
-                    "commentRangeStart" | "bookmarkStart" => {
-                        open_marker = Some((ev_start, saw_text, true));
+                    "bookmarkStart" => {
+                        let (id, drop_bref) = parse_bm_start_attrs(e);
+                        if drop_bref {
+                            if let Some(bm_id) = id {
+                                zotero_bref_ids.insert(bm_id);
+                            }
+                        } else {
+                            open_marker = Some((ev_start, saw_text, true, id, false));
+                        }
                     }
-                    "commentRangeEnd" | "bookmarkEnd" => {
-                        open_marker = Some((ev_start, saw_text, false));
+                    "commentRangeEnd" => {
+                        open_marker = Some((ev_start, saw_text, false, None, false));
                     }
-                    "r" if qn.as_ref() == "w:r" && !in_run => {
-                        in_run = true;
-                        run_start = ev_start;
-                        in_rpr = false;
-                        run_rpr = None;
-                        run_has_other = false;
-                        comment_ref_saw_text = saw_text;
-                        comment_ref_start = None;
-                        comment_ref_spans.clear();
+                    "bookmarkEnd" => {
+                        let id = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "w:id")
+                            .map(|a| a.value.to_string());
+                        open_marker = Some((ev_start, saw_text, false, id, true));
                     }
-                    "rPr" if in_run && !in_rpr => {
-                        in_rpr = true;
-                        rpr_start = ev_start;
+                    "r" if qn.as_ref() == "w:r" => {
+                        if run_depth == 0 {
+                            run_start = ev_start;
+                            rpr_depth = 0;
+                            run_rpr = None;
+                            run_has_other = false;
+                            comment_ref_saw_text = saw_text;
+                            comment_ref_start = None;
+                            comment_ref_spans.clear();
+                        } else if rpr_depth == 0 {
+                            run_has_other = true;
+                        }
+                        run_depth += 1;
                     }
-                    "commentReference" if in_run && !in_rpr => {
+                    "rPr" if run_depth == 1 => {
+                        if rpr_depth == 0 {
+                            rpr_start = ev_start;
+                        }
+                        rpr_depth += 1;
+                    }
+                    "commentReference" if run_depth == 1 && rpr_depth == 0 => {
                         comment_ref_saw_text = saw_text;
                         comment_ref_start = Some(ev_start);
                     }
-                    "t" if qn.as_ref() == "w:t" && !in_rpr => {
+                    "t" if qn.as_ref() == "w:t" && rpr_depth == 0 => {
                         saw_text = true;
-                        if in_run {
+                        if run_depth == 1 {
                             run_has_other = true;
                         }
                     }
                     "instrText" | "fldChar" | "drawing" | "pict" | "object"
                     | "footnoteReference" | "endnoteReference"
-                        if in_run && !in_rpr =>
+                        if run_depth == 1 && rpr_depth == 0 =>
                     {
                         run_has_other = true;
                     }
@@ -3269,31 +3400,73 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
                 let qn = e.name();
                 let local = e.local_name();
                 match local.as_ref() {
-                    "commentRangeStart" | "bookmarkStart" => {
-                        markers.push((saw_text, true, field_slice[ev_start..ev_end].to_string()));
+                    "commentRangeStart" => {
+                        markers.push((
+                            saw_text,
+                            true,
+                            false,
+                            None,
+                            field_slice[ev_start..ev_end].to_string(),
+                        ));
                     }
-                    "commentRangeEnd" | "bookmarkEnd" => {
-                        markers.push((saw_text, false, field_slice[ev_start..ev_end].to_string()));
+                    "bookmarkStart" => {
+                        let (id, drop_bref) = parse_bm_start_attrs(e);
+                        if drop_bref {
+                            if let Some(bm_id) = id {
+                                zotero_bref_ids.insert(bm_id);
+                            }
+                        } else {
+                            markers.push((
+                                saw_text,
+                                true,
+                                false,
+                                id,
+                                field_slice[ev_start..ev_end].to_string(),
+                            ));
+                        }
                     }
-                    "rPr" if in_run && !in_rpr => {
+                    "commentRangeEnd" => {
+                        markers.push((
+                            saw_text,
+                            false,
+                            false,
+                            None,
+                            field_slice[ev_start..ev_end].to_string(),
+                        ));
+                    }
+                    "bookmarkEnd" => {
+                        let id = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "w:id")
+                            .map(|a| a.value.to_string());
+                        markers.push((
+                            saw_text,
+                            false,
+                            true,
+                            id,
+                            field_slice[ev_start..ev_end].to_string(),
+                        ));
+                    }
+                    "rPr" if run_depth == 1 && rpr_depth == 0 => {
                         run_rpr = Some(&field_slice[ev_start..ev_end]);
                     }
-                    "commentReference" if in_run && !in_rpr => {
+                    "commentReference" if run_depth == 1 && rpr_depth == 0 => {
                         comment_ref_saw_text = saw_text;
                         comment_ref_spans.push(ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         });
                     }
-                    "t" if qn.as_ref() == "w:t" && !in_rpr => {
+                    "t" if qn.as_ref() == "w:t" && rpr_depth == 0 => {
                         saw_text = true;
-                        if in_run {
+                        if run_depth == 1 {
                             run_has_other = true;
                         }
                     }
                     "instrText" | "fldChar" | "drawing" | "pict" | "object"
                     | "footnoteReference" | "endnoteReference"
-                        if in_run && !in_rpr =>
+                        if run_depth == 1 && rpr_depth == 0 =>
                     {
                         run_has_other = true;
                     }
@@ -3309,7 +3482,7 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == "w:del" {
+                if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
                     del_depth = del_depth.saturating_sub(1);
                     continue;
                 }
@@ -3319,15 +3492,23 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
                 let local = e.local_name();
                 match local.as_ref() {
                     "commentRangeStart" | "commentRangeEnd" | "bookmarkStart" | "bookmarkEnd" => {
-                        if let Some((s, seen, is_start)) = open_marker.take() {
-                            markers.push((seen, is_start, field_slice[s..ev_end].to_string()));
+                        if let Some((s, seen, is_start, id, is_bm_end)) = open_marker.take() {
+                            markers.push((
+                                seen,
+                                is_start,
+                                is_bm_end,
+                                id,
+                                field_slice[s..ev_end].to_string(),
+                            ));
                         }
                     }
-                    "rPr" if in_run && in_rpr => {
-                        in_rpr = false;
-                        run_rpr = Some(&field_slice[rpr_start..ev_end]);
+                    "rPr" if run_depth == 1 && rpr_depth > 0 => {
+                        rpr_depth -= 1;
+                        if rpr_depth == 0 {
+                            run_rpr = Some(&field_slice[rpr_start..ev_end]);
+                        }
                     }
-                    "commentReference" if in_run && !in_rpr => {
+                    "commentReference" if run_depth == 1 && rpr_depth == 0 => {
                         if let Some(cs) = comment_ref_start.take() {
                             comment_ref_spans.push(ByteSpan {
                                 start: cs,
@@ -3335,24 +3516,26 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
                             });
                         }
                     }
-                    "r" if qn.as_ref() == "w:r" && in_run => {
-                        if !comment_ref_spans.is_empty() {
-                            let xml = if !run_has_other {
-                                field_slice[run_start..ev_end].to_string()
-                            } else {
-                                let refs: String = comment_ref_spans
-                                    .iter()
-                                    .map(|sp| sp.slice(field_slice))
-                                    .collect();
-                                format!("<w:r>{}{}</w:r>", run_rpr.unwrap_or(""), refs)
-                            };
-                            markers.push((comment_ref_saw_text, false, xml));
+                    "r" if qn.as_ref() == "w:r" && run_depth > 0 => {
+                        run_depth -= 1;
+                        if run_depth == 0 {
+                            if !comment_ref_spans.is_empty() {
+                                let xml = if !run_has_other {
+                                    field_slice[run_start..ev_end].to_string()
+                                } else {
+                                    let refs: String = comment_ref_spans
+                                        .iter()
+                                        .map(|sp| sp.slice(field_slice))
+                                        .collect();
+                                    format!("<w:r>{}{}</w:r>", run_rpr.unwrap_or(""), refs)
+                                };
+                                markers.push((comment_ref_saw_text, false, false, None, xml));
+                            }
+                            rpr_depth = 0;
+                            run_rpr = None;
+                            comment_ref_start = None;
+                            comment_ref_spans.clear();
                         }
-                        in_run = false;
-                        in_rpr = false;
-                        run_rpr = None;
-                        comment_ref_start = None;
-                        comment_ref_spans.clear();
                     }
                     _ => {}
                 }
@@ -3361,13 +3544,16 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
         }
     }
 
-    if markers.is_empty() {
-        return rebuilt;
-    }
-
     let mut before = String::new();
     let mut after = String::new();
-    for (seen_text_yet, is_start_kind, xml) in markers {
+    for (seen_text_yet, is_start_kind, is_bm_end, bm_id, xml) in markers {
+        if exclude_zotero_bref
+            && is_bm_end
+            && let Some(ref id) = bm_id
+            && zotero_bref_ids.contains(id)
+        {
+            continue;
+        }
         let put_before = if saw_text {
             !seen_text_yet
         } else {
@@ -3379,7 +3565,21 @@ pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) 
             after.push_str(&xml);
         }
     }
-    format!("{before}{rebuilt}{after}")
+    (before, after)
+}
+
+/// Extracts `<w:commentRangeStart>`, `<w:commentRangeEnd>`, `<w:commentReference>` runs,
+/// `<w:bookmarkStart>`, and `<w:bookmarkEnd>` markers from `field_slice` and places them
+/// around `rebuilt` when a full-span field replacement (`<w:fldSimple>` or unseparated field)
+/// is required.
+pub(crate) fn preserve_markers_around_field(field_slice: &str, rebuilt: String) -> String {
+    let empty = HashSet::new();
+    let (before, after) = extract_field_markers(field_slice, false, &empty, &empty);
+    if before.is_empty() && after.is_empty() {
+        rebuilt
+    } else {
+        format!("{before}{rebuilt}{after}")
+    }
 }
 
 pub(crate) fn build_field_xml_from_payload(
@@ -3406,7 +3606,7 @@ pub(crate) fn build_field_xml_from_payload(
     ))
 }
 
-pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
+fn inspect_field_run_style(field_xml: &str) -> (RunStyle, bool) {
     let wrapped = format!("<w:p>{field_xml}</w:p>");
     let mut reader = Reader::from_str(&wrapped);
     reader.config_mut().trim_text(false);
@@ -3417,10 +3617,15 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
     let mut ppr_depth = 0usize;
 
     let mut saw_separate = false;
+    let mut saw_display_after_sep = false;
+    let mut super_after_sep = false;
     let mut saw_visible_display_run = false;
+    let mut any_visible_super = false;
+    let mut fldchar_fallback_super = false;
 
-    let mut in_run = false;
-    let mut in_rpr = false;
+    let mut run_depth = 0usize;
+    let mut rpr_depth = 0usize;
+    let mut rpr_change_depth = 0usize;
     let mut cur_style = RunStyle::default();
     let mut cur_has_rpr = false;
     let mut cur_found_any_font = false;
@@ -3453,23 +3658,39 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                 if fallback_depth > 0 {
                     continue;
                 }
+                if ppr_depth > 0 {
+                    ppr_depth += 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    del_depth += 1;
+                    continue;
+                }
+                if rpr_change_depth > 0 {
+                    rpr_change_depth += 1;
+                    continue;
+                }
                 match qn.as_ref() {
-                    "w:pPr" => ppr_depth += 1,
-                    "w:del" | "w:moveFrom" => del_depth += 1,
-                    "w:r" if ppr_depth == 0 && del_depth == 0 => {
-                        in_run = true;
-                        in_rpr = false;
-                        cur_style = RunStyle::default();
-                        cur_has_rpr = false;
-                        cur_found_any_font = false;
-                        cur_saw_east_asia = false;
-                        cur_found_size = false;
-                        cur_is_super = false;
-                        cur_has_fld_or_instr = false;
-                        cur_has_wt = false;
+                    "w:pPr" => ppr_depth = 1,
+                    "w:del" | "w:moveFrom" => del_depth = 1,
+                    "w:rPrChange" if run_depth == 1 && rpr_depth > 0 => rpr_change_depth = 1,
+                    "w:r" => {
+                        if run_depth == 0 {
+                            rpr_depth = 0;
+                            rpr_change_depth = 0;
+                            cur_style = RunStyle::default();
+                            cur_has_rpr = false;
+                            cur_found_any_font = false;
+                            cur_saw_east_asia = false;
+                            cur_found_size = false;
+                            cur_is_super = false;
+                            cur_has_fld_or_instr = false;
+                            cur_has_wt = false;
+                        }
+                        run_depth += 1;
                     }
-                    "w:rPr" if in_run => in_rpr = true,
-                    "w:rFonts" if in_run && in_rpr => {
+                    "w:rPr" if run_depth == 1 => rpr_depth += 1,
+                    "w:rFonts" if run_depth == 1 && rpr_depth > 0 => {
                         parse_rfonts(
                             e,
                             &mut cur_style,
@@ -3478,15 +3699,15 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                         );
                         cur_has_rpr = true;
                     }
-                    "w:sz" if in_run && in_rpr => {
+                    "w:sz" if run_depth == 1 && rpr_depth > 0 => {
                         parse_sz(e, &mut cur_style, &mut cur_found_size);
                         cur_has_rpr = true;
                     }
-                    "w:color" if in_run && in_rpr => {
+                    "w:color" if run_depth == 1 && rpr_depth > 0 => {
                         parse_color(e, &mut cur_style);
                         cur_has_rpr = true;
                     }
-                    "w:vertAlign" if in_run && in_rpr => {
+                    "w:vertAlign" if run_depth == 1 && rpr_depth > 0 => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "w:val" && attr.value.as_ref() == "superscript"
                             {
@@ -3494,7 +3715,7 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                             }
                         }
                     }
-                    "w:fldChar" if in_run => {
+                    "w:fldChar" if run_depth == 1 && rpr_depth == 0 => {
                         cur_has_fld_or_instr = true;
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "w:fldCharType"
@@ -3504,17 +3725,24 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                             }
                         }
                     }
-                    "w:instrText" if in_run => cur_has_fld_or_instr = true,
-                    "w:t" if in_run => cur_has_wt = true,
+                    "w:instrText" if run_depth == 1 && rpr_depth == 0 => {
+                        cur_has_fld_or_instr = true;
+                    }
+                    "w:t" if run_depth == 1 && rpr_depth == 0 => cur_has_wt = true,
                     _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 || ppr_depth > 0 || del_depth > 0 || !in_run {
+                if fallback_depth > 0
+                    || ppr_depth > 0
+                    || del_depth > 0
+                    || rpr_change_depth > 0
+                    || run_depth != 1
+                {
                     continue;
                 }
                 match e.name().as_ref() {
-                    "w:rFonts" if in_rpr => {
+                    "w:rFonts" if rpr_depth > 0 => {
                         parse_rfonts(
                             e,
                             &mut cur_style,
@@ -3523,15 +3751,15 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                         );
                         cur_has_rpr = true;
                     }
-                    "w:sz" if in_rpr => {
+                    "w:sz" if rpr_depth > 0 => {
                         parse_sz(e, &mut cur_style, &mut cur_found_size);
                         cur_has_rpr = true;
                     }
-                    "w:color" if in_rpr => {
+                    "w:color" if rpr_depth > 0 => {
                         parse_color(e, &mut cur_style);
                         cur_has_rpr = true;
                     }
-                    "w:vertAlign" if in_rpr => {
+                    "w:vertAlign" if rpr_depth > 0 => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "w:val" && attr.value.as_ref() == "superscript"
                             {
@@ -3539,7 +3767,7 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                             }
                         }
                     }
-                    "w:fldChar" => {
+                    "w:fldChar" if rpr_depth == 0 => {
                         cur_has_fld_or_instr = true;
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "w:fldCharType"
@@ -3549,8 +3777,8 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                             }
                         }
                     }
-                    "w:instrText" => cur_has_fld_or_instr = true,
-                    "w:t" => cur_has_wt = true,
+                    "w:instrText" if rpr_depth == 0 => cur_has_fld_or_instr = true,
+                    "w:t" if rpr_depth == 0 => cur_has_wt = true,
                     _ => {}
                 }
             }
@@ -3563,46 +3791,73 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                 if fallback_depth > 0 {
                     continue;
                 }
+                if ppr_depth > 0 {
+                    ppr_depth -= 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    del_depth -= 1;
+                    continue;
+                }
+                if rpr_change_depth > 0 {
+                    rpr_change_depth -= 1;
+                    continue;
+                }
                 match qn.as_ref() {
-                    "w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
-                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
-                    "w:rPr" if in_run => in_rpr = false,
-                    "w:r" if in_run => {
-                        in_run = false;
-                        in_rpr = false;
-                        if !cur_has_fld_or_instr && cur_has_wt {
-                            if saw_separate {
-                                saw_visible_display_run = true;
-                            }
-                            if cur_has_rpr
-                                && (cur_found_any_font
-                                    || cur_found_size
-                                    || cur_style.color.is_some())
-                            {
-                                let finalized = finalize_cur_style(
-                                    cur_style.clone(),
-                                    cur_found_any_font,
-                                    cur_saw_east_asia,
-                                );
+                    "w:rPr" if run_depth == 1 && rpr_depth > 0 => rpr_depth -= 1,
+                    "w:r" if run_depth > 0 => {
+                        run_depth -= 1;
+                        if run_depth == 0 {
+                            rpr_depth = 0;
+                            if !cur_has_fld_or_instr && cur_has_wt {
                                 if saw_separate {
-                                    display_after_sep_style = Some(finalized);
-                                    break;
-                                } else if any_visible_rpr_style.is_none() {
-                                    any_visible_rpr_style = Some(finalized);
+                                    saw_display_after_sep = true;
+                                    if cur_is_super {
+                                        super_after_sep = true;
+                                    }
+                                } else {
+                                    saw_visible_display_run = true;
+                                    if cur_is_super {
+                                        any_visible_super = true;
+                                    }
+                                }
+                                if cur_has_rpr
+                                    && (cur_found_any_font
+                                        || cur_found_size
+                                        || cur_style.color.is_some())
+                                {
+                                    let finalized = finalize_cur_style(
+                                        cur_style.clone(),
+                                        cur_found_any_font,
+                                        cur_saw_east_asia,
+                                    );
+                                    if saw_separate {
+                                        if display_after_sep_style.is_none() {
+                                            display_after_sep_style = Some(finalized);
+                                        }
+                                    } else if any_visible_rpr_style.is_none() {
+                                        any_visible_rpr_style = Some(finalized);
+                                    }
+                                }
+                            } else if cur_has_fld_or_instr {
+                                if cur_is_super {
+                                    fldchar_fallback_super = true;
+                                }
+                                if cur_has_rpr
+                                    && (cur_found_any_font
+                                        || cur_found_size
+                                        || cur_style.color.is_some())
+                                    && fldchar_fallback_style.is_none()
+                                    && !cur_is_super
+                                    && (!cur_found_size || cur_style.size_half_pt > 16)
+                                {
+                                    fldchar_fallback_style = Some(finalize_cur_style(
+                                        cur_style.clone(),
+                                        cur_found_any_font,
+                                        cur_saw_east_asia,
+                                    ));
                                 }
                             }
-                        } else if cur_has_fld_or_instr
-                            && cur_has_rpr
-                            && (cur_found_any_font || cur_found_size || cur_style.color.is_some())
-                            && fldchar_fallback_style.is_none()
-                            && !cur_is_super
-                            && (!cur_found_size || cur_style.size_half_pt > 16)
-                        {
-                            fldchar_fallback_style = Some(finalize_cur_style(
-                                cur_style.clone(),
-                                cur_found_any_font,
-                                cur_saw_east_asia,
-                            ));
                         }
                     }
                     _ => {}
@@ -3612,7 +3867,7 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
         }
     }
 
-    display_after_sep_style
+    let style = display_after_sep_style
         .or(any_visible_rpr_style)
         .or_else(|| {
             if !saw_visible_display_run || fldchar_fallback_style.is_some() {
@@ -3621,7 +3876,23 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                 None
             }
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let is_super = if saw_display_after_sep {
+        super_after_sep
+    } else if saw_visible_display_run {
+        any_visible_super
+    } else {
+        fldchar_fallback_super
+    };
+    (style, is_super)
+}
+
+pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
+    inspect_field_run_style(field_xml).0
+}
+
+fn has_live_superscript(field_xml: &str) -> bool {
+    inspect_field_run_style(field_xml).1
 }
 
 fn extract_bib_para_ppr_template(
@@ -4929,6 +5200,7 @@ fn utc_now_iso8601() -> String {
 }
 
 struct EnclosingRevision {
+    is_ins: bool,
     is_del: bool,
     author: String,
     outer_span: ByteSpan,
@@ -4944,10 +5216,12 @@ fn find_enclosing_revision_for_span(
     reader.config_mut().trim_text(false);
 
     struct OpenRev {
+        is_ins: bool,
         is_del: bool,
         author: String,
         abs_start: usize,
     }
+    let mut fallback_depth = 0usize;
     let mut rev_stack: Vec<OpenRev> = Vec::new();
     let mut best: Option<EnclosingRevision> = None;
 
@@ -4959,8 +5233,22 @@ fn find_enclosing_revision_for_span(
         };
         let ev_end = reader.buffer_position() as usize;
         match ev {
-            Event::Start(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
-                let is_del = e.name().as_ref() == "w:del";
+            Event::Start(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth = fallback_depth.saturating_sub(1);
+            }
+            _ if fallback_depth > 0 => {}
+            Event::Start(ref e)
+                if matches!(
+                    e.name().as_ref(),
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+                ) =>
+            {
+                let qn = e.name();
+                let is_ins = qn.as_ref() == "w:ins";
+                let is_del = matches!(qn.as_ref(), "w:del" | "w:moveFrom");
                 let mut author = String::new();
                 for attr in e.attributes().flatten() {
                     if attr.key.as_ref() == "w:author"
@@ -4970,16 +5258,23 @@ fn find_enclosing_revision_for_span(
                     }
                 }
                 rev_stack.push(OpenRev {
+                    is_ins,
                     is_del,
                     author,
                     abs_start: para_span.start + ev_start,
                 });
             }
-            Event::End(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
+            Event::End(ref e)
+                if matches!(
+                    e.name().as_ref(),
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+                ) =>
+            {
                 if let Some(open) = rev_stack.pop() {
                     let abs_end = para_span.start + ev_end;
                     if open.abs_start <= target.start && target.end <= abs_end {
                         best = Some(EnclosingRevision {
+                            is_ins: open.is_ins,
                             is_del: open.is_del,
                             author: open.author,
                             outer_span: ByteSpan {
@@ -5001,131 +5296,6 @@ fn spans_overlap_bytes(a: ByteSpan, b: ByteSpan) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn collect_non_bref_bookmark_tags(xml_fragment: &str) -> String {
-    if !xml_fragment.contains("w:bookmark") {
-        return String::new();
-    }
-    let mut reader = Reader::from_str(xml_fragment);
-    reader.config_mut().trim_text(false);
-    reader.config_mut().check_end_names = false;
-    let mut zotero_bref_ids: HashSet<String> = HashSet::new();
-    let mut events_meta: Vec<(bool, Option<String>, ByteSpan)> = Vec::new();
-    let mut open_start: Option<(usize, Option<String>, bool)> = None;
-    let mut open_end: Option<(usize, Option<String>)> = None;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(e) => e,
-        };
-        let ev_end = reader.buffer_position() as usize;
-        match ev {
-            Event::Start(ref e) if e.local_name().as_ref() == "bookmarkStart" => {
-                let mut id = None;
-                let mut is_bref = false;
-                for attr in e.attributes().flatten() {
-                    match attr.key.as_ref() {
-                        "w:id" => id = Some(attr.value.to_string()),
-                        "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
-                        _ => {}
-                    }
-                }
-                open_start = Some((ev_start, id, is_bref));
-            }
-            Event::End(ref e) if e.local_name().as_ref() == "bookmarkStart" => {
-                if let Some((s, id, is_bref)) = open_start.take() {
-                    if is_bref && let Some(ref bm_id) = id {
-                        zotero_bref_ids.insert(bm_id.clone());
-                    }
-                    if !is_bref {
-                        events_meta.push((
-                            true,
-                            id,
-                            ByteSpan {
-                                start: s,
-                                end: ev_end,
-                            },
-                        ));
-                    }
-                }
-            }
-            Event::Empty(ref e) if e.local_name().as_ref() == "bookmarkStart" => {
-                let mut id = None;
-                let mut is_bref = false;
-                for attr in e.attributes().flatten() {
-                    match attr.key.as_ref() {
-                        "w:id" => id = Some(attr.value.to_string()),
-                        "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
-                        _ => {}
-                    }
-                }
-                if is_bref && let Some(ref bm_id) = id {
-                    zotero_bref_ids.insert(bm_id.clone());
-                }
-                if !is_bref {
-                    events_meta.push((
-                        true,
-                        id,
-                        ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        },
-                    ));
-                }
-            }
-            Event::Start(ref e) if e.local_name().as_ref() == "bookmarkEnd" => {
-                let id = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref() == "w:id")
-                    .map(|a| a.value.to_string());
-                open_end = Some((ev_start, id));
-            }
-            Event::End(ref e) if e.local_name().as_ref() == "bookmarkEnd" => {
-                if let Some((s, id)) = open_end.take() {
-                    events_meta.push((
-                        false,
-                        id,
-                        ByteSpan {
-                            start: s,
-                            end: ev_end,
-                        },
-                    ));
-                }
-            }
-            Event::Empty(ref e) if e.local_name().as_ref() == "bookmarkEnd" => {
-                let id = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref() == "w:id")
-                    .map(|a| a.value.to_string());
-                events_meta.push((
-                    false,
-                    id,
-                    ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    },
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    let mut out = String::new();
-    for (is_start, id, span) in events_meta {
-        if !is_start
-            && let Some(ref bm_id) = id
-            && zotero_bref_ids.contains(bm_id)
-        {
-            continue;
-        }
-        out.push_str(span.slice(xml_fragment));
-    }
-    out
-}
-
 fn convert_display_slice_to_del_runs(display_slice: &str) -> (String, String) {
     let wrapped = format!("<w:p>{display_slice}</w:p>");
     let mut reader = Reader::from_str(&wrapped);
@@ -5136,10 +5306,12 @@ fn convert_display_slice_to_del_runs(display_slice: &str) -> (String, String) {
     let mut zotero_bref_ids: HashSet<String> = HashSet::new();
     let mut preserved_bms = String::new();
 
-    let mut in_run = false;
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut run_depth = 0usize;
     let mut run_rpr = String::new();
     let mut run_del_segments = String::new();
-    let mut in_rpr = false;
+    let mut rpr_depth = 0usize;
     let mut rpr_start = 0usize;
     let mut in_wt = false;
     let mut cur_wt_text = String::new();
@@ -5155,119 +5327,180 @@ fn convert_display_slice_to_del_runs(display_slice: &str) -> (String, String) {
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:r" if !in_run => {
-                    in_run = true;
-                    run_rpr.clear();
-                    run_del_segments.clear();
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
                 }
-                "w:rPr" if in_run && !in_rpr => {
-                    in_rpr = true;
-                    rpr_start = ev_start;
+                if fallback_depth > 0 {
+                    continue;
                 }
-                "w:t" if in_run => {
-                    in_wt = true;
-                    cur_wt_text.clear();
+                if del_depth > 0 {
+                    del_depth += 1;
+                    continue;
                 }
-                "w:bookmarkStart" => {
-                    let mut id = None;
-                    let mut is_bref = false;
-                    for attr in e.attributes().flatten() {
-                        match attr.key.as_ref() {
-                            "w:id" => id = Some(attr.value.to_string()),
-                            "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
-                            _ => {}
+                if rpr_depth > 0 {
+                    if qn.as_ref() == "w:rPr" {
+                        rpr_depth += 1;
+                    }
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:del" | "w:moveFrom" => {
+                        del_depth = 1;
+                    }
+                    "w:r" => {
+                        if run_depth == 0 {
+                            run_rpr.clear();
+                            run_del_segments.clear();
+                            rpr_depth = 0;
                         }
+                        run_depth += 1;
                     }
-                    open_bm_start = Some((ev_start, id, is_bref));
-                }
-                "w:bookmarkEnd" => {
-                    let id = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.as_ref() == "w:id")
-                        .map(|a| a.value.to_string());
-                    open_bm_end = Some((ev_start, id));
-                }
-                _ => {}
-            },
-            Event::Empty(ref e) => match e.name().as_ref() {
-                "w:rPr" if in_run && !in_rpr => {
-                    run_rpr = wrapped[ev_start..ev_end].to_string();
-                }
-                "w:bookmarkStart" => {
-                    let mut id = None;
-                    let mut is_bref = false;
-                    for attr in e.attributes().flatten() {
-                        match attr.key.as_ref() {
-                            "w:id" => id = Some(attr.value.to_string()),
-                            "w:name" if attr.value.starts_with("ZOTERO_BREF_") => is_bref = true,
-                            _ => {}
+                    "w:rPr" if run_depth == 1 => {
+                        rpr_start = ev_start;
+                        rpr_depth = 1;
+                    }
+                    "w:t" if run_depth == 1 => {
+                        in_wt = true;
+                        cur_wt_text.clear();
+                    }
+                    "w:bookmarkStart" => {
+                        let mut id = None;
+                        let mut is_bref = false;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                "w:id" => id = Some(attr.value.to_string()),
+                                "w:name" if attr.value.starts_with("ZOTERO_BREF_") => {
+                                    is_bref = true
+                                }
+                                _ => {}
+                            }
                         }
+                        open_bm_start = Some((ev_start, id, is_bref));
                     }
-                    if is_bref && let Some(bm_id) = id {
-                        zotero_bref_ids.insert(bm_id);
-                    } else if !is_bref {
-                        preserved_bms.push_str(&wrapped[ev_start..ev_end]);
+                    "w:bookmarkEnd" => {
+                        let id = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "w:id")
+                            .map(|a| a.value.to_string());
+                        open_bm_end = Some((ev_start, id));
                     }
+                    _ => {}
                 }
-                "w:bookmarkEnd" => {
-                    let id = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.as_ref() == "w:id")
-                        .map(|a| a.value.to_string());
-                    if !id.as_ref().is_some_and(|i| zotero_bref_ids.contains(i)) {
-                        preserved_bms.push_str(&wrapped[ev_start..ev_end]);
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || del_depth > 0 || rpr_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    "w:rPr" if run_depth == 1 => {
+                        run_rpr = wrapped[ev_start..ev_end].to_string();
                     }
-                }
-                _ => {}
-            },
-            Event::End(ref e) => match e.name().as_ref() {
-                "w:rPr" if in_run && in_rpr => {
-                    in_rpr = false;
-                    run_rpr = wrapped[rpr_start..ev_end].to_string();
-                }
-                "w:t" if in_run && in_wt => {
-                    in_wt = false;
-                    if !cur_wt_text.is_empty() {
-                        run_del_segments.push_str(&format!(
-                            "<w:delText{}>{}</w:delText>",
-                            space_preserve_attr(&cur_wt_text),
-                            escape_xml_text(&cur_wt_text)
-                        ));
-                    }
-                }
-                "w:r" if in_run => {
-                    in_run = false;
-                    in_rpr = false;
-                    in_wt = false;
-                    if !run_del_segments.is_empty() {
-                        del_runs.push_str(&format!("<w:r>{run_rpr}{run_del_segments}</w:r>"));
-                    }
-                }
-                "w:bookmarkStart" => {
-                    if let Some((s, id, is_bref)) = open_bm_start.take() {
+                    "w:bookmarkStart" => {
+                        let mut id = None;
+                        let mut is_bref = false;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                "w:id" => id = Some(attr.value.to_string()),
+                                "w:name" if attr.value.starts_with("ZOTERO_BREF_") => {
+                                    is_bref = true
+                                }
+                                _ => {}
+                            }
+                        }
                         if is_bref && let Some(bm_id) = id {
                             zotero_bref_ids.insert(bm_id);
                         } else if !is_bref {
+                            preserved_bms.push_str(&wrapped[ev_start..ev_end]);
+                        }
+                    }
+                    "w:bookmarkEnd" => {
+                        let id = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "w:id")
+                            .map(|a| a.value.to_string());
+                        if !id.as_ref().is_some_and(|i| zotero_bref_ids.contains(i)) {
+                            preserved_bms.push_str(&wrapped[ev_start..ev_end]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if del_depth > 0 {
+                    del_depth -= 1;
+                    continue;
+                }
+                if rpr_depth > 0 {
+                    if qn.as_ref() == "w:rPr" {
+                        rpr_depth -= 1;
+                        if rpr_depth == 0 {
+                            run_rpr = wrapped[rpr_start..ev_end].to_string();
+                        }
+                    }
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:t" if run_depth == 1 && in_wt => {
+                        in_wt = false;
+                        if !cur_wt_text.is_empty() {
+                            run_del_segments.push_str(&format!(
+                                "<w:delText{}>{}</w:delText>",
+                                space_preserve_attr(&cur_wt_text),
+                                escape_xml_text(&cur_wt_text)
+                            ));
+                        }
+                    }
+                    "w:r" if run_depth > 0 => {
+                        run_depth -= 1;
+                        if run_depth == 0 {
+                            rpr_depth = 0;
+                            in_wt = false;
+                            if !run_del_segments.is_empty() {
+                                del_runs
+                                    .push_str(&format!("<w:r>{run_rpr}{run_del_segments}</w:r>"));
+                            }
+                        }
+                    }
+                    "w:bookmarkStart" => {
+                        if let Some((s, id, is_bref)) = open_bm_start.take() {
+                            if is_bref && let Some(bm_id) = id {
+                                zotero_bref_ids.insert(bm_id);
+                            } else if !is_bref {
+                                preserved_bms.push_str(&wrapped[s..ev_end]);
+                            }
+                        }
+                    }
+                    "w:bookmarkEnd" => {
+                        if let Some((s, id)) = open_bm_end.take()
+                            && !id.as_ref().is_some_and(|i| zotero_bref_ids.contains(i))
+                        {
                             preserved_bms.push_str(&wrapped[s..ev_end]);
                         }
                     }
+                    _ => {}
                 }
-                "w:bookmarkEnd" => {
-                    if let Some((s, id)) = open_bm_end.take()
-                        && !id.as_ref().is_some_and(|i| zotero_bref_ids.contains(i))
-                    {
-                        preserved_bms.push_str(&wrapped[s..ev_end]);
-                    }
-                }
-                _ => {}
-            },
-            Event::Text(ref e) if in_wt => {
+            }
+            Event::Text(ref e)
+                if fallback_depth == 0 && del_depth == 0 && rpr_depth == 0 && in_wt =>
+            {
                 cur_wt_text.push_str(&e.xml10_content());
             }
-            Event::GeneralRef(ref e) if in_wt => {
+            Event::GeneralRef(ref e)
+                if fallback_depth == 0 && del_depth == 0 && rpr_depth == 0 && in_wt =>
+            {
                 if let Ok(dec) = wordx_span::decode_general_ref(e) {
                     cur_wt_text.push_str(&dec);
                 }
@@ -5279,8 +5512,7 @@ fn convert_display_slice_to_del_runs(display_slice: &str) -> (String, String) {
     (del_runs, preserved_bms)
 }
 
-fn pick_unique_del_sentinel(xml: &str) -> String {
-    let base = "wordx-cite-del-marker";
+fn pick_unique_sentinel(xml: &str, base: &str) -> String {
     if !xml.contains(base) {
         return format!("<!--{base}-->");
     }
@@ -5334,7 +5566,12 @@ fn trim_leading_cite_spaces(s: &str) -> String {
     s.trim_start_matches(is_cite_space_char).to_string()
 }
 
-fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String, CiteError> {
+fn collect_marked_paragraph_cleanup_patches(
+    para_xml: &str,
+    base_offset: usize,
+    marker_body: &str,
+    patches: &mut PatchSet,
+) -> Result<(), CiteError> {
     #[derive(Clone)]
     struct TextSlot {
         wt_span: ByteSpan,
@@ -5355,14 +5592,17 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
     let mut text_slots: Vec<TextSlot> = Vec::new();
     let mut slots: Vec<SlotKind> = Vec::new();
 
+    let mut fallback_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut embedded_depth = 0usize;
     let mut ppr_depth = 0usize;
     let mut del_depth = 0usize;
-    let mut in_run = false;
+    let mut run_depth = 0usize;
     let mut run_start = 0usize;
     let mut run_wt_count = 0usize;
     let mut run_has_non_wt = false;
     let mut run_slot_indices: Vec<usize> = Vec::new();
-    let mut in_rpr = false;
+    let mut rpr_depth = 0usize;
     let mut in_wt = false;
     let mut wt_start = 0usize;
     let mut wt_text = String::new();
@@ -5372,7 +5612,7 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
         let ev = reader
             .read_event()
             .map_err(|e| wordx_span::SpanError::XmlParse {
-                offset: ev_start,
+                offset: base_offset + ev_start,
                 detail: e.to_string(),
             })?;
         let ev_end = reader.buffer_position() as usize;
@@ -5380,7 +5620,14 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
         match ev {
             Event::Eof => break,
             Event::Comment(ref c) => {
-                if c.as_ref().trim() == marker_body {
+                if fallback_depth == 0
+                    && embedded_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 0
+                    && del_depth == 0
+                    && rpr_depth == 0
+                    && c.as_ref().trim() == marker_body
+                {
                     slots.push(SlotKind::Marker(ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -5389,14 +5636,34 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
             }
             Event::Start(ref e) => {
                 let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if embedded_depth > 0 {
+                    embedded_depth += 1;
+                    continue;
+                }
+                if qn.as_ref() == "w:p" {
+                    p_depth += 1;
+                    continue;
+                }
+                if p_depth != 1 {
+                    continue;
+                }
                 if ppr_depth > 0 {
                     ppr_depth += 1;
                     continue;
                 }
                 if del_depth > 0 {
-                    if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
-                        del_depth += 1;
-                    }
+                    del_depth += 1;
+                    continue;
+                }
+                if rpr_depth > 0 {
+                    rpr_depth += 1;
                     continue;
                 }
                 match qn.as_ref() {
@@ -5406,25 +5673,31 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
                         slots.push(SlotKind::Barrier);
                     }
                     "m:oMath" | "m:oMathPara" | "w:drawing" | "w:pict" | "w:object" => {
-                        if in_run {
+                        if run_depth > 0 {
                             run_has_non_wt = true;
                         }
                         slots.push(SlotKind::Barrier);
+                        embedded_depth = 1;
                     }
-                    "w:r" if !in_run => {
-                        in_run = true;
-                        run_start = ev_start;
-                        run_wt_count = 0;
-                        run_has_non_wt = false;
-                        run_slot_indices.clear();
+                    "w:r" => {
+                        if run_depth == 0 {
+                            run_start = ev_start;
+                            run_wt_count = 0;
+                            run_has_non_wt = false;
+                            run_slot_indices.clear();
+                            rpr_depth = 0;
+                        } else {
+                            run_has_non_wt = true;
+                        }
+                        run_depth += 1;
                     }
-                    "w:rPr" if in_run && !in_rpr => in_rpr = true,
-                    "w:t" if in_run && !in_rpr => {
+                    "w:rPr" if run_depth == 1 => rpr_depth = 1,
+                    "w:t" if run_depth == 1 => {
                         in_wt = true;
                         wt_start = ev_start;
                         wt_text.clear();
                     }
-                    _ if in_run && !in_rpr => {
+                    _ if run_depth > 0 => {
                         run_has_non_wt = true;
                         if matches!(
                             qn.as_ref(),
@@ -5437,12 +5710,18 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
                 }
             }
             Event::Empty(ref e) => {
-                if ppr_depth > 0 || del_depth > 0 {
+                if fallback_depth > 0
+                    || embedded_depth > 0
+                    || p_depth != 1
+                    || ppr_depth > 0
+                    || del_depth > 0
+                    || rpr_depth > 0
+                {
                     continue;
                 }
                 let qn = e.name();
-                if in_run && !in_rpr {
-                    if qn.as_ref() == "w:t" {
+                if run_depth > 0 {
+                    if run_depth == 1 && qn.as_ref() == "w:t" {
                         run_wt_count += 1;
                         let ts_idx = text_slots.len();
                         text_slots.push(TextSlot {
@@ -5472,19 +5751,38 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
             }
             Event::End(ref e) => {
                 let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if embedded_depth > 0 {
+                    embedded_depth -= 1;
+                    continue;
+                }
+                if qn.as_ref() == "w:p" {
+                    p_depth = p_depth.saturating_sub(1);
+                    continue;
+                }
+                if p_depth != 1 {
+                    continue;
+                }
                 if ppr_depth > 0 {
                     ppr_depth -= 1;
                     continue;
                 }
                 if del_depth > 0 {
-                    if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
-                        del_depth -= 1;
-                    }
+                    del_depth -= 1;
+                    continue;
+                }
+                if rpr_depth > 0 {
+                    rpr_depth -= 1;
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:rPr" if in_run && in_rpr => in_rpr = false,
-                    "w:t" if in_run && in_wt => {
+                    "w:t" if run_depth == 1 && in_wt => {
                         in_wt = false;
                         run_wt_count += 1;
                         let ts_idx = text_slots.len();
@@ -5501,27 +5799,45 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
                         run_slot_indices.push(ts_idx);
                         slots.push(SlotKind::Text(ts_idx));
                     }
-                    "w:r" if in_run => {
-                        in_run = false;
-                        in_rpr = false;
-                        in_wt = false;
-                        let pure_single = !run_has_non_wt && run_wt_count == 1;
-                        let span = ByteSpan {
-                            start: run_start,
-                            end: ev_end,
-                        };
-                        for &ts_idx in &run_slot_indices {
-                            text_slots[ts_idx].run_span = span;
-                            text_slots[ts_idx].run_pure_single_wt = pure_single;
+                    "w:r" if run_depth > 0 => {
+                        run_depth -= 1;
+                        if run_depth == 0 {
+                            rpr_depth = 0;
+                            in_wt = false;
+                            let pure_single = !run_has_non_wt && run_wt_count == 1;
+                            let span = ByteSpan {
+                                start: run_start,
+                                end: ev_end,
+                            };
+                            for &ts_idx in &run_slot_indices {
+                                text_slots[ts_idx].run_span = span;
+                                text_slots[ts_idx].run_pure_single_wt = pure_single;
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            Event::Text(ref e) if in_wt => {
+            Event::Text(ref e)
+                if fallback_depth == 0
+                    && embedded_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 0
+                    && del_depth == 0
+                    && rpr_depth == 0
+                    && in_wt =>
+            {
                 wt_text.push_str(&e.xml10_content());
             }
-            Event::GeneralRef(ref e) if in_wt => {
+            Event::GeneralRef(ref e)
+                if fallback_depth == 0
+                    && embedded_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 0
+                    && del_depth == 0
+                    && rpr_depth == 0
+                    && in_wt =>
+            {
                 if let Ok(dec) = wordx_span::decode_general_ref(e) {
                     wt_text.push_str(&dec);
                 }
@@ -5651,10 +5967,12 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
         }
     }
 
-    let mut patches = PatchSet::new();
     for slot in &slots {
         if let SlotKind::Marker(span) = slot {
-            patches.delete(*span);
+            patches.delete(ByteSpan {
+                start: base_offset + span.start,
+                end: base_offset + span.end,
+            });
         }
     }
     for ts in text_slots {
@@ -5662,7 +5980,10 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
             continue;
         }
         if ts.text.is_empty() && ts.run_pure_single_wt {
-            patches.delete(ts.run_span);
+            patches.delete(ByteSpan {
+                start: base_offset + ts.run_span.start,
+                end: base_offset + ts.run_span.end,
+            });
         } else {
             let replacement = if ts.text.is_empty() {
                 "<w:t></w:t>".to_string()
@@ -5673,21 +5994,40 @@ fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String,
                     escape_xml_text(&ts.text)
                 )
             };
-            patches.replace(ts.wt_span, replacement);
+            patches.replace(
+                ByteSpan {
+                    start: base_offset + ts.wt_span.start,
+                    end: base_offset + ts.wt_span.end,
+                },
+                replacement,
+            );
         }
     }
 
+    Ok(())
+}
+
+#[cfg(test)]
+fn cleanup_marked_paragraph(para_xml: &str, marker_body: &str) -> Result<String, CiteError> {
+    let mut patches = PatchSet::new();
+    collect_marked_paragraph_cleanup_patches(para_xml, 0, marker_body, &mut patches)?;
     Ok(patches.apply(para_xml)?)
 }
 
-fn collapse_empty_ins_wrappers(xml: &str) -> Result<String, CiteError> {
-    if !xml.contains("<w:ins") {
+fn collapse_empty_ins_wrappers_impl(
+    xml: &str,
+    marker_body: Option<&str>,
+) -> Result<String, CiteError> {
+    if !xml.contains("<w:ins") && marker_body.is_none() {
         return Ok(xml.to_string());
     }
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut fallback_depth = 0usize;
+    let mut prop_or_change_depth = 0usize;
+    let mut stack: Vec<(usize, bool, bool)> = Vec::new();
     let mut empty_candidates: Vec<ByteSpan> = Vec::new();
+    let mut marker_deletes: Vec<ByteSpan> = Vec::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -5697,35 +6037,121 @@ fn collapse_empty_ins_wrappers(xml: &str) -> Result<String, CiteError> {
         };
         let ev_end = reader.buffer_position() as usize;
         match ev {
-            Event::Start(ref e) if e.name().as_ref() == "w:ins" => {
-                stack.push((ev_start, false));
-            }
-            Event::Empty(ref e) if e.name().as_ref() == "w:ins" => {
-                empty_candidates.push(ByteSpan {
-                    start: ev_start,
-                    end: ev_end,
-                });
-            }
-            Event::End(ref e) if e.name().as_ref() == "w:ins" => {
-                if let Some((start, has_content)) = stack.pop() {
-                    if has_content {
-                        if let Some(parent) = stack.last_mut() {
-                            parent.1 = true;
-                        }
-                    } else {
-                        empty_candidates.push(ByteSpan { start, end: ev_end });
+            Event::Comment(ref c) => {
+                if fallback_depth == 0
+                    && prop_or_change_depth == 0
+                    && marker_body.is_some_and(|mb| c.as_ref().trim() == mb)
+                {
+                    marker_deletes.push(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                    if let Some(top) = stack.last_mut() {
+                        top.2 = true;
                     }
                 }
             }
-            Event::Start(_) | Event::Empty(_) => {
-                if let Some(top) = stack.last_mut() {
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if prop_or_change_depth > 0 {
+                    prop_or_change_depth += 1;
+                    continue;
+                }
+                if matches!(
+                    qn.as_ref(),
+                    "w:pPr"
+                        | "w:rPr"
+                        | "w:trPr"
+                        | "w:tcPr"
+                        | "w:tblPr"
+                        | "w:tblPrEx"
+                        | "w:sectPr"
+                        | "w:pPrChange"
+                        | "w:rPrChange"
+                        | "w:trPrChange"
+                        | "w:tcPrChange"
+                        | "w:tblPrChange"
+                        | "w:tblPrExChange"
+                        | "w:sectPrChange"
+                        | "w:tblGridChange"
+                        | "w:numberingChange"
+                ) {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 = true;
+                    }
+                    prop_or_change_depth = 1;
+                    continue;
+                }
+                if qn.as_ref() == "w:ins" {
+                    stack.push((ev_start, false, false));
+                } else if let Some(top) = stack.last_mut() {
                     top.1 = true;
                 }
             }
-            Event::Text(ref e) => {
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || prop_or_change_depth > 0 {
+                    continue;
+                }
+                if e.name().as_ref() == "w:ins" {
+                    if marker_body.is_none() {
+                        empty_candidates.push(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                } else if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if prop_or_change_depth > 0 {
+                    prop_or_change_depth -= 1;
+                    continue;
+                }
+                if qn.as_ref() == "w:ins"
+                    && let Some((start, has_content, has_marker)) = stack.pop()
+                {
+                    if has_content {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.1 = true;
+                            if has_marker {
+                                parent.2 = true;
+                            }
+                        }
+                    } else {
+                        if marker_body.is_none() || has_marker {
+                            empty_candidates.push(ByteSpan { start, end: ev_end });
+                        }
+                        if has_marker && let Some(parent) = stack.last_mut() {
+                            parent.2 = true;
+                        }
+                    }
+                }
+            }
+            Event::Text(ref e) if fallback_depth == 0 && prop_or_change_depth == 0 => {
                 if let Some(top) = stack.last_mut()
                     && !e.xml10_content().trim().is_empty()
                 {
+                    top.1 = true;
+                }
+            }
+            Event::GeneralRef(_) if fallback_depth == 0 && prop_or_change_depth == 0 => {
+                if let Some(top) = stack.last_mut() {
                     top.1 = true;
                 }
             }
@@ -5733,6 +6159,7 @@ fn collapse_empty_ins_wrappers(xml: &str) -> Result<String, CiteError> {
         }
     }
 
+    empty_candidates.extend(marker_deletes);
     if empty_candidates.is_empty() {
         return Ok(xml.to_string());
     }
@@ -5755,6 +6182,11 @@ fn collapse_empty_ins_wrappers(xml: &str) -> Result<String, CiteError> {
     }
 }
 
+#[cfg(test)]
+fn collapse_empty_ins_wrappers(xml: &str) -> Result<String, CiteError> {
+    collapse_empty_ins_wrappers_impl(xml, None)
+}
+
 fn infer_preview_style_from_parts(parts: &[(&str, &str)]) -> PreviewCiteStyle {
     for &(name, xml) in parts {
         if name == "word/styles.xml" {
@@ -5772,7 +6204,7 @@ fn infer_preview_style_from_parts(parts: &[(&str, &str)]) -> PreviewCiteStyle {
                 continue;
             }
             let slice = field.full_span.slice(xml);
-            let is_super = slice.contains(r#"w:val="superscript""#)
+            let is_super = has_live_superscript(slice)
                 || extract_zotero_json_slice(&field.instr_text)
                     .is_some_and(|s| s.contains(r"\super"));
             if is_super && trimmed.starts_with('[') {
@@ -6026,7 +6458,7 @@ pub fn remove_zotero_citation_fields(
                 }
                 if whole_field_removed
                     && let Some(ref e) = enc
-                    && !e.is_del
+                    && e.is_ins
                     && e.author == track_author
                 {
                     Some(e.outer_span)
@@ -6079,11 +6511,22 @@ pub fn remove_zotero_citation_fields(
         let needs_marker_cleanup =
             opts.trim_whitespace && !opts.track && ops.iter().any(|op| op.whole_field_removed);
         let marker = if needs_marker_cleanup {
-            pick_unique_del_sentinel(&part.xml)
+            pick_unique_sentinel(&part.xml, "wordx-cite-del-marker")
         } else {
             String::new()
         };
         let marker_body = marker
+            .strip_prefix("<!--")
+            .and_then(|s| s.strip_suffix("-->"))
+            .unwrap_or("")
+            .to_string();
+        let has_same_author_ins = ops.iter().any(|op| op.same_author_ins.is_some());
+        let ins_marker = if has_same_author_ins {
+            pick_unique_sentinel(&part.xml, "wordx-cite-ins-marker")
+        } else {
+            String::new()
+        };
+        let ins_marker_body = ins_marker
             .strip_prefix("<!--")
             .and_then(|s| s.strip_suffix("-->"))
             .unwrap_or("")
@@ -6100,7 +6543,6 @@ pub fn remove_zotero_citation_fields(
             let f = &zf.field;
             let field_slice = f.full_span.slice(&part.xml);
             let run_style = extract_field_run_style(field_slice);
-            let non_bref_bms = collect_non_bref_bookmark_tags(field_slice);
 
             if !op.whole_field_removed {
                 if opts.track {
@@ -6123,14 +6565,15 @@ pub fn remove_zotero_citation_fields(
                     format_author_year_items(&op.remaining_items)
                 };
                 update_payload_properties(&mut new_payload, &raw_display, is_superscript);
-                let rebuilt = build_field_xml_from_payload(
+                patch_zotero_field_preserving_markers(
+                    &part.xml,
+                    f,
                     &new_payload,
                     &raw_display,
                     is_superscript,
                     &run_style,
+                    &mut patches,
                 )?;
-                let replacement = format!("{non_bref_bms}{rebuilt}");
-                patches.replace(f.full_span, replacement);
                 occupied_spans.push(f.full_span);
                 report.fields_shrunk += 1;
                 report.fields.push(CiteRemovedField {
@@ -6148,6 +6591,8 @@ pub fn remove_zotero_citation_fields(
             }
 
             // Collect exclusive ZOTERO_BREF_* bookmarks associated with this wholly removed field.
+            let mut surviving_bref_ids: HashSet<String> = HashSet::new();
+            let mut removed_bref_ids: HashSet<String> = HashSet::new();
             for bm in &idx.bookmarks {
                 if !bm.name.starts_with("ZOTERO_BREF_") {
                     continue;
@@ -6167,8 +6612,10 @@ pub fn remove_zotero_citation_fields(
                         && spans_overlap_bytes(bm_extent, other.full_span)
                 });
                 if touches_surviving_field {
+                    surviving_bref_ids.insert(bm.id.clone());
                     continue;
                 }
+                removed_bref_ids.insert(bm.id.clone());
                 report.bookmarks_removed += 1;
                 if bm.start_span.end <= f.full_span.start || bm.start_span.start >= f.full_span.end
                 {
@@ -6181,13 +6628,16 @@ pub fn remove_zotero_citation_fields(
                 }
             }
 
+            let (before_markers, after_markers) =
+                extract_field_markers(field_slice, true, &surviving_bref_ids, &removed_bref_ids);
+
             let mut display_after = String::new();
             let replacement = if !opts.track || op.same_author_ins.is_some() {
                 if op.same_author_ins.is_some() {
                     touched_same_author_ins = true;
-                    non_bref_bms
+                    format!("{before_markers}{after_markers}{ins_marker}")
                 } else {
-                    format!("{non_bref_bms}{marker}")
+                    format!("{before_markers}{marker}{after_markers}")
                 }
             } else {
                 let is_simple = field_slice.trim_start().starts_with("<w:fldSimple");
@@ -6208,7 +6658,7 @@ pub fn remove_zotero_citation_fields(
                 };
                 let (del_runs, _) = convert_display_slice_to_del_runs(disp_slice);
                 if del_runs.is_empty() {
-                    non_bref_bms
+                    format!("{before_markers}{after_markers}")
                 } else {
                     let rev_id = next_rev_id;
                     next_rev_id += 1;
@@ -6218,7 +6668,7 @@ pub fn remove_zotero_citation_fields(
                     );
                     display_after = f.display_text.clone();
                     report.tracked_deletions += 1;
-                    format!("{non_bref_bms}{del_el}")
+                    format!("{before_markers}{del_el}{after_markers}")
                 }
             };
 
@@ -6257,8 +6707,12 @@ pub fn remove_zotero_citation_fields(
             for para in &inter_idx.paragraphs {
                 let p_slice = para.span.slice(&updated_xml);
                 if p_slice.contains(&marker) {
-                    let cleaned = cleanup_marked_paragraph(p_slice, &marker_body)?;
-                    para_patches.replace(para.span, cleaned);
+                    collect_marked_paragraph_cleanup_patches(
+                        p_slice,
+                        para.span.start,
+                        &marker_body,
+                        &mut para_patches,
+                    )?;
                 }
             }
             if !para_patches.is_empty() {
@@ -6266,7 +6720,7 @@ pub fn remove_zotero_citation_fields(
             }
         }
         if touched_same_author_ins {
-            updated_xml = collapse_empty_ins_wrappers(&updated_xml)?;
+            updated_xml = collapse_empty_ins_wrappers_impl(&updated_xml, Some(&ins_marker_body))?;
         }
 
         verify_well_formed_xml(&updated_xml)?;
@@ -6338,7 +6792,7 @@ fn payload_wants_super(payload: &Value, field_slice: &str) -> bool {
         .and_then(|p| p.get("formattedCitation"))
         .and_then(|v| v.as_str())
         .is_some_and(|s| s.contains(r"\super"))
-        || field_slice.contains(r#"w:val="superscript""#)
+        || has_live_superscript(field_slice)
 }
 
 #[cfg(test)]
@@ -8555,6 +9009,49 @@ mod tests {
         assert!(!collapsed.contains(r#"w:id="21""#));
         assert!(collapsed.contains("Before"));
         assert!(collapsed.contains("Survive"));
+
+        let structural_ins = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:rPr><w:ins w:id="30" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:rPr>"#,
+            r#"<w:pPrChange w:id="31" w:author="A" w:date="2026-01-01T00:00:00Z"><w:pPr><w:rPr><w:ins w:id="32" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr></w:pPrChange></w:pPr>"#,
+            r#"<w:r><w:t>Para</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:trPr><w:ins w:id="33" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:trPr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let preserved = collapse_empty_ins_wrappers(structural_ins).unwrap();
+        assert_eq!(preserved, structural_ins);
+    }
+
+    #[test]
+    fn cleanup_marked_paragraph_isolates_p_depth_fallback_and_rpr_change() {
+        let marker_body = "wordx-cite-del-marker";
+        let para_xml = concat!(
+            r#"<w:p>"#,
+            r#"<w:r><w:rPr><w:b/><w:rPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t xml:space="preserve">Lead </w:t></w:r>"#,
+            r#"<!--wordx-cite-del-marker-->"#,
+            r#"<w:r><w:t>.</w:t></w:r>"#,
+            r#"<w:r><w:drawing><mc:AlternateContent><mc:Choice Requires="wps"><w:txbxContent>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Box  </w:t></w:r><!--wordx-cite-del-marker--><w:r><w:t>  keep</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></mc:Choice><mc:Fallback><w:pict><v:textbox><w:txbxContent>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Fb  </w:t></w:r><!--wordx-cite-del-marker--><w:r><w:t>  keep</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></v:textbox></w:pict></mc:Fallback></mc:AlternateContent></w:drawing></w:r>"#,
+            r#"</w:p>"#,
+        );
+        let cleaned = cleanup_marked_paragraph(para_xml, marker_body).unwrap();
+        verify_well_formed_xml(&cleaned).unwrap();
+        // Outer paragraph marker removed and trailing space before '.' trimmed;
+        // inner textbox Choice & Fallback markers/spaces untouched at outer p_depth == 1.
+        assert!(cleaned.contains(r#"<w:t>Lead</w:t></w:r><w:r><w:t>.</w:t>"#));
+        assert!(cleaned.contains(
+            r#"<w:t xml:space="preserve">Box  </w:t></w:r><!--wordx-cite-del-marker-->"#
+        ));
+        assert!(
+            cleaned.contains(
+                r#"<w:t xml:space="preserve">Fb  </w:t></w:r><!--wordx-cite-del-marker-->"#
+            )
+        );
+        assert!(cleaned.contains(r#"<w:rPrChange w:id="1""#));
     }
 
     #[test]
