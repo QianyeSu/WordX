@@ -3903,7 +3903,8 @@ fn append_markdown_core_ext(
             )));
         }
         let tpl = extract_para_style_template(p.span.slice(doc_xml));
-        (p.span.end, tpl.run_style, tpl.p_pr_xml)
+        let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
+        (p.span.end, tpl.run_style, base_ppr)
     } else {
         let slots = find_body_section_slots(doc_xml)?;
         let pos = if let Some(trailing) = slots.last().filter(|s| s.is_body_trailing) {
@@ -3919,7 +3920,8 @@ fn append_markdown_core_ext(
             .last()
             .map(|p| extract_para_style_template(p.span.slice(doc_xml)))
             .unwrap_or_default();
-        (pos, tpl.run_style, tpl.p_pr_xml)
+        let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
+        (pos, tpl.run_style, base_ppr)
     };
 
     let max_doc_fn_id = max_footnote_id_in_xml(doc_xml, "w:footnoteReference");
@@ -5034,6 +5036,57 @@ mod tests {
                 err.to_string().contains("invalid display math"),
                 "unexpected error for '{bad_display}': {err}"
             );
+        }
+    }
+
+    #[test]
+    fn issue_392_append_markdown_strips_sectpr_ppr_change_and_heading_props_from_template() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:outlineLvl w:val="0"/><w:tabs><w:tab w:val="center" w:pos="4536"/></w:tabs><w:sectPr><w:pgSz w:w="11906"/></w:sectPr><w:pPrChange w:id="21" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Anchor</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        for after in [Some("p0".to_string()), None] {
+            let (out_untracked, _) = append_markdown_to_doc(
+                doc,
+                "Appended prose.",
+                &AppendMarkdownOptions {
+                    after: after.clone(),
+                    track_changes: false,
+                    ..AppendMarkdownOptions::default()
+                },
+            )
+            .unwrap();
+            verify_well_formed_xml(&out_untracked).unwrap();
+            let idx_u = DocumentIndex::parse(&out_untracked).unwrap();
+            let ins_u = idx_u.paragraphs[1].span.slice(&out_untracked);
+            assert!(!ins_u.contains("<w:sectPr"), "{ins_u}");
+            assert!(!ins_u.contains("<w:pPrChange"), "{ins_u}");
+            assert!(!ins_u.contains("Heading1"), "{ins_u}");
+            assert!(!ins_u.contains("<w:keepNext"), "{ins_u}");
+            assert!(!ins_u.contains("<w:outlineLvl"), "{ins_u}");
+            assert!(!ins_u.contains("<w:tabs"), "{ins_u}");
+
+            let (out_tracked, _) = append_markdown_to_doc(
+                doc,
+                "Tracked prose.",
+                &AppendMarkdownOptions {
+                    after,
+                    track_changes: true,
+                    author: "Reviewer".to_string(),
+                    date_iso: Some("2026-12-26T00:00:00Z".to_string()),
+                },
+            )
+            .unwrap();
+            verify_well_formed_xml(&out_tracked).unwrap();
+            let idx_t = DocumentIndex::parse(&out_tracked).unwrap();
+            assert!(idx_t.revision_stats.duplicate_rev_ids.is_empty());
+            let ins_t = idx_t.paragraphs[1].span.slice(&out_tracked);
+            assert!(!ins_t.contains("<w:sectPr"), "{ins_t}");
+            assert!(!ins_t.contains("<w:pPrChange"), "{ins_t}");
+            assert!(ins_t.contains("<w:ins "), "{ins_t}");
         }
     }
 }

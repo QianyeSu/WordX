@@ -34,14 +34,31 @@ fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
     attr.value.to_string()
 }
 
-/// Strips any `<w:ins .../>`, `<w:ins>...</w:ins>`, `<w:del .../>`, `<w:del>...</w:del>`
-/// markers inside `<w:pPr>` so newly inserted paragraphs do not inherit stale revision IDs.
-fn strip_ppr_revisions(ppr_xml: &str) -> Result<String, SpanError> {
+/// Strips `<w:ins>`/`<w:del>` and optionally `<w:pPrChange>`/`<w:sectPr>` children inside `<w:pPr>`,
+/// collapsing an empty `<w:pPr></w:pPr>` or `<w:pPr/>` to an empty string when `collapse_empty` is set.
+fn strip_ppr_children(
+    ppr_xml: &str,
+    strip_ppr_change: bool,
+    strip_sect_pr: bool,
+    collapse_empty: bool,
+) -> Result<String, SpanError> {
+    if ppr_xml.trim().is_empty() {
+        return Ok(String::new());
+    }
     let mut reader = Reader::from_str(ppr_xml);
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
-    let mut rev_depth = 0usize;
-    let mut rev_start = 0usize;
+    let mut elem_depth = 0usize;
+    let mut strip_target_depth: Option<usize> = None;
+    let mut strip_start = 0usize;
+    let mut has_remaining_child = false;
+    let mut saw_root = false;
+
+    let should_strip = |name: &str| -> bool {
+        matches!(name, "w:ins" | "w:del")
+            || (strip_ppr_change && name == "w:pPrChange")
+            || (strip_sect_pr && name == "w:sectPr")
+    };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -52,40 +69,112 @@ fn strip_ppr_revisions(ppr_xml: &str) -> Result<String, SpanError> {
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
-                if rev_depth == 0 {
-                    rev_start = ev_start;
+            Event::Start(ref e) => {
+                if elem_depth == 0 {
+                    if e.name().as_ref() == "w:pPr" {
+                        saw_root = true;
+                    }
+                    elem_depth = 1;
+                    continue;
                 }
-                rev_depth += 1;
-            }
-            Event::End(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
-                if rev_depth > 0 {
-                    rev_depth -= 1;
-                    if rev_depth == 0 {
-                        patches.delete(crate::ByteSpan {
-                            start: rev_start,
-                            end: ev_end,
-                        });
+                if strip_target_depth.is_none() {
+                    if should_strip(e.name().as_ref()) {
+                        strip_target_depth = Some(elem_depth);
+                        strip_start = ev_start;
+                    } else if elem_depth == 1 {
+                        has_remaining_child = true;
                     }
                 }
+                elem_depth += 1;
             }
-            Event::Empty(ref e)
-                if rev_depth == 0 && matches!(e.name().as_ref(), "w:ins" | "w:del") =>
-            {
-                patches.delete(crate::ByteSpan {
-                    start: ev_start,
-                    end: ev_end,
-                });
+            Event::End(_) => {
+                if elem_depth == 0 {
+                    continue;
+                }
+                elem_depth -= 1;
+                if strip_target_depth == Some(elem_depth) {
+                    strip_target_depth = None;
+                    patches.delete(crate::ByteSpan {
+                        start: strip_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            Event::Empty(ref e) => {
+                if elem_depth == 0 {
+                    if e.name().as_ref() == "w:pPr" {
+                        return Ok(if collapse_empty {
+                            String::new()
+                        } else {
+                            ppr_xml.to_string()
+                        });
+                    }
+                    return Ok(ppr_xml.to_string());
+                }
+                if strip_target_depth.is_some() {
+                    continue;
+                }
+                if should_strip(e.name().as_ref()) {
+                    patches.delete(crate::ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                } else if elem_depth == 1 {
+                    has_remaining_child = true;
+                }
+            }
+            Event::Text(ref t) => {
+                if elem_depth == 1
+                    && strip_target_depth.is_none()
+                    && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
+                {
+                    has_remaining_child = true;
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
+                if elem_depth == 1 && strip_target_depth.is_none() {
+                    has_remaining_child = true;
+                }
             }
             _ => {}
         }
     }
 
+    if collapse_empty && saw_root && !has_remaining_child {
+        return Ok(String::new());
+    }
     if patches.is_empty() {
         Ok(ppr_xml.to_string())
     } else {
         patches.apply(ppr_xml)
     }
+}
+
+/// Strips `<w:ins>`, `<w:del>`, and `<w:pPrChange>` markers inside `<w:pPr>`
+/// so template paragraphs do not inherit stale revision IDs, while keeping `<w:sectPr>`
+/// intact for in-place callers (e.g., `edit_split_paragraph`).
+fn strip_ppr_revisions(ppr_xml: &str) -> Result<String, SpanError> {
+    strip_ppr_children(ppr_xml, true, false, false)
+}
+
+/// Strips only `<w:ins>` and `<w:del>` inside `<w:pPr>`, preserving both `<w:sectPr>`
+/// and `<w:pPrChange>` for in-place paragraph revision marking (e.g. tracked deletion).
+pub fn strip_ppr_ins_del(ppr_xml: &str) -> String {
+    strip_ppr_children(ppr_xml, false, false, false).unwrap_or_else(|_| ppr_xml.to_string())
+}
+
+/// Strips `<w:ins>`, `<w:del>`, `<w:pPrChange>`, and `<w:sectPr>` from a `<w:pPr>` fragment
+/// so newly inserted/cloned paragraphs never duplicate section breaks or revision snapshots.
+pub fn strip_cloned_ppr_artifacts(ppr_xml: &str) -> String {
+    strip_ppr_children(ppr_xml, true, true, true).unwrap_or_default()
+}
+
+/// Extracts paragraph + run template for newly inserted/cloned paragraphs, stripping
+/// `<w:ins>`, `<w:del>`, `<w:pPrChange>`, and `<w:sectPr>` from `p_pr_xml`.
+pub fn extract_cloned_para_style_template(para_xml: &str) -> ParaStyleTemplate {
+    let mut tpl = extract_para_style_template(para_xml);
+    tpl.p_pr_xml = strip_cloned_ppr_artifacts(&tpl.p_pr_xml);
+    tpl
 }
 
 /// Extracts `<w:pPr>...</w:pPr>` (with revision markers cleaned) and the dominant
@@ -311,5 +400,46 @@ mod tests {
         assert_eq!(tpl.run_style.east_asia_font.as_deref(), Some("宋体"));
         assert_eq!(tpl.run_style.size_half_pt, 24);
         assert_eq!(tpl.run_style.color, None);
+    }
+
+    #[test]
+    fn strip_ppr_revisions_and_cloned_artifacts_handle_sectpr_and_ppr_change() {
+        let para_xml = concat!(
+            r#"<w:p>"#,
+            r#"<w:pPr>"#,
+            r#"<w:pStyle w:val="BodyText"/>"#,
+            r#"<w:rPr><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:rPr>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906"/></w:sectPr>"#,
+            r#"<w:pPrChange w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/><w:sectPr><w:pgSz w:w="9999"/></w:sectPr></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr>"#,
+            r#"<w:r><w:t>Section end</w:t></w:r>"#,
+            r#"</w:p>"#,
+        );
+
+        let in_place_tpl = extract_para_style_template(para_xml);
+        assert!(in_place_tpl.p_pr_xml.contains(r#"w:val="BodyText""#));
+        assert!(in_place_tpl.p_pr_xml.contains("<w:sectPr>"));
+        assert!(!in_place_tpl.p_pr_xml.contains("<w:ins"));
+        assert!(!in_place_tpl.p_pr_xml.contains("<w:pPrChange"));
+        assert!(!in_place_tpl.p_pr_xml.contains("9999"));
+
+        let cloned_tpl = extract_cloned_para_style_template(para_xml);
+        assert!(cloned_tpl.p_pr_xml.contains(r#"w:val="BodyText""#));
+        assert!(!cloned_tpl.p_pr_xml.contains("<w:sectPr"));
+        assert!(!cloned_tpl.p_pr_xml.contains("<w:pPrChange"));
+        assert!(!cloned_tpl.p_pr_xml.contains("<w:ins"));
+
+        let sole_sect_ppr = r#"<w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr><w:pPrChange w:id="3" w:author="B" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr>"#;
+        assert_eq!(strip_cloned_ppr_artifacts(sole_sect_ppr), "");
+
+        let raw_ppr = &para_xml[para_xml.find("<w:pPr>").unwrap()
+            ..para_xml.rfind("</w:pPr>").unwrap() + "</w:pPr>".len()];
+        let preserved_for_del = strip_ppr_ins_del(raw_ppr);
+        assert!(
+            !preserved_for_del.contains("<w:ins"),
+            "raw_ppr={raw_ppr}\npreserved_for_del={preserved_for_del}"
+        );
+        assert!(preserved_for_del.contains("<w:sectPr>"));
+        assert!(preserved_for_del.contains(r#"<w:pPrChange w:id="2""#));
     }
 }
