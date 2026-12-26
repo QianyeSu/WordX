@@ -98,6 +98,7 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
     let mut next_para_idx = 0usize;
     let mut para_stack: Vec<usize> = Vec::new();
     let mut fallback_depth = 0usize;
+    let mut outer_del_depth = 0usize;
     let mut in_t = false;
 
     struct ActiveLink {
@@ -106,6 +107,9 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
         anchor: Option<String>,
         para_idx: Option<usize>,
         text: String,
+        nested_hyperlink_depth: usize,
+        del_depth: usize,
+        txbx_depth: usize,
     }
     let mut active: Option<ActiveLink> = None;
 
@@ -162,18 +166,43 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    "w:hyperlink" => {
-                        let (r_id, anchor) = extract_hyperlink_attrs(e);
-                        active = Some(ActiveLink {
-                            index: items.len(),
-                            r_id,
-                            anchor,
-                            para_idx: para_stack.last().copied(),
-                            text: String::new(),
-                        });
+                    "w:del" | "w:moveFrom" => {
+                        if let Some(ref mut link) = active {
+                            link.del_depth += 1;
+                        } else {
+                            outer_del_depth += 1;
+                        }
                     }
-                    "w:t" if active.is_some() => {
-                        in_t = true;
+                    "w:txbxContent" => {
+                        if let Some(ref mut link) = active {
+                            link.txbx_depth += 1;
+                        }
+                    }
+                    "w:hyperlink" => {
+                        if let Some(ref mut link) = active {
+                            link.nested_hyperlink_depth += 1;
+                        } else {
+                            let (r_id, anchor) = extract_hyperlink_attrs(e);
+                            active = Some(ActiveLink {
+                                index: items.len(),
+                                r_id,
+                                anchor,
+                                para_idx: para_stack.last().copied(),
+                                text: String::new(),
+                                nested_hyperlink_depth: 0,
+                                del_depth: outer_del_depth,
+                                txbx_depth: 0,
+                            });
+                        }
+                    }
+                    "w:t" => {
+                        if let Some(ref link) = active
+                            && link.del_depth == 0
+                            && link.txbx_depth == 0
+                            && link.nested_hyperlink_depth == 0
+                        {
+                            in_t = true;
+                        }
                     }
                     _ => {}
                 }
@@ -184,7 +213,7 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                 }
                 match e.name().as_ref() {
                     "w:p" => next_para_idx += 1,
-                    "w:hyperlink" => {
+                    "w:hyperlink" if active.is_none() => {
                         let (r_id, anchor) = extract_hyperlink_attrs(e);
                         finalize(
                             ActiveLink {
@@ -193,6 +222,9 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                                 anchor,
                                 para_idx: para_stack.last().copied(),
                                 text: String::new(),
+                                nested_hyperlink_depth: 0,
+                                del_depth: outer_del_depth,
+                                txbx_depth: 0,
                             },
                             &mut items,
                         );
@@ -226,9 +258,25 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                         para_stack.pop();
                     }
                     "w:t" => in_t = false,
+                    "w:del" | "w:moveFrom" => {
+                        if let Some(ref mut link) = active {
+                            link.del_depth = link.del_depth.saturating_sub(1);
+                        } else {
+                            outer_del_depth = outer_del_depth.saturating_sub(1);
+                        }
+                    }
+                    "w:txbxContent" => {
+                        if let Some(ref mut link) = active {
+                            link.txbx_depth = link.txbx_depth.saturating_sub(1);
+                        }
+                    }
                     "w:hyperlink" => {
-                        if let Some(link) = active.take() {
-                            finalize(link, &mut items);
+                        if let Some(ref mut link) = active {
+                            if link.nested_hyperlink_depth > 0 {
+                                link.nested_hyperlink_depth -= 1;
+                            } else if let Some(finished) = active.take() {
+                                finalize(finished, &mut items);
+                            }
                         }
                     }
                     _ => {}
@@ -257,6 +305,7 @@ pub fn add_hyperlink(
     if url.trim().is_empty() {
         return Err(ReviewError::Edit("hyperlink URL cannot be empty".into()));
     }
+    validate_external_hyperlink_url(url)?;
 
     let index = DocumentIndex::parse(doc_xml)?;
     let para = resolve_paragraph(&index, selector)?;
@@ -314,10 +363,6 @@ pub fn add_hyperlink(
 
     let (updated_rels_xml, r_id) = append_external_hyperlink_rel(rels_xml, url)?;
 
-    let span = ByteSpan {
-        start: cluster.runs[first_idx].run_span.start,
-        end: cluster.runs[last_idx].run_span.end,
-    };
     let mid = &cluster.combined_text[m_start..m_end];
     let lead_xml = crate::track::emit_cluster_slice(
         cluster,
@@ -342,13 +387,44 @@ pub fn add_hyperlink(
         false,
     );
 
-    let mut rebuilt = String::new();
-    rebuilt.push_str(&lead_xml);
-    rebuilt.push_str(&format!(
-        r#"<w:hyperlink r:id="{}">{mid_runs_xml}</w:hyperlink>"#,
-        escape_xml_attr(&r_id),
-    ));
-    rebuilt.push_str(&tail_xml);
+    let (span, rebuilt) = if let Some(ref ins) = cluster.ins_wrapper {
+        let mut fallback_next_id = None;
+        let mut alloc_id =
+            || crate::track::alloc_rev_id_or_seed(None, &mut fallback_next_id, doc_xml, "");
+        let at_ins_start = lead_xml.is_empty()
+            && cluster.runs[first_idx].run_span.start == ins.ins_span.start + ins.open_tag.len();
+        let inner_ins_open = if at_ins_start {
+            ins.open_tag.clone()
+        } else {
+            crate::track::reopen_ins_tag_with_id(&ins.open_tag, alloc_id())
+        };
+        let hyperlink_xml = format!(
+            r#"<w:hyperlink r:id="{}">{inner_ins_open}{mid_runs_xml}</w:ins></w:hyperlink>"#,
+            escape_xml_attr(&r_id),
+        );
+        crate::track::wrap_split_ins_single_replacement(
+            ins,
+            cluster.runs[first_idx].run_span.start,
+            cluster.runs[last_idx].run_span.end,
+            &lead_xml,
+            &hyperlink_xml,
+            &tail_xml,
+            alloc_id,
+        )
+    } else {
+        let span = ByteSpan {
+            start: cluster.runs[first_idx].run_span.start,
+            end: cluster.runs[last_idx].run_span.end,
+        };
+        let mut rebuilt = String::new();
+        rebuilt.push_str(&lead_xml);
+        rebuilt.push_str(&format!(
+            r#"<w:hyperlink r:id="{}">{mid_runs_xml}</w:hyperlink>"#,
+            escape_xml_attr(&r_id),
+        ));
+        rebuilt.push_str(&tail_xml);
+        (span, rebuilt)
+    };
 
     let mut doc_patches = PatchSet::new();
     doc_patches.replace(span, rebuilt);
@@ -364,7 +440,7 @@ pub fn add_hyperlink(
     })
 }
 
-fn validate_external_hyperlink_url(url: &str) -> Result<(), ReviewError> {
+pub(crate) fn validate_external_hyperlink_url(url: &str) -> Result<(), ReviewError> {
     if url.is_empty() || url.trim().is_empty() {
         return Err(ReviewError::Edit("new_url cannot be empty".into()));
     }
@@ -579,6 +655,7 @@ struct ActiveMatchedHyperlink {
     text_slots: Vec<HyperlinkTextSlot>,
     runs: Vec<HyperlinkRunInfo>,
     del_depth: usize,
+    txbx_depth: usize,
     math_depth: usize,
     field_depth: usize,
     active_run_idx: Option<usize>,
@@ -588,14 +665,15 @@ struct ActiveMatchedHyperlink {
 }
 
 impl ActiveMatchedHyperlink {
-    fn new(old_target: String) -> Self {
+    fn new(old_target: String, del_depth: usize) -> Self {
         Self {
             old_target,
             nested_hyperlink_depth: 0,
             combined_text: String::new(),
             text_slots: Vec::new(),
             runs: Vec::new(),
-            del_depth: 0,
+            del_depth,
+            txbx_depth: 0,
             math_depth: 0,
             field_depth: 0,
             active_run_idx: None,
@@ -603,6 +681,14 @@ impl ActiveMatchedHyperlink {
             active_t_text: String::new(),
             in_rpr_depth: 0,
         }
+    }
+
+    #[inline]
+    fn is_live_content(&self) -> bool {
+        self.del_depth == 0
+            && self.txbx_depth == 0
+            && self.math_depth == 0
+            && self.nested_hyperlink_depth == 0
     }
 }
 
@@ -706,6 +792,7 @@ fn collect_hyperlink_text_patches(
     let mut hyperlinks_matched = 0usize;
     let mut text_updated = 0usize;
     let mut fallback_depth = 0usize;
+    let mut outer_del_depth = 0usize;
     let mut active: Option<ActiveMatchedHyperlink> = None;
 
     loop {
@@ -730,12 +817,9 @@ fn collect_hyperlink_text_patches(
                     match qn.as_ref() {
                         "w:hyperlink" => h.nested_hyperlink_depth += 1,
                         "w:del" | "w:moveFrom" => h.del_depth += 1,
+                        "w:txbxContent" => h.txbx_depth += 1,
                         "m:oMath" | "m:oMathPara" => h.math_depth += 1,
-                        "w:r"
-                            if h.del_depth == 0
-                                && h.math_depth == 0
-                                && h.active_run_idx.is_none() =>
-                        {
+                        "w:r" if h.is_live_content() && h.active_run_idx.is_none() => {
                             let ridx = h.runs.len();
                             h.runs.push(HyperlinkRunInfo {
                                 run_span: ByteSpan {
@@ -751,15 +835,14 @@ fn collect_hyperlink_text_patches(
                         }
                         _ if h.active_run_idx.is_some() && h.in_rpr_depth > 0 => {}
                         "w:t"
-                            if h.del_depth == 0
-                                && h.math_depth == 0
+                            if h.is_live_content()
                                 && h.field_depth == 0
                                 && h.active_t_start.is_none() =>
                         {
                             h.active_t_start = Some(ev_start);
                             h.active_t_text.clear();
                         }
-                        "w:fldChar" => {
+                        "w:fldChar" if h.is_live_content() => {
                             if let Some(ft) = extract_fld_char_type(e) {
                                 if ft == "begin" {
                                     h.field_depth += 1;
@@ -772,17 +855,28 @@ fn collect_hyperlink_text_patches(
                             }
                         }
                         _ => {
-                            if let Some(ridx) = h.active_run_idx {
+                            if h.is_live_content()
+                                && let Some(ridx) = h.active_run_idx
+                            {
                                 h.runs[ridx].is_pure_text_run = false;
                             }
                         }
                     }
-                } else if qn.as_ref() == "w:hyperlink" {
-                    let (r_id, _) = extract_hyperlink_attrs(e);
-                    if let Some(rid) = r_id {
-                        if let Some(old_target) = matched_rels.get(&rid) {
-                            active = Some(ActiveMatchedHyperlink::new(old_target.clone()));
+                } else {
+                    match qn.as_ref() {
+                        "w:del" | "w:moveFrom" => outer_del_depth += 1,
+                        "w:hyperlink" => {
+                            let (r_id, _) = extract_hyperlink_attrs(e);
+                            if let Some(rid) = r_id {
+                                if let Some(old_target) = matched_rels.get(&rid) {
+                                    active = Some(ActiveMatchedHyperlink::new(
+                                        old_target.clone(),
+                                        outer_del_depth,
+                                    ));
+                                }
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
@@ -793,7 +887,7 @@ fn collect_hyperlink_text_patches(
                 let qn = e.name();
                 if let Some(ref mut h) = active {
                     match qn.as_ref() {
-                        "w:fldChar" => {
+                        "w:fldChar" if h.is_live_content() => {
                             if let Some(ft) = extract_fld_char_type(e) {
                                 if ft == "begin" {
                                     h.field_depth += 1;
@@ -807,7 +901,7 @@ fn collect_hyperlink_text_patches(
                         }
                         "w:rPr" if h.active_run_idx.is_some() => {}
                         _ if h.active_run_idx.is_some() && h.in_rpr_depth > 0 => {}
-                        "w:t" if h.del_depth == 0 && h.math_depth == 0 && h.field_depth == 0 => {
+                        "w:t" if h.is_live_content() && h.field_depth == 0 => {
                             h.text_slots.push(HyperlinkTextSlot {
                                 t_span: ByteSpan {
                                     start: ev_start,
@@ -818,7 +912,9 @@ fn collect_hyperlink_text_patches(
                             });
                         }
                         _ => {
-                            if let Some(ridx) = h.active_run_idx {
+                            if h.is_live_content()
+                                && let Some(ridx) = h.active_run_idx
+                            {
                                 h.runs[ridx].is_pure_text_run = false;
                             }
                         }
@@ -869,6 +965,9 @@ fn collect_hyperlink_text_patches(
                         "w:del" | "w:moveFrom" => {
                             h.del_depth = h.del_depth.saturating_sub(1);
                         }
+                        "w:txbxContent" => {
+                            h.txbx_depth = h.txbx_depth.saturating_sub(1);
+                        }
                         "m:oMath" | "m:oMathPara" => {
                             h.math_depth = h.math_depth.saturating_sub(1);
                         }
@@ -889,7 +988,7 @@ fn collect_hyperlink_text_patches(
                                 });
                             }
                         }
-                        "w:r" if h.del_depth == 0 && h.math_depth == 0 => {
+                        "w:r" if h.is_live_content() => {
                             if let Some(ridx) = h.active_run_idx.take() {
                                 h.runs[ridx].run_span.end = ev_end;
                             }
@@ -912,6 +1011,8 @@ fn collect_hyperlink_text_patches(
                         }
                         _ => {}
                     }
+                } else if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
+                    outer_del_depth = outer_del_depth.saturating_sub(1);
                 }
             }
             _ => {}
@@ -934,6 +1035,20 @@ pub fn validate_hyperlinks(doc_xml: &str, rels_xml: &str) -> Vec<BrokenHyperlink
     let mut broken = Vec::new();
     for item in items {
         let Some(rid) = item.r_id else {
+            if item.broken {
+                let reason = if item.anchor.is_some() {
+                    "<w:hyperlink> has an empty w:anchor attribute and no r:id".to_string()
+                } else {
+                    "<w:hyperlink> is missing both r:id and w:anchor attributes".to_string()
+                };
+                broken.push(BrokenHyperlink {
+                    index: item.index,
+                    r_id: String::new(),
+                    text: item.text,
+                    para_idx: item.para_idx,
+                    reason,
+                });
+            }
             continue;
         };
         if rid.trim().is_empty() {
@@ -1168,13 +1283,14 @@ fn inject_hyperlink_style(rpr_xml: Option<&str>) -> String {
     let Some(rpr) = rpr_xml.map(str::trim).filter(|s| !s.is_empty()) else {
         return r#"<w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr>"#.to_string();
     };
-    if rpr == "<w:rPr/>" || !rpr.starts_with("<w:rPr") {
+    if !rpr.starts_with("<w:rPr") {
         return r#"<w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr>"#.to_string();
     }
 
-    // If <w:rStyle .../> already exists inside <w:rPr>, replace its span cleanly.
     let mut reader = Reader::from_str(rpr);
     reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut pr_change_depth = 0usize;
     loop {
         let ev_start = reader.buffer_position() as usize;
         let ev = match reader.read_event() {
@@ -1184,7 +1300,47 @@ fn inject_hyperlink_style(rpr_xml: Option<&str>) -> String {
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Empty(ref e) if e.name().as_ref() == "w:rStyle" => {
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == "w:rPr" => {
+                return r#"<w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr>"#.to_string();
+            }
+            Event::Start(ref e) => {
+                depth += 1;
+                if e.local_name().as_ref().ends_with("PrChange") {
+                    pr_change_depth += 1;
+                } else if depth == 2 && pr_change_depth == 0 && e.name().as_ref() == "w:rStyle" {
+                    let mut inner_depth = depth;
+                    let mut end_pos = ev_end;
+                    while let Ok(inner) = reader.read_event() {
+                        end_pos = reader.buffer_position() as usize;
+                        match inner {
+                            Event::Eof => break,
+                            Event::Start(_) => inner_depth += 1,
+                            Event::End(ref end_e) => {
+                                if inner_depth == depth && end_e.name().as_ref() == "w:rStyle" {
+                                    break;
+                                }
+                                inner_depth = inner_depth.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut ps = PatchSet::new();
+                    ps.replace(
+                        ByteSpan {
+                            start: ev_start,
+                            end: end_pos,
+                        },
+                        r#"<w:rStyle w:val="Hyperlink"/>"#,
+                    );
+                    if let Ok(patched) = ps.apply(rpr) {
+                        return patched;
+                    }
+                    break;
+                }
+            }
+            Event::Empty(ref e)
+                if depth == 1 && pr_change_depth == 0 && e.name().as_ref() == "w:rStyle" =>
+            {
                 let mut ps = PatchSet::new();
                 ps.replace(
                     ByteSpan {
@@ -1198,29 +1354,11 @@ fn inject_hyperlink_style(rpr_xml: Option<&str>) -> String {
                 }
                 break;
             }
-            Event::Start(ref e) if e.name().as_ref() == "w:rStyle" => {
-                // Consume until matching </w:rStyle>
-                let mut end_pos = ev_end;
-                while let Ok(inner) = reader.read_event() {
-                    end_pos = reader.buffer_position() as usize;
-                    match inner {
-                        Event::Eof => break,
-                        Event::End(ref end_e) if end_e.name().as_ref() == "w:rStyle" => break,
-                        _ => {}
-                    }
+            Event::End(ref e) => {
+                if e.local_name().as_ref().ends_with("PrChange") {
+                    pr_change_depth = pr_change_depth.saturating_sub(1);
                 }
-                let mut ps = PatchSet::new();
-                ps.replace(
-                    ByteSpan {
-                        start: ev_start,
-                        end: end_pos,
-                    },
-                    r#"<w:rStyle w:val="Hyperlink"/>"#,
-                );
-                if let Ok(patched) = ps.apply(rpr) {
-                    return patched;
-                }
-                break;
+                depth = depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -1837,5 +1975,21 @@ mod tests {
         let items = list_hyperlinks(&res.updated_doc_xml, &res.updated_rels_xml).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "ee bold italic2 mo");
+    }
+
+    #[test]
+    fn inject_hyperlink_style_handles_whitespace_empty_and_rpr_change() {
+        assert_eq!(
+            inject_hyperlink_style(Some("<w:rPr />")),
+            r#"<w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr>"#
+        );
+        let with_change = concat!(
+            r#"<w:rPr><w:b/><w:rPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:rPr><w:rStyle w:val="Strong"/></w:rPr></w:rPrChange></w:rPr>"#,
+        );
+        let injected = inject_hyperlink_style(Some(with_change));
+        verify_well_formed_xml(&injected).unwrap();
+        assert!(injected.starts_with(r#"<w:rPr><w:rStyle w:val="Hyperlink"/><w:b/>"#));
+        assert!(injected.contains(r#"<w:rPr><w:rStyle w:val="Strong"/></w:rPr>"#));
     }
 }

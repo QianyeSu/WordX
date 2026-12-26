@@ -137,6 +137,13 @@ pub struct MediaAuditReport {
     pub orphaned_media_rels: Vec<(String, String, String)>,
 }
 
+#[inline]
+pub(crate) fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    wordx_span::decode_attr_value(attr)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
 pub(crate) struct ScannedAttr<'a> {
     pub(crate) name: &'a str,
     pub(crate) ws_start: usize,
@@ -239,6 +246,11 @@ fn collect_element_texts(xml: &str) -> Result<Vec<(String, String)>, ReviewError
             Ok(Event::Text(ref e)) => {
                 if let Some((_, buf)) = stack.last_mut() {
                     buf.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if let Some((_, buf)) = stack.last_mut() {
+                    buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
@@ -609,7 +621,8 @@ fn is_vanish_tag(local: &str) -> bool {
 fn is_on_off_tag_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == "val" {
-            return !crate::is_bytes_disabled_on_off(attr.value.as_bytes());
+            let val = attr_str(&attr);
+            return !crate::is_bytes_disabled_on_off(val.as_bytes());
         }
     }
     true
@@ -627,6 +640,7 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
         rpr_depth: usize,
         vanish_spans: Vec<ByteSpan>,
         has_protected_child: bool,
+        pending_child_patches: Vec<ByteSpan>,
     }
 
     let mut reader = Reader::from_str(xml);
@@ -643,6 +657,15 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
     let mut run_stack: Vec<ActiveRunState> = Vec::new();
     // (start_byte, target_depth, attached_to_run_idx_or_none_for_ppr)
     let mut pending_vanish: Option<(usize, usize, Option<usize>)> = None;
+
+    let mut emit_or_defer = |span: ByteSpan, run_stack: &mut Vec<ActiveRunState>| {
+        if let Some(parent) = run_stack.last_mut() {
+            parent.pending_child_patches.push(span);
+        } else {
+            patches.delete(span);
+            stripped += 1;
+        }
+    };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -679,6 +702,7 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                         rpr_depth: 0,
                         vanish_spans: Vec::new(),
                         has_protected_child: false,
+                        pending_child_patches: Vec::new(),
                     });
                 } else if qname.as_ref() == "w:rPr" {
                     if let Some(top_run) = run_stack.last_mut() {
@@ -711,13 +735,12 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                     && pr_change_depth == 0
                     && is_on_off_tag_enabled(e)
                 {
-                    if let Some((idx, top_run)) = run_stack
+                    if let Some((idx, _)) = run_stack
                         .iter()
                         .enumerate()
                         .next_back()
                         .filter(|(_, r)| r.rpr_depth > 0 && depth > r.rpr_depth)
                     {
-                        let _ = top_run;
                         pending_vanish = Some((ev_start, depth, Some(idx)));
                     } else if ppr_rpr_depth > 0 && depth > ppr_rpr_depth {
                         pending_vanish = Some((ev_start, depth, None));
@@ -757,8 +780,7 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                     if let Some(top_run) = run_stack.last_mut().filter(|r| r.rpr_depth > 0) {
                         top_run.vanish_spans.push(span);
                     } else if ppr_rpr_depth > 0 {
-                        patches.delete(span);
-                        stripped += 1;
+                        emit_or_defer(span, &mut run_stack);
                     }
                 }
             }
@@ -777,8 +799,7 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                                 run.vanish_spans.push(span);
                             }
                         } else {
-                            patches.delete(span);
-                            stripped += 1;
+                            emit_or_defer(span, &mut run_stack);
                         }
                         pending_vanish = None;
                     }
@@ -800,22 +821,25 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                     && qname.as_ref() == "w:r"
                     && let Some(run) = run_stack.pop()
                 {
-                    if !run.vanish_spans.is_empty() {
-                        if !run.has_protected_child
-                            && fallback_depth == 0
-                            && math_depth == 0
-                            && pr_change_depth == 0
-                        {
-                            patches.delete(ByteSpan {
+                    if !run.vanish_spans.is_empty()
+                        && !run.has_protected_child
+                        && fallback_depth == 0
+                        && math_depth == 0
+                        && pr_change_depth == 0
+                    {
+                        emit_or_defer(
+                            ByteSpan {
                                 start: run.start,
                                 end: ev_end,
-                            });
-                            stripped += 1;
-                        } else {
-                            for sp in run.vanish_spans {
-                                patches.delete(sp);
-                                stripped += 1;
-                            }
+                            },
+                            &mut run_stack,
+                        );
+                    } else {
+                        for sp in run.vanish_spans {
+                            emit_or_defer(sp, &mut run_stack);
+                        }
+                        for sp in run.pending_child_patches {
+                            emit_or_defer(sp, &mut run_stack);
                         }
                     }
                 }
@@ -868,7 +892,7 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
+                    .map(|a| (a.key.as_ref().to_string(), attr_str(&a)))
                     .collect();
                 if pred(&attrs) {
                     patches.delete(ByteSpan {
@@ -882,7 +906,7 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
+                    .map(|a| (a.key.as_ref().to_string(), attr_str(&a)))
                     .collect();
                 if pred(&attrs) {
                     pending_start = Some(ev_start);
@@ -929,7 +953,7 @@ pub fn find_duplicate_docpr_ids(
                     if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == "id" {
-                                let id = attr.value.trim().to_string();
+                                let id = attr_str(&attr).trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -944,7 +968,7 @@ pub fn find_duplicate_docpr_ids(
                     if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == "id" {
-                                let id = attr.value.trim().to_string();
+                                let id = attr_str(&attr).trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -989,7 +1013,7 @@ pub fn fix_duplicate_docpr_ids_in_parts(
     let duplicates_found = find_duplicate_docpr_ids(parts)?;
 
     let mut used_ids: BTreeSet<String> = BTreeSet::new();
-    let mut max_numeric_id = 0u64;
+    let mut max_u32_id = 0u32;
     for &(_, xml) in parts {
         let mut reader = Reader::from_str(xml);
         loop {
@@ -1001,10 +1025,10 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                 Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == "docPr" => {
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == "id" {
-                            let id = attr.value.trim().to_string();
+                            let id = attr_str(&attr).trim().to_string();
                             if !id.is_empty() {
-                                if let Ok(n) = id.parse::<u64>() {
-                                    max_numeric_id = max_numeric_id.max(n);
+                                if let Ok(n) = id.parse::<u32>() {
+                                    max_u32_id = max_u32_id.max(n);
                                 }
                                 used_ids.insert(id);
                             }
@@ -1018,7 +1042,7 @@ pub fn fix_duplicate_docpr_ids_in_parts(
 
     let mut total_docpr = 0usize;
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-    let mut next_id = max_numeric_id.saturating_add(1).max(1);
+    let mut next_id = max_u32_id.checked_add(1).unwrap_or(1).max(1);
     let mut updated_parts = Vec::new();
     let mut reassigned_count = 0usize;
 
@@ -1035,55 +1059,76 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                 .map_err(|e| ReviewError::Xml(e.to_string()))?;
             let ev_end = reader.buffer_position() as usize;
 
-            let is_docpr = match ev {
+            let decoded_id = match ev {
                 Event::Eof => break,
                 Event::Start(ref e) => {
                     if e.name().as_ref() == "mc:Fallback" {
                         fallback_depth += 1;
-                        false
+                        None
+                    } else if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
+                        total_docpr += 1;
+                        e.attributes()
+                            .flatten()
+                            .find(|a| a.key.local_name().as_ref() == "id")
+                            .map(|a| attr_str(&a).trim().to_string())
                     } else {
-                        fallback_depth == 0 && e.local_name().as_ref() == "docPr"
+                        None
                     }
                 }
-                Event::Empty(ref e) => fallback_depth == 0 && e.local_name().as_ref() == "docPr",
+                Event::Empty(ref e) => {
+                    if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
+                        total_docpr += 1;
+                        e.attributes()
+                            .flatten()
+                            .find(|a| a.key.local_name().as_ref() == "id")
+                            .map(|a| attr_str(&a).trim().to_string())
+                    } else {
+                        None
+                    }
+                }
                 Event::End(ref e) => {
                     if e.name().as_ref() == "mc:Fallback" {
                         fallback_depth = fallback_depth.saturating_sub(1);
                     }
-                    false
+                    None
                 }
-                _ => false,
+                _ => None,
             };
 
-            if !is_docpr {
+            if duplicates_found.is_empty() {
                 continue;
             }
-            total_docpr += 1;
-            if duplicates_found.is_empty() {
+            let Some(raw_id) = decoded_id else {
+                continue;
+            };
+            if raw_id.is_empty() || seen_ids.insert(raw_id) {
                 continue;
             }
 
             let tag = &xml[ev_start..ev_end];
             for attr in scan_tag_attributes(tag) {
                 if attr.name == "id" || attr.name.ends_with(":id") {
-                    let raw_id = tag[attr.val_start..attr.val_end].trim();
-                    if !raw_id.is_empty() && !seen_ids.insert(raw_id.to_string()) {
-                        while used_ids.contains(&next_id.to_string()) {
-                            next_id = next_id.saturating_add(1);
+                    let start_id = next_id;
+                    while used_ids.contains(&next_id.to_string()) {
+                        next_id = next_id.checked_add(1).unwrap_or(1).max(1);
+                        if next_id == start_id {
+                            return Err(ReviewError::Edit(
+                                "exhausted 32-bit wp:docPr id space".to_string(),
+                            ));
                         }
-                        let assigned = next_id.to_string();
-                        next_id = next_id.saturating_add(1);
-                        used_ids.insert(assigned.clone());
-                        seen_ids.insert(assigned.clone());
-                        patches.replace(
-                            ByteSpan {
-                                start: ev_start + attr.val_start,
-                                end: ev_start + attr.val_end,
-                            },
-                            assigned,
-                        );
-                        reassigned_count += 1;
                     }
+                    let assigned = next_id.to_string();
+                    next_id = next_id.checked_add(1).unwrap_or(1).max(1);
+                    used_ids.insert(assigned.clone());
+                    seen_ids.insert(assigned.clone());
+                    patches.replace(
+                        ByteSpan {
+                            start: ev_start + attr.val_start,
+                            end: ev_start + attr.val_end,
+                        },
+                        assigned,
+                    );
+                    reassigned_count += 1;
                     break;
                 }
             }
@@ -1125,9 +1170,35 @@ pub fn source_part_for_rels(rels_path: &str) -> Option<String> {
     }
 }
 
-/// Resolves a relationship `Target` relative to `owner_part` into a normalized archive path.
-pub fn resolve_rel_target(owner_part: &str, target: &str) -> String {
-    let no_frag = target.split('#').next().unwrap_or(target);
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn resolve_rel_target_no_frag(owner_part: &str, no_frag: &str) -> String {
     let clean = no_frag.replace('\\', "/");
     let mut segs: Vec<&str> = Vec::new();
     if !clean.starts_with('/') && !owner_part.is_empty() {
@@ -1151,6 +1222,18 @@ pub fn resolve_rel_target(owner_part: &str, target: &str) -> String {
     segs.join("/")
 }
 
+fn resolve_rel_target_raw(owner_part: &str, target: &str) -> String {
+    let no_frag = target.split('#').next().unwrap_or(target);
+    resolve_rel_target_no_frag(owner_part, no_frag)
+}
+
+/// Resolves a relationship `Target` relative to `owner_part` into a normalized archive path.
+pub fn resolve_rel_target(owner_part: &str, target: &str) -> String {
+    let no_frag = target.split('#').next().unwrap_or(target);
+    let decoded = percent_decode_uri(no_frag);
+    resolve_rel_target_no_frag(owner_part, &decoded)
+}
+
 /// Collects all relationship IDs (`r:id`, `r:embed`, `r:link`, `r:*`, `o:relid`) referenced in an XML part.
 pub fn collect_part_rel_ids(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
     let mut ids = BTreeSet::new();
@@ -1165,7 +1248,8 @@ pub fn collect_part_rel_ids(xml: &str) -> Result<BTreeSet<String>, ReviewError> 
                 for attr in e.attributes().flatten() {
                     let key = attr.key.as_ref();
                     if key.starts_with("r:") || key == "o:relid" {
-                        let trimmed = attr.value.trim();
+                        let decoded = attr_str(&attr);
+                        let trimmed = decoded.trim();
                         if !trimmed.is_empty() {
                             ids.insert(trimmed.to_string());
                         }
@@ -1224,13 +1308,14 @@ pub fn audit_media_references(
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             "Id" => {
-                                id = Some(attr.value.trim().to_string());
+                                id = Some(attr_str(&attr).trim().to_string());
                             }
                             "Target" => {
-                                target = Some(attr.value.trim().to_string());
+                                target = Some(attr_str(&attr).trim().to_string());
                             }
                             "TargetMode" => {
-                                is_external = attr.value.trim().eq_ignore_ascii_case("External");
+                                is_external =
+                                    attr_str(&attr).trim().eq_ignore_ascii_case("External");
                             }
                             _ => {}
                         }
@@ -1241,13 +1326,25 @@ pub fn audit_media_references(
                     let (Some(id), Some(target)) = (id, target) else {
                         continue;
                     };
-                    let resolved = resolve_rel_target(&owner_part, &target);
-                    if resolved.starts_with("word/media/") {
+                    let resolved_decoded = resolve_rel_target(&owner_part, &target);
+                    let resolved_raw = resolve_rel_target_raw(&owner_part, &target);
+                    if resolved_decoded.starts_with("word/media/")
+                        || resolved_raw.starts_with("word/media/")
+                    {
                         if live_rids.is_some_and(|set| set.contains(&id)) {
-                            if media_sizes.contains_key(&resolved) {
-                                referenced_media.insert(resolved);
+                            if media_sizes.contains_key(&resolved_decoded) {
+                                referenced_media.insert(resolved_decoded);
+                            } else if media_sizes.contains_key(&resolved_raw) {
+                                referenced_media.insert(resolved_raw);
                             }
                         } else {
+                            let resolved = if media_sizes.contains_key(&resolved_raw)
+                                && !media_sizes.contains_key(&resolved_decoded)
+                            {
+                                resolved_raw
+                            } else {
+                                resolved_decoded
+                            };
                             orphaned_media_rels.push((rels_path.to_string(), id, resolved));
                         }
                     }
@@ -1345,6 +1442,9 @@ pub fn is_ole_embedding_part(part_name: &str) -> bool {
 /// Returns `true` when `part_name` corresponds to a VBA macro, ActiveX control, or attached toolbar.
 pub fn is_macro_or_activex_part(part_name: &str) -> bool {
     let norm = normalize_archive_path(part_name).to_ascii_lowercase();
+    if norm.ends_with('/') {
+        return false;
+    }
     let base = norm.rsplit('/').next().unwrap_or(&norm);
     base == "vbaproject.bin"
         || base == "vbadata.xml"
@@ -1394,11 +1494,11 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     let mut is_external = false;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            "Id" => id = attr.value.trim().to_string(),
-            "Type" => rel_type = attr.value.trim().to_string(),
-            "Target" => target = attr.value.trim().to_string(),
+            "Id" => id = attr_str(&attr).trim().to_string(),
+            "Type" => rel_type = attr_str(&attr).trim().to_string(),
+            "Target" => target = attr_str(&attr).trim().to_string(),
             "TargetMode" => {
-                is_external = attr.value.trim().eq_ignore_ascii_case("External");
+                is_external = attr_str(&attr).trim().eq_ignore_ascii_case("External");
             }
             _ => {}
         }
@@ -1566,7 +1666,7 @@ pub fn audit_package_security(
                     if norm == "[Content_Types].xml" {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "ContentType" {
-                                let ct = attr.value.as_ref();
+                                let ct = attr_str(&attr);
                                 let lower = ct.to_ascii_lowercase();
                                 if lower.contains("vbaproject")
                                     || lower.contains("activex")
@@ -1576,7 +1676,7 @@ pub fn audit_package_security(
                                         kind: SecurityThreatKind::MacroOrActiveX,
                                         part: norm.clone(),
                                         rel_id: None,
-                                        target: Some(ct.to_string()),
+                                        target: Some(ct),
                                         detail: "macro-enabled or ActiveX ContentType declared"
                                             .to_string(),
                                     });
@@ -1585,7 +1685,7 @@ pub fn audit_package_security(
                         }
                     } else if norm == "word/settings.xml" && lname.as_ref() == "attachedTemplate" {
                         let r_id = e.attributes().flatten().find_map(|a| {
-                            (a.key.as_ref() == "r:id").then(|| a.value.trim().to_string())
+                            (a.key.as_ref() == "r:id").then(|| attr_str(&a).trim().to_string())
                         });
                         if let Some(ref id) = r_id {
                             saw_settings_template_rids.insert(id.clone());
@@ -1607,7 +1707,8 @@ pub fn audit_package_security(
                             if !is_rlink && !matches!(key, "r:embed" | "r:id" | "o:relid") {
                                 continue;
                             }
-                            let val = attr.value.trim();
+                            let decoded = attr_str(&attr);
+                            let val = decoded.trim();
                             if val.is_empty() {
                                 continue;
                             }
@@ -1797,8 +1898,9 @@ pub fn strip_security_rels_in_xml(
 }
 
 /// Strips `r:link` / external tracking-pixel attributes from `<a:blip>` and `<v:imagedata>`,
-/// unwraps `<w:hyperlink>` tags whose dangerous relationships were stripped (preserving inner runs),
-/// and strips `<w:control>` tags pointing to stripped ActiveX relationships via `PatchSet`.
+/// unwraps `<w:hyperlink>` tags and deletes `<a:hlinkClick>`/`<a:hlinkHover>` tags whose dangerous
+/// relationships were stripped (preserving inner runs of `<w:hyperlink>`), and strips `<w:control>`
+/// tags pointing to stripped ActiveX relationships via `PatchSet`.
 pub fn strip_security_refs_in_xml(
     xml: &str,
     tracking_rids: &BTreeSet<String>,
@@ -1811,8 +1913,10 @@ pub fn strip_security_refs_in_xml(
     let mut patches = PatchSet::new();
     let mut tracking_refs_stripped = 0usize;
     let mut other_refs_stripped = 0usize;
+    let mut depth = 0usize;
     let mut hyperlink_unwrap_stack: Vec<bool> = Vec::new();
-    let mut pending_control_start: Option<usize> = None;
+    let mut pending_control: Option<(usize, usize)> = None;
+    let mut pending_hlink: Option<(usize, usize)> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1825,11 +1929,17 @@ pub fn strip_security_refs_in_xml(
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_start = matches!(ev, Event::Start(_));
+                if is_start {
+                    depth += 1;
+                }
+                if pending_control.is_some() || pending_hlink.is_some() {
+                    continue;
+                }
                 let lname = e.local_name();
                 if lname.as_ref() == "hyperlink" {
                     let unwrap = e.attributes().flatten().any(|a| {
                         a.key.as_ref() == "r:id"
-                            && dangerous_hyperlink_rids.contains(a.value.trim())
+                            && dangerous_hyperlink_rids.contains(attr_str(&a).trim())
                     });
                     if unwrap {
                         patches.delete(ByteSpan {
@@ -1841,14 +1951,31 @@ pub fn strip_security_refs_in_xml(
                     if is_start {
                         hyperlink_unwrap_stack.push(unwrap);
                     }
+                } else if matches!(lname.as_ref(), "hlinkClick" | "hlinkHover")
+                    && !dangerous_hyperlink_rids.is_empty()
+                {
+                    let matches_hlink = e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "r:id"
+                            && dangerous_hyperlink_rids.contains(attr_str(&a).trim())
+                    });
+                    if matches_hlink {
+                        if is_start {
+                            pending_hlink = Some((ev_start, depth));
+                        } else {
+                            patches.delete(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                            other_refs_stripped += 1;
+                        }
+                    }
                 } else if lname.as_ref() == "control" && !control_rids.is_empty() {
-                    let matches_control = e
-                        .attributes()
-                        .flatten()
-                        .any(|a| a.key.as_ref() == "r:id" && control_rids.contains(a.value.trim()));
+                    let matches_control = e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "r:id" && control_rids.contains(attr_str(&a).trim())
+                    });
                     if matches_control {
                         if is_start {
-                            pending_control_start = Some(ev_start);
+                            pending_control = Some((ev_start, depth));
                         } else {
                             patches.delete(ByteSpan {
                                 start: ev_start,
@@ -1858,12 +1985,21 @@ pub fn strip_security_refs_in_xml(
                         }
                     }
                 } else if matches!(lname.as_ref(), "blip" | "imagedata") {
+                    let decoded_attrs: Vec<(String, String)> = e
+                        .attributes()
+                        .flatten()
+                        .map(|a| (a.key.as_ref().to_string(), attr_str(&a)))
+                        .collect();
                     let tag = &xml[ev_start..ev_end];
                     for attr in scan_tag_attributes(tag) {
-                        let val = &tag[attr.val_start..attr.val_end];
+                        let decoded_val = decoded_attrs
+                            .iter()
+                            .find(|(k, _)| k == attr.name)
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or(&tag[attr.val_start..attr.val_end]);
                         let remove = (strip_r_link && attr.name == "r:link")
                             || (matches!(attr.name, "r:embed" | "r:id" | "o:relid")
-                                && tracking_rids.contains(val.trim()));
+                                && tracking_rids.contains(decoded_val.trim()));
                         if remove {
                             patches.delete(ByteSpan {
                                 start: ev_start + attr.ws_start,
@@ -1876,19 +2012,27 @@ pub fn strip_security_refs_in_xml(
             }
             Event::End(ref e) => {
                 let lname = e.local_name();
-                if lname.as_ref() == "hyperlink" {
+                if let Some((start, ctrl_depth)) = pending_control {
+                    if depth == ctrl_depth && lname.as_ref() == "control" {
+                        patches.delete(ByteSpan { start, end: ev_end });
+                        other_refs_stripped += 1;
+                        pending_control = None;
+                    }
+                } else if let Some((start, hl_depth)) = pending_hlink {
+                    if depth == hl_depth && matches!(lname.as_ref(), "hlinkClick" | "hlinkHover") {
+                        patches.delete(ByteSpan { start, end: ev_end });
+                        other_refs_stripped += 1;
+                        pending_hlink = None;
+                    }
+                } else if lname.as_ref() == "hyperlink" {
                     if hyperlink_unwrap_stack.pop() == Some(true) {
                         patches.delete(ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         });
                     }
-                } else if lname.as_ref() == "control" {
-                    if let Some(start) = pending_control_start.take() {
-                        patches.delete(ByteSpan { start, end: ev_end });
-                        other_refs_stripped += 1;
-                    }
                 }
+                depth = depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -1935,12 +2079,20 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
                     "Default" => "Default",
                     _ => continue,
                 };
+                let Some(decoded_ct) = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == "ContentType")
+                    .map(|a| attr_str(&a))
+                else {
+                    continue;
+                };
                 let tag = &ct_xml[ev_start..ev_end];
                 for attr in scan_tag_attributes(tag) {
                     if attr.name != "ContentType" {
                         continue;
                     }
-                    let val = &tag[attr.val_start..attr.val_end];
+                    let val = decoded_ct.as_str();
                     let lower = val.to_ascii_lowercase();
                     if lower.contains("vbaproject") || lower.contains("activex") {
                         if is_start {

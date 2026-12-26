@@ -21,7 +21,7 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:p><w:r><w:t xml:space="preserve">Alpha </w:t></w:r><w:r><w:t>x</w:t><w:noBreakHyphen/><w:t>y</w:t></w:r><w:r><w:sym w:font="Symbol" w:char="F061"/></w:r><w:r><w:t xml:space="preserve"> beta</w:t></w:r></w:p>"#,
-            r#"<w:p><w:hyperlink><w:r><w:t>link</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> target</w:t></w:r></w:p>"#,
+            r#"<w:p><w:hyperlink w:anchor="top"><w:r><w:t>link</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> target</w:t></w:r></w:p>"#,
             r#"<w:p><w:moveFrom w:id="9" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>target</w:t></w:r></w:moveFrom><w:r><w:t xml:space="preserve"> live target</w:t></w:r></w:p>"#,
             r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
         ),
@@ -85,7 +85,7 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
     assert!(after_xml.contains(r#"<w:sym w:font="Symbol" w:char="F061"/>"#));
     assert!(after_xml.contains("gamma"));
     assert!(
-        after_xml.contains("<w:hyperlink>")
+        after_xml.contains(r#"<w:hyperlink w:anchor="top">"#)
             && after_xml.contains("<w:t>url</w:t></w:r></w:hyperlink>")
             && after_xml
                 .contains(r#"</w:hyperlink><w:r><w:t xml:space="preserve"> target</w:t></w:r>"#)
