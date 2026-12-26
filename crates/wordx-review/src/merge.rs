@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -186,8 +186,14 @@ struct MergeState {
     max_abs_num_id: u64,
     max_num_id: u64,
     base_footnotes_xml: Option<String>,
+    base_footnotes_rels_xml: Option<String>,
+    base_footnotes_rels_dirty: bool,
+    max_fn_rid: usize,
     max_footnote_id: i64,
     base_endnotes_xml: Option<String>,
+    base_endnotes_rels_xml: Option<String>,
+    base_endnotes_rels_dirty: bool,
+    max_en_rid: usize,
     max_endnote_id: i64,
     max_bookmark_id: i64,
     used_bookmark_names: HashSet<String>,
@@ -694,14 +700,22 @@ fn allocate_unique_hf_path(
 }
 
 fn sync_root_xmlns(base_doc_xml: &str, part_doc_xml: &str) -> Result<String, ReviewError> {
-    let Some((b_start, b_end)) = find_root_open_tag_span(base_doc_xml) else {
-        return Ok(base_doc_xml.to_string());
+    sync_root_xmlns_for_tag(base_doc_xml, part_doc_xml, "w:document")
+}
+
+fn sync_root_xmlns_for_tag(
+    base_xml: &str,
+    part_xml: &str,
+    root_tag: &str,
+) -> Result<String, ReviewError> {
+    let Some((b_start, b_end)) = find_named_root_open_tag_span(base_xml, root_tag) else {
+        return Ok(base_xml.to_string());
     };
-    let Some((p_start, p_end)) = find_root_open_tag_span(part_doc_xml) else {
-        return Ok(base_doc_xml.to_string());
+    let Some((p_start, p_end)) = find_named_root_open_tag_span(part_xml, root_tag) else {
+        return Ok(base_xml.to_string());
     };
-    let base_tag = &base_doc_xml[b_start..b_end];
-    let part_tag = &part_doc_xml[p_start..p_end];
+    let base_tag = &base_xml[b_start..b_end];
+    let part_tag = &part_xml[p_start..p_end];
 
     let mut base_xmlns: HashSet<String> = HashSet::new();
     for attr in scan_tag_attributes(base_tag) {
@@ -724,7 +738,7 @@ fn sync_root_xmlns(base_doc_xml: &str, part_doc_xml: &str) -> Result<String, Rev
     }
 
     if missing.is_empty() {
-        return Ok(base_doc_xml.to_string());
+        return Ok(base_xml.to_string());
     }
 
     let insert_at = if base_tag.ends_with("/>") {
@@ -732,23 +746,25 @@ fn sync_root_xmlns(base_doc_xml: &str, part_doc_xml: &str) -> Result<String, Rev
     } else {
         b_end - 1
     };
-    let mut out = String::with_capacity(base_doc_xml.len() + missing.len());
-    out.push_str(&base_doc_xml[..insert_at]);
+    let mut out = String::with_capacity(base_xml.len() + missing.len());
+    out.push_str(&base_xml[..insert_at]);
     out.push_str(&missing);
-    out.push_str(&base_doc_xml[insert_at..]);
+    out.push_str(&base_xml[insert_at..]);
     verify_well_formed_xml(&out)?;
     Ok(out)
 }
 
 pub(crate) fn find_root_open_tag_span(xml: &str) -> Option<(usize, usize)> {
+    find_named_root_open_tag_span(xml, "w:document")
+}
+
+fn find_named_root_open_tag_span(xml: &str, root_tag: &str) -> Option<(usize, usize)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     loop {
         let ev_start = reader.buffer_position() as usize;
         match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == "w:document" =>
-            {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == root_tag => {
                 let ev_end = reader.buffer_position() as usize;
                 return Some((ev_start, ev_end));
             }
@@ -1313,6 +1329,64 @@ fn remap_style_xml(
     Ok(patches.apply(raw_xml)?)
 }
 
+struct InstrRunSpan {
+    content_span: ByteSpan,
+    decoded: String,
+}
+
+struct ActiveField {
+    in_instr_phase: bool,
+    runs: Vec<InstrRunSpan>,
+}
+
+fn prescan_bookmark_names(
+    fragments: &[&str],
+    state: &mut MergeState,
+) -> Result<HashMap<String, String>, ReviewError> {
+    let mut bm_name_map: HashMap<String, String> = HashMap::new();
+    let mut kept_in_part: HashSet<String> = HashSet::new();
+    for xml in fragments {
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(false);
+        loop {
+            match reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?
+            {
+                Event::Eof => break,
+                Event::Start(ref e) | Event::Empty(ref e)
+                    if e.name().as_ref() == "w:bookmarkStart" =>
+                {
+                    if let Some(decoded) = read_attr_unescaped(e, "w:name") {
+                        if decoded.is_empty()
+                            || bm_name_map.contains_key(&decoded)
+                            || kept_in_part.contains(&decoded)
+                        {
+                            continue;
+                        }
+                        if !state.used_bookmark_names.contains(&decoded) {
+                            state.used_bookmark_names.insert(decoded.clone());
+                            kept_in_part.insert(decoded);
+                        } else {
+                            let mut k = 1usize;
+                            let candidate = loop {
+                                let c = format!("{decoded}_m{k}");
+                                if state.used_bookmark_names.insert(c.clone()) {
+                                    break c;
+                                }
+                                k += 1;
+                            };
+                            bm_name_map.insert(decoded, candidate);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(bm_name_map)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn remap_xml_fragment(
     xml: &str,
@@ -1322,6 +1396,7 @@ fn remap_xml_fragment(
     style_id_map: &HashMap<String, String>,
     footnote_id_map: &HashMap<i64, i64>,
     endnote_id_map: &HashMap<i64, i64>,
+    bm_name_map: &HashMap<String, String>,
     note_self_id: Option<(&'static str, i64)>,
 ) -> Result<(String, RemapStats), ReviewError> {
     let mut reader = Reader::from_str(xml);
@@ -1329,11 +1404,12 @@ fn remap_xml_fragment(
 
     let mut patches = PatchSet::new();
     let mut bm_id_map: HashMap<String, String> = HashMap::new();
-    let mut bm_name_map: HashMap<String, String> = HashMap::new();
     let mut docpr_id_map: HashMap<String, String> = HashMap::new();
     let mut rev_id_map: HashMap<String, String> = HashMap::new();
-    let mut instr_spans: Vec<ByteSpan> = Vec::new();
+    let mut field_stack: Vec<ActiveField> = Vec::new();
     let mut in_instr_text = false;
+    let mut cur_instr_content_start = 0usize;
+    let mut cur_instr_decoded = String::new();
     let mut stats = RemapStats::default();
 
     loop {
@@ -1345,15 +1421,34 @@ fn remap_xml_fragment(
 
         match ev {
             Event::Eof => break,
-            Event::Text(_) if in_instr_text => {
-                instr_spans.push(ByteSpan {
-                    start: ev_start,
-                    end: ev_end,
-                });
+            Event::Text(ref e) if in_instr_text => {
+                cur_instr_decoded.push_str(&e.xml10_content());
+            }
+            Event::GeneralRef(ref e) if in_instr_text => {
+                if let Ok(decoded) = wordx_span::decode_general_ref(e) {
+                    cur_instr_decoded.push_str(&decoded);
+                }
             }
             Event::End(ref e) => {
-                if e.name().as_ref() == "w:instrText" {
+                if e.name().as_ref() == "w:instrText" && in_instr_text {
                     in_instr_text = false;
+                    let decoded = std::mem::take(&mut cur_instr_decoded);
+                    if !decoded.is_empty() && ev_start >= cur_instr_content_start {
+                        let span = InstrRunSpan {
+                            content_span: ByteSpan {
+                                start: cur_instr_content_start,
+                                end: ev_start,
+                            },
+                            decoded,
+                        };
+                        if let Some(top) = field_stack.last_mut() {
+                            if top.in_instr_phase {
+                                top.runs.push(span);
+                            }
+                        } else if !bm_name_map.is_empty() {
+                            rewrite_field_runs(&[span], bm_name_map, &mut patches);
+                        }
+                    }
                 }
             }
             Event::Start(ref e) | Event::Empty(ref e) => {
@@ -1362,6 +1457,28 @@ fn remap_xml_fragment(
                 let local = e.local_name().as_ref().to_string();
                 if qn == "w:instrText" && !is_empty {
                     in_instr_text = true;
+                    cur_instr_content_start = ev_end;
+                    cur_instr_decoded.clear();
+                } else if qn == "w:fldChar" {
+                    match read_attr_unescaped(e, "w:fldCharType").as_deref() {
+                        Some("begin") => field_stack.push(ActiveField {
+                            in_instr_phase: true,
+                            runs: Vec::new(),
+                        }),
+                        Some("separate") => {
+                            if let Some(top) = field_stack.last_mut() {
+                                top.in_instr_phase = false;
+                            }
+                        }
+                        Some("end") => {
+                            if let Some(finished) = field_stack.pop() {
+                                if !bm_name_map.is_empty() {
+                                    rewrite_field_runs(&finished.runs, bm_name_map, &mut patches);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
 
                 let tag = &xml[ev_start..ev_end];
@@ -1407,26 +1524,10 @@ fn remap_xml_fragment(
                             } else if attr.name == "w:name" {
                                 let decoded = read_attr_unescaped(e, "w:name")
                                     .unwrap_or_else(|| raw_val.to_string());
-                                let target_name = if let Some(existing) = bm_name_map.get(&decoded)
-                                {
-                                    existing.clone()
-                                } else if !state.used_bookmark_names.contains(&decoded) {
-                                    state.used_bookmark_names.insert(decoded.clone());
-                                    decoded.clone()
-                                } else {
-                                    let mut k = 1usize;
-                                    let candidate = loop {
-                                        let c = format!("{decoded}_m{k}");
-                                        if state.used_bookmark_names.insert(c.clone()) {
-                                            break c;
-                                        }
-                                        k += 1;
-                                    };
-                                    bm_name_map.insert(decoded.clone(), candidate.clone());
-                                    candidate
-                                };
-                                if target_name != decoded {
-                                    patches.replace(val_span, escape_xml_attr(&target_name));
+                                if let Some(target_name) = bm_name_map.get(&decoded) {
+                                    if target_name != &decoded {
+                                        patches.replace(val_span, escape_xml_attr(target_name));
+                                    }
                                 }
                             }
                         }
@@ -1447,6 +1548,17 @@ fn remap_xml_fragment(
                                 .unwrap_or_else(|| raw_val.to_string());
                             if let Some(new_anchor) = bm_name_map.get(&decoded) {
                                 patches.replace(val_span, escape_xml_attr(new_anchor));
+                            }
+                        }
+                        "w:fldSimple" if attr.name == "w:instr" => {
+                            if !bm_name_map.is_empty() {
+                                let decoded = read_attr_unescaped(e, "w:instr")
+                                    .unwrap_or_else(|| raw_val.to_string());
+                                if let Some(updated_instr) =
+                                    rewrite_bookmark_instr(&decoded, bm_name_map)
+                                {
+                                    patches.replace(val_span, escape_xml_attr(&updated_instr));
+                                }
                             }
                         }
                         "w:footnoteReference" if attr.name == "w:id" => {
@@ -1503,51 +1615,170 @@ fn remap_xml_fragment(
     }
 
     if !bm_name_map.is_empty() {
-        for span in instr_spans {
-            let txt = span.slice(xml);
-            if let Some(updated_txt) = rewrite_bookmark_instr(txt, &bm_name_map) {
-                patches.replace(span, updated_txt);
-            }
+        while let Some(unclosed) = field_stack.pop() {
+            rewrite_field_runs(&unclosed.runs, bm_name_map, &mut patches);
         }
     }
 
     Ok((patches.apply(xml)?, stats))
 }
 
-fn rewrite_bookmark_instr(txt: &str, bm_name_map: &HashMap<String, String>) -> Option<String> {
-    let trimmed = txt.trim_start();
-    let is_ref_field = trimmed.starts_with("REF ")
-        || trimmed.starts_with("PAGEREF ")
-        || trimmed.starts_with("NOTEREF ");
-    if !is_ref_field {
-        return None;
-    }
-    let mut changed = false;
-    let mut out = String::with_capacity(txt.len());
+struct FieldToken<'a> {
+    unquoted: &'a str,
+    val_start: usize,
+    val_end: usize,
+    is_quoted: bool,
+}
+
+fn scan_field_tokens(instr: &str) -> Vec<FieldToken<'_>> {
+    let bytes = instr.as_bytes();
+    let mut tokens = Vec::new();
     let mut i = 0usize;
-    let bytes = txt.as_bytes();
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let val_start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
                 i += 1;
             }
-            out.push_str(&txt[start..i]);
+            let val_end = i;
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            tokens.push(FieldToken {
+                unquoted: &instr[val_start..val_end],
+                val_start,
+                val_end,
+                is_quoted: true,
+            });
         } else {
             let start = i;
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            let tok = &txt[start..i];
-            if let Some(mapped) = bm_name_map.get(tok) {
-                out.push_str(mapped);
-                changed = true;
-            } else {
-                out.push_str(tok);
-            }
+            tokens.push(FieldToken {
+                unquoted: &instr[start..i],
+                val_start: start,
+                val_end: i,
+                is_quoted: false,
+            });
         }
     }
-    if changed { Some(out) } else { None }
+    tokens
+}
+
+fn find_bookmark_target_span(instr: &str) -> Option<(usize, usize, &str)> {
+    let tokens = scan_field_tokens(instr);
+    let first = tokens.first()?;
+    if first.is_quoted {
+        return None;
+    }
+    if first.unquoted.eq_ignore_ascii_case("REF")
+        || first.unquoted.eq_ignore_ascii_case("PAGEREF")
+        || first.unquoted.eq_ignore_ascii_case("NOTEREF")
+    {
+        for tok in tokens.iter().skip(1) {
+            if !tok.is_quoted && tok.unquoted.starts_with('\\') {
+                continue;
+            }
+            if !tok.unquoted.is_empty() {
+                return Some((tok.val_start, tok.val_end, tok.unquoted));
+            }
+        }
+        None
+    } else if first.unquoted.eq_ignore_ascii_case("HYPERLINK") {
+        let mut iter = tokens.iter().skip(1);
+        while let Some(tok) = iter.next() {
+            if !tok.is_quoted && tok.unquoted.eq_ignore_ascii_case("\\l") {
+                if let Some(target) = iter.next() {
+                    if (target.is_quoted || !target.unquoted.starts_with('\\'))
+                        && !target.unquoted.is_empty()
+                    {
+                        return Some((target.val_start, target.val_end, target.unquoted));
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn rewrite_bookmark_instr(txt: &str, bm_name_map: &HashMap<String, String>) -> Option<String> {
+    let (start, end, target) = find_bookmark_target_span(txt)?;
+    let mapped = bm_name_map.get(target)?;
+    if mapped == target {
+        return None;
+    }
+    let prefix = txt.get(..start)?;
+    let suffix = txt.get(end..)?;
+    Some(format!("{prefix}{mapped}{suffix}"))
+}
+
+fn rewrite_field_runs(
+    runs: &[InstrRunSpan],
+    bm_name_map: &HashMap<String, String>,
+    patches: &mut PatchSet,
+) {
+    if runs.is_empty() || bm_name_map.is_empty() {
+        return;
+    }
+    let mut full_instr = String::new();
+    let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for run in runs {
+        let start = full_instr.len();
+        full_instr.push_str(&run.decoded);
+        offsets.push((start, full_instr.len()));
+    }
+    let Some((t_start, t_end, old_name)) = find_bookmark_target_span(&full_instr) else {
+        return;
+    };
+    let Some(new_name) = bm_name_map.get(old_name) else {
+        return;
+    };
+    if new_name == old_name {
+        return;
+    }
+    let matching: Vec<usize> = offsets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(r_start, r_end))| (r_end > t_start && r_start < t_end).then_some(idx))
+        .collect();
+    let (Some(&first_idx), Some(&last_idx)) = (matching.first(), matching.last()) else {
+        return;
+    };
+    for &idx in &matching {
+        let (r_start, _) = offsets[idx];
+        let run = &runs[idx];
+        let local_prefix = if t_start > r_start {
+            run.decoded.get(..(t_start - r_start)).unwrap_or("")
+        } else {
+            ""
+        };
+        let local_suffix = if t_end < offsets[idx].1 {
+            run.decoded.get((t_end - r_start)..).unwrap_or("")
+        } else {
+            ""
+        };
+        let updated = if idx == first_idx && idx == last_idx {
+            format!("{local_prefix}{new_name}{local_suffix}")
+        } else if idx == first_idx {
+            format!("{local_prefix}{new_name}")
+        } else if idx == last_idx {
+            local_suffix.to_string()
+        } else {
+            String::new()
+        };
+        patches.replace(run.content_span, wordx_span::escape_xml_text(&updated));
+    }
 }
 
 fn count_top_level_elements(fragment: &str) -> Result<usize, ReviewError> {
@@ -1703,6 +1934,76 @@ fn copy_related_part_with_deps<P: MergePackageRead, B: MergePackageWrite>(
     Ok(dest_part)
 }
 
+struct RelCopyCtx<'a, P: MergePackageRead, B: MergePackageWrite> {
+    part_pkg: &'a P,
+    base_pkg: &'a mut B,
+    part_ct: &'a PartContentTypes,
+    existing_entries: &'a mut BTreeSet<String>,
+    base_ct_xml: &'a mut String,
+    copied_parts: &'a mut HashMap<String, String>,
+    media_copied: &'a mut usize,
+}
+
+fn copy_single_rel_for_part<P: MergePackageRead, B: MergePackageWrite>(
+    ctx: &mut RelCopyCtx<'_, P, B>,
+    rel: &RelRecord,
+    owner_part_path: &str,
+    dest_owner_part_path: &str,
+    max_id: &mut usize,
+) -> Result<Option<(String, String)>, ReviewError> {
+    if rel
+        .target_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+    {
+        *max_id += 1;
+        let new_rid = format!("rId{}", *max_id);
+        let tag = format!(
+            r#"<Relationship Id="{}" Type="{}" Target="{}" TargetMode="External"/>"#,
+            escape_xml_attr(&new_rid),
+            escape_xml_attr(&rel.rel_type),
+            escape_xml_attr(&rel.target),
+        );
+        return Ok(Some((tag, new_rid)));
+    }
+    if rel.target.starts_with('#') {
+        *max_id += 1;
+        let new_rid = format!("rId{}", *max_id);
+        let tag = format!(
+            r#"<Relationship Id="{}" Type="{}" Target="{}"/>"#,
+            escape_xml_attr(&new_rid),
+            escape_xml_attr(&rel.rel_type),
+            escape_xml_attr(&rel.target),
+        );
+        return Ok(Some((tag, new_rid)));
+    }
+    let resolved = resolve_rel_target(owner_part_path, &rel.target);
+    if !ctx.part_pkg.has_part(&resolved) {
+        return Ok(None);
+    }
+    let dest_part = copy_related_part_with_deps(
+        ctx.part_pkg,
+        ctx.base_pkg,
+        &resolved,
+        &rel.rel_type,
+        ctx.part_ct,
+        ctx.existing_entries,
+        ctx.base_ct_xml,
+        ctx.copied_parts,
+        ctx.media_copied,
+    )?;
+    let rel_target = relative_rel_target(dest_owner_part_path, &dest_part);
+    *max_id += 1;
+    let new_rid = format!("rId{}", *max_id);
+    let tag = format!(
+        r#"<Relationship Id="{}" Type="{}" Target="{}"/>"#,
+        escape_xml_attr(&new_rid),
+        escape_xml_attr(&rel.rel_type),
+        escape_xml_attr(&rel_target),
+    );
+    Ok(Some((tag, new_rid)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_media_and_rels_for_xml_part<P: MergePackageRead, B: MergePackageWrite>(
     part_pkg: &P,
@@ -1729,49 +2030,28 @@ fn copy_media_and_rels_for_xml_part<P: MergePackageRead, B: MergePackageWrite>(
     let mut new_tags = Vec::new();
     let mut rid_map = HashMap::new();
     let mut media_copied = 0usize;
+    let mut ctx = RelCopyCtx {
+        part_pkg,
+        base_pkg,
+        part_ct,
+        existing_entries,
+        base_ct_xml,
+        copied_parts,
+        media_copied: &mut media_copied,
+    };
 
     for rel in rels {
         if !used_rids.contains(&rel.id) {
             continue;
         }
-        if rel
-            .target_mode
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
-        {
-            max_id += 1;
-            let new_rid = format!("rId{max_id}");
-            new_tags.push(format!(
-                r#"<Relationship Id="{}" Type="{}" Target="{}" TargetMode="External"/>"#,
-                escape_xml_attr(&new_rid),
-                escape_xml_attr(&rel.rel_type),
-                escape_xml_attr(&rel.target),
-            ));
-            rid_map.insert(rel.id, new_rid);
-            continue;
-        }
-        let resolved = resolve_rel_target(owner_part_path, &rel.target);
-        if part_pkg.has_part(&resolved) {
-            let dest_part = copy_related_part_with_deps(
-                part_pkg,
-                base_pkg,
-                &resolved,
-                &rel.rel_type,
-                part_ct,
-                existing_entries,
-                base_ct_xml,
-                copied_parts,
-                &mut media_copied,
-            )?;
-            let rel_target = relative_rel_target(dest_owner_part_path, &dest_part);
-            max_id += 1;
-            let new_rid = format!("rId{max_id}");
-            new_tags.push(format!(
-                r#"<Relationship Id="{}" Type="{}" Target="{}"/>"#,
-                escape_xml_attr(&new_rid),
-                escape_xml_attr(&rel.rel_type),
-                escape_xml_attr(&rel_target),
-            ));
+        if let Some((tag, new_rid)) = copy_single_rel_for_part(
+            &mut ctx,
+            &rel,
+            owner_part_path,
+            dest_owner_part_path,
+            &mut max_id,
+        )? {
+            new_tags.push(tag);
             rid_map.insert(rel.id, new_rid);
         }
     }
@@ -1781,6 +2061,216 @@ fn copy_media_and_rels_for_xml_part<P: MergePackageRead, B: MergePackageWrite>(
         new_tags.concat()
     );
     Ok((xml, rid_map, media_copied))
+}
+
+fn merge_notes_rels<P: MergePackageRead, B: MergePackageWrite>(
+    ctx: &mut RelCopyCtx<'_, P, B>,
+    kind: NoteKind,
+    used_rids: &BTreeSet<String>,
+    base_notes_rels_xml: &mut Option<String>,
+    base_notes_rels_dirty: &mut bool,
+    max_note_rid: &mut usize,
+    rels_remapped: &mut usize,
+) -> Result<HashMap<String, String>, ReviewError> {
+    let owner_part = kind.part_path();
+    let rels_part = rels_path_for_part(owner_part);
+    if used_rids.is_empty() || !ctx.part_pkg.has_part(&rels_part) {
+        return Ok(HashMap::new());
+    }
+    let src_rels_xml = ctx.part_pkg.read_part_string(&rels_part)?;
+    let rels = parse_rels(&src_rels_xml)?;
+    let mut appended_tags = Vec::new();
+    let mut rid_map = HashMap::new();
+    for rel in rels {
+        if !used_rids.contains(&rel.id) {
+            continue;
+        }
+        if let Some((tag, new_rid)) =
+            copy_single_rel_for_part(ctx, &rel, owner_part, owner_part, max_note_rid)?
+        {
+            appended_tags.push(tag);
+            rid_map.insert(rel.id, new_rid);
+            *rels_remapped += 1;
+        }
+    }
+    if !appended_tags.is_empty() {
+        let cur_rels = base_notes_rels_xml.get_or_insert_with(|| {
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+        });
+        *cur_rels = append_rels_entries(cur_rels, &appended_tags)?;
+        *base_notes_rels_dirty = true;
+    }
+    Ok(rid_map)
+}
+
+struct NoteRemapMaps<'a> {
+    num_id_map: &'a HashMap<u64, u64>,
+    style_id_map: &'a HashMap<String, String>,
+    bm_name_map: &'a HashMap<String, String>,
+}
+
+fn materialize_merged_notes<P: MergePackageRead, B: MergePackageWrite>(
+    part_pkg: &P,
+    base_pkg: &mut B,
+    kind: NoteKind,
+    notes: &SelectedNotes,
+    note_id_map: &HashMap<i64, i64>,
+    maps: &NoteRemapMaps<'_>,
+    part_ct: &PartContentTypes,
+    state: &mut MergeState,
+    copied_parts: &mut HashMap<String, String>,
+    media_copied: &mut usize,
+    rels_remapped: &mut usize,
+) -> Result<(), ReviewError> {
+    let (base_notes_rels_xml, base_notes_rels_dirty, max_note_rid) = match kind {
+        NoteKind::Footnote => (
+            &mut state.base_footnotes_rels_xml,
+            &mut state.base_footnotes_rels_dirty,
+            &mut state.max_fn_rid,
+        ),
+        NoteKind::Endnote => (
+            &mut state.base_endnotes_rels_xml,
+            &mut state.base_endnotes_rels_dirty,
+            &mut state.max_en_rid,
+        ),
+    };
+    let note_rid_map = {
+        let mut ctx = RelCopyCtx {
+            part_pkg,
+            base_pkg,
+            part_ct,
+            existing_entries: &mut state.existing_entries,
+            base_ct_xml: &mut state.base_ct_xml,
+            copied_parts,
+            media_copied,
+        };
+        merge_notes_rels(
+            &mut ctx,
+            kind,
+            &notes.used_rids,
+            base_notes_rels_xml,
+            base_notes_rels_dirty,
+            max_note_rid,
+            rels_remapped,
+        )?
+    };
+    let (note_tag, root_tag, close_tag) = match kind {
+        NoteKind::Footnote => ("w:footnote", "w:footnotes", "</w:footnotes>"),
+        NoteKind::Endnote => ("w:endnote", "w:endnotes", "</w:endnotes>"),
+    };
+    let empty_notes: HashMap<i64, i64> = HashMap::new();
+    let mut appended = Vec::with_capacity(notes.entries.len());
+    for (old_id, clean_note) in &notes.entries {
+        if let Some(&new_id) = note_id_map.get(old_id) {
+            let (remapped_note, _) = remap_xml_fragment(
+                clean_note,
+                state,
+                &note_rid_map,
+                maps.num_id_map,
+                maps.style_id_map,
+                &empty_notes,
+                &empty_notes,
+                maps.bm_name_map,
+                Some((note_tag, new_id)),
+            )?;
+            appended.push(remapped_note);
+        }
+    }
+    if appended.is_empty() {
+        return Ok(());
+    }
+    let existing = match kind {
+        NoteKind::Footnote => &state.base_footnotes_xml,
+        NoteKind::Endnote => &state.base_endnotes_xml,
+    };
+    let cur = ensure_base_notes_part(
+        existing,
+        kind,
+        &mut state.base_ct_xml,
+        &mut state.base_rels_xml,
+        &mut state.max_rid,
+    )?;
+    let synced = sync_root_xmlns_for_tag(&cur, &notes.src_xml, root_tag)?;
+    let updated = insert_before_closing_tag(&synced, close_tag, &appended.concat())?;
+    match kind {
+        NoteKind::Footnote => state.base_footnotes_xml = Some(updated),
+        NoteKind::Endnote => state.base_endnotes_xml = Some(updated),
+    }
+    Ok(())
+}
+
+struct SelectedNotes {
+    src_xml: String,
+    entries: Vec<(i64, String)>,
+    used_rids: BTreeSet<String>,
+    style_ids: BTreeSet<String>,
+    num_ids: BTreeSet<u64>,
+}
+
+fn collect_selected_notes<P: MergePackageRead>(
+    part_pkg: &P,
+    kind: NoteKind,
+    used_ids: &BTreeSet<i64>,
+) -> Result<Option<SelectedNotes>, ReviewError> {
+    let part_path = kind.part_path();
+    if used_ids.is_empty() || !part_pkg.has_part(part_path) {
+        return Ok(None);
+    }
+    let src_xml = part_pkg.read_part_string(part_path)?;
+    let mut entries = Vec::new();
+    let mut used_rids = BTreeSet::new();
+    let mut style_ids = BTreeSet::new();
+    let mut num_ids = BTreeSet::new();
+    for note in parse_notes_entries(&src_xml, kind)? {
+        if note.id > 0 && used_ids.contains(&note.id) {
+            let clean_note = strip_orphan_comment_markers(&note.raw_xml)?;
+            let mut note_usage = PartUsage::default();
+            collect_fragment_usage(&clean_note, &mut note_usage)?;
+            style_ids.extend(note_usage.style_ids);
+            num_ids.extend(note_usage.num_ids);
+            used_rids.extend(note_usage.rids);
+            entries.push((note.id, clean_note));
+        }
+    }
+    if entries.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(SelectedNotes {
+            src_xml,
+            entries,
+            used_rids,
+            style_ids,
+            num_ids,
+        }))
+    }
+}
+
+fn find_insert_before_tags(
+    xml: &str,
+    stop_tags: &[&str],
+    closing_tag: &str,
+) -> Result<usize, ReviewError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                if stop_tags.contains(&e.name().as_ref()) {
+                    return Ok(ev_start);
+                }
+            }
+            Event::End(ref e) if e.name().as_ref() == closing_tag => {
+                return Ok(ev_start);
+            }
+            _ => {}
+        }
+    }
+    Err(ReviewError::Xml(format!("missing </{closing_tag}>")))
 }
 
 fn ensure_base_notes_part(
@@ -1891,6 +2381,17 @@ fn init_merge_state<B: MergePackageWrite>(
             max_footnote_id = max_footnote_id.max(n.id);
         }
     }
+    let base_footnotes_rels_xml = if base_pkg.has_part("word/_rels/footnotes.xml.rels") {
+        Some(base_pkg.read_part_string("word/_rels/footnotes.xml.rels")?)
+    } else {
+        None
+    };
+    let max_fn_rid = base_footnotes_rels_xml
+        .as_deref()
+        .map(parse_rels)
+        .transpose()?
+        .map(|r| max_rid_in_rels(&r))
+        .unwrap_or(0);
 
     let base_endnotes_xml = if base_pkg.has_part("word/endnotes.xml") {
         Some(base_pkg.read_part_string("word/endnotes.xml")?)
@@ -1903,6 +2404,17 @@ fn init_merge_state<B: MergePackageWrite>(
             max_endnote_id = max_endnote_id.max(n.id);
         }
     }
+    let base_endnotes_rels_xml = if base_pkg.has_part("word/_rels/endnotes.xml.rels") {
+        Some(base_pkg.read_part_string("word/_rels/endnotes.xml.rels")?)
+    } else {
+        None
+    };
+    let max_en_rid = base_endnotes_rels_xml
+        .as_deref()
+        .map(parse_rels)
+        .transpose()?
+        .map(|r| max_rid_in_rels(&r))
+        .unwrap_or(0);
 
     let mut max_bookmark_id = -1i64;
     let mut used_bookmark_names = HashSet::new();
@@ -1913,6 +2425,22 @@ fn init_merge_state<B: MergePackageWrite>(
         &mut used_bookmark_names,
         &mut max_rev_id,
     )?;
+    if let Some(ref fxml) = base_footnotes_xml {
+        scan_base_doc_ids(
+            fxml,
+            &mut max_bookmark_id,
+            &mut used_bookmark_names,
+            &mut max_rev_id,
+        )?;
+    }
+    if let Some(ref exml) = base_endnotes_xml {
+        scan_base_doc_ids(
+            exml,
+            &mut max_bookmark_id,
+            &mut used_bookmark_names,
+            &mut max_rev_id,
+        )?;
+    }
 
     // Read only XML header/footer parts (never word/media/*) to compute safe docPr ceiling.
     let mut docpr_xml_owned: Vec<String> = Vec::new();
@@ -1921,12 +2449,24 @@ fn init_merge_state<B: MergePackageWrite>(
             && entry.ends_with(".xml")
         {
             if let Ok(xml) = base_pkg.read_part_string(entry) {
+                scan_base_doc_ids(
+                    &xml,
+                    &mut max_bookmark_id,
+                    &mut used_bookmark_names,
+                    &mut max_rev_id,
+                )?;
                 docpr_xml_owned.push(xml);
             }
         }
     }
-    let mut xml_refs: Vec<&str> = Vec::with_capacity(1 + docpr_xml_owned.len());
+    let mut xml_refs: Vec<&str> = Vec::with_capacity(3 + docpr_xml_owned.len());
     xml_refs.push(base_doc_xml);
+    if let Some(ref fxml) = base_footnotes_xml {
+        xml_refs.push(fxml.as_str());
+    }
+    if let Some(ref exml) = base_endnotes_xml {
+        xml_refs.push(exml.as_str());
+    }
     for s in &docpr_xml_owned {
         xml_refs.push(s.as_str());
     }
@@ -1946,8 +2486,14 @@ fn init_merge_state<B: MergePackageWrite>(
         max_abs_num_id,
         max_num_id,
         base_footnotes_xml,
+        base_footnotes_rels_xml,
+        base_footnotes_rels_dirty: false,
+        max_fn_rid,
         max_footnote_id,
         base_endnotes_xml,
+        base_endnotes_rels_xml,
+        base_endnotes_rels_dirty: false,
+        max_en_rid,
         max_endnote_id,
         max_bookmark_id,
         used_bookmark_names,
@@ -2041,7 +2587,54 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             }
         }
 
-        // 1. Copy & remap numbering referenced by part_body / part_styles.
+        let part_doc_rels = if part_pkg.has_part("word/_rels/document.xml.rels") {
+            parse_rels(&part_pkg.read_part_string("word/_rels/document.xml.rels")?)?
+        } else {
+            Vec::new()
+        };
+
+        // Pre-scan referenced headers, footers, footnotes, and endnotes so styles and
+        // numbering used exclusively inside those parts are imported and remapped.
+        let mut prefetched_hfs: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+        for rel in &part_doc_rels {
+            if is_singleton_doc_rel(&rel.rel_type, &rel.target)
+                || !usage.rids.contains(&rel.id)
+                || rel
+                    .target_mode
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+                || (rel.rel_type != HEADER_REL_TYPE && rel.rel_type != FOOTER_REL_TYPE)
+            {
+                continue;
+            }
+            let resolved = resolve_rel_target("word/document.xml", &rel.target);
+            if !prefetched_hfs.contains_key(&resolved) && part_pkg.has_part(&resolved) {
+                let src_hf_xml =
+                    strip_orphan_comment_markers(&part_pkg.read_part_string(&resolved)?)?;
+                let mut hf_usage = PartUsage::default();
+                collect_fragment_usage(&src_hf_xml, &mut hf_usage)?;
+                usage.style_ids.extend(hf_usage.style_ids);
+                usage.num_ids.extend(hf_usage.num_ids);
+                usage.footnote_ids.extend(hf_usage.footnote_ids);
+                usage.endnote_ids.extend(hf_usage.endnote_ids);
+                prefetched_hfs.insert(resolved, (src_hf_xml, hf_usage.rids));
+            }
+        }
+
+        let selected_footnotes =
+            collect_selected_notes(*part_pkg, NoteKind::Footnote, &usage.footnote_ids)?;
+        if let Some(ref notes) = selected_footnotes {
+            usage.style_ids.extend(notes.style_ids.iter().cloned());
+            usage.num_ids.extend(notes.num_ids.iter().copied());
+        }
+        let selected_endnotes =
+            collect_selected_notes(*part_pkg, NoteKind::Endnote, &usage.endnote_ids)?;
+        if let Some(ref notes) = selected_endnotes {
+            usage.style_ids.extend(notes.style_ids.iter().cloned());
+            usage.num_ids.extend(notes.num_ids.iter().copied());
+        }
+
+        // 1. Copy & remap numbering referenced by part_body / part_styles / headers / footers / notes.
         let mut num_id_map: HashMap<u64, u64> = HashMap::new();
         let mut part_abs_list = Vec::new();
         let mut part_num_list = Vec::new();
@@ -2183,19 +2776,17 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:numbering>"#.to_string()
                 });
                 if !new_abs_blocks.is_empty() {
-                    let abs_insert = num_xml
-                        .find("<w:num ")
-                        .or_else(|| num_xml.find("<w:num>"))
-                        .or_else(|| num_xml.rfind("</w:numbering>"))
-                        .ok_or_else(|| ReviewError::Xml("missing </w:numbering>".to_string()))?;
+                    let abs_insert = find_insert_before_tags(
+                        &num_xml,
+                        &["w:num", "w:numIdMacAtCleanup"],
+                        "w:numbering",
+                    )?;
                     let mut p = PatchSet::new();
                     p.insert_at(abs_insert, new_abs_blocks.concat());
                     num_xml = p.apply(&num_xml)?;
                 }
-                let num_insert = num_xml
-                    .find("<w:numIdMacAtCleanup")
-                    .or_else(|| num_xml.rfind("</w:numbering>"))
-                    .ok_or_else(|| ReviewError::Xml("missing </w:numbering>".to_string()))?;
+                let num_insert =
+                    find_insert_before_tags(&num_xml, &["w:numIdMacAtCleanup"], "w:numbering")?;
                 let mut p = PatchSet::new();
                 p.insert_at(num_insert, new_num_blocks.concat());
                 state.base_numbering_xml = Some(p.apply(&num_xml)?);
@@ -2250,15 +2841,57 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             )?);
         }
 
+        // Pre-scan all bookmark collisions across all fragments of this part before rewriting any
+        // hyperlinks or field instructions so forward and cross-part links remap reliably.
+        let mut fragments_for_bm: Vec<&str> = Vec::new();
+        fragments_for_bm.push(raw_part_body);
+        if opts.break_kind == MergeBreakKind::Section {
+            if let Some(ref sxml) = raw_part_sect {
+                fragments_for_bm.push(sxml.as_str());
+            }
+        }
+        for (hf_xml, _) in prefetched_hfs.values() {
+            fragments_for_bm.push(hf_xml.as_str());
+        }
+        if let Some(ref notes) = selected_footnotes {
+            for (_, note_xml) in &notes.entries {
+                fragments_for_bm.push(note_xml.as_str());
+            }
+        }
+        if let Some(ref notes) = selected_endnotes {
+            for (_, note_xml) in &notes.entries {
+                fragments_for_bm.push(note_xml.as_str());
+            }
+        }
+        let bm_name_map = prescan_bookmark_names(&fragments_for_bm, &mut state)?;
+
+        // Allocate remapped footnote/endnote IDs ahead of header/footer/body remapping.
+        let mut footnote_id_map: HashMap<i64, i64> = HashMap::new();
+        let mut notes_remapped = 0usize;
+        if let Some(ref notes) = selected_footnotes {
+            for (old_id, _) in &notes.entries {
+                state.max_footnote_id += 1;
+                footnote_id_map.insert(*old_id, state.max_footnote_id);
+                notes_remapped += 1;
+            }
+        }
+        let mut endnote_id_map: HashMap<i64, i64> = HashMap::new();
+        if let Some(ref notes) = selected_endnotes {
+            for (old_id, _) in &notes.entries {
+                state.max_endnote_id += 1;
+                endnote_id_map.insert(*old_id, state.max_endnote_id);
+                notes_remapped += 1;
+            }
+        }
+
         // 3. Copy & remap document relationships, media, charts/diagrams, and referenced headers/footers.
         let mut rid_map: HashMap<String, String> = HashMap::new();
         let mut copied_parts: HashMap<String, String> = HashMap::new();
         let mut media_copied = 0usize;
         let mut rels_remapped = 0usize;
-        if part_pkg.has_part("word/_rels/document.xml.rels") {
-            let p_rels_xml = part_pkg.read_part_string("word/_rels/document.xml.rels")?;
+        if !part_doc_rels.is_empty() {
             let mut appended_rels = Vec::new();
-            for rel in parse_rels(&p_rels_xml)? {
+            for rel in part_doc_rels {
                 if is_singleton_doc_rel(&rel.rel_type, &rel.target) {
                     continue;
                 }
@@ -2285,18 +2918,14 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
 
                 let resolved = resolve_rel_target("word/document.xml", &rel.target);
                 if rel.rel_type == HEADER_REL_TYPE || rel.rel_type == FOOTER_REL_TYPE {
-                    if part_pkg.has_part(&resolved) {
+                    if let Some((src_hf_xml, hf_rids)) = prefetched_hfs.get(&resolved) {
                         let is_header = rel.rel_type == HEADER_REL_TYPE;
                         let (dest_part, rel_target) =
                             allocate_unique_hf_path(&mut state.existing_entries, is_header);
-                        let src_hf_xml =
-                            strip_orphan_comment_markers(&part_pkg.read_part_string(&resolved)?)?;
-                        let mut hf_usage = PartUsage::default();
-                        collect_fragment_usage(&src_hf_xml, &mut hf_usage)?;
 
                         let src_hf_rels = rels_path_for_part(&resolved);
                         let mut hf_rid_map = HashMap::new();
-                        if part_pkg.has_part(&src_hf_rels) && !hf_usage.rids.is_empty() {
+                        if part_pkg.has_part(&src_hf_rels) && !hf_rids.is_empty() {
                             let (new_hf_rels_xml, mapped_rids, hf_media) =
                                 copy_media_and_rels_for_xml_part(
                                     *part_pkg,
@@ -2304,7 +2933,7 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                                     &src_hf_rels,
                                     &resolved,
                                     &dest_part,
-                                    &hf_usage.rids,
+                                    hf_rids,
                                     &part_ct,
                                     &mut state.existing_entries,
                                     &mut state.base_ct_xml,
@@ -2318,15 +2947,15 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                             }
                         }
 
-                        let empty_notes: HashMap<i64, i64> = HashMap::new();
                         let (remapped_hf_xml, _) = remap_xml_fragment(
-                            &src_hf_xml,
+                            src_hf_xml,
                             &mut state,
                             &hf_rid_map,
                             &num_id_map,
                             &style_id_map,
-                            &empty_notes,
-                            &empty_notes,
+                            &footnote_id_map,
+                            &endnote_id_map,
+                            &bm_name_map,
                             None,
                         )?;
                         base_pkg.set_part_string(&dest_part, &remapped_hf_xml);
@@ -2383,89 +3012,41 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             }
         }
 
-        // 4. Copy & remap referenced footnotes / endnotes.
-        let mut footnote_id_map: HashMap<i64, i64> = HashMap::new();
-        let mut endnote_id_map: HashMap<i64, i64> = HashMap::new();
-        let mut notes_remapped = 0usize;
-
-        if !usage.footnote_ids.is_empty() && part_pkg.has_part("word/footnotes.xml") {
-            let src_fn = part_pkg.read_part_string("word/footnotes.xml")?;
-            let mut appended_fn = Vec::new();
-            let empty_notes: HashMap<i64, i64> = HashMap::new();
-            for note in parse_notes_entries(&src_fn, NoteKind::Footnote)? {
-                if note.id > 0 && usage.footnote_ids.contains(&note.id) {
-                    state.max_footnote_id += 1;
-                    let new_id = state.max_footnote_id;
-                    footnote_id_map.insert(note.id, new_id);
-                    notes_remapped += 1;
-                    let clean_note = strip_orphan_comment_markers(&note.raw_xml)?;
-                    let (remapped_note, _) = remap_xml_fragment(
-                        &clean_note,
-                        &mut state,
-                        &rid_map,
-                        &num_id_map,
-                        &style_id_map,
-                        &empty_notes,
-                        &empty_notes,
-                        Some(("w:footnote", new_id)),
-                    )?;
-                    appended_fn.push(remapped_note);
-                }
-            }
-            if !appended_fn.is_empty() {
-                let cur_fn = ensure_base_notes_part(
-                    &state.base_footnotes_xml,
-                    NoteKind::Footnote,
-                    &mut state.base_ct_xml,
-                    &mut state.base_rels_xml,
-                    &mut state.max_rid,
-                )?;
-                state.base_footnotes_xml = Some(insert_before_closing_tag(
-                    &cur_fn,
-                    "</w:footnotes>",
-                    &appended_fn.concat(),
-                )?);
-            }
+        // 4. Copy & remap referenced footnotes / endnotes using their own .rels maps.
+        let note_maps = NoteRemapMaps {
+            num_id_map: &num_id_map,
+            style_id_map: &style_id_map,
+            bm_name_map: &bm_name_map,
+        };
+        if let Some(ref notes) = selected_footnotes {
+            materialize_merged_notes(
+                *part_pkg,
+                base_pkg,
+                NoteKind::Footnote,
+                notes,
+                &footnote_id_map,
+                &note_maps,
+                &part_ct,
+                &mut state,
+                &mut copied_parts,
+                &mut media_copied,
+                &mut rels_remapped,
+            )?;
         }
-
-        if !usage.endnote_ids.is_empty() && part_pkg.has_part("word/endnotes.xml") {
-            let src_en = part_pkg.read_part_string("word/endnotes.xml")?;
-            let mut appended_en = Vec::new();
-            let empty_notes: HashMap<i64, i64> = HashMap::new();
-            for note in parse_notes_entries(&src_en, NoteKind::Endnote)? {
-                if note.id > 0 && usage.endnote_ids.contains(&note.id) {
-                    state.max_endnote_id += 1;
-                    let new_id = state.max_endnote_id;
-                    endnote_id_map.insert(note.id, new_id);
-                    notes_remapped += 1;
-                    let clean_note = strip_orphan_comment_markers(&note.raw_xml)?;
-                    let (remapped_note, _) = remap_xml_fragment(
-                        &clean_note,
-                        &mut state,
-                        &rid_map,
-                        &num_id_map,
-                        &style_id_map,
-                        &empty_notes,
-                        &empty_notes,
-                        Some(("w:endnote", new_id)),
-                    )?;
-                    appended_en.push(remapped_note);
-                }
-            }
-            if !appended_en.is_empty() {
-                let cur_en = ensure_base_notes_part(
-                    &state.base_endnotes_xml,
-                    NoteKind::Endnote,
-                    &mut state.base_ct_xml,
-                    &mut state.base_rels_xml,
-                    &mut state.max_rid,
-                )?;
-                state.base_endnotes_xml = Some(insert_before_closing_tag(
-                    &cur_en,
-                    "</w:endnotes>",
-                    &appended_en.concat(),
-                )?);
-            }
+        if let Some(ref notes) = selected_endnotes {
+            materialize_merged_notes(
+                *part_pkg,
+                base_pkg,
+                NoteKind::Endnote,
+                notes,
+                &endnote_id_map,
+                &note_maps,
+                &part_ct,
+                &mut state,
+                &mut copied_parts,
+                &mut media_copied,
+                &mut rels_remapped,
+            )?;
         }
 
         // 5. Remap all IDs inside raw_part_body in one clean PatchSet pass.
@@ -2477,6 +3058,7 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             &style_id_map,
             &footnote_id_map,
             &endnote_id_map,
+            &bm_name_map,
             None,
         )?;
         let elem_count = count_top_level_elements(&remapped_body)?;
@@ -2506,6 +3088,7 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                         &style_id_map,
                         &footnote_id_map,
                         &endnote_id_map,
+                        &bm_name_map,
                         None,
                     )?;
                     remapped_sxml
@@ -2582,8 +3165,18 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
     if let Some(ref fxml) = state.base_footnotes_xml {
         base_pkg.set_part_string("word/footnotes.xml", fxml);
     }
+    if state.base_footnotes_rels_dirty {
+        if let Some(ref fn_rels) = state.base_footnotes_rels_xml {
+            base_pkg.set_part_string("word/_rels/footnotes.xml.rels", fn_rels);
+        }
+    }
     if let Some(ref exml) = state.base_endnotes_xml {
         base_pkg.set_part_string("word/endnotes.xml", exml);
+    }
+    if state.base_endnotes_rels_dirty {
+        if let Some(ref en_rels) = state.base_endnotes_rels_xml {
+            base_pkg.set_part_string("word/_rels/endnotes.xml.rels", en_rels);
+        }
     }
 
     let report = MergeReport {
@@ -3018,5 +3611,325 @@ mod tests {
         assert_eq!(out_doc.matches(r#"<w:commentRangeStart"#).count(), 1);
         assert_eq!(out_doc.matches(r#"<w:commentRangeEnd"#).count(), 1);
         assert_eq!(out_doc.matches(r#"<w:commentReference"#).count(), 1);
+    }
+
+    #[test]
+    fn merges_footnote_and_endnote_rels_and_media_preserving_base_rels() {
+        let base_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p><w:r><w:t>Base</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        let base_fn = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:type="continuationSeparator" w:id="0"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:id="1"><w:p><w:hyperlink r:id="rId1"><w:r><w:t>BaseFnLink</w:t></w:r></w:hyperlink></w:p></w:footnote>"#,
+            r#"</w:footnotes>"#,
+        );
+        let base_fn_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://base-fn.example" TargetMode="External"/></Relationships>"#;
+        let base_en = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:endnote w:type="separator" w:id="-1"><w:p/></w:endnote>"#,
+            r#"<w:endnote w:type="continuationSeparator" w:id="0"><w:p/></w:endnote>"#,
+            r#"<w:endnote w:id="1"><w:p><w:r><w:t>BaseEn</w:t></w:r></w:p></w:endnote>"#,
+            r#"</w:endnotes>"#,
+        );
+        let base_en_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#;
+        let base_doc_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        let part_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body><w:p><w:hyperlink r:id="rId1"><w:r><w:t>DocLink</w:t></w:r></w:hyperlink><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        let part_doc_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://doc-only.example" TargetMode="External"/>"#,
+            r#"</Relationships>"#,
+        );
+        let part_fn = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+            r#"<w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:type="continuationSeparator" w:id="0"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:id="1"><w:p><w:hyperlink r:id="rId1"><w:r><w:t>PartFnLink</w:t></w:r></w:hyperlink><w:r><w:drawing><wp:inline><wp:docPr id="1" name="FnPic"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:footnote>"#,
+            r#"<w:footnote w:id="2"><w:p><w:hyperlink r:id="rId99"><w:r><w:t>UnusedFn</w:t></w:r></w:hyperlink></w:p></w:footnote>"#,
+            r#"</w:footnotes>"#,
+        );
+        let part_fn_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://part-fn.example" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.jpg"/>"#,
+            r#"<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://unused-fn.example" TargetMode="External"/>"#,
+            r#"</Relationships>"#,
+        );
+        let part_en = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+            r#"<w:endnote w:type="separator" w:id="-1"><w:p/></w:endnote>"#,
+            r#"<w:endnote w:type="continuationSeparator" w:id="0"><w:p/></w:endnote>"#,
+            r#"<w:endnote w:id="1"><w:p><w:hyperlink r:id="rId1"><w:r><w:t>PartEnLink</w:t></w:r></w:hyperlink><w:r><w:drawing><wp:inline><wp:docPr id="1" name="EnPic"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:endnote>"#,
+            r#"</w:endnotes>"#,
+        );
+        let part_en_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://part-en.example" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/en_pic.png"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        let mut base = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", base_doc)
+            .with_str("word/_rels/document.xml.rels", base_doc_rels)
+            .with_str("word/footnotes.xml", base_fn)
+            .with_str("word/_rels/footnotes.xml.rels", base_fn_rels)
+            .with_str("word/endnotes.xml", base_en)
+            .with_str("word/_rels/endnotes.xml.rels", base_en_rels)
+            .with_bytes("word/media/image1.png", vec![1, 2, 3]);
+
+        let part = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", part_doc)
+            .with_str("word/_rels/document.xml.rels", part_doc_rels)
+            .with_str("word/footnotes.xml", part_fn)
+            .with_str("word/_rels/footnotes.xml.rels", part_fn_rels)
+            .with_str("word/endnotes.xml", part_en)
+            .with_str("word/_rels/endnotes.xml.rels", part_en_rels)
+            .with_bytes("word/media/image1.jpg", vec![4, 5, 6])
+            .with_bytes("word/media/en_pic.png", vec![7, 8, 9]);
+
+        let rep = merge_packages(&mut base, &[&part], &MergeOptions::default()).unwrap();
+        assert_eq!(rep.total_media_copied, 2);
+        assert_eq!(rep.total_notes_remapped, 2);
+
+        let out_fn = String::from_utf8(base.parts["word/footnotes.xml"].clone()).unwrap();
+        verify_well_formed_xml(&out_fn).unwrap();
+        // Base footnote still points to rId1; copied footnote remapped to rId2 (external) & rId3 (jpg).
+        assert!(out_fn.contains(r#"w:id="2""#));
+        assert!(out_fn.contains(r#"<w:hyperlink r:id="rId2">"#));
+        assert!(out_fn.contains(r#"<a:blip r:embed="rId3"/>"#));
+        assert!(!out_fn.contains("UnusedFn"));
+
+        let out_fn_rels =
+            String::from_utf8(base.parts["word/_rels/footnotes.xml.rels"].clone()).unwrap();
+        let parsed_fn_rels = parse_rels(&out_fn_rels).unwrap();
+        assert_eq!(parsed_fn_rels.len(), 3);
+        assert_eq!(parsed_fn_rels[0].id, "rId1");
+        assert_eq!(parsed_fn_rels[0].target, "https://base-fn.example");
+        assert_eq!(parsed_fn_rels[1].id, "rId2");
+        assert_eq!(parsed_fn_rels[1].target, "https://part-fn.example");
+        assert_eq!(parsed_fn_rels[2].id, "rId3");
+        assert_eq!(parsed_fn_rels[2].target, "media/image2.jpg");
+        assert!(!out_fn_rels.contains("unused-fn.example"));
+
+        let out_en = String::from_utf8(base.parts["word/endnotes.xml"].clone()).unwrap();
+        verify_well_formed_xml(&out_en).unwrap();
+        assert!(out_en.contains(r#"w:id="2""#));
+        assert!(out_en.contains(r#"<w:hyperlink r:id="rId2">"#));
+        assert!(out_en.contains(r#"<a:blip r:embed="rId3"/>"#));
+
+        let out_en_rels =
+            String::from_utf8(base.parts["word/_rels/endnotes.xml.rels"].clone()).unwrap();
+        let parsed_en_rels = parse_rels(&out_en_rels).unwrap();
+        assert_eq!(parsed_en_rels.len(), 3);
+        assert_eq!(parsed_en_rels[0].id, "rId1");
+        assert_eq!(parsed_en_rels[0].target, "media/image1.png");
+        assert_eq!(parsed_en_rels[1].id, "rId2");
+        assert_eq!(parsed_en_rels[1].target, "https://part-en.example");
+        assert_eq!(parsed_en_rels[2].id, "rId3");
+        assert_eq!(parsed_en_rels[2].target, "media/image3.png");
+
+        let out_ct = String::from_utf8(base.parts["[Content_Types].xml"].clone()).unwrap();
+        assert!(out_ct.contains(r#"Extension="jpg""#));
+    }
+
+    #[test]
+    fn remaps_forward_bookmark_hyperlinks_and_split_ref_pageref_noteref_hyperlink_fields() {
+        let base_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:bookmarkStart w:id="0" w:name="sec1"/><w:r><w:t>Base Sec1</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="fn bm"/><w:r><w:t>Base FnBm</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        let part_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:hyperlink w:anchor="sec1"><w:r><w:t>Jump forward</w:t></w:r></w:hyperlink></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">REF </w:instrText></w:r><w:r><w:instrText>sec</w:instrText></w:r><w:r><w:instrText>1</w:instrText></w:r><w:r><w:instrText xml:space="preserve"> \h</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF "sec1" \p </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>2</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> NOTEREF "fn </w:instrText></w:r><w:r><w:instrText>bm" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> HYPERLINK \l "sec1" \o "sec1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Go</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> HYPERLINK "sec1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Ext</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="0" w:name="sec1"/><w:r><w:t>Part Sec1</w:t></w:r><w:bookmarkEnd w:id="0"/><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="fn bm"/><w:r><w:t>Part FnBm</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let part_fn = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:type="continuationSeparator" w:id="0"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:id="1"><w:p><w:hyperlink w:anchor="sec1"><w:r><w:t>NoteLink</w:t></w:r></w:hyperlink></w:p></w:footnote>"#,
+            r#"</w:footnotes>"#,
+        );
+
+        let mut base = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", base_doc);
+        let part = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", part_doc)
+            .with_str("word/footnotes.xml", part_fn);
+
+        merge_packages(
+            &mut base,
+            &[&part],
+            &MergeOptions {
+                break_kind: MergeBreakKind::None,
+                preserve_styles: false,
+            },
+        )
+        .unwrap();
+
+        let out_doc = String::from_utf8(base.parts["word/document.xml"].clone()).unwrap();
+        verify_well_formed_xml(&out_doc).unwrap();
+        assert!(validate_bookmarks(&out_doc).is_empty());
+
+        // Forward hyperlink in document body & hyperlink inside footnote both point to sec1_m1.
+        assert!(out_doc.contains(r#"<w:hyperlink w:anchor="sec1_m1">"#));
+        assert!(out_doc.contains(r#"<w:bookmarkStart w:id="2" w:name="sec1_m1"/>"#));
+        assert!(out_doc.contains(r#"<w:bookmarkStart w:id="3" w:name="fn bm_m1"/>"#));
+
+        let out_fn = String::from_utf8(base.parts["word/footnotes.xml"].clone()).unwrap();
+        assert!(out_fn.contains(r#"<w:hyperlink w:anchor="sec1_m1">"#));
+
+        // Split REF, quoted PAGEREF, split quoted NOTEREF, and HYPERLINK \l all remapped.
+        let idx = DocumentIndex::parse(&out_doc).unwrap();
+        let instrs: Vec<&str> = idx.fields.iter().map(|f| f.instr_text.as_str()).collect();
+        assert_eq!(
+            instrs,
+            vec![
+                "REF sec1_m1 \\h",
+                " PAGEREF \"sec1_m1\" \\p ",
+                " NOTEREF \"fn bm_m1\" \\h ",
+                " HYPERLINK \\l \"sec1_m1\" \\o \"sec1\" ",
+                " HYPERLINK \"sec1\" ",
+            ]
+        );
+    }
+
+    #[test]
+    fn imports_header_footer_note_exclusive_styles_and_numbering_with_newline_num_tag() {
+        let base_doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Base</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let base_styles = r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="SharedNoteStyle"><w:name w:val="Shared Note Style"/><w:rPr><w:color w:val="0000FF"/></w:rPr></w:style></w:styles>"#;
+        // Format <w:num with a newline before attributes to verify XML-aware insertion.
+        let base_num = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>"#,
+            "<w:num\n  w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num>",
+            r#"</w:numbering>"#,
+        );
+
+        let part_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body><w:p><w:r><w:t>PartBody</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr></w:body></w:document>"#,
+        );
+        let part_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#;
+        let part_hdr = r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:pStyle w:val="HdrOnly"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>HdrList</w:t></w:r></w:p></w:hdr>"#;
+        let part_fn = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:type="continuationSeparator" w:id="0"><w:p/></w:footnote>"#,
+            r#"<w:footnote w:id="1"><w:p><w:pPr><w:pStyle w:val="SharedNoteStyle"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr><w:r><w:t>NoteList</w:t></w:r></w:p></w:footnote>"#,
+            r#"</w:footnotes>"#,
+        );
+        let part_styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="SharedNoteStyle"><w:name w:val="Shared Note Style"/><w:rPr><w:color w:val="FF0000"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="HdrOnly"><w:name w:val="Hdr Only"/><w:rPr><w:b/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let part_num = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="10"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="11"><w:lvl w:ilvl="0"><w:numFmt w:val="lowerLetter"/></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="2"><w:abstractNumId w:val="10"/></w:num>"#,
+            r#"<w:num w:numId="3"><w:abstractNumId w:val="11"/></w:num>"#,
+            r#"</w:numbering>"#,
+        );
+
+        let mut base = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", base_doc)
+            .with_str("word/styles.xml", base_styles)
+            .with_str("word/numbering.xml", base_num);
+        let part = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", part_doc)
+            .with_str("word/_rels/document.xml.rels", part_rels)
+            .with_str("word/header1.xml", part_hdr)
+            .with_str("word/footnotes.xml", part_fn)
+            .with_str("word/styles.xml", part_styles)
+            .with_str("word/numbering.xml", part_num);
+
+        let rep = merge_packages(
+            &mut base,
+            &[&part],
+            &MergeOptions {
+                break_kind: MergeBreakKind::Section,
+                preserve_styles: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.total_numbering_remapped, 2);
+        assert_eq!(rep.total_styles_remapped, 1);
+
+        let out_hdr = String::from_utf8(base.parts["word/header1.xml"].clone()).unwrap();
+        assert!(out_hdr.contains(r#"w:pStyle w:val="HdrOnly""#));
+        assert!(out_hdr.contains(r#"w:numId w:val="2""#));
+
+        let out_fn = String::from_utf8(base.parts["word/footnotes.xml"].clone()).unwrap();
+        assert!(out_fn.contains(r#"w:pStyle w:val="SharedNoteStyle_m1""#));
+        assert!(out_fn.contains(r#"w:numId w:val="3""#));
+
+        let out_styles = String::from_utf8(base.parts["word/styles.xml"].clone()).unwrap();
+        let style_defs = list_styles(&out_styles).unwrap();
+        assert!(style_defs.iter().any(|s| s.style_id == "HdrOnly"));
+        assert!(
+            style_defs
+                .iter()
+                .any(|s| s.style_id == "SharedNoteStyle_m1")
+        );
+
+        let out_num = String::from_utf8(base.parts["word/numbering.xml"].clone()).unwrap();
+        verify_well_formed_xml(&out_num).unwrap();
+        // All <w:abstractNum> elements must appear before the first <w:num (even with newline).
+        let last_abs = out_num.rfind("</w:abstractNum>").unwrap();
+        let first_num = out_num.find("<w:num\n").unwrap();
+        assert!(last_abs < first_num);
+        assert!(out_num.contains(r#"w:numId="2""#));
+        assert!(out_num.contains(r#"w:numId="3""#));
     }
 }
