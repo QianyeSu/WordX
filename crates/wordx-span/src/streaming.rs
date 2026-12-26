@@ -321,6 +321,14 @@ fn handle_stream_inline_char_tag(
     del_depth: usize,
 ) -> bool {
     match qname {
+        "w:tab" => {
+            if let Some(p) = p_stack.last_mut()
+                && p.ppr_depth == 0
+            {
+                p.push_inline_char('\t', ins_depth, del_depth);
+            }
+            true
+        }
         "w:noBreakHyphen" => {
             if let Some(p) = p_stack.last_mut() {
                 p.push_inline_char('\u{2011}', ins_depth, del_depth);
@@ -509,16 +517,6 @@ where
                             p.final_text.push(' ');
                             if ins_depth == 0 {
                                 p.original_text.push(' ');
-                            }
-                        }
-                    }
-                    "w:tab" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            if del_depth == 0 {
-                                p.final_text.push('\t');
-                            }
-                            if ins_depth == 0 {
-                                p.original_text.push('\t');
                             }
                         }
                     }
@@ -733,5 +731,40 @@ mod tests {
         assert!(streamed[0].1.contains('\u{00B1}'));
         assert!(streamed[0].1.contains('\u{0394}'));
         assert!(streamed[1].3);
+    }
+
+    #[test]
+    fn streaming_and_monolithic_document_index_match_on_ppr_tabs_and_inline_tabs() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9000"/><w:tab w:val="center" w:pos="4500"></w:tab></w:tabs></w:pPr><w:r><w:t>No phantom tab</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr></w:pPrChange><w:tabs><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr><w:r><w:tab/></w:r><w:r><w:t>Real tab</w:t></w:r><w:r><w:tab></w:tab></w:r><w:r><w:t>End</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr/><w:r><w:tab/></w:r><w:r><w:t>After self-closing pPr</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pPrChange w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr><w:r><w:tab/></w:r><w:r><w:t>After empty snapshot pPr</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let mut streamed = Vec::new();
+        scan_paragraphs_streaming(doc.as_bytes(), |p| {
+            streamed.push((
+                p.index,
+                p.final_text.to_string(),
+                p.original_text.to_string(),
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(streamed.len(), idx.paragraphs.len());
+        for (sp, dp) in streamed.iter().zip(idx.paragraphs.iter()) {
+            assert_eq!(sp.0, dp.index);
+            assert_eq!(sp.1, dp.final_text);
+            assert_eq!(sp.2, dp.original_text);
+        }
+        assert_eq!(streamed[0].1, "No phantom tab");
+        assert_eq!(streamed[1].1, "\tReal tab\tEnd");
+        assert_eq!(streamed[2].1, "\tAfter self-closing pPr");
+        assert_eq!(streamed[3].1, "\tAfter empty snapshot pPr");
     }
 }

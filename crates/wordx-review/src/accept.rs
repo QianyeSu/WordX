@@ -1739,6 +1739,63 @@ fn rev_ancestor_deleting(stack: &[RevFrame], is_accept: bool) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveRangeKind {
+    FromStart,
+    FromEnd,
+    ToStart,
+    ToEnd,
+}
+
+impl MoveRangeKind {
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "w:moveFromRangeStart" => Some(Self::FromStart),
+            "w:moveFromRangeEnd" => Some(Self::FromEnd),
+            "w:moveToRangeStart" => Some(Self::ToStart),
+            "w:moveToRangeEnd" => Some(Self::ToEnd),
+            _ => None,
+        }
+    }
+}
+
+fn match_move_range_tag(
+    kind: MoveRangeKind,
+    e: &quick_xml::events::BytesStart<'_>,
+    filter: Option<&RevisionFilter>,
+    matched_from_ids: &mut HashSet<String>,
+    matched_to_ids: &mut HashSet<String>,
+) -> bool {
+    match kind {
+        MoveRangeKind::FromStart => {
+            let (m, id) = matches_rev_filter(e, filter);
+            if m && !id.is_empty() {
+                matched_from_ids.insert(id);
+            }
+            m
+        }
+        MoveRangeKind::FromEnd => {
+            let (id, _, _) = extract_rev_attrs(e);
+            filter.is_none()
+                || matched_from_ids.contains(&id)
+                || filter.is_some_and(|f| !f.ids.is_empty() && f.matches(&id, ""))
+        }
+        MoveRangeKind::ToStart => {
+            let (m, id) = matches_rev_filter(e, filter);
+            if m && !id.is_empty() {
+                matched_to_ids.insert(id);
+            }
+            m
+        }
+        MoveRangeKind::ToEnd => {
+            let (id, _, _) = extract_rev_attrs(e);
+            filter.is_none()
+                || matched_to_ids.contains(&id)
+                || filter.is_some_and(|f| !f.ids.is_empty() && f.matches(&id, ""))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_rev_start_tr_and_guards(
     qn: &str,
@@ -1839,6 +1896,7 @@ fn accept_revisions_impl(
     let mut fallback_depth = 0usize;
     let mut prop_snapshot_depth = 0usize;
     let mut rev_stack: Vec<RevFrame> = Vec::new();
+    let mut move_range_stack: Vec<(MoveRangeKind, usize, usize, bool)> = Vec::new();
     let mut matched_from_ids: HashSet<String> = HashSet::new();
     let mut matched_to_ids: HashSet<String> = HashSet::new();
 
@@ -1920,6 +1978,16 @@ fn accept_revisions_impl(
                         ancestor_deleting: anc_del,
                         id,
                     });
+                } else if let Some(kind) = MoveRangeKind::from_tag(qn.as_ref()) {
+                    let anc_del = ancestor_deleting(&rev_stack);
+                    let m = match_move_range_tag(
+                        kind,
+                        e,
+                        filter,
+                        &mut matched_from_ids,
+                        &mut matched_to_ids,
+                    );
+                    move_range_stack.push((kind, ev_start, depth, m && !anc_del));
                 }
             }
             Event::Empty(ref e) => {
@@ -1979,45 +2047,14 @@ fn accept_revisions_impl(
                             del_removed += 1;
                         }
                     }
-                } else if qn.as_ref() == "w:moveFromRangeStart" {
-                    let (m, id) = matches_filter(e);
-                    if m {
-                        if !id.is_empty() {
-                            matched_from_ids.insert(id);
-                        }
-                        pending_deletes.push(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                    }
-                } else if qn.as_ref() == "w:moveFromRangeEnd" {
-                    let (id, _, _) = extract_rev_attrs(e);
-                    let m = filter.is_none()
-                        || matched_from_ids.contains(&id)
-                        || filter.is_some_and(|f| !f.ids.is_empty() && f.matches(&id, ""));
-                    if m {
-                        pending_deletes.push(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                    }
-                } else if qn.as_ref() == "w:moveToRangeStart" {
-                    let (m, id) = matches_filter(e);
-                    if m {
-                        if !id.is_empty() {
-                            matched_to_ids.insert(id);
-                        }
-                        pending_deletes.push(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                    }
-                } else if qn.as_ref() == "w:moveToRangeEnd" {
-                    let (id, _, _) = extract_rev_attrs(e);
-                    let m = filter.is_none()
-                        || matched_to_ids.contains(&id)
-                        || filter.is_some_and(|f| !f.ids.is_empty() && f.matches(&id, ""));
-                    if m {
+                } else if let Some(kind) = MoveRangeKind::from_tag(qn.as_ref()) {
+                    if match_move_range_tag(
+                        kind,
+                        e,
+                        filter,
+                        &mut matched_from_ids,
+                        &mut matched_to_ids,
+                    ) {
                         pending_deletes.push(ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -2151,6 +2188,16 @@ fn accept_revisions_impl(
                             ins_unwrapped += 1;
                         }
                     }
+                } else if let Some(kind) = MoveRangeKind::from_tag(qn.as_ref()) {
+                    if let Some(pos) = move_range_stack
+                        .iter()
+                        .rposition(|(k, _, d, _)| *k == kind && *d == closing_depth)
+                    {
+                        let (_, start, _, should_delete) = move_range_stack.remove(pos);
+                        if should_delete {
+                            pending_deletes.push(ByteSpan { start, end: ev_end });
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2254,6 +2301,7 @@ pub fn reject_revisions(
     let mut fallback_depth = 0usize;
     let mut prop_snapshot_depth = 0usize;
     let mut rev_stack: Vec<RevFrame> = Vec::new();
+    let mut move_range_stack: Vec<(MoveRangeKind, usize, usize, bool)> = Vec::new();
     let mut pr_stack: Vec<(usize, &'static str)> = Vec::new();
     let mut matched_from_ids: HashSet<String> = HashSet::new();
     let mut matched_to_ids: HashSet<String> = HashSet::new();
@@ -2355,6 +2403,19 @@ pub fn reject_revisions(
                     continue;
                 }
 
+                if let Some(kind) = MoveRangeKind::from_tag(qn.as_ref()) {
+                    let anc_del = ancestor_deleting(&rev_stack);
+                    let m = match_move_range_tag(
+                        kind,
+                        e,
+                        eff_filter,
+                        &mut matched_from_ids,
+                        &mut matched_to_ids,
+                    );
+                    move_range_stack.push((kind, ev_start, depth, m && !anc_del));
+                    continue;
+                }
+
                 if !ancestor_deleting(&rev_stack) && nearest_del_matched(&rev_stack) {
                     if qn.as_ref() == "w:delText" {
                         pending_ops.push((
@@ -2447,57 +2508,16 @@ pub fn reject_revisions(
                             del_restored += 1;
                         }
                     }
-                    "w:moveFromRangeStart" => {
-                        let (matched, id) = matches_target(e);
-                        if matched {
-                            if !id.is_empty() {
-                                matched_from_ids.insert(id);
-                            }
-                            pending_ops.push((
-                                ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                },
-                                String::new(),
-                            ));
-                        }
-                    }
-                    "w:moveFromRangeEnd" => {
-                        let (id, _, _) = extract_rev_attrs(e);
-                        let matched = reject_all
-                            || matched_from_ids.contains(&id)
-                            || (!filter.ids.is_empty() && filter.matches(&id, ""));
-                        if matched {
-                            pending_ops.push((
-                                ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                },
-                                String::new(),
-                            ));
-                        }
-                    }
-                    "w:moveToRangeStart" => {
-                        let (matched, id) = matches_target(e);
-                        if matched {
-                            if !id.is_empty() {
-                                matched_to_ids.insert(id);
-                            }
-                            pending_ops.push((
-                                ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                },
-                                String::new(),
-                            ));
-                        }
-                    }
-                    "w:moveToRangeEnd" => {
-                        let (id, _, _) = extract_rev_attrs(e);
-                        let matched = reject_all
-                            || matched_to_ids.contains(&id)
-                            || (!filter.ids.is_empty() && filter.matches(&id, ""));
-                        if matched {
+                    t if MoveRangeKind::from_tag(t).is_some() => {
+                        if let Some(kind) = MoveRangeKind::from_tag(t)
+                            && match_move_range_tag(
+                                kind,
+                                e,
+                                eff_filter,
+                                &mut matched_from_ids,
+                                &mut matched_to_ids,
+                            )
+                        {
                             pending_ops.push((
                                 ByteSpan {
                                     start: ev_start,
@@ -2748,6 +2768,19 @@ pub fn reject_revisions(
                                 String::new(),
                             ));
                             del_restored += 1;
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(kind) = MoveRangeKind::from_tag(qn.as_ref()) {
+                    if let Some(pos) = move_range_stack
+                        .iter()
+                        .rposition(|(k, _, d, _)| *k == kind && *d == closing_depth)
+                    {
+                        let (_, start, _, should_delete) = move_range_stack.remove(pos);
+                        if should_delete {
+                            pending_ops.push((ByteSpan { start, end: ev_end }, String::new()));
                         }
                     }
                     continue;
@@ -4500,6 +4533,63 @@ mod tests {
         );
         let idx_m = DocumentIndex::parse(math_move).unwrap();
         assert!(reject_all_revisions(math_move, &idx_m).is_err());
+    }
+
+    #[test]
+    fn paired_move_range_markers_are_removed_without_orphans_on_accept_and_reject() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">From: </w:t></w:r>"#,
+            r#"<w:moveFromRangeStart w:id="10" w:author="Alice" w:date="2026-11-01T00:00:00Z" w:name="m1"></w:moveFromRangeStart>"#,
+            r#"<w:moveFrom w:id="11" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>alpha</w:t></w:r></w:moveFrom>"#,
+            r#"<w:moveFromRangeEnd w:id="10"></w:moveFromRangeEnd></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">To: </w:t></w:r>"#,
+            r#"<w:moveToRangeStart w:id="12" w:author="Alice" w:date="2026-11-01T00:00:00Z" w:name="m1"></w:moveToRangeStart>"#,
+            r#"<w:moveTo w:id="13" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>alpha</w:t></w:r></w:moveTo>"#,
+            r#"<w:moveToRangeEnd w:id="12"></w:moveToRangeEnd>"#,
+            r#"<w:moveFromRangeStart w:id="20" w:author="Bob" w:date="2026-11-01T00:00:00Z" w:name="m2"></w:moveFromRangeStart>"#,
+            r#"<w:moveFromRangeEnd w:id="20"></w:moveFromRangeEnd></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let (acc_all, _) = accept_all_revisions(doc, &idx).unwrap();
+        wordx_span::verify_well_formed_xml(&acc_all).unwrap();
+        assert!(!acc_all.contains("moveFromRangeStart"));
+        assert!(!acc_all.contains("moveFromRangeEnd"));
+        assert!(!acc_all.contains("moveToRangeStart"));
+        assert!(!acc_all.contains("moveToRangeEnd"));
+        let idx_a = DocumentIndex::parse(&acc_all).unwrap();
+        assert_eq!(idx_a.paragraphs[0].final_text, "From: ");
+        assert_eq!(idx_a.paragraphs[1].final_text, "To: alpha");
+
+        let (rej_all, _) = reject_all_revisions(doc, &idx).unwrap();
+        wordx_span::verify_well_formed_xml(&rej_all).unwrap();
+        assert!(!rej_all.contains("moveFromRangeStart"));
+        assert!(!rej_all.contains("moveFromRangeEnd"));
+        assert!(!rej_all.contains("moveToRangeStart"));
+        assert!(!rej_all.contains("moveToRangeEnd"));
+        let idx_r = DocumentIndex::parse(&rej_all).unwrap();
+        assert_eq!(idx_r.paragraphs[0].final_text, "From: alpha");
+        assert_eq!(idx_r.paragraphs[1].final_text, "To: ");
+
+        let alice_only = RevisionFilter {
+            ids: vec![],
+            author: Some("Alice".to_string()),
+        };
+        let (acc_alice, _) = accept_revisions(doc, &idx, &alice_only).unwrap();
+        wordx_span::verify_well_formed_xml(&acc_alice).unwrap();
+        assert!(!acc_alice.contains(r#"w:id="10""#));
+        assert!(!acc_alice.contains(r#"w:id="12""#));
+        assert!(acc_alice.contains(r#"<w:moveFromRangeStart w:id="20""#));
+        assert!(acc_alice.contains(r#"<w:moveFromRangeEnd w:id="20"></w:moveFromRangeEnd>"#));
+
+        let (rej_alice, _) = reject_revisions(doc, &idx, &alice_only, false).unwrap();
+        wordx_span::verify_well_formed_xml(&rej_alice).unwrap();
+        assert!(!rej_alice.contains(r#"w:id="10""#));
+        assert!(!rej_alice.contains(r#"w:id="12""#));
+        assert!(rej_alice.contains(r#"<w:moveFromRangeStart w:id="20""#));
+        assert!(rej_alice.contains(r#"<w:moveFromRangeEnd w:id="20"></w:moveFromRangeEnd>"#));
     }
 
     #[test]

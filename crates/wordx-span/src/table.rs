@@ -90,6 +90,7 @@ pub fn parse_table_structure(
     let mut cur_cell_text = String::new();
 
     let mut para_depth = 0usize;
+    let mut ppr_depth = 0usize;
     let mut cur_para_start = 0usize;
     let mut in_wt = false;
     let mut del_depth = 0usize;
@@ -148,6 +149,7 @@ pub fn parse_table_structure(
                             nested_tbl_start = None;
                             cur_para_spans.clear();
                             cur_cell_text.clear();
+                            ppr_depth = 0;
                         }
                     }
                     "w:tcPr" if tc_depth == 1 && cur_cell_start.is_some() && para_depth == 0 => {
@@ -181,6 +183,17 @@ pub fn parse_table_structure(
                             }
                         }
                         para_depth += 1;
+                    }
+                    "w:pPr" if tc_depth == 1 && cur_cell_start.is_some() && para_depth > 0 => {
+                        ppr_depth += 1;
+                    }
+                    "w:tab"
+                        if tc_depth == 1
+                            && cur_cell_start.is_some()
+                            && del_depth == 0
+                            && ppr_depth == 0 =>
+                    {
+                        cur_cell_text.push('\t');
                     }
                     "w:del" | "w:moveFrom" if tc_depth == 1 && cur_cell_start.is_some() => {
                         del_depth += 1;
@@ -259,7 +272,12 @@ pub fn parse_table_structure(
                     {
                         cur_cell_text.push('\n');
                     }
-                    "w:tab" if tc_depth == 1 && cur_cell_start.is_some() && del_depth == 0 => {
+                    "w:tab"
+                        if tc_depth == 1
+                            && cur_cell_start.is_some()
+                            && del_depth == 0
+                            && ppr_depth == 0 =>
+                    {
                         cur_cell_text.push('\t');
                     }
                     "w:noBreakHyphen"
@@ -340,6 +358,14 @@ pub fn parse_table_structure(
                             cur_tc_pr_end = Some(base + ev_end);
                         }
                     }
+                    "w:pPr"
+                        if tc_depth == 1
+                            && cur_cell_start.is_some()
+                            && para_depth > 0
+                            && ppr_depth > 0 =>
+                    {
+                        ppr_depth -= 1;
+                    }
                     "w:p" if tc_depth == 1 && cur_cell_start.is_some() && para_depth > 0 => {
                         para_depth -= 1;
                         if para_depth == 0 {
@@ -354,6 +380,7 @@ pub fn parse_table_structure(
                             if let Some(c_start) = cur_cell_start.take() {
                                 tc_pr_depth = 0;
                                 tc_pr_change_depth = 0;
+                                ppr_depth = 0;
                                 let row_idx = rows.len();
                                 let col_idx = cur_cells.len();
                                 let span_width = cur_grid_span.max(1);
@@ -620,5 +647,22 @@ mod tests {
         assert!(!c2.has_nested_table);
         assert_eq!(c2.paragraph_spans.len(), 2);
         assert_eq!(c2.text, "KeepChoice\nSecond");
+    }
+
+    #[test]
+    fn table_cells_ignore_ppr_tab_stops_while_preserving_inline_tabs() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9000"/><w:tab w:val="center" w:pos="4500"></w:tab></w:tabs></w:pPr><w:r><w:t>CellA</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:pPr><w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr></w:pPrChange></w:pPr><w:r><w:tab/></w:r><w:r><w:t>CellB</w:t></w:r><w:r><w:tab></w:tab></w:r><w:r><w:t>End</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:pPr/><w:r><w:tab/></w:r><w:r><w:t>CellC</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells[0].text, "CellA");
+        assert_eq!(rows[0].cells[1].text, "\tCellB\tEnd");
+        assert_eq!(rows[0].cells[2].text, "\tCellC");
     }
 }

@@ -585,6 +585,144 @@ fn parse_template_rich_markup(input: &str) -> Vec<RichPiece> {
     pieces
 }
 
+fn rpr_child_order(name: &str) -> usize {
+    const ORDER: &[&str] = &[
+        "w:rStyle",
+        "w:rFonts",
+        "w:b",
+        "w:bCs",
+        "w:i",
+        "w:iCs",
+        "w:caps",
+        "w:smallCaps",
+        "w:strike",
+        "w:dstrike",
+        "w:outline",
+        "w:shadow",
+        "w:emboss",
+        "w:imprint",
+        "w:noProof",
+        "w:snapToGrid",
+        "w:vanish",
+        "w:webHidden",
+        "w:color",
+        "w:spacing",
+        "w:w",
+        "w:kern",
+        "w:position",
+        "w:sz",
+        "w:szCs",
+        "w:highlight",
+        "w:u",
+        "w:effect",
+        "w:bdr",
+        "w:shd",
+        "w:fitText",
+        "w:vertAlign",
+        "w:rtl",
+        "w:cs",
+        "w:em",
+        "w:lang",
+        "w:eastAsianLayout",
+        "w:specVanish",
+        "w:oMath",
+    ];
+    if name == "w:rPrChange" {
+        return ORDER.len() + 1;
+    }
+    ORDER.iter().position(|&t| t == name).unwrap_or(ORDER.len())
+}
+
+fn scan_rpr_direct_children(
+    rpr_xml: &str,
+) -> Option<(bool, usize, usize, Vec<(String, ByteSpan)>)> {
+    let mut reader = Reader::from_str(rpr_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut root_seen = false;
+    let mut root_close_start = rpr_xml.len();
+    let mut children: Vec<(String, ByteSpan)> = Vec::new();
+    let mut open_child: Option<(String, usize, usize)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                depth += 1;
+                if !root_seen {
+                    if depth == 1 && qn.as_ref() == "w:rPr" {
+                        root_seen = true;
+                    }
+                    continue;
+                }
+                if depth == 2 && open_child.is_none() {
+                    open_child = Some((qn.as_ref().to_string(), ev_start, depth));
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                if !root_seen {
+                    if depth == 0 && qn.as_ref() == "w:rPr" {
+                        return Some((true, ev_end.saturating_sub(2), ev_end, Vec::new()));
+                    }
+                    continue;
+                }
+                if depth == 1 && open_child.is_none() {
+                    children.push((
+                        qn.as_ref().to_string(),
+                        ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                    ));
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                if let Some((ref name, _, d)) = open_child
+                    && d == closing_depth
+                    && name == qn.as_ref()
+                    && let Some((name, start, _)) = open_child.take()
+                {
+                    children.push((name, ByteSpan { start, end: ev_end }));
+                } else if root_seen && closing_depth == 1 && qn.as_ref() == "w:rPr" {
+                    root_close_start = ev_start;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    root_seen.then_some((false, root_close_start, rpr_xml.len(), children))
+}
+
 fn merge_rpr_with_inline(
     base_rpr: Option<&str>,
     default_style: &RunStyle,
@@ -616,51 +754,64 @@ fn merge_rpr_with_inline(
         return String::new();
     };
 
-    let mut out = if raw.trim().ends_with("/>") {
-        "<w:rPr></w:rPr>".to_string()
-    } else {
-        raw.to_string()
+    let Some((root_is_empty, raw_close_start, raw_empty_end, children)) =
+        scan_rpr_direct_children(raw)
+    else {
+        return raw.to_string();
     };
-    if bold && !out.contains("<w:b") {
-        let pos = [
-            "<w:i",
-            "<w:color",
-            "<w:sz",
-            "<w:highlight",
-            "<w:u",
-            "<w:vertAlign",
-            "</w:rPr>",
-        ]
-        .iter()
-        .filter_map(|tag| out.find(tag))
-        .min()
-        .unwrap_or_else(|| out.rfind("</w:rPr>").unwrap_or(out.len()));
-        out.insert_str(pos, "<w:b/><w:bCs/>");
+
+    let (mut out, close_start) =
+        if root_is_empty && raw.as_bytes().get(raw_close_start..raw_empty_end) == Some(b"/>") {
+            let mut expanded = String::with_capacity(raw.len() + 8);
+            expanded.push_str(&raw[..raw_close_start]);
+            expanded.push_str("></w:rPr>");
+            let cs = raw_close_start + 1;
+            expanded.push_str(&raw[raw_empty_end..]);
+            (expanded, cs)
+        } else {
+            (raw.to_string(), raw_close_start)
+        };
+
+    let has_child = |tag: &str| children.iter().any(|(n, _)| n == tag);
+    let insert_pos = |rank: usize| {
+        children
+            .iter()
+            .filter(|(n, _)| rpr_child_order(n) > rank)
+            .map(|(_, sp)| sp.start)
+            .min()
+            .unwrap_or(close_start)
+    };
+
+    let mut insertions: Vec<(usize, usize, String)> = Vec::new();
+    if bold && !has_child("w:b") {
+        let frag = if has_child("w:bCs") {
+            "<w:b/>".to_string()
+        } else {
+            "<w:b/><w:bCs/>".to_string()
+        };
+        insertions.push((insert_pos(rpr_child_order("w:b")), 0, frag));
     }
-    if italic && !out.contains("<w:i/") && !out.contains("<w:i ") {
-        let pos = [
-            "<w:color",
-            "<w:sz",
-            "<w:highlight",
-            "<w:u",
-            "<w:vertAlign",
-            "</w:rPr>",
-        ]
-        .iter()
-        .filter_map(|tag| out.find(tag))
-        .min()
-        .unwrap_or_else(|| out.rfind("</w:rPr>").unwrap_or(out.len()));
-        out.insert_str(pos, "<w:i/><w:iCs/>");
+    if italic && !has_child("w:i") {
+        let frag = if has_child("w:iCs") {
+            "<w:i/>".to_string()
+        } else {
+            "<w:i/><w:iCs/>".to_string()
+        };
+        insertions.push((insert_pos(rpr_child_order("w:i")), 1, frag));
     }
-    if let Some(va) = vert_align {
-        if !out.contains("<w:vertAlign") {
-            let pos = ["<w:rtl", "<w:cs", "<w:lang", "</w:rPr>"]
-                .iter()
-                .filter_map(|tag| out.find(tag))
-                .min()
-                .unwrap_or_else(|| out.rfind("</w:rPr>").unwrap_or(out.len()));
-            out.insert_str(pos, &format!(r#"<w:vertAlign w:val="{va}"/>"#));
-        }
+    if let Some(va) = vert_align
+        && !has_child("w:vertAlign")
+    {
+        insertions.push((
+            insert_pos(rpr_child_order("w:vertAlign")),
+            2,
+            format!(r#"<w:vertAlign w:val="{va}"/>"#),
+        ));
+    }
+
+    insertions.sort_by_key(|(pos, ord, _)| (std::cmp::Reverse(*pos), std::cmp::Reverse(*ord)));
+    for (pos, _, frag) in insertions {
+        out.insert_str(pos, &frag);
     }
     out
 }
@@ -1854,5 +2005,54 @@ mod tests {
         let upd_rich = &mod_rich[0].1;
         let idx_rich = crate::track::assert_clean_ins_xml(upd_rich, "template_untracked_rich");
         assert!(idx_rich.math_spans.iter().all(|m| !m.wrapped_in_revision));
+    }
+
+    #[test]
+    fn merge_rpr_with_inline_avoids_prefix_collisions_and_skips_rpr_change() {
+        let style = RunStyle::default();
+
+        // <w:bdr> and <w:bCs> must not block <w:b/>; <w:bCs/> is not duplicated.
+        let with_bdr = r#"<w:rPr><w:bdr w:val="single" w:sz="4"/></w:rPr>"#;
+        assert_eq!(
+            merge_rpr_with_inline(Some(with_bdr), &style, true, false, None),
+            r#"<w:rPr><w:b/><w:bCs/><w:bdr w:val="single" w:sz="4"/></w:rPr>"#
+        );
+
+        let with_bcs = r#"<w:rPr><w:bCs/></w:rPr>"#;
+        assert_eq!(
+            merge_rpr_with_inline(Some(with_bcs), &style, true, false, None),
+            r#"<w:rPr><w:b/><w:bCs/></w:rPr>"#
+        );
+
+        // <w:iCs> and <w:imprint> must not collide with <w:i/> placement or presence.
+        let with_ics_imprint = r#"<w:rPr><w:iCs/><w:imprint/></w:rPr>"#;
+        assert_eq!(
+            merge_rpr_with_inline(Some(with_ics_imprint), &style, false, true, None),
+            r#"<w:rPr><w:i/><w:iCs/><w:imprint/></w:rPr>"#
+        );
+
+        // <w:b>, <w:i>, <w:vertAlign> inside <w:rPrChange> must not suppress live formatting
+        // or cause insertion inside <w:rPrChange>.
+        let with_rpr_change = concat!(
+            r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/>"#,
+            r#"<w:rPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:rPr><w:b/><w:i/><w:vertAlign w:val="superscript"/></w:rPr>"#,
+            r#"</w:rPrChange></w:rPr>"#,
+        );
+        let merged =
+            merge_rpr_with_inline(Some(with_rpr_change), &style, true, true, Some("subscript"));
+        let expected = concat!(
+            r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:b/><w:bCs/><w:i/><w:iCs/><w:vertAlign w:val="subscript"/>"#,
+            r#"<w:rPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:rPr><w:b/><w:i/><w:vertAlign w:val="superscript"/></w:rPr>"#,
+            r#"</w:rPrChange></w:rPr>"#,
+        );
+        assert_eq!(merged, expected);
+
+        // Self-closing <w:rPr/> expands cleanly.
+        assert_eq!(
+            merge_rpr_with_inline(Some("<w:rPr/>"), &style, true, true, None),
+            "<w:rPr><w:b/><w:bCs/><w:i/><w:iCs/></w:rPr>"
+        );
     }
 }
