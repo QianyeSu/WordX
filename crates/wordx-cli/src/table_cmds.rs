@@ -20,7 +20,7 @@ use crate::figure_cmds::{
     apply_cross_docs_renumber, build_xref_opts, emit_cross_doc_write_json, parse_label_list,
     print_dangling_and_cross_docs, print_sync_details,
 };
-use crate::output::{emit_write_json, escape_terminal_multiline};
+use crate::output::{emit_write_json, escape_terminal_multiline, escape_terminal_text};
 
 pub fn apply_table_sync(
     pkg: &mut DocxPackage,
@@ -1154,12 +1154,12 @@ pub fn cmd_table_set_formula(
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
             "{prefix} Set formula {} = {} (from {} cell(s), quiet-open) at t{table_idx} r{row_idx} c{col_idx}{}",
-            out.report.expr,
-            out.report.cached_value,
+            escape_terminal_text(&out.report.expr),
+            escape_terminal_text(&out.report.cached_value),
             out.report.cells_evaluated,
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }

@@ -49,6 +49,74 @@ pub(crate) fn decode_attr_owned(attr: &quick_xml::events::attributes::Attribute<
         .unwrap_or_else(|_| attr.value.to_string())
 }
 
+pub(crate) fn collect_open_tag_attr_value_spans(tag: &str) -> Vec<(&str, usize, usize)> {
+    let bytes = tag.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] != b'<' {
+        i += 1;
+    }
+    if i < bytes.len() {
+        i += 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let q = bytes[i];
+        if q != b'"' && q != b'\'' {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        let val_end = i;
+        if i < bytes.len() {
+            i += 1;
+        }
+        out.push((name, val_start, val_end));
+    }
+    out
+}
+
 pub(crate) fn natural_part_sort_key(path: &str) -> (u8, usize, &str) {
     let base = path.rsplit('/').next().unwrap_or(path);
     let kind = if base.starts_with("header") {
@@ -4695,7 +4763,9 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
             println!(
                 "  [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
                 w.field_index,
-                w.citation_id,
+                w.citation_id
+                    .as_deref()
+                    .map(crate::output::escape_terminal_text),
                 crate::output::escape_terminal_text(&w.reason),
                 crate::output::escape_terminal_text(&w.snippet)
             );
@@ -4786,7 +4856,9 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
             eprintln!(
                 "  - [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
                 w.field_index,
-                w.citation_id,
+                w.citation_id
+                    .as_deref()
+                    .map(crate::output::escape_terminal_text),
                 crate::output::escape_terminal_text(&w.reason),
                 crate::output::escape_terminal_text(&w.snippet)
             );
@@ -5148,16 +5220,28 @@ pub fn cmd_template_fill(
         crate::output::emit_write_json(&out, dest, out.dry_run, save_rep.as_ref())?;
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let safe_parts: Vec<String> = out
+            .report
+            .parts_modified
+            .iter()
+            .map(|p| crate::output::escape_terminal_text(p).into_owned())
+            .collect();
+        let safe_missing: Vec<String> = out
+            .report
+            .missing_keys
+            .iter()
+            .map(|k| crate::output::escape_terminal_text(k).into_owned())
+            .collect();
         println!(
             "{prefix} Filled {} placeholder(s) (cloned_rows={}, removed_rows={}, parts={:?}, missing={:?}){}",
             out.report.placeholders_replaced,
             out.report.rows_cloned,
             out.report.rows_removed,
-            out.report.parts_modified,
-            out.report.missing_keys,
+            safe_parts,
+            safe_missing,
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", crate::output::escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }

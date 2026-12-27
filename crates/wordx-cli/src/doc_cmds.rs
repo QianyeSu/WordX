@@ -372,67 +372,7 @@ fn patch_tag_rids(
     if decoded.is_empty() {
         return;
     }
-    let bytes = tag.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && bytes[i] != b'<' {
-        i += 1;
-    }
-    if i < bytes.len() {
-        i += 1;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-    }
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let name = &tag[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let q = bytes[i];
-        if q != b'"' && q != b'\'' {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-        let val_start = i;
-        while i < bytes.len() && bytes[i] != q {
-            i += 1;
-        }
-        let val_end = i;
-        if i < bytes.len() {
-            i += 1;
-        }
+    for (name, val_start, val_end) in crate::commands::collect_open_tag_attr_value_spans(tag) {
         if let Some(old_val) = decoded.get(name) {
             if let Some(new_val) = rid_map.get(old_val.trim()) {
                 patches.replace(
@@ -2716,15 +2656,17 @@ pub fn cmd_export_md_with_opts(
         );
     } else if let Some(ref out_path) = rep.output {
         println!(
-            "[OK] Exported Markdown (headings={}, lists={}, tables={}, math={}, media={}) -> {out_path}",
+            "[OK] Exported Markdown (headings={}, lists={}, tables={}, math={}, media={}) -> {}",
             rep.headings_exported,
             rep.lists_exported,
             rep.tables_exported,
             rep.math_exported,
-            rep.media_files_written
+            rep.media_files_written,
+            escape_terminal_text(out_path)
         );
     } else {
-        crate::output::write_stdout_str(&md_text)
+        let safe_md = escape_terminal_multiline(&md_text);
+        crate::output::write_stdout_str(&safe_md)
             .map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
@@ -2759,8 +2701,8 @@ pub fn cmd_list_ls(path: &Path, json_out: bool) -> Result<(), String> {
                 item.para_idx,
                 item.num_id,
                 item.ilvl,
-                item.num_fmt.as_deref().unwrap_or("-"),
-                item.text
+                escape_terminal_text(item.num_fmt.as_deref().unwrap_or("-")),
+                escape_terminal_text(&item.text)
             );
         }
     }
@@ -3585,44 +3527,62 @@ pub fn apply_style_import_pkg(
             (!s.contains("<w:docDefaults") && updated_styles.contains("<w:docDefaults"))
                 || (!s.contains("<w:latentStyles") && updated_styles.contains("<w:latentStyles"))
         });
-    let styles_modified = !had_styles
+    let styles_equivalent = orig_styles.is_some_and(|orig| {
+        orig.as_str() == updated_styles.as_str()
+            || (rep.imported_styles.is_empty()
+                && !defaults_added
+                && !rep.overwritten_styles.is_empty()
+                && import_styles_xml(
+                    Some(orig),
+                    orig,
+                    &StyleImportOptions {
+                        style_ids: rep.overwritten_styles.clone(),
+                        overwrite: true,
+                    },
+                )
+                .is_ok_and(|(self_rebuilt, _)| self_rebuilt == updated_styles))
+    });
+    let styles_modified = (!had_styles
         || !rep.imported_styles.is_empty()
         || !rep.overwritten_styles.is_empty()
-        || defaults_added;
+        || defaults_added)
+        && !styles_equivalent;
     if styles_modified {
         pkg.set_part_string("word/styles.xml", &updated_styles);
     }
 
-    let mut cur_ct = target_parts
-        .get("[Content_Types].xml")
-        .map(|s| expand_self_closing_root_tag(s, "Types"));
-    let mut ct_changed = cur_ct
-        .as_ref()
-        .zip(target_parts.get("[Content_Types].xml"))
-        .is_some_and(|(a, b)| a != b);
+    let mut cur_ct = target_parts.get("[Content_Types].xml").cloned();
+    let mut ct_changed = false;
     let had_doc_rels = target_parts.contains_key("word/_rels/document.xml.rels");
-    let (init_rels, init_rels_expanded) = ensure_doc_rels_xml(pkg)?;
-    let mut cur_rels = Some(init_rels);
-    let mut rels_changed = init_rels_expanded;
+    let mut cur_rels: Option<String> = target_parts.get("word/_rels/document.xml.rels").cloned();
+    let mut rels_changed = false;
 
     if !had_styles {
         if let Some(ref ct) = cur_ct {
+            let expanded = expand_self_closing_root_tag(ct, "Types");
             let (next_ct, changed) =
-                ensure_styles_in_content_types(ct).map_err(|e| e.to_string())?;
+                ensure_styles_in_content_types(&expanded).map_err(|e| e.to_string())?;
             if changed {
                 cur_ct = Some(next_ct);
                 ct_changed = true;
             }
         }
-        if let Some(ref rels) = cur_rels {
-            let (next_rels, changed) = ensure_styles_in_rels(rels).map_err(|e| e.to_string())?;
-            if changed || !had_doc_rels {
-                cur_rels = Some(next_rels);
-                rels_changed = true;
+        let (base_rels, rels_expanded) = match cur_rels {
+            Some(ref r) => {
+                let exp = expand_self_closing_root_tag(r, "Relationships");
+                let ch = exp != *r;
+                (exp, ch)
             }
+            None => ensure_doc_rels_xml(pkg)?,
+        };
+        let (next_rels, changed) = ensure_styles_in_rels(&base_rels).map_err(|e| e.to_string())?;
+        if changed || rels_expanded || !had_doc_rels {
+            cur_rels = Some(next_rels);
+            rels_changed = true;
         }
     }
 
+    let mut theme_written = false;
     if include_theme {
         let ref_themes = collect_ref_theme_parts(ref_pkg)?;
         const THEME_CT: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
@@ -3634,21 +3594,35 @@ pub fn apply_style_import_pkg(
                 let theme_bytes = ref_pkg
                     .read_part_bytes(&theme_part)
                     .map_err(|e| e.to_string())?;
-                pkg.set_part_bytes(&theme_part, theme_bytes);
-                rep.theme_imported = true;
-                if let Some(ref ct) = cur_ct {
-                    let (next_ct, changed) =
-                        ensure_custom_override_in_ct(ct, &format!("/{theme_part}"), THEME_CT)?;
-                    if changed {
-                        cur_ct = Some(next_ct);
-                        ct_changed = true;
-                    }
+                let existing_same = target_has_theme
+                    && pkg.read_part_bytes(&theme_part).ok().as_deref()
+                        == Some(theme_bytes.as_slice());
+                if !existing_same {
+                    pkg.set_part_bytes(&theme_part, theme_bytes);
+                    rep.theme_imported = true;
+                    theme_written = true;
                 }
-                let rel_target = theme_part.strip_prefix("word/").unwrap_or(&theme_part);
-                if let Some(ref rels) = cur_rels {
+                if !target_has_theme || !existing_same {
+                    if let Some(ref ct) = cur_ct {
+                        let (next_ct, changed) =
+                            ensure_custom_override_in_ct(ct, &format!("/{theme_part}"), THEME_CT)?;
+                        if changed {
+                            cur_ct = Some(next_ct);
+                            ct_changed = true;
+                        }
+                    }
+                    let rel_target = theme_part.strip_prefix("word/").unwrap_or(&theme_part);
+                    let (base_rels, rels_expanded) = match cur_rels {
+                        Some(ref r) => {
+                            let exp = expand_self_closing_root_tag(r, "Relationships");
+                            let ch = exp != *r;
+                            (exp, ch)
+                        }
+                        None => ensure_doc_rels_xml(pkg)?,
+                    };
                     let (next_rels, changed) =
-                        ensure_custom_rel_in_rels(rels, THEME_REL, rel_target)?;
-                    if changed || !had_doc_rels {
+                        ensure_custom_rel_in_rels(&base_rels, THEME_REL, rel_target)?;
+                    if changed || rels_expanded || !had_doc_rels {
                         cur_rels = Some(next_rels);
                         rels_changed = true;
                     }
@@ -3657,12 +3631,12 @@ pub fn apply_style_import_pkg(
         }
     }
 
-    if ct_changed {
+    if ct_changed && (styles_modified || theme_written) {
         if let Some(ct) = cur_ct {
             pkg.set_part_string("[Content_Types].xml", &ct);
         }
     }
-    if rels_changed && (styles_modified || rep.theme_imported || had_doc_rels) {
+    if rels_changed && (styles_modified || theme_written) {
         if let Some(rels) = cur_rels {
             pkg.set_part_string("word/_rels/document.xml.rels", &rels);
         }
@@ -3833,13 +3807,18 @@ pub fn cmd_style_import(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let ref_pkg = DocxPackage::open(from_path).map_err(|e| e.to_string())?;
     let rep = apply_style_import_pkg(&mut pkg, &ref_pkg, style_ids, include_theme, overwrite)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let save_rep = if !pkg.modified_part_names().is_empty() || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
     let out = StyleImportCliReport {
         report: rep,
-        dry_run: save_rep.is_none(),
+        dry_run,
         destination: save_rep
             .as_ref()
             .map(|s| s.destination.display().to_string()),
@@ -3857,7 +3836,7 @@ pub fn cmd_style_import(
             out.report.theme_imported,
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -4534,7 +4513,10 @@ pub fn cmd_chart_list(path: &Path, json_out: bool) -> Result<(), String> {
             serde_json::to_string_pretty(&charts).map_err(|e| e.to_string())?
         );
     } else if charts.is_empty() {
-        println!("No DrawingML charts found in {}.", path.display());
+        println!(
+            "No DrawingML charts found in {}.",
+            escape_terminal_text(&path.display().to_string())
+        );
     } else {
         for c in charts {
             let loc = c
@@ -5074,13 +5056,13 @@ pub fn cmd_sync_fields(
             rep.toc.entries_populated,
             rep.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
         if let Some(ref cp) = rep.cite_preview {
             println!(
                 "  Offline cite preview ({}): {}/{} fields, bib={}",
-                rep.cite_style_used.as_deref().unwrap_or("NatureNumeric"),
+                escape_terminal_text(rep.cite_style_used.as_deref().unwrap_or("NatureNumeric")),
                 cp.fields_updated,
                 cp.fields_scanned,
                 cp.bib_entries_updated
@@ -5096,13 +5078,15 @@ pub fn cmd_sync_fields(
         if let Some(ref wr) = rep.word_refresh {
             println!(
                 "  Live Word refresh ({}): stories={}, fields={}",
-                wr.updated_via, wr.stories_updated, wr.fields_updated
+                escape_terminal_text(&wr.updated_via),
+                wr.stories_updated,
+                wr.fields_updated
             );
         } else if let Some(ref st) = rep.word_refresh_status {
-            println!("  Live Word refresh status: {st}");
+            println!("  Live Word refresh status: {}", escape_terminal_text(st));
         }
         for w in &rep.warnings {
-            println!("  [WARNING] {w}");
+            println!("  [WARNING] {}", escape_terminal_text(w));
         }
     }
     Ok(())

@@ -178,69 +178,9 @@ fn strip_heading_props_from_ppr(ppr_xml: &str) -> String {
 }
 
 fn reopen_ins_with_fresh_id(open_tag: &str, fresh_id: u64) -> String {
-    let bytes = open_tag.as_bytes();
     let mut patches = PatchSet::new();
-    let mut i = 0usize;
-    while i < bytes.len() && bytes[i] != b'<' {
-        i += 1;
-    }
-    if i < bytes.len() {
-        i += 1;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-    }
     let mut found_id = false;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let name = &open_tag[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let q = bytes[i];
-        if q != b'"' && q != b'\'' {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-        let val_start = i;
-        while i < bytes.len() && bytes[i] != q {
-            i += 1;
-        }
-        let val_end = i;
-        if i < bytes.len() {
-            i += 1;
-        }
+    for (name, val_start, val_end) in crate::commands::collect_open_tag_attr_value_spans(open_tag) {
         if name == "w:id" {
             patches.replace(
                 ByteSpan {
@@ -2827,11 +2767,11 @@ pub fn cmd_cite_prefs_get(path: &Path, json_out: bool) -> Result<(), String> {
         println!("Zotero Preferences (chunks={}):", p.chunk_count);
         println!(
             "  Style                   : {}",
-            p.style_id.as_deref().unwrap_or("(unset)")
+            escape_terminal_text(p.style_id.as_deref().unwrap_or("(unset)"))
         );
         println!(
             "  Locale                  : {}",
-            p.locale.as_deref().unwrap_or("(unset)")
+            escape_terminal_text(p.locale.as_deref().unwrap_or("(unset)"))
         );
         println!("  Has Bibliography        : {:?}", p.has_bibliography);
         println!("  Field Type              : {:?}", p.field_type);
@@ -3182,7 +3122,7 @@ pub fn cmd_cite_audit_in_library_with_options(
     if rep.prefs_present {
         println!(
             "  Zotero Prefs: present (style={})",
-            rep.style_id.as_deref().unwrap_or("(unset)")
+            escape_terminal_text(rep.style_id.as_deref().unwrap_or("(unset)"))
         );
     }
     if rep.library_checked {
@@ -3206,7 +3146,9 @@ pub fn cmd_cite_audit_in_library_with_options(
                 .unwrap_or_else(|| "doc".to_string());
             println!(
                 "    - {} ({loc}, byte {}): {}",
-                o.part, o.byte_offset, o.kind
+                escape_terminal_text(&o.part),
+                o.byte_offset,
+                o.kind
             );
         }
     }
@@ -3219,7 +3161,11 @@ pub fn cmd_cite_audit_in_library_with_options(
                 .unwrap_or_else(|| "doc".to_string());
             println!(
                 "    - {} ({loc}, field {} {:?}): {} | {}",
-                e.part, e.field_index, e.kind, e.message, e.snippet
+                escape_terminal_text(&e.part),
+                e.field_index,
+                e.kind,
+                escape_terminal_text(&e.message),
+                escape_terminal_text(&e.snippet)
             );
         }
     }
@@ -3237,12 +3183,12 @@ pub fn cmd_cite_audit_in_library_with_options(
                         .para_idx
                         .map(|idx| format!("p{idx}"))
                         .unwrap_or_else(|| "?".to_string());
-                    format!("{}:{p}", l.part)
+                    format!("{}:{p}", escape_terminal_text(&l.part))
                 })
                 .collect();
             println!(
                 "    - '{}' ({}x): {}",
-                d.citation_id,
+                escape_terminal_text(&d.citation_id),
                 d.count,
                 locs.join(", ")
             );
@@ -3256,11 +3202,11 @@ pub fn cmd_cite_audit_in_library_with_options(
         for d in &rep.duplicate_bibliography_works {
             println!(
                 "    - [{}] {} -> keys=[{}] fields=[{}] titles=[{}]",
-                d.canonical_reason,
-                d.normalized_match,
-                d.item_keys.join(", "),
-                d.field_ids.join(", "),
-                d.titles.join(" | "),
+                escape_terminal_text(&d.canonical_reason),
+                escape_terminal_text(&d.normalized_match),
+                escape_terminal_text(&d.item_keys.join(", ")),
+                escape_terminal_text(&d.field_ids.join(", ")),
+                escape_terminal_text(&d.titles.join(" | ")),
             );
         }
     }
@@ -3276,7 +3222,10 @@ pub fn cmd_cite_audit_in_library_with_options(
                 .unwrap_or_else(|| "doc".to_string());
             println!(
                 "    - {} ({loc}, manager={}): {} | {}",
-                h.part, h.manager, h.reason, h.snippet
+                escape_terminal_text(&h.part),
+                h.manager,
+                escape_terminal_text(&h.reason),
+                escape_terminal_text(&h.snippet)
             );
         }
     }
@@ -3286,7 +3235,7 @@ pub fn cmd_cite_audit_in_library_with_options(
             rep.preference_issues.len()
         );
         for p in &rep.preference_issues {
-            println!("    - [{}] {}", p.kind, p.message);
+            println!("    - [{}] {}", p.kind, escape_terminal_text(&p.message));
         }
     }
     if !rep.missing_items.is_empty() {
@@ -3294,8 +3243,8 @@ pub fn cmd_cite_audit_in_library_with_options(
         for m in &rep.missing_items {
             println!(
                 "    - [{}] {} ({} citation site(s))",
-                m.key,
-                m.title.as_deref().unwrap_or(&m.uri),
+                escape_terminal_text(&m.key),
+                escape_terminal_text(m.title.as_deref().unwrap_or(&m.uri)),
                 m.locations.len()
             );
         }
@@ -3303,7 +3252,11 @@ pub fn cmd_cite_audit_in_library_with_options(
     if !rep.stale_items.is_empty() {
         println!("  Stale Cited Items ({}):", rep.stale_items.len());
         for s in &rep.stale_items {
-            println!("    - [{}] {}", s.key, s.reasons.join("; "));
+            println!(
+                "    - [{}] {}",
+                escape_terminal_text(&s.key),
+                escape_terminal_text(&s.reasons.join("; "))
+            );
         }
     }
     if !rep.uncited_items.is_empty() {
@@ -3311,7 +3264,10 @@ pub fn cmd_cite_audit_in_library_with_options(
         for u in &rep.uncited_items {
             println!(
                 "    - [{}] {} ({}) - {}",
-                u.key, u.first_author, u.year, u.title
+                escape_terminal_text(&u.key),
+                escape_terminal_text(&u.first_author),
+                escape_terminal_text(&u.year),
+                escape_terminal_text(&u.title)
             );
         }
     }
@@ -3327,7 +3283,10 @@ pub fn cmd_cite_audit_in_library_with_options(
                 .unwrap_or_else(|| "doc".to_string());
             println!(
                 "    - {} ({loc}) '{}': {} | {}",
-                n.part, n.text, n.reason, n.snippet
+                escape_terminal_text(&n.part),
+                escape_terminal_text(&n.text),
+                escape_terminal_text(&n.reason),
+                escape_terminal_text(&n.snippet)
             );
         }
     }
@@ -3339,7 +3298,11 @@ pub fn cmd_cite_audit_in_library_with_options(
         for c in &rep.cjk_unsplit_creators {
             println!(
                 "    - [{}] {}='{}' ({}): {}",
-                c.item_key, c.role, c.family, c.source, c.reason
+                escape_terminal_text(&c.item_key),
+                escape_terminal_text(&c.role),
+                escape_terminal_text(&c.family),
+                escape_terminal_text(&c.source),
+                escape_terminal_text(&c.reason)
             );
         }
     }
@@ -3351,7 +3314,10 @@ pub fn cmd_cite_audit_in_library_with_options(
         for p in &rep.placeholder_pdf_titles {
             println!(
                 "    - [{}] '{}' ({}): {}",
-                p.item_key, p.title, p.source, p.reason
+                escape_terminal_text(&p.item_key),
+                escape_terminal_text(&p.title),
+                escape_terminal_text(&p.source),
+                escape_terminal_text(&p.reason)
             );
         }
     }
@@ -3372,17 +3338,27 @@ pub fn cmd_cite_audit_in_library_with_options(
             let key_note = f
                 .item_key
                 .as_deref()
-                .map(|k| format!(" [{k}]"))
+                .map(|k| format!(" [{}]", escape_terminal_text(k)))
                 .unwrap_or_default();
             let diff_note = match (f.current_value.as_deref(), f.suggested_value.as_deref()) {
-                (Some(cur), Some(sug)) => format!(" ({cur} -> {sug})"),
-                (Some(cur), None) => format!(" (current={cur})"),
-                (None, Some(sug)) => format!(" (suggested={sug})"),
+                (Some(cur), Some(sug)) => format!(
+                    " ({} -> {})",
+                    escape_terminal_text(cur),
+                    escape_terminal_text(sug)
+                ),
+                (Some(cur), None) => format!(" (current={})", escape_terminal_text(cur)),
+                (None, Some(sug)) => format!(" (suggested={})", escape_terminal_text(sug)),
                 (None, None) => String::new(),
             };
             println!(
                 "    - [{}] {} ({}{}):{} {}{}",
-                f.code, f.part, loc, field_note, key_note, f.message, diff_note
+                escape_terminal_text(&f.code),
+                escape_terminal_text(&f.part),
+                loc,
+                field_note,
+                key_note,
+                escape_terminal_text(&f.message),
+                diff_note
             );
         }
     }
@@ -3516,7 +3492,7 @@ pub fn cmd_cite_repair_with_options(
             cli_rep
                 .destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
         for u in &r.unrecoverable_track_hazards {
@@ -3526,7 +3502,10 @@ pub fn cmd_cite_repair_with_options(
                 .unwrap_or_else(|| "doc".to_string());
             println!(
                 "  [UNRECOVERABLE_TRACK] {} ({loc}, field {}): {} | {}",
-                u.part, u.field_index, u.reason, u.snippet
+                escape_terminal_text(&u.part),
+                u.field_index,
+                escape_terminal_text(&u.reason),
+                escape_terminal_text(&u.snippet)
             );
         }
         for m in &r.modified_lock_citations {
@@ -3536,7 +3515,11 @@ pub fn cmd_cite_repair_with_options(
                 .unwrap_or_else(|| "doc".to_string());
             println!(
                 "  [ZOTERO_MODIFIED_LOCK] {} ({loc}, field {}): {} (display='{}', cached={:?})",
-                m.part, m.field_index, m.reason, m.display_text, m.cached_text
+                escape_terminal_text(&m.part),
+                m.field_index,
+                escape_terminal_text(&m.reason),
+                escape_terminal_text(&m.display_text),
+                m.cached_text.as_deref().map(escape_terminal_text)
             );
         }
         if let Some(ref b) = cli_rep.bib_style {
@@ -3548,7 +3531,7 @@ pub fn cmd_cite_repair_with_options(
             );
         }
         for w in &r.warnings {
-            println!("  [WARNING] {w}");
+            println!("  [WARNING] {}", escape_terminal_text(w));
         }
     }
     Ok(())
@@ -4886,9 +4869,9 @@ pub fn cmd_cite_switch_style(
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
             "{prefix} Switched citation style -> {} ({}, locale={}, preview={:?}, installed_in_zotero={}, prefs_chunks={})",
-            rep.slug,
-            rep.style_id,
-            rep.locale,
+            escape_terminal_text(&rep.slug),
+            escape_terminal_text(&rep.style_id),
+            escape_terminal_text(&rep.locale),
             rep.preview_style,
             rep.installed_in_zotero,
             rep.prefs.chunk_count,
@@ -4906,13 +4889,13 @@ pub fn cmd_cite_switch_style(
             println!("  initialized ADDIN ZOTERO_BIBL field in word/document.xml");
         }
         if let Some(ref dest_str) = rep.destination {
-            println!("  saved -> {dest_str}");
+            println!("  saved -> {}", escape_terminal_text(dest_str));
         }
         for w in &rep.warnings {
             if w == ZOTERO_WAL_UNCHECKPOINTED_WARNING {
                 eprintln!("[WARNING] {w}");
             } else {
-                println!("  [WARNING] {w}");
+                println!("  [WARNING] {}", escape_terminal_text(w));
             }
         }
     }

@@ -57,32 +57,58 @@ fn rid_referenced_outside_drawing(
     false
 }
 
-fn rels_target_reference_count(rels_xml: &str, media_part: &str) -> usize {
-    let norm_part = media_part.trim().trim_start_matches('/');
-    let rel_target = norm_part.strip_prefix("word/").unwrap_or(norm_part);
-    let mut reader = quick_xml::Reader::from_str(rels_xml);
-    let mut count = 0usize;
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            Ok(quick_xml::events::Event::Start(ref e))
-            | Ok(quick_xml::events::Event::Empty(ref e))
-                if e.local_name().as_ref() == "Relationship" =>
-            {
-                if e.attributes().flatten().any(|a| {
-                    if a.key.as_ref() == "Target" {
-                        let val = decode_attr_owned(&a);
-                        let clean = val.trim().replace('\\', "/");
-                        let trimmed = clean.trim_start_matches('/');
-                        trimmed == norm_part || trimmed == rel_target
-                    } else {
-                        false
-                    }
-                }) {
-                    count += 1;
-                }
+fn resolve_rels_target_part(owner_part: &str, raw_target: &str) -> String {
+    let clean = raw_target.trim().replace('\\', "/");
+    if let Some(abs) = clean.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut stack: Vec<&str> = owner_part
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
             }
-            _ => {}
+            s => stack.push(s),
+        }
+    }
+    stack.join("/")
+}
+
+fn rels_target_reference_count_in_pkg(pkg: &DocxPackage, media_part: &str) -> usize {
+    let norm_part = media_part.trim().trim_start_matches('/');
+    let rels_parts: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|p| p.ends_with(".rels"))
+        .collect();
+    let rels_refs: Vec<&str> = rels_parts.iter().map(String::as_str).collect();
+    let Ok(batch) = pkg.read_parts_batch_strings(&rels_refs) else {
+        return usize::MAX;
+    };
+    let mut count = 0usize;
+    for (rels_part, rels_xml) in batch {
+        let owner = wordx_review::source_part_for_rels(&rels_part).unwrap_or_default();
+        let mut reader = quick_xml::Reader::from_str(&rels_xml);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                Ok(quick_xml::events::Event::Start(ref e))
+                | Ok(quick_xml::events::Event::Empty(ref e))
+                    if e.local_name().as_ref() == "Relationship" =>
+                {
+                    if e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "Target"
+                            && resolve_rels_target_part(&owner, &decode_attr_owned(&a)) == norm_part
+                    }) {
+                        count += 1;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     count
@@ -266,7 +292,7 @@ pub fn apply_figure_replace(
         && fig
             .media_target
             .as_deref()
-            .is_some_and(|mpath| rels_target_reference_count(&rels_xml, mpath) <= 1);
+            .is_some_and(|mpath| rels_target_reference_count_in_pkg(pkg, mpath) <= 1);
 
     let (media_path, used_rid, updated_doc_after_rid, rels_latest) = if can_reuse_in_place
         && let (Some(mpath), Some(rid)) = (fig.media_target.clone(), fig.blip_rid.clone())

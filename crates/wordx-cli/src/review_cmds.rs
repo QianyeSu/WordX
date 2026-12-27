@@ -20,7 +20,8 @@ use wordx_span::DocumentIndex;
 
 use crate::commands::{CommitOptions, PkgStore, commit_package, natural_part_sort_key};
 use crate::output::{
-    WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
+    WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_multiline,
+    escape_terminal_text,
 };
 
 fn normalize_review_part_arg(raw: &str) -> String {
@@ -664,11 +665,12 @@ pub fn cmd_comments_resolve(
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         let state = if done { "resolved" } else { "reopened" };
         println!(
-            "{prefix} Comment #{comment_id} {state} (changed={changed}){}",
+            "{prefix} Comment #{} {state} (changed={changed}){}",
+            escape_terminal_text(comment_id),
             out_rep
                 .destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -739,8 +741,8 @@ pub fn cmd_comments_export(
             serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
         );
     } else {
-        if crate::output::write_stdout_str(&rep.rendered)
-            .map_err(|e| format!("stdout write error: {e}"))?
+        let safe = escape_terminal_multiline(&rep.rendered);
+        if crate::output::write_stdout_str(&safe).map_err(|e| format!("stdout write error: {e}"))?
             && !rep.rendered.ends_with('\n')
         {
             crate::output::write_stdout_line("").map_err(|e| format!("stdout write error: {e}"))?;
@@ -808,7 +810,8 @@ pub fn cmd_review_summary_with_part(
         );
     } else {
         let md = format_revision_summary_markdown(&rep);
-        crate::output::write_stdout_str(&md).map_err(|e| format!("stdout write error: {e}"))?;
+        let safe = escape_terminal_multiline(&md);
+        crate::output::write_stdout_str(&safe).map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
 }
@@ -916,7 +919,7 @@ pub fn cmd_review_merge_feedback(
         let dest = cli_rep
             .destination
             .as_deref()
-            .map(|d| format!(" -> {d}"))
+            .map(|d| format!(" -> {}", escape_terminal_text(d)))
             .unwrap_or_default();
         println!(
             "{prefix} Merged feedback: {} paragraph(s) merged, {} conflict(s), {} comment(s) imported ({} duplicate skipped){dest}",
@@ -926,16 +929,17 @@ pub fn cmd_review_merge_feedback(
             cli_rep.report.comments_skipped_duplicate
         );
         for c in &cli_rep.report.conflicts {
+            let authors_disp = if c.from_authors.is_empty() {
+                "unknown".to_string()
+            } else {
+                escape_terminal_text(&c.from_authors.join(", ")).into_owned()
+            };
             println!(
                 "  [CONFLICT p{}] (authors: {}): into={:?} vs from={:?}",
                 c.para_idx,
-                if c.from_authors.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    c.from_authors.join(", ")
-                },
-                c.into_text,
-                c.from_text
+                authors_disp,
+                escape_terminal_text(&c.into_text),
+                escape_terminal_text(&c.from_text)
             );
         }
     }

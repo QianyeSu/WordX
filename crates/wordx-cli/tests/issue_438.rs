@@ -984,3 +984,216 @@ fn issue_438_review_figure_table_format_and_batch() {
         "raw control/bidi leaked: {esc_stdout:?}"
     );
 }
+
+#[test]
+fn issue_438_additional_edge_cases_and_noops() {
+    let dir = TempDirGuard::create_unique("issue_438_extra");
+
+    // 1. export md --extract-media with bare output filename and stdout (no -o)
+    let md_doc = dir.join("pic_bare.docx");
+    create_new_docx(&md_doc, &NewDocOptions::default()).unwrap();
+    let png = dir.join("tiny.png");
+    write_tiny_png(&png);
+    run_wordx_ok(&[
+        "figure",
+        "insert",
+        md_doc.to_str().unwrap(),
+        "--image",
+        png.to_str().unwrap(),
+    ]);
+    let work_dir = dir.join("bare_work");
+    fs::create_dir_all(&work_dir).unwrap();
+    let bare_out = Command::new(env!("CARGO_BIN_EXE_wordx"))
+        .current_dir(&work_dir)
+        .args([
+            "export",
+            "md",
+            md_doc.to_str().unwrap(),
+            "-o",
+            "out.md",
+            "--extract-media",
+            "media",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bare_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+    let bare_md = fs::read_to_string(work_dir.join("out.md")).unwrap();
+    assert!(bare_md.contains("(media/"), "bare out.md:\n{bare_md}");
+
+    let stdout_dir = dir.join("stdout_media");
+    let stdout_out = run_wordx_ok(&[
+        "export",
+        "md",
+        md_doc.to_str().unwrap(),
+        "--extract-media",
+        stdout_dir.to_str().unwrap(),
+    ]);
+    let stdout_md = String::from_utf8_lossy(&stdout_out.stdout);
+    assert!(
+        stdout_md.contains(&stdout_dir.to_string_lossy().replace('\\', "/")),
+        "stdout md missing extract dir prefix:\n{stdout_md}"
+    );
+
+    // 2. style import no-op does NOT rewrite target file or create session backup
+    let sty_src = dir.join("sty_src.docx");
+    let sty_tgt = dir.join("sty_tgt.docx");
+    create_new_docx(&sty_src, &NewDocOptions::default()).unwrap();
+    create_new_docx(&sty_tgt, &NewDocOptions::default()).unwrap();
+    // First import (or already identical default styles): make sure tgt already has everything
+    run_wordx_ok(&[
+        "style",
+        "import",
+        sty_tgt.to_str().unwrap(),
+        "--from",
+        sty_src.to_str().unwrap(),
+        "--include-theme",
+    ]);
+    let sha_before = sha256_file_hex(&sty_tgt).unwrap();
+    let noop_rep = run_wordx_json(&[
+        "style",
+        "import",
+        sty_tgt.to_str().unwrap(),
+        "--from",
+        sty_src.to_str().unwrap(),
+        "--include-theme",
+        "--overwrite",
+        "--json",
+    ]);
+    assert_eq!(noop_rep["dry_run"], false);
+    assert_eq!(sha256_file_hex(&sty_tgt).unwrap(), sha_before);
+    assert!(!dir.join("sty_tgt.backup_session.docx").exists());
+
+    // 3. non-dry-run cite repair --harden-bib-style saves paragraph hardening fixes even when 0 citation repairs and 0 style changes
+    let rep_doc = dir.join("repair_bib.docx");
+    create_new_docx(&rep_doc, &NewDocOptions::default()).unwrap();
+    run_wordx_ok(&["format", "bib-style", rep_doc.to_str().unwrap()]);
+    let mut rpkg = DocxPackage::open(&rep_doc).unwrap();
+    rpkg.set_part_string(
+        "word/document.xml",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:ind w:firstLine="420"/></w:pPr><w:r><w:t>[1] Smith A. Study. Nature, 2024.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        ),
+    );
+    save_plain(&mut rpkg, &rep_doc);
+    let rep_json = run_wordx_json(&[
+        "cite",
+        "repair",
+        rep_doc.to_str().unwrap(),
+        "--harden-bib-style",
+        "--json",
+    ]);
+    assert_eq!(rep_json["report"]["repairs_applied"], 0);
+    assert_eq!(rep_json["bib_style"]["styles_updated"], 0);
+    assert!(rep_json["destination"].as_str().is_some());
+    let rep_doc_xml = DocxPackage::open(&rep_doc)
+        .unwrap()
+        .read_part_string("word/document.xml")
+        .unwrap();
+    assert!(!rep_doc_xml.contains("firstLine"), "{rep_doc_xml}");
+
+    // 4. format text --replace-font and format clean-outline emit --dry-run --diff
+    let fmt_doc = dir.join("fmt_diff.docx");
+    create_new_docx(&fmt_doc, &NewDocOptions::default()).unwrap();
+    let mut fpkg = DocxPackage::open(&fmt_doc).unwrap();
+    fpkg.set_part_string(
+        "word/document.xml",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="OldFont"/></w:rPr><w:t>Stray</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        ),
+    );
+    save_plain(&mut fpkg, &fmt_doc);
+    let rf_diff = run_wordx_ok(&[
+        "--diff",
+        "format",
+        "text",
+        fmt_doc.to_str().unwrap(),
+        "--replace-font",
+        "OldFont=SimSun",
+        "--dry-run",
+    ]);
+    assert!(String::from_utf8_lossy(&rf_diff.stdout).contains("--- a/"));
+    let co_diff = run_wordx_ok(&[
+        "--diff",
+        "format",
+        "clean-outline",
+        fmt_doc.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert!(String::from_utf8_lossy(&co_diff.stdout).contains("--- a/"));
+
+    // 5. figure replace does not overwrite media shared with header1.xml.rels
+    let hdr_fig_doc = dir.join("hdr_shared.docx");
+    create_new_docx(&hdr_fig_doc, &NewDocOptions::default()).unwrap();
+    let png2 = dir.join("tiny2.png");
+    write_tiny_png(&png2);
+    run_wordx_ok(&[
+        "figure",
+        "insert",
+        hdr_fig_doc.to_str().unwrap(),
+        "--image",
+        png.to_str().unwrap(),
+    ]);
+    let mut hpkg = DocxPackage::open(&hdr_fig_doc).unwrap();
+    hpkg.set_part_string(
+        "word/header1.xml",
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>H</w:t></w:r></w:p></w:hdr>"#,
+    );
+    hpkg.set_part_string(
+        "word/_rels/header1.xml.rels",
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#,
+    );
+    save_plain(&mut hpkg, &hdr_fig_doc);
+    let rep_hdr = run_wordx_json(&[
+        "figure",
+        "replace",
+        hdr_fig_doc.to_str().unwrap(),
+        "--figure",
+        "0",
+        "--image",
+        png2.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_ne!(rep_hdr["media_path"], "word/media/image1.png");
+
+    // 6. terminal escaping in header list and format inspect
+    let esc_hf = dir.join("esc_hf.docx");
+    create_new_docx(&esc_hf, &NewDocOptions::default()).unwrap();
+    let mut ehpkg = DocxPackage::open(&esc_hf).unwrap();
+    ehpkg.set_part_string(
+        "word/document.xml",
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="Bad&#x9B;Font"/></w:rPr><w:t>Body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr></w:body></w:document>"#,
+    );
+    ehpkg.set_part_string(
+        "word/_rels/document.xml.rels",
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#,
+    );
+    ehpkg.set_part_string(
+        "word/header1.xml",
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Hdr &#x9B;31mRed &#x202E;Bidi</w:t></w:r></w:p></w:hdr>"#,
+    );
+    save_plain(&mut ehpkg, &esc_hf);
+    let insp_out = run_wordx_ok(&["format", "inspect", esc_hf.to_str().unwrap()]);
+    let insp_s = String::from_utf8_lossy(&insp_out.stdout);
+    assert!(
+        !insp_s.contains('\u{009b}'),
+        "leaked C1 in format inspect: {insp_s:?}"
+    );
+    let hdr_out = run_wordx_ok(&["header", "list", esc_hf.to_str().unwrap()]);
+    let hdr_s = String::from_utf8_lossy(&hdr_out.stdout);
+    assert!(
+        !hdr_s.contains('\u{009b}') && !hdr_s.contains('\u{202e}'),
+        "leaked control/bidi in header list: {hdr_s:?}"
+    );
+}

@@ -241,9 +241,19 @@ pub fn cmd_format_inspect_with_scope(
                 );
             }
         }
-        println!("Fonts: {:?}", rep.font_counts);
+        let safe_fonts: BTreeMap<String, usize> = rep
+            .font_counts
+            .iter()
+            .map(|(k, v)| (escape_terminal_text(k).into_owned(), *v))
+            .collect();
+        let safe_colors: BTreeMap<String, usize> = rep
+            .color_counts
+            .iter()
+            .map(|(k, v)| (escape_terminal_text(k).into_owned(), *v))
+            .collect();
+        println!("Fonts: {safe_fonts:?}");
         println!("Sizes (pt): {:?}", rep.size_pt_counts);
-        println!("Colors: {:?}", rep.color_counts);
+        println!("Colors: {safe_colors:?}");
         for p in rep.paragraphs.iter().take(30) {
             println!(
                 "  [p{}] style={:?} align={:?} line={:?}({:?}) ind={:?} fonts={:?} sizes={:?} colors={:?}",
@@ -643,7 +653,7 @@ pub fn cmd_format_text_with_scope(
             "[OK] Formatted {} text run(s){} -> {}",
             rep.items_updated,
             sync_note,
-            sr.destination.display()
+            escape_terminal_text(&sr.destination.display().to_string())
         );
     } else {
         println!("[DRY-RUN] Would format {} text run(s).", rep.items_updated);
@@ -2033,13 +2043,13 @@ pub fn cmd_format_style_set_with_opts(
         };
         println!(
             "{prefix} Style '{}' -> '{}' (style_updated={}, paragraphs_updated={}{sync_note}){}",
-            rep.requested_style,
-            rep.resolved_style_id,
+            escape_terminal_text(&rep.requested_style),
+            escape_terminal_text(&rep.resolved_style_id),
             rep.style_updated,
             rep.paragraphs_updated,
             rep.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -2340,11 +2350,11 @@ pub fn cmd_format_toc_with_opts(
             rep.report.styles_hardened,
             rep.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
         for w in &rep.report.warnings {
-            println!("  [WARNING] {w}");
+            println!("  [WARNING] {}", escape_terminal_text(w));
         }
     }
     Ok(())
@@ -2594,11 +2604,11 @@ pub fn cmd_format_bib_style(
             out.report.styles.styles_created,
             out.report.styles.unchanged_styles.len(),
             out.report.styles.hanging_twips,
-            out.report.styles.latin_font,
-            out.report.styles.east_asia_font,
+            escape_terminal_text(&out.report.styles.latin_font),
+            escape_terminal_text(&out.report.styles.east_asia_font),
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -2659,11 +2669,11 @@ pub fn cmd_format_toc_styles(
             out.report.updated_styles.len(),
             out.report.created_styles.len(),
             out.report.tab_pos_twips,
-            out.report.latin_font,
-            out.report.east_asia_font,
+            escape_terminal_text(&out.report.latin_font),
+            escape_terminal_text(&out.report.east_asia_font),
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -2742,7 +2752,7 @@ pub fn cmd_format_clean_outline(
             out.report.preserved_heading_count,
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -2979,7 +2989,12 @@ pub fn cmd_header_footer_list(
             for r in refs {
                 println!(
                     "    type={:?} rId={} part={:?} shared={} ({:?}) preview={:?}",
-                    r.kind, r.r_id, r.part_path, r.shared, r.shared_sections, r.text_preview
+                    r.kind,
+                    escape_terminal_text(&r.r_id),
+                    r.part_path.as_deref().map(escape_terminal_text),
+                    r.shared,
+                    r.shared_sections,
+                    r.text_preview.as_deref().map(escape_terminal_text)
                 );
             }
         }
@@ -3216,7 +3231,7 @@ pub fn cmd_format_math_with_scope(
             "{prefix} Normalized math ({} block(s), {} run(s)): font='{}' (updated={}, inserted={}), sty={}, runs_split={}, minus_fixed={}{}{}",
             out.report.math_blocks_scanned,
             out.report.runs_scanned,
-            out.report.font,
+            escape_terminal_text(&out.report.font),
             out.report.fonts_updated,
             out.report.fonts_inserted,
             out.report.sty_normalized,
@@ -3225,11 +3240,11 @@ pub fn cmd_format_math_with_scope(
             patched_note,
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
         for warn in &out.report.warnings {
-            println!("[WARN] {warn}");
+            println!("[WARN] {}", escape_terminal_text(warn));
         }
     }
     Ok(())
@@ -3433,10 +3448,10 @@ pub fn cmd_format_watermark(
                 "Applied"
             },
             out.report.sections_updated.len(),
-            out.report.updated_header_parts.join(", "),
+            escape_terminal_text(&out.report.updated_header_parts.join(", ")),
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
