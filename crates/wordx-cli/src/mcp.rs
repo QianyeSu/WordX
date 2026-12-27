@@ -13,7 +13,7 @@ use wordx_cite::{
     ZoteroSqliteBackend,
 };
 use wordx_omml::{compile_latex_to_omml, lint_omml, strip_outer_math_delimiters};
-use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
+use wordx_pkg::{DocxPackage, NewDocPreset, PaperPreset, sha256_file_hex, sha256_hex};
 use wordx_review::edit::{ReplaceTextOptions, edit_replace_text_detailed};
 use wordx_review::format::inspect_formatting_with_settings;
 use wordx_review::layout::list_sections_with_settings;
@@ -59,27 +59,29 @@ use crate::cite_cmds::{
     search_citations_data_with_bbt_library_and_wal,
 };
 use crate::commands::{
-    CommitOptions, LintSummary, ReadSliceOptions, ReadView, StatsCliReport, apply_cite_unlink,
-    apply_merge, apply_new, apply_new_from_dotx, apply_new_from_md, apply_stats_sync_app_xml,
-    apply_template_fill, apply_template_inspect, apply_textbox_replace, build_inspect_report_fast,
-    build_inspect_report_from_cached, build_lint_issues, build_outline_report,
-    build_read_all_parts_page, build_read_page_with_scope, build_stats_report_with_filter,
-    build_validate_report_from_cached, commit_package, detect_package_citations, open_docx_counted,
-    paginate_items, parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
+    CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
+    StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
+    apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill, apply_template_inspect,
+    apply_textbox_replace, build_inspect_report_fast, build_inspect_report_from_cached,
+    build_lint_issues, build_outline_report, build_read_page_with_scope,
+    build_stats_report_with_filter, build_validate_report_from_cached, collect_searchable_parts,
+    commit_package, detect_package_citations, open_docx_counted, paginate_items,
+    parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
     resolve_part_path, search_docx_parts_with_scope,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
-    SanitizeOptions, SanitizeSecurityOptions, SyncFieldsOptions, apply_bookmark_add,
-    apply_bookmark_delete, apply_chart_inspect, apply_chart_list, apply_chart_update,
-    apply_export_md_with_opts, apply_export_pages, apply_export_pdf, apply_footnote_add,
-    apply_footnote_convert, apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add,
-    apply_link_update, apply_list_add_with_opts, apply_list_restart, apply_math_insert_numbered,
-    apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_options, apply_sdt_set,
-    apply_split_and_write, apply_style_import_pkg, apply_sync_fields_full, apply_sync_frontmatter,
-    build_link_check_report_for_part, ensure_settings_part_registered,
-    inspect_package_security_and_metadata, list_math_entries_with_scope, parse_custom_json_value,
-    parse_list_items_input, parse_math_selector,
+    LinkCheckReport, SanitizeOptions, SanitizeSecurityOptions, SyncFieldsOptions,
+    apply_bookmark_add, apply_bookmark_delete, apply_chart_inspect, apply_chart_list,
+    apply_chart_update, apply_export_md_with_opts, apply_export_pages, apply_export_pdf,
+    apply_footnote_add, apply_footnote_convert, apply_footnote_delete_with_opts,
+    apply_footnote_props, apply_link_add, apply_link_update, apply_list_add_with_opts,
+    apply_list_restart, apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg,
+    apply_sanitize_with_options, apply_sdt_set, apply_split_and_write, apply_style_import_pkg,
+    apply_sync_fields_full, apply_sync_frontmatter, build_link_check_report_for_part,
+    ensure_settings_part_registered, inspect_package_security_and_metadata,
+    list_math_entries_with_scope, parse_custom_json_value, parse_list_items_input,
+    parse_math_selector,
 };
 use crate::edit_cmds::{
     AppendMdReportJson, apply_comments_add_with_range, apply_comments_delete,
@@ -144,10 +146,10 @@ fn validate_lexical_path(raw: &Path) -> Result<(), String> {
     if s.starts_with(r"\\") {
         let is_verbatim_drive = s.strip_prefix(r"\\?\").is_some_and(|rest| {
             let b = rest.as_bytes();
-            b.len() >= 2
+            b.len() >= 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+                && (b[2] == b'\\' || b[2] == b'/')
         });
         if !is_verbatim_drive {
             return Err(format!(
@@ -157,10 +159,7 @@ fn validate_lexical_path(raw: &Path) -> Result<(), String> {
         }
     }
 
-    if (s.starts_with("//") && !s.starts_with("///"))
-        || s.starts_with(r"\/")
-        || s.starts_with(r"/\")
-    {
+    if s.starts_with("//") || s.starts_with(r"\/") || s.starts_with(r"/\") {
         return Err(format!(
             "access denied: UNC or network path '{}' is not allowed",
             raw.display()
@@ -204,13 +203,20 @@ fn is_reserved_dos_device_name(segment: &str) -> bool {
         || stem.eq_ignore_ascii_case("PRN")
         || stem.eq_ignore_ascii_case("AUX")
         || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
     {
         return true;
     }
-    let bytes = stem.as_bytes();
-    bytes.len() == 4
-        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && let Some(digit) = chars.next()
+        && chars.next().is_none()
+    {
+        return matches!(digit, '1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+    }
+    false
 }
 
 fn strip_verbatim_drive_path(path: &Path) -> PathBuf {
@@ -340,8 +346,18 @@ impl McpSandbox {
         scope_label: &str,
     ) -> Result<PathBuf, String> {
         validate_lexical_path(raw)?;
-        let canon =
-            fs::canonicalize(raw).map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
+        let canon = match fs::canonicalize(raw) {
+            Ok(c) => c,
+            Err(e) => {
+                if !Self::ancestor_is_in_roots(roots, raw) {
+                    return Err(format!(
+                        "access denied: '{}' is outside allowed MCP sandbox directory ({scope_label})",
+                        raw.display()
+                    ));
+                }
+                return Err(format!("cannot access '{}': {e}", raw.display()));
+            }
+        };
         if Self::is_in_roots(roots, &canon) {
             Ok(normalize_canonical_path(canon))
         } else {
@@ -380,6 +396,12 @@ impl McpSandbox {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
+                if !Self::ancestor_is_in_roots(&self.write_roots, raw) {
+                    return Err(format!(
+                        "access denied: '{}' is outside allowed MCP sandbox directory (write)",
+                        raw.display()
+                    ));
+                }
                 return Err(format!("cannot inspect target '{}': {e}", raw.display()));
             }
         }
@@ -430,6 +452,12 @@ impl McpSandbox {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
+                if !Self::ancestor_is_in_roots(&self.write_roots, raw) {
+                    return Err(format!(
+                        "access denied: '{}' is outside allowed MCP sandbox directory (write)",
+                        raw.display()
+                    ));
+                }
                 return Err(format!("cannot inspect target '{}': {e}", raw.display()));
             }
         }
@@ -560,11 +588,42 @@ fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, Str
         || trimmed.contains('\\')
         || trimmed.contains(':')
         || trimmed.starts_with('.')
+        || trimmed.starts_with('~')
         || lower.ends_with(".csl");
-    if looks_path_like || p.exists() {
+    if looks_path_like {
         return Ok(sandbox.check_read_path(p)?.display().to_string());
     }
     Ok(trimmed.to_string())
+}
+
+fn check_dry_run_dest(
+    sandbox: &McpSandbox,
+    input: &Path,
+    output_opt: Option<&str>,
+) -> Result<PathBuf, String> {
+    match output_opt {
+        Some(out_raw) => sandbox.check_dry_run_output_path(Path::new(out_raw)),
+        None => Ok(input.to_path_buf()),
+    }
+}
+
+fn resolve_mcp_styles_dir_for_read(args: &Value, sandbox: &McpSandbox) -> Result<PathBuf, String> {
+    match opt_str(args, "styles_dir") {
+        Some(d) => sandbox.check_read_path(Path::new(d)),
+        None => {
+            if let Some(sub) = sandbox
+                .read_roots
+                .iter()
+                .map(|r| r.join("styles"))
+                .find(|s| s.is_dir())
+            {
+                return sandbox.check_read_path(&sub);
+            }
+            sandbox.read_roots.first().cloned().ok_or_else(|| {
+                "access denied: no readable MCP sandbox directory for CSL styles_dir".to_string()
+            })
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -716,9 +775,16 @@ pub fn cmd_mcp(
     run_mcp_server_with_opts(reader, writer, &sandbox, &opts, cfg)
 }
 
+fn deserialize_present_json_id<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct JsonRpcReq {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_json_id")]
     id: Option<Value>,
     method: String,
     #[serde(default)]
@@ -781,6 +847,8 @@ fn classify_mcp_error(msg: &str) -> McpErrorCode {
         || lower.contains("well-formed")
         || lower.contains("mc:ignorable")
         || lower.contains("invalid zip")
+        || lower.contains("encryptedpackage")
+        || lower.contains("password-protected")
         || lower.contains("disallowed colon")
         || lower.contains("invalid path segment")
         || lower.contains("invalid part name")
@@ -808,6 +876,9 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         | "wordx_inspect"
         | "wordx_lint"
         | "wordx_validate" => true,
+        "wordx_math_render" => {
+            opt_str(args, "action") == Some("list") || opt_bool(args, "dry_run", false)
+        }
         "wordx_cite_list" => opt_str(args, "file").is_some(),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
             opt_str(args, "action") == Some("list")
@@ -815,20 +886,41 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_list" => opt_str(args, "action") == Some("ls"),
         "wordx_sdt" => matches!(opt_str(args, "action"), Some("list" | "get")),
         "wordx_link" => matches!(opt_str(args, "action"), Some("list" | "check")),
-        "wordx_cite_sync_preview" => opt_str(args, "action") == Some("prefs_get"),
-        "wordx_sanitize" => opt_bool(args, "inspect_only", false),
+        "wordx_cite_edit" => opt_bool(args, "dry_run", false),
+        "wordx_cite_sync_preview" => {
+            opt_str(args, "action") == Some("prefs_get") || opt_bool(args, "dry_run", false)
+        }
+        "wordx_format_apply" => {
+            let fmt_target = opt_str(args, "target").or_else(|| opt_str(args, "action"));
+            (fmt_target == Some("compat")
+                && args.get("upgrade").is_none_or(Value::is_null)
+                && args.get("mode").is_none_or(Value::is_null))
+                || opt_bool(args, "dry_run", false)
+        }
+        "wordx_sanitize" => {
+            opt_bool(args, "inspect_only", false) || opt_bool(args, "dry_run", false)
+        }
         "wordx_export" => {
-            opt_str(args, "action") == Some("md") && opt_str(args, "output").is_none()
+            opt_str(args, "action") == Some("md")
+                && (opt_str(args, "output").is_none()
+                    || opt_str(args, "section").is_some()
+                    || opt_bool(args, "dry_run", false))
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
         "wordx_meta" => opt_str(args, "action") == Some("get"),
         "wordx_chart" => matches!(opt_str(args, "action"), Some("list" | "inspect")),
         "wordx_eq_xref" => {
-            opt_str(args, "action") == Some("sync_frontmatter")
-                && opt_bool(args, "check_only", false)
+            (opt_str(args, "action") == Some("sync_frontmatter")
+                && opt_bool(args, "check_only", false))
+                || opt_bool(args, "dry_run", false)
         }
         _ => false,
     }
+}
+
+fn wrap_untrusted_fence(compact_json: &str) -> String {
+    let escaped = compact_json.replace('<', "\\u003c").replace('>', "\\u003e");
+    format!("<untrusted_docx_content>\n{escaped}\n</untrusted_docx_content>")
 }
 
 /// Executes the synchronous JSON-RPC 2.0 MCP server loop over arbitrary buffered streams.
@@ -849,6 +941,13 @@ const FINGERPRINT_WINDOW_BYTES: usize = 4096;
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 
+/// O(1) cache freshness fingerprint (`len`, `mtime_nanos`, and SHA-256 of the
+/// first and last `FINGERPRINT_WINDOW_BYTES` = 4 KiB).
+///
+/// Trade-off: middle bytes beyond both 4 KiB edge windows in large files are
+/// intentionally not hashed to avoid O(N) scans over embedded media; external
+/// in-place edits that preserve exact byte length, mtime, and both 4 KiB edge
+/// windows will not trigger fingerprint invalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DocFingerprint {
     len: u64,
@@ -1249,11 +1348,18 @@ impl McpDocCache {
 
     fn get_if_fresh(&mut self, path: &Path) -> Option<Arc<CachedDoc>> {
         let canon = canonical_cache_path(path);
-        let fp = DocFingerprint::from_path(&canon).ok()?;
-        let pos = self
+        let Ok(fp) = DocFingerprint::from_path(&canon) else {
+            self.misses += 1;
+            return None;
+        };
+        let Some(pos) = self
             .entries
             .iter()
-            .position(|e| e.doc.canonical_path == canon)?;
+            .position(|e| e.doc.canonical_path == canon)
+        else {
+            self.misses += 1;
+            return None;
+        };
         if self.entries[pos].doc.fingerprint == fp
             && let Some(entry) = self.entries.remove(pos)
         {
@@ -1263,6 +1369,11 @@ impl McpDocCache {
             self.sync_entry_reports(&doc);
             return Some(doc);
         }
+        if let Some(stale) = self.entries.remove(pos) {
+            self.total_bytes = self.total_bytes.saturating_sub(stale.tracked_bytes);
+            self.evictions += 1;
+        }
+        self.misses += 1;
         None
     }
 
@@ -1353,7 +1464,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
             Some(_) => true,
             None => opt_str(args, "file").is_some(),
         },
-        "wordx_cite_list" => opt_str(args, "output").is_some(),
+        "wordx_cite_list" => opt_str(args, "output").is_some() && !opt_bool(args, "dry_run", false),
         "wordx_stats" => opt_bool(args, "sync_app_xml", false),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
             opt_str(args, "action") != Some("list")
@@ -1398,16 +1509,19 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         }
         "wordx_sanitize" => !opt_bool(args, "inspect_only", false),
         "wordx_export" => {
-            !(opt_str(args, "action") == Some("md")
-                && opt_str(args, "output").is_none()
-                && opt_str(args, "extract_media").is_none())
+            !opt_bool(args, "dry_run", false)
+                && !(opt_str(args, "action") == Some("md")
+                    && opt_str(args, "output").is_none()
+                    && opt_str(args, "extract_media").is_none())
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => opt_str(args, "action") != Some("get"),
         "wordx_chart" => !matches!(opt_str(args, "action"), Some("list" | "inspect")),
         "wordx_eq_xref" => {
-            !(opt_str(args, "action") == Some("sync_frontmatter")
-                && opt_bool(args, "check_only", false))
+            !((opt_str(args, "action") == Some("sync_frontmatter")
+                && (opt_bool(args, "check_only", false) || opt_bool(args, "dry_run", false)))
+                || (opt_str(args, "action") == Some("sync_fields")
+                    && opt_bool(args, "dry_run", false)))
         }
         _ => true,
     }
@@ -1542,6 +1656,31 @@ fn check_csl_slug_overwrite(
     Ok(())
 }
 
+fn sanitize_split_prefix(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut last_us = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '-' {
+            slug.push(ch);
+            last_us = false;
+        } else if !last_us {
+            slug.push('_');
+            last_us = true;
+        }
+        if slug.chars().count() >= 40 {
+            break;
+        }
+    }
+    while slug.ends_with(['_', '-']) {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "part".to_string()
+    } else {
+        slug
+    }
+}
+
 fn check_split_overwrite_policy(
     input_raw: Option<&str>,
     out_dir_raw: Option<&str>,
@@ -1564,7 +1703,7 @@ fn check_split_overwrite_policy(
         return Err(overwrite_denied_message(&out_dir, server_policy));
     }
     if out_dir.is_dir() {
-        let prefix = prefix_opt
+        let raw_prefix = prefix_opt
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -1576,7 +1715,7 @@ fn check_split_overwrite_policy(
                     .map(str::to_string)
             })
             .unwrap_or_else(|| "part".to_string());
-        let expected_prefix = format!("{prefix}_");
+        let expected_prefix = format!("{}_", sanitize_split_prefix(&raw_prefix));
         if let Ok(entries) = fs::read_dir(&out_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -1729,7 +1868,7 @@ fn check_output_overwrite_policy(
     if name == "wordx_merge" {
         let action = opt_str(args, "action");
         let is_split = action == Some("split")
-            || (action != Some("merge_feedback")
+            || (action.is_none()
                 && args.get("into").is_none()
                 && args.get("from").is_none()
                 && args.get("parts").is_none()
@@ -2056,9 +2195,7 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                         let compact =
                             serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
                         let text = if opts.untrusted_fence && is_untrusted_doc_read(name, &args) {
-                            format!(
-                                "<untrusted_docx_content>\n{compact}\n</untrusted_docx_content>"
-                            )
+                            wrap_untrusted_fence(&compact)
                         } else {
                             compact
                         };
@@ -2298,6 +2435,51 @@ fn parse_str_list_arg(args: &Value, field: &str) -> Vec<String> {
     }
 }
 
+fn normalize_mcp_review_part(part: Option<&str>) -> Option<&str> {
+    match part.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) if p.eq_ignore_ascii_case("body") => Some("word/document.xml"),
+        other => other,
+    }
+}
+
+fn parse_review_ids_arg(args: &Value) -> Result<Vec<String>, String> {
+    let Some(raw) = args.get("ids") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "invalid selector 'ids': expected array of revision IDs".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err("invalid selector in 'ids': empty string".to_string());
+                }
+                out.push(trimmed.to_string());
+            }
+            Value::Number(n) => {
+                let u = n.as_u64().ok_or_else(|| {
+                    format!(
+                        "invalid selector in 'ids': expected string or non-negative integer, got {item}"
+                    )
+                })?;
+                out.push(u.to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "invalid selector in 'ids': expected string or non-negative integer, got {item}"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 const DEFAULT_MCP_LIMIT: usize = 200;
 const DEFAULT_MCP_MAX_BYTES: usize = 48_000;
 
@@ -2512,6 +2694,125 @@ fn mcp_apply_figure_insert(
     )
 }
 
+fn verify_file_if_match(path: &Path, expected_opt: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected_opt else {
+        return Ok(());
+    };
+    let expected_norm = expected.trim().to_ascii_lowercase();
+    let actual = if path.exists() {
+        sha256_file_hex(path).map_err(|e| e.to_string())?
+    } else {
+        "<missing>".to_string()
+    };
+    if actual != expected_norm {
+        return Err(wordx_pkg::PkgError::ConcurrentModification {
+            expected: expected_norm,
+            actual,
+        }
+        .to_string());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_read_all_parts_cached(
+    cached: &CachedDoc,
+    view: ReadView,
+    slice_opts: &ReadSliceOptions<'_>,
+    scope: &ScopeQuery,
+    limit: usize,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<PaginatedResult<ParaView>, String> {
+    let parts = collect_searchable_parts(&cached.pkg);
+    let non_body_refs: Vec<&str> = parts
+        .iter()
+        .map(String::as_str)
+        .filter(|p| *p != "word/document.xml")
+        .collect();
+    let loaded = if non_body_refs.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        cached
+            .pkg
+            .read_parts_batch_strings(&non_body_refs)
+            .map_err(|e| e.to_string())?
+    };
+    let has_section = slice_opts
+        .section
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || scope
+            .section
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+    let mut combined: Vec<ParaView> = Vec::new();
+    let mut matched_any_section = false;
+    let mut first_section_err: Option<String> = None;
+
+    for part_name in &parts {
+        let mut owned_idx = None;
+        let (part_xml, part_idx): (&str, &DocumentIndex) = if part_name == "word/document.xml" {
+            (&cached.doc_xml, &cached.doc_index)
+        } else {
+            let Some(xml) = loaded.get(part_name) else {
+                continue;
+            };
+            let idx = DocumentIndex::parse(xml).map_err(|e| e.to_string())?;
+            (xml.as_str(), owned_idx.insert(idx))
+        };
+        let is_body = part_name == "word/document.xml";
+        let part_opts = ReadSliceOptions {
+            para: slice_opts.para,
+            range: slice_opts.range,
+            section: slice_opts.section,
+            inline_tables: slice_opts.inline_tables,
+            include_notes: slice_opts.include_notes && is_body,
+            include_comments: slice_opts.include_comments && is_body,
+        };
+        match build_read_page_with_scope(
+            &cached.pkg,
+            part_xml,
+            part_idx,
+            view,
+            &part_opts,
+            scope,
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Ok((mut page, _, _)) => {
+                matched_any_section = true;
+                for it in &mut page.items {
+                    it.part = Some(part_name.clone());
+                }
+                combined.extend(page.items);
+            }
+            Err(err)
+                if has_section
+                    && (err.contains("not found") || err.contains("no heading matching")) =>
+            {
+                if first_section_err.is_none() {
+                    first_section_err = Some(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if has_section
+        && !matched_any_section
+        && let Some(err) = first_section_err
+    {
+        return Err(err);
+    }
+
+    Ok(paginate_items(combined, offset, limit, max_bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mcp_cite_relink(
     args: &Value,
@@ -2532,7 +2833,9 @@ fn mcp_cite_relink(
         None => None,
     };
     let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
-    let style = opt_str(args, "style");
+    let style = opt_str(args, "style")
+        .map(|s| validate_mcp_style_ref(s, sandbox))
+        .transpose()?;
     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
     let has_if_match = commit_opts.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
@@ -2542,12 +2845,11 @@ fn mcp_cite_relink(
         cfg.zotero_db_path.as_deref(),
         bib_file.as_deref(),
         library,
-        style,
+        style.as_deref(),
         dry_run,
     )?;
-    let sr = if (!dry_run && (rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
-        || (has_if_match
-            && (dry_run || rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
+    let sr = if has_if_match
+        || (!dry_run && (rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
     {
         mcp_commit_package(&mut pkg, input, dest, false, commit_opts, write_hashes)?
     } else {
@@ -2667,7 +2969,13 @@ fn dispatch_tool_with_opts(
 ) -> Result<Value, String> {
     match name {
         "wordx_new" => {
-            let dest = sandbox.check_write_path(Path::new(req_str(args, "file")?))?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let file_raw = req_str(args, "file")?;
+            let dest = if dry_run {
+                sandbox.check_dry_run_output_path(Path::new(file_raw))?
+            } else {
+                sandbox.check_write_path(Path::new(file_raw))?
+            };
             let from_dotx = opt_str(args, "from_dotx");
             let from_md = opt_str(args, "from_md");
             let inline_md = opt_str(args, "md");
@@ -2676,6 +2984,56 @@ fn dispatch_tool_with_opts(
             }
             if from_md.is_some() && inline_md.is_some() {
                 return Err("specify only one of 'from_md' or 'md'".to_string());
+            }
+            let force = opt_bool(args, "force", false);
+            verify_file_if_match(&dest, opt_str(args, "if_match"))?;
+            if dry_run {
+                if dest.exists() && !force {
+                    return Err(format!(
+                        "destination '{}' already exists (pass --force to overwrite)",
+                        dest.display()
+                    ));
+                }
+                let sha256_before = if dest.exists() {
+                    sha256_file_hex(&dest).ok()
+                } else {
+                    None
+                };
+                if let Some(dotx_raw) = from_dotx {
+                    let _ = sandbox.check_read_path(Path::new(dotx_raw))?;
+                }
+                if let Some(md_raw) = from_md {
+                    let _ = sandbox.check_read_path(Path::new(md_raw))?;
+                }
+                let preset_str = if from_dotx.is_some() {
+                    "dotx".to_string()
+                } else {
+                    NewDocPreset::parse(opt_str(args, "preset").unwrap_or("blank"))
+                        .map_err(|e| e.to_string())?
+                        .as_str()
+                        .to_string()
+                };
+                let paper_str = if from_dotx.is_some() {
+                    "template".to_string()
+                } else {
+                    PaperPreset::parse(opt_str(args, "paper").unwrap_or("a4"))
+                        .map_err(|e| e.to_string())?
+                        .as_str()
+                        .to_string()
+                };
+                *write_hashes = Some(WriteHashes {
+                    sha256_before: sha256_before.clone(),
+                    sha256_after: None,
+                });
+                return Ok(json!({
+                    "path": dest.display().to_string(),
+                    "preset": preset_str,
+                    "paper": paper_str,
+                    "bytes_written": 0,
+                    "sha256_before": sha256_before,
+                    "sha256_after": Value::Null,
+                    "dry_run": true
+                }));
             }
             let creator = opt_str(args, "author").or(default_author);
             let rep = if let Some(dotx_raw) = from_dotx {
@@ -2686,7 +3044,7 @@ fn dispatch_tool_with_opts(
                     opt_bool(args, "clear_body", false),
                     opt_str(args, "title"),
                     creator,
-                    opt_bool(args, "force", false),
+                    force,
                 )?
             } else if from_md.is_some() || inline_md.is_some() {
                 let md_path = match from_md {
@@ -2703,20 +3061,17 @@ fn dispatch_tool_with_opts(
                     paper,
                     opt_str(args, "title"),
                     creator,
-                    opt_bool(args, "force", false),
+                    force,
                 )?
             } else {
                 let preset = opt_str(args, "preset").unwrap_or("blank");
                 let paper = opt_str(args, "paper").unwrap_or("a4");
-                apply_new(
-                    &dest,
-                    preset,
-                    paper,
-                    opt_str(args, "title"),
-                    creator,
-                    opt_bool(args, "force", false),
-                )?
+                apply_new(&dest, preset, paper, opt_str(args, "title"), creator, force)?
             };
+            *write_hashes = Some(WriteHashes {
+                sha256_before: rep.sha256_before.clone(),
+                sha256_after: Some(rep.sha256_after.clone()),
+            });
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_inspect" => {
@@ -2858,15 +3213,14 @@ fn dispatch_tool_with_opts(
                             .to_string(),
                     );
                 }
-                let out = build_read_all_parts_page(
-                    &cached.pkg,
+                let out = build_read_all_parts_cached(
+                    &cached,
                     view,
                     &slice_opts,
                     &scope,
-                    Some(limit),
-                    Some(offset),
-                    None,
-                    Some(max_bytes),
+                    limit,
+                    offset,
+                    max_bytes,
                 )?;
                 return serde_json::to_value(out).map_err(|e| e.to_string());
             }
@@ -2924,15 +3278,6 @@ fn dispatch_tool_with_opts(
                 let detail = read_textbox(idx, &selector).map_err(|e| e.to_string())?;
                 return serde_json::to_value(detail).map_err(|e| e.to_string());
             }
-            let scope = parse_mcp_scope_query(args)?;
-            let slice_opts = ReadSliceOptions {
-                para: opt_str(args, "para"),
-                range: opt_str(args, "range"),
-                section: opt_str(args, "section"),
-                inline_tables: opt_bool(args, "inline_tables", false),
-                include_notes: opt_bool(args, "include_notes", false),
-                include_comments: opt_bool(args, "include_comments", false),
-            };
             let (out, _, _) = build_read_page_with_scope(
                 &cached.pkg,
                 doc_xml,
@@ -3103,6 +3448,12 @@ fn dispatch_tool_with_opts(
                     if unresolved_only {
                         comments.retain(|c| !c.resolved);
                     }
+                    if let Some(a) = opt_str(args, "author")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        comments.retain(|c| c.author.trim().eq_ignore_ascii_case(a));
+                    }
                     let paged = paginate_items(comments, offset, limit, max_bytes);
                     serde_json::to_value(paged).map_err(|e| e.to_string())
                 }
@@ -3208,10 +3559,16 @@ fn dispatch_tool_with_opts(
                 let file = sandbox.check_read_path(Path::new(file_raw))?;
                 let cached = doc_cache.get_or_load(&file)?;
                 if export_arg.is_some() {
+                    let dry_run = opt_bool(args, "dry_run", false);
                     let out_path = match output_arg {
-                        Some(p) => Some(sandbox.check_write_path(Path::new(p))?),
+                        Some(p) => Some(if dry_run {
+                            sandbox.check_dry_run_output_path(Path::new(p))?
+                        } else {
+                            sandbox.check_write_path(Path::new(p))?
+                        }),
                         None => None,
                     };
+                    verify_file_if_match(&file, opt_str(args, "if_match"))?;
                     let fmt = resolve_bib_export_format(export_arg, out_path.as_deref())?;
                     let rep = apply_cite_export_bib(&cached.pkg, fmt)?;
                     if let Some(ref p) = out_path {
@@ -3226,18 +3583,33 @@ fn dispatch_tool_with_opts(
                         } else {
                             None
                         };
-                        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        if dry_run {
+                            *write_hashes = Some(WriteHashes {
+                                sha256_before: sha_before,
+                                sha256_after: None,
+                            });
+                        } else {
+                            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            fs::write(p, rep.content.as_bytes()).map_err(|e| e.to_string())?;
+                            *write_hashes = Some(WriteHashes {
+                                sha256_before: sha_before,
+                                sha256_after: Some(sha256_hex(rep.content.as_bytes())),
+                            });
                         }
-                        fs::write(p, rep.content.as_bytes()).map_err(|e| e.to_string())?;
-                        *write_hashes = Some(WriteHashes {
-                            sha256_before: sha_before,
-                            sha256_after: Some(sha256_hex(rep.content.as_bytes())),
-                        });
                     }
                     let mut v = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
-                    if let (Some(p), Value::Object(obj)) = (out_path, &mut v) {
-                        obj.insert("output".to_string(), Value::String(p.display().to_string()));
+                    if let Value::Object(obj) = &mut v {
+                        if let Some(p) = out_path {
+                            obj.insert(
+                                "output".to_string(),
+                                Value::String(p.display().to_string()),
+                            );
+                        }
+                        if dry_run {
+                            obj.insert("dry_run".to_string(), Value::Bool(true));
+                        }
                     }
                     Ok(v)
                 } else {
@@ -3494,8 +3866,25 @@ fn dispatch_tool_with_opts(
                 let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
                 let part = opt_str(args, "part");
                 let scope = parse_mcp_scope_query(args)?;
+                let range = opt_str(args, "range");
                 let cached = doc_cache.get_or_load(&file)?;
-                let entries = list_math_entries_with_scope(&cached.pkg, part, &scope)?;
+                let mut entries = list_math_entries_with_scope(&cached.pkg, part, &scope)?;
+                if let Some(r) = range {
+                    let part_path = resolve_part_path(part);
+                    let mut owned_idx = None;
+                    let idx: &DocumentIndex = if part_path == "word/document.xml" {
+                        &cached.doc_index
+                    } else {
+                        let xml = cached
+                            .pkg
+                            .read_part_string(&part_path)
+                            .map_err(|e| e.to_string())?;
+                        let parsed = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
+                        owned_idx.insert(parsed)
+                    };
+                    let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
+                    entries.retain(|e| e.para_idx.is_some_and(|p| p >= rs && p < re_excl));
+                }
                 serde_json::to_value(entries).map_err(|e| e.to_string())
             }
             Some("replace") => {
@@ -5068,7 +5457,7 @@ fn dispatch_tool_with_opts(
                         "harden_bib_style" | "bib_style" | "clean_unused_fonts" | "compat"
                     ) || is_replace_font))
             {
-                sandbox.check_dry_run_output_path(&dest_raw)?
+                check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
             } else {
                 sandbox.check_write_path(&dest_raw)?
             };
@@ -5106,8 +5495,8 @@ fn dispatch_tool_with_opts(
                 }
                 let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                 let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if (!dry_run && (changed || opt_str(args, "output").is_some()))
-                    || (has_if_match && (dry_run || changed || opt_str(args, "output").is_some()))
+                let sr = if has_if_match
+                    || (!dry_run && (changed || opt_str(args, "output").is_some()))
                 {
                     mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
@@ -5137,10 +5526,8 @@ fn dispatch_tool_with_opts(
                 let mut rep = apply_replace_font(&mut pkg, &from, &to, dry_run)?;
                 let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                 let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if (!dry_run
-                    && (rep.parts_updated > 0 || opt_str(args, "output").is_some()))
-                    || (has_if_match
-                        && (dry_run || rep.parts_updated > 0 || opt_str(args, "output").is_some()))
+                let sr = if has_if_match
+                    || (!dry_run && (rep.parts_updated > 0 || opt_str(args, "output").is_some()))
                 {
                     mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
@@ -5160,8 +5547,8 @@ fn dispatch_tool_with_opts(
                 let changed = !rep.removed_fonts.is_empty() || rep.removed_rels > 0;
                 let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                 let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if (!dry_run && (changed || opt_str(args, "output").is_some()))
-                    || (has_if_match && (dry_run || changed || opt_str(args, "output").is_some()))
+                let sr = if has_if_match
+                    || (!dry_run && (changed || opt_str(args, "output").is_some()))
                 {
                     mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
@@ -5234,9 +5621,8 @@ fn dispatch_tool_with_opts(
                 let total_changed = full.total_changes();
                 let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                 let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if (!dry_run && (total_changed > 0 || opt_str(args, "output").is_some()))
-                    || (has_if_match
-                        && (dry_run || total_changed > 0 || opt_str(args, "output").is_some()))
+                let sr = if has_if_match
+                    || (!dry_run && (total_changed > 0 || opt_str(args, "output").is_some()))
                 {
                     mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
                 } else {
@@ -6007,7 +6393,7 @@ fn dispatch_tool_with_opts(
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let strip_comments = opt_bool(args, "strip_comments", false);
-            let part = opt_str(args, "part");
+            let part = normalize_mcp_review_part(opt_str(args, "part"));
             let action = opt_str(args, "action").unwrap_or("accept");
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
@@ -6248,7 +6634,11 @@ fn dispatch_tool_with_opts(
             let dest_raw = opt_str(args, "output")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dest = if dry_run && action == "sync_fields" {
+                check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
+            } else {
+                sandbox.check_write_path(&dest_raw)?
+            };
 
             match action {
                 "sync" => {
@@ -6299,11 +6689,15 @@ fn dispatch_tool_with_opts(
                         }
                         None => None,
                     };
+                    let cite_style = opt_str(args, "cite_style")
+                        .map(|s| validate_mcp_style_ref(s, sandbox))
+                        .transpose()?;
+                    let requested_zotero_refresh = opt_bool(args, "zotero_refresh", false);
                     let sync_opts = SyncFieldsOptions {
                         offline_cite_preview: opt_bool(args, "offline_cite_preview", false),
-                        cite_style: opt_str(args, "cite_style").map(ToString::to_string),
+                        cite_style,
                         word_refresh: opt_bool(args, "word_refresh", false),
-                        zotero_refresh: opt_bool(args, "zotero_refresh", false),
+                        zotero_refresh: requested_zotero_refresh && !dry_run,
                         zotero_port: port,
                         update_fields_on_open: opt_bool(args, "update_fields_on_open", false),
                     };
@@ -6312,7 +6706,13 @@ fn dispatch_tool_with_opts(
                     } else {
                         None
                     };
-                    let rep = apply_sync_fields_full(&input, &dest, &sync_opts, commit_opts)?;
+                    let mut rep = apply_sync_fields_full(&input, &dest, &sync_opts, commit_opts)?;
+                    if dry_run && requested_zotero_refresh {
+                        rep.zotero_port = port;
+                        rep.warnings.push(
+                            "Live Zotero connector refresh skipped during dry_run".to_string(),
+                        );
+                    }
                     let post_sha = if dry_run {
                         None
                     } else if dest.exists() {
@@ -6335,7 +6735,7 @@ fn dispatch_tool_with_opts(
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let author = opt_str(args, "author");
-            let part = opt_str(args, "part");
+            let part = normalize_mcp_review_part(opt_str(args, "part"));
             if opt_bool(args, "summary", false) {
                 let fmt = opt_str(args, "format")
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -6369,7 +6769,13 @@ fn dispatch_tool_with_opts(
                     items.retain(|i| i.author.trim().eq_ignore_ascii_case(a));
                 }
                 if !scope.is_empty() || range.is_some() {
-                    let target_part = resolve_part_path(part);
+                    let target_part = match part.map(str::trim).filter(|s| !s.is_empty()) {
+                        None => "word/document.xml".to_string(),
+                        Some(p) if p.eq_ignore_ascii_case("all") || p == "*" => {
+                            "word/document.xml".to_string()
+                        }
+                        Some(p) => resolve_part_path(Some(p)),
+                    };
                     let part_xml = pkg
                         .read_part_string(&target_part)
                         .map_err(|e| e.to_string())?;
@@ -6400,22 +6806,14 @@ fn dispatch_tool_with_opts(
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let action = opt_str(args, "action").unwrap_or("accept");
             let dry_run = opt_bool(args, "dry_run", false);
-            let part = opt_str(args, "part");
+            let part = normalize_mcp_review_part(opt_str(args, "part"));
             match action {
                 "accept" => {
                     let dest_raw = opt_str(args, "output")
                         .map(PathBuf::from)
                         .unwrap_or_else(|| input.clone());
                     let dest = sandbox.check_write_path(&dest_raw)?;
-                    let ids: Vec<String> = args
-                        .get("ids")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let ids = parse_review_ids_arg(args)?;
                     let author = opt_str(args, "author").map(str::to_string);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_review_accept_with_part(&mut pkg, ids, author, part)?;
@@ -6483,17 +6881,9 @@ fn dispatch_tool_with_opts(
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let all = opt_bool(args, "all", false);
-            let ids: Vec<String> = args
-                .get("ids")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = parse_review_ids_arg(args)?;
             let author = opt_str(args, "author").map(str::to_string);
-            let part = opt_str(args, "part");
+            let part = normalize_mcp_review_part(opt_str(args, "part"));
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let rep = apply_review_reject_with_part(&mut pkg, ids, author, all, part)?;
             let sr = mcp_commit_package(
@@ -6539,9 +6929,30 @@ fn dispatch_tool_with_opts(
         }
         "wordx_merge" => {
             let action = opt_str(args, "action");
-            if action == Some("merge_feedback")
-                || (action.is_none() && (args.get("into").is_some() || args.get("from").is_some()))
-            {
+            let dispatch_mode = match action {
+                Some("merge_feedback") => "merge_feedback",
+                Some("split") => "split",
+                Some("merge") => "merge",
+                Some(other) => {
+                    return Err(format!(
+                        "unknown wordx_merge action '{other}' (expected merge|split|merge_feedback)"
+                    ));
+                }
+                None => {
+                    if args.get("into").is_some() || args.get("from").is_some() {
+                        "merge_feedback"
+                    } else if args.get("parts").is_none()
+                        && (args.get("out_dir").is_some()
+                            || args.get("split_by").is_some()
+                            || args.get("ranges").is_some())
+                    {
+                        "split"
+                    } else {
+                        "merge"
+                    }
+                }
+            };
+            if dispatch_mode == "merge_feedback" {
                 let base = sandbox.check_read_path(Path::new(req_str(args, "base")?))?;
                 let into = sandbox.check_read_path(Path::new(req_str(args, "into")?))?;
                 let from = sandbox.check_read_path(Path::new(req_str(args, "from")?))?;
@@ -6575,12 +6986,7 @@ fn dispatch_tool_with_opts(
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
 
-            let is_split = action == Some("split")
-                || (args.get("parts").is_none()
-                    && (args.get("out_dir").is_some()
-                        || args.get("split_by").is_some()
-                        || args.get("ranges").is_some()));
-            if is_split {
+            if dispatch_mode == "split" {
                 let src_raw = opt_str(args, "file")
                     .or_else(|| opt_str(args, "base"))
                     .ok_or_else(|| {
@@ -6916,10 +7322,42 @@ fn dispatch_tool_with_opts(
         "wordx_link" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let action = req_str(args, "action")?;
+            let part_arg = opt_str(args, "part");
+            let is_all_parts = part_arg
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("all"));
             match action {
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
-                    let part_path = resolve_part_path(opt_str(args, "part"));
+                    if is_all_parts {
+                        let mut all_items = Vec::new();
+                        for part_path in collect_searchable_parts(&cached.pkg) {
+                            let rels_path = rels_part_for_source(&part_path);
+                            let part_xml_owned;
+                            let part_xml = if part_path == "word/document.xml" {
+                                cached.doc_xml.as_str()
+                            } else {
+                                part_xml_owned = cached
+                                    .pkg
+                                    .read_part_string(&part_path)
+                                    .map_err(|e| e.to_string())?;
+                                part_xml_owned.as_str()
+                            };
+                            let rels_xml = if cached.pkg.has_part(&rels_path) {
+                                cached
+                                    .pkg
+                                    .read_part_string(&rels_path)
+                                    .map_err(|e| e.to_string())?
+                            } else {
+                                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+                            };
+                            all_items.extend(
+                                list_hyperlinks(part_xml, &rels_xml).map_err(|e| e.to_string())?,
+                            );
+                        }
+                        return serde_json::to_value(all_items).map_err(|e| e.to_string());
+                    }
+                    let part_path = resolve_part_path(part_arg);
                     let rels_path = rels_part_for_source(&part_path);
                     let part_xml_owned;
                     let part_xml = if part_path == "word/document.xml" {
@@ -6943,7 +7381,60 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "check" => {
-                    let rep = build_link_check_report_for_part(&input, opt_str(args, "part"))?;
+                    if is_all_parts {
+                        let cached = doc_cache.get_or_load(&input)?;
+                        let mut total = 0usize;
+                        let mut broken = Vec::new();
+                        for part_path in collect_searchable_parts(&cached.pkg) {
+                            let rels_path = rels_part_for_source(&part_path);
+                            let part_xml_owned;
+                            let part_xml = if part_path == "word/document.xml" {
+                                cached.doc_xml.as_str()
+                            } else {
+                                part_xml_owned = cached
+                                    .pkg
+                                    .read_part_string(&part_path)
+                                    .map_err(|e| e.to_string())?;
+                                part_xml_owned.as_str()
+                            };
+                            let rels_xml = if cached.pkg.has_part(&rels_path) {
+                                cached
+                                    .pkg
+                                    .read_part_string(&rels_path)
+                                    .map_err(|e| e.to_string())?
+                            } else {
+                                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+                            };
+                            let all =
+                                list_hyperlinks(part_xml, &rels_xml).map_err(|e| e.to_string())?;
+                            total += all.len();
+                            for item in all.into_iter().filter(|i| i.broken) {
+                                let Some(rid) = item.r_id else { continue };
+                                let reason = if rid.trim().is_empty() {
+                                    "empty r:id attribute on <w:hyperlink>".to_string()
+                                } else if item.url.is_some() {
+                                    format!("relationship '{rid}' has an empty Target")
+                                } else {
+                                    format!("relationship '{rid}' missing from {rels_path}")
+                                };
+                                broken.push(wordx_review::BrokenHyperlink {
+                                    index: item.index,
+                                    r_id: rid,
+                                    text: item.text,
+                                    para_idx: item.para_idx,
+                                    reason,
+                                });
+                            }
+                        }
+                        let rep = LinkCheckReport {
+                            ok: broken.is_empty(),
+                            total,
+                            broken_count: broken.len(),
+                            broken,
+                        };
+                        return serde_json::to_value(rep).map_err(|e| e.to_string());
+                    }
+                    let rep = build_link_check_report_for_part(&input, part_arg)?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "add" => {
@@ -7022,14 +7513,33 @@ fn dispatch_tool_with_opts(
         "wordx_export" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let action = req_str(args, "action")?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            verify_file_if_match(&input, opt_str(args, "if_match"))?;
             match action {
                 "pdf" => {
-                    let out_pdf = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
+                    let raw_out = req_str(args, "output")?;
+                    let out_pdf = if dry_run {
+                        sandbox.check_dry_run_output_path(Path::new(raw_out))?
+                    } else {
+                        sandbox.check_write_path(Path::new(raw_out))?
+                    };
                     let pre_sha = if out_pdf.exists() {
                         sha256_file_hex(&out_pdf).ok()
                     } else {
                         None
                     };
+                    if dry_run {
+                        *write_hashes = Some(WriteHashes {
+                            sha256_before: pre_sha,
+                            sha256_after: None,
+                        });
+                        return Ok(json!({
+                            "source": input.display().to_string(),
+                            "pdf_path": out_pdf.display().to_string(),
+                            "dry_run": true,
+                            "destination": Value::Null
+                        }));
+                    }
                     let rep = apply_export_pdf(&input, &out_pdf)?;
                     let post_sha = if out_pdf.exists() {
                         sha256_file_hex(&out_pdf).ok()
@@ -7043,8 +7553,26 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "pages" => {
-                    let out_dir = sandbox.check_write_path(Path::new(req_str(args, "out_dir")?))?;
+                    let raw_dir = req_str(args, "out_dir")?;
+                    let out_dir = if dry_run {
+                        sandbox.check_dry_run_output_path(Path::new(raw_dir))?
+                    } else {
+                        sandbox.check_write_path(Path::new(raw_dir))?
+                    };
                     let dpi = opt_usize(args, "dpi").unwrap_or(150) as u32;
+                    if dry_run {
+                        *write_hashes = Some(WriteHashes {
+                            sha256_before: None,
+                            sha256_after: None,
+                        });
+                        return Ok(json!({
+                            "source": input.display().to_string(),
+                            "out_dir": out_dir.display().to_string(),
+                            "dpi": dpi,
+                            "pages": [],
+                            "dry_run": true
+                        }));
+                    }
                     let rep = apply_export_pages(&input, &out_dir, dpi)?;
                     *write_hashes = Some(WriteHashes {
                         sha256_before: None,
@@ -7054,11 +7582,19 @@ fn dispatch_tool_with_opts(
                 }
                 "md" => {
                     let out_md = match opt_str(args, "output") {
-                        Some(p) => Some(sandbox.check_write_path(Path::new(p))?),
+                        Some(p) => Some(if dry_run {
+                            sandbox.check_dry_run_output_path(Path::new(p))?
+                        } else {
+                            sandbox.check_write_path(Path::new(p))?
+                        }),
                         None => None,
                     };
                     let extract_dir = match opt_str(args, "extract_media") {
-                        Some(p) => Some(sandbox.check_write_path(Path::new(p))?),
+                        Some(p) => Some(if dry_run {
+                            sandbox.check_dry_run_output_path(Path::new(p))?
+                        } else {
+                            sandbox.check_write_path(Path::new(p))?
+                        }),
                         None => None,
                     };
                     let view = opt_str(args, "view").unwrap_or("final");
@@ -7069,15 +7605,35 @@ fn dispatch_tool_with_opts(
                         .as_deref()
                         .filter(|p| p.exists())
                         .and_then(|p| sha256_file_hex(p).ok());
-                    let (rep, _) = apply_export_md_with_opts(
+                    let (mut rep, _) = apply_export_md_with_opts(
                         &input,
-                        out_md.as_deref(),
-                        extract_dir.as_deref(),
+                        if dry_run { None } else { out_md.as_deref() },
+                        if dry_run {
+                            None
+                        } else {
+                            extract_dir.as_deref()
+                        },
                         view,
                         frontmatter,
                         include_comments,
                         section,
                     )?;
+                    if dry_run {
+                        rep.output = out_md.as_ref().map(|p| p.display().to_string());
+                        rep.extract_media_dir =
+                            extract_dir.as_ref().map(|p| p.display().to_string());
+                        if out_md.is_some() || extract_dir.is_some() {
+                            *write_hashes = Some(WriteHashes {
+                                sha256_before: pre_sha,
+                                sha256_after: None,
+                            });
+                        }
+                        let mut val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
+                        if let Value::Object(ref mut map) = val {
+                            map.insert("dry_run".to_string(), Value::Bool(true));
+                        }
+                        return Ok(val);
+                    }
                     if out_md.is_some() || extract_dir.is_some() {
                         let post_sha = out_md
                             .as_deref()
@@ -7127,7 +7683,7 @@ fn dispatch_tool_with_opts(
             let dry_run = opt_bool(args, "dry_run", false);
             let action = opt_str(args, "action");
             let dest = if dry_run && matches!(action, Some("relink" | "repair")) {
-                sandbox.check_dry_run_output_path(&dest_raw)?
+                check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
             } else {
                 sandbox.check_write_path(&dest_raw)?
             };
@@ -7328,21 +7884,15 @@ fn dispatch_tool_with_opts(
             let action = opt_str(args, "action").unwrap_or("sync");
             match action {
                 "styles_list" => {
-                    let styles_dir = match opt_str(args, "styles_dir") {
-                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
-                        None => None,
-                    };
+                    let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
                     let fmt = opt_str(args, "format");
                     let builtin_only = opt_bool(args, "builtin_only", false);
-                    let rep = apply_cite_styles_list(styles_dir.as_deref(), fmt, builtin_only)?;
+                    let rep = apply_cite_styles_list(Some(&styles_dir), fmt, builtin_only)?;
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
                 "styles_search" => {
                     let query = req_str(args, "query")?;
-                    let styles_dir = match opt_str(args, "styles_dir") {
-                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
-                        None => None,
-                    };
+                    let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
                     let remote = opt_bool(args, "remote", false);
                     let index_url = opt_str(args, "index_url").map(str::to_string);
                     let allow_http = opt_bool(args, "allow_http", false);
@@ -7374,12 +7924,12 @@ fn dispatch_tool_with_opts(
                         };
                         let rep = apply_cite_styles_search_remote(
                             query,
-                            styles_dir.as_deref(),
+                            Some(&styles_dir),
                             &remote_opts,
                         )?;
                         return serde_json::to_value(rep).map_err(|e| e.to_string());
                     }
-                    let rep = apply_cite_styles_search(query, styles_dir.as_deref())?;
+                    let rep = apply_cite_styles_search(query, Some(&styles_dir))?;
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
                 "styles_info" => {
@@ -7387,11 +7937,8 @@ fn dispatch_tool_with_opts(
                         .or_else(|| opt_str(args, "style"))
                         .ok_or_else(|| "missing required 'style_ref' parameter".to_string())?;
                     let checked_style_ref = validate_mcp_style_ref(style_ref, sandbox)?;
-                    let styles_dir = match opt_str(args, "styles_dir") {
-                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
-                        None => None,
-                    };
-                    let rep = apply_cite_styles_info(&checked_style_ref, styles_dir.as_deref())?;
+                    let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
+                    let rep = apply_cite_styles_info(&checked_style_ref, Some(&styles_dir))?;
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
                 "styles_install" => {
@@ -7649,13 +8196,13 @@ fn dispatch_tool_with_opts(
                     }))
                 }
                 "sync_itemdata" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
                     let dry_run = opt_bool(args, "dry_run", false);
                     let dest = if dry_run {
-                        sandbox.check_dry_run_output_path(&dest_raw)?
+                        check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
                     } else {
+                        let dest_raw = opt_str(args, "output")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| input.clone());
                         sandbox.check_write_path(&dest_raw)?
                     };
                     let from_json_path = opt_str(args, "from_json");
@@ -7744,9 +8291,8 @@ fn dispatch_tool_with_opts(
                     )?;
                     let changed =
                         rep.fields_updated > 0 || rep.items_updated > 0 || rep.uris_detached > 0;
-                    let sr = if (!dry_run && (changed || opt_str(args, "output").is_some()))
-                        || (has_if_match
-                            && (dry_run || changed || opt_str(args, "output").is_some()))
+                    let sr = if has_if_match
+                        || (!dry_run && (changed || opt_str(args, "output").is_some()))
                     {
                         mcp_commit_package(
                             &mut pkg,
@@ -7768,13 +8314,13 @@ fn dispatch_tool_with_opts(
                     }))
                 }
                 "repair" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
                     let dry_run = opt_bool(args, "dry_run", false);
                     let dest = if dry_run {
-                        sandbox.check_dry_run_output_path(&dest_raw)?
+                        check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
                     } else {
+                        let dest_raw = opt_str(args, "output")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| input.clone());
                         sandbox.check_write_path(&dest_raw)?
                     };
                     mcp_cite_repair(args, cfg, &input, &dest, dry_run, write_hashes, false)
@@ -7820,13 +8366,13 @@ fn dispatch_tool_with_opts(
                     }))
                 }
                 "relink" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
                     let dry_run = opt_bool(args, "dry_run", false);
                     let dest = if dry_run {
-                        sandbox.check_dry_run_output_path(&dest_raw)?
+                        check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
                     } else {
+                        let dest_raw = opt_str(args, "output")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| input.clone());
                         sandbox.check_write_path(&dest_raw)?
                     };
                     mcp_cite_relink(
@@ -8587,7 +9133,10 @@ fn build_tool_definitions() -> Vec<Value> {
                 "title": { "type": "string" },
                 "author": { "type": "string" },
                 "paper": { "type": "string", "enum": ["a4", "letter"] },
-                "force": { "type": "boolean" }
+                "force": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
             }),
             &["file"],
         ),
@@ -8640,7 +9189,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
                 "section": { "type": "string", "description": "Optional heading query to scope read output to a specific section" },
                 "style": { "type": "string", "description": "Optional paragraph style filter (case-insensitive substring)" },
-                "contains": { "type": "string", "description": "Optional paragraph text filter (case-insensitive substring)" },
+                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
                 "body_only": { "type": "boolean" },
                 "headings_only": { "type": "boolean" },
                 "tables_only": { "type": "boolean" },
@@ -8674,7 +9223,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "range": { "type": "string" },
                 "section": { "type": "string", "description": "Optional heading query to scope search to a single section" },
                 "style": { "type": "string" },
-                "contains": { "type": "string" },
+                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
                 "body_only": { "type": "boolean" },
                 "headings_only": { "type": "boolean" },
                 "tables_only": { "type": "boolean" },
@@ -8706,7 +9255,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "range": { "type": "string" },
                 "section": { "type": "string" },
                 "style": { "type": "string" },
-                "contains": { "type": "string" },
+                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
                 "body_only": { "type": "boolean" },
                 "headings_only": { "type": "boolean" },
                 "tables_only": { "type": "boolean" },
@@ -8764,7 +9313,10 @@ fn build_tool_definitions() -> Vec<Value> {
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256 }
+                "max_bytes": { "type": "integer", "minimum": 256 },
+                "word_sync": { "type": "boolean" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
             }),
             &[],
         ),
@@ -8833,7 +9385,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "range": { "type": "string" },
                 "section": { "type": "string" },
                 "style": { "type": "string" },
-                "contains": { "type": "string" },
+                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
                 "body_only": { "type": "boolean" },
                 "headings_only": { "type": "boolean" },
                 "tables_only": { "type": "boolean" }
@@ -8858,7 +9410,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "range": { "type": "string" },
                 "section": { "type": "string" },
                 "style": { "type": "string" },
-                "contains": { "type": "string" },
+                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
                 "body_only": { "type": "boolean" },
                 "headings_only": { "type": "boolean" },
                 "tables_only": { "type": "boolean" },
@@ -9197,7 +9749,6 @@ fn build_tool_definitions() -> Vec<Value> {
                     "mode": { "type": "integer", "minimum": 11 },
                     "anchor": { "type": "string" },
                     "after": { "type": "string" },
-                    "style": { "type": "string" },
                     "style_id": { "type": "string" },
                     "font": { "type": "string" },
                     "east_asia": { "type": "string" },
@@ -9382,11 +9933,10 @@ fn build_tool_definitions() -> Vec<Value> {
                 "range": { "type": "string" },
                 "section": { "type": "string" },
                 "style": { "type": "string" },
-                "contains": { "type": "string" },
+                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
                 "body_only": { "type": "boolean" },
                 "headings_only": { "type": "boolean" },
                 "tables_only": { "type": "boolean" },
-                "include_doc_issues": { "type": "boolean" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -9401,7 +9951,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["accept", "export_clean"] },
-                "ids": { "type": "array", "items": { "type": "string" } },
+                "ids": { "type": "array", "items": { "type": ["string", "integer"] } },
                 "author": { "type": "string" },
                 "part": { "type": "string" },
                 "strip_hidden": { "type": "boolean" },
@@ -9419,7 +9969,7 @@ fn build_tool_definitions() -> Vec<Value> {
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "ids": { "type": "array", "items": { "type": "string" } },
+                "ids": { "type": "array", "items": { "type": ["string", "integer"] } },
                 "author": { "type": "string" },
                 "all": { "type": "boolean" },
                 "part": { "type": "string" },
@@ -9583,7 +10133,10 @@ fn build_tool_definitions() -> Vec<Value> {
                 "frontmatter": { "type": "boolean" },
                 "include_comments": { "type": "boolean" },
                 "section": { "type": "string" },
-                "dpi": { "type": "integer", "minimum": 1 }
+                "dpi": { "type": "integer", "minimum": 1 },
+                "word_sync": { "type": "boolean" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
             }),
             &["file", "action"],
         ),
@@ -22622,5 +23175,90 @@ mod tests {
         assert!(single_payload["items"][0].get("part").is_none());
 
         assert_eq!(resps[2]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn issue_437_lexical_paths_style_cwd_probe_cache_stats_and_part_all_cache_reuse() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_437_unit");
+        let dir = _dir_guard.path().to_path_buf();
+        let rw = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+
+        // 1. validate_lexical_path blocks ///..., ////server/share, \\?\C:, CONIN$, CONOUT$, and superscript COM/LPT
+        for bad in [
+            "///etc/passwd",
+            "////server/share/doc.docx",
+            r"\\?\C:",
+            r"\\?\D:",
+            "CONIN$",
+            "CONOUT$",
+            "dir/conin$.txt",
+            "dir/conout$.docx",
+            "COM\u{00B9}",
+            "COM\u{00B2}.docx",
+            "LPT\u{00B3}",
+        ] {
+            assert!(
+                validate_lexical_path(Path::new(bad)).is_err(),
+                "expected validate_lexical_path rejection for {bad:?}"
+            );
+        }
+        assert!(validate_lexical_path(Path::new(r"\\?\C:\ok.docx")).is_ok());
+
+        // 2. validate_mcp_style_ref does NOT probe CWD via p.exists()
+        assert_eq!(
+            validate_mcp_style_ref("Cargo.toml", &rw).unwrap(),
+            "Cargo.toml"
+        );
+        assert!(validate_mcp_style_ref("~/outside.csl", &rw).is_err());
+
+        // 3. McpDocCache::get_if_fresh accounts for misses, stale eviction, and total_bytes
+        let doc_a = dir.join("cache_a.docx");
+        create_doc_with_para(&doc_a, "Cache A", "Initial body text");
+        let mut cache = McpDocCache::new();
+        assert!(cache.get_if_fresh(&doc_a).is_none());
+        assert_eq!(cache.cache_stats().misses, 1);
+        assert_eq!(cache.cache_stats().evictions, 0);
+
+        let _ = cache.get_or_load(&doc_a).unwrap();
+        assert_eq!(cache.cache_stats().entries, 1);
+        let prev_bytes = cache.cache_stats().total_bytes;
+        assert!(prev_bytes > 0);
+        assert!(cache.get_if_fresh(&doc_a).is_some());
+        assert_eq!(cache.cache_stats().hits, 1);
+
+        // External edit changes file content -> get_if_fresh evicts stale entry & updates accounting
+        fs::remove_file(&doc_a).unwrap();
+        create_doc_with_para(
+            &doc_a,
+            "Cache A",
+            "Externally modified body text with extra length",
+        );
+        assert!(cache.get_if_fresh(&doc_a).is_none());
+        let st = cache.cache_stats();
+        assert_eq!(st.entries, 0);
+        assert_eq!(st.total_bytes, 0);
+        assert_eq!(st.evictions, 1);
+        assert_eq!(st.misses, 3);
+
+        // 4. wordx_read(part="all") reuses McpDocCache (single open & single DocumentIndex parse)
+        crate::commands::reset_counted_io();
+        let cfg = WordxConfig::default();
+        let doc_s = doc_a.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "wordx_read", "arguments": { "file": &doc_s } } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_read", "arguments": { "file": &doc_s, "part": "all" } } }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &rw, &cfg).unwrap();
+        let (opens, indexes) = crate::commands::counted_io_counts();
+        assert_eq!(
+            opens, 1,
+            "part='all' after read must reuse cached DocxPackage"
+        );
+        assert_eq!(
+            indexes, 1,
+            "part='all' after read must reuse cached DocumentIndex"
+        );
     }
 }
