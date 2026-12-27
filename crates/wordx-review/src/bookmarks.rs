@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, extract_editable_clusters};
 
 use crate::ReviewError;
+use crate::comments::{attr_decoded, find_open_tag_end};
 use crate::edit::{ParaSelector, resolve_paragraph};
 
 /// A Word bookmark (`<w:bookmarkStart>` .. `<w:bookmarkEnd>`) parsed from `word/document.xml`.
@@ -184,7 +185,12 @@ pub fn add_bookmark(
     }
 
     let index = DocumentIndex::parse(doc_xml)?;
-    if index.bookmarks.iter().any(|b| b.name == clean_name) {
+    let clean_lower = clean_name.to_lowercase();
+    if index
+        .bookmarks
+        .iter()
+        .any(|b| b.name.to_lowercase() == clean_lower)
+    {
         return Err(ReviewError::Edit(format!(
             "bookmark '{clean_name}' already exists in document"
         )));
@@ -228,9 +234,9 @@ pub fn add_bookmark(
     } else {
         let p_xml = para.span.slice(doc_xml);
         if let Some(rel_close) = p_xml.rfind("</w:p>") {
-            let start_offset = para
-                .p_pr_end
-                .unwrap_or_else(|| para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0));
+            let start_offset = para.p_pr_end.unwrap_or_else(|| {
+                para.span.start + find_open_tag_end(p_xml).map(|i| i + 1).unwrap_or(0)
+            });
             let end_offset = para.span.start + rel_close;
             if start_offset == end_offset {
                 patches.insert_at(
@@ -318,12 +324,13 @@ pub fn delete_bookmark(
                 match qn.as_ref() {
                     "w:bookmarkStart" => {
                         if let Some(bm_id) = attr_str(e, "w:id") {
-                            open_start = Some((ev_start, bm_id, attr_str(e, "w:name")));
+                            open_start =
+                                Some((ev_start, bm_id.trim().to_string(), attr_str(e, "w:name")));
                         }
                     }
                     "w:bookmarkEnd" => {
                         if let Some(bm_id) = attr_str(e, "w:id") {
-                            open_end = Some((ev_start, bm_id));
+                            open_end = Some((ev_start, bm_id.trim().to_string()));
                         }
                     }
                     _ => {}
@@ -338,7 +345,7 @@ pub fn delete_bookmark(
                         if let Some(bm_id) = attr_str(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: true,
-                                id: bm_id,
+                                id: bm_id.trim().to_string(),
                                 name: attr_str(e, "w:name"),
                                 span: ByteSpan {
                                     start: ev_start,
@@ -351,7 +358,7 @@ pub fn delete_bookmark(
                         if let Some(bm_id) = attr_str(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: false,
-                                id: bm_id,
+                                id: bm_id.trim().to_string(),
                                 name: None,
                                 span: ByteSpan {
                                     start: ev_start,
@@ -426,17 +433,85 @@ pub fn delete_bookmark(
         }
     }
 
+    let mut delete_marker = vec![false; markers.len()];
+    let mut surviving_starts: HashMap<String, usize> = HashMap::new();
+    let mut total_ends: HashMap<String, usize> = HashMap::new();
+
+    for (idx, m) in markers.iter().enumerate() {
+        if m.is_start {
+            let is_target = matched_ids.contains(&m.id)
+                && target_name.is_none_or(|n| m.name.as_deref() == Some(n));
+            if is_target {
+                delete_marker[idx] = true;
+            } else {
+                *surviving_starts.entry(m.id.clone()).or_insert(0) += 1;
+            }
+        } else {
+            *total_ends.entry(m.id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut excess_ends: HashMap<String, usize> = HashMap::new();
+    for id in &matched_ids {
+        let ends = total_ends.get(id).copied().unwrap_or(0);
+        let surv = surviving_starts.get(id).copied().unwrap_or(0);
+        if ends > surv {
+            excess_ends.insert(id.clone(), ends - surv);
+        }
+    }
+
+    let mut open_stacks: HashMap<String, Vec<bool>> = HashMap::new();
+    for (idx, m) in markers.iter().enumerate() {
+        if !matched_ids.contains(&m.id) {
+            continue;
+        }
+        if m.is_start {
+            open_stacks
+                .entry(m.id.clone())
+                .or_default()
+                .push(delete_marker[idx]);
+        } else {
+            let rem = excess_ends.get_mut(&m.id);
+            if rem.as_deref().copied().unwrap_or(0) > 0 {
+                let paired_deleted = open_stacks
+                    .get_mut(&m.id)
+                    .and_then(|st| {
+                        st.iter()
+                            .rposition(|&d| d)
+                            .map(|pos| st.remove(pos))
+                            .or_else(|| st.pop())
+                    })
+                    .unwrap_or(true);
+                if paired_deleted || surviving_starts.get(&m.id).copied().unwrap_or(0) == 0 {
+                    delete_marker[idx] = true;
+                    if let Some(r) = rem {
+                        *r = r.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback pass if any excess_ends remain (e.g. unpaired end before deleted start)
+    for (idx, m) in markers.iter().enumerate() {
+        if !m.is_start && !delete_marker[idx] && matched_ids.contains(&m.id) {
+            if let Some(r) = excess_ends.get_mut(&m.id)
+                && *r > 0
+            {
+                delete_marker[idx] = true;
+                *r -= 1;
+            }
+        }
+    }
+
     let mut patches = PatchSet::new();
     let mut removed_starts = 0usize;
     let mut removed_ends = 0usize;
     let mut deleted_ids: Vec<String> = Vec::new();
 
-    for m in &markers {
-        if matched_ids.contains(&m.id) {
+    for (idx, m) in markers.iter().enumerate() {
+        if delete_marker[idx] {
             if m.is_start {
-                if target_name.is_some_and(|n| m.name.as_deref() != Some(n)) {
-                    continue;
-                }
                 removed_starts += 1;
             } else {
                 removed_ends += 1;
@@ -627,7 +702,7 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
                 if matches!(e.name().as_ref(), "w:bookmarkStart" | "w:bookmarkEnd") =>
             {
                 if let Some(val) = attr_str(e, "w:id") {
-                    if let Ok(n) = val.parse::<u64>() {
+                    if let Ok(n) = val.trim().parse::<u64>() {
                         max_id = max_id.max(n);
                         saw_any = true;
                     }
@@ -641,16 +716,7 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
 }
 
 fn attr_str(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            return Some(
-                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| attr.value.to_string()),
-            );
-        }
-    }
-    None
+    attr_decoded(e, key)
 }
 
 #[cfg(test)]

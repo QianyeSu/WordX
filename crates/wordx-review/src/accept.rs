@@ -238,7 +238,11 @@ fn summarize_revision_entries(
             "moveFrom" => (0, 0, 1, 0, 0, 0, 0),
             "moveTo" => (0, 0, 0, 1, 0, 0, 0),
             "rPrChange" | "pPrChange" | "sectPrChange" | "tblPrChange" | "tcPrChange"
-            | "trPrChange" | "tblGridChange" => (0, 0, 0, 0, 1, 0, 0),
+            | "trPrChange" | "tblGridChange" | "numberingChange" | "cellMerge" => {
+                (0, 0, 0, 0, 1, 0, 0)
+            }
+            "cellIns" => (1, 0, 0, 0, 0, 0, 0),
+            "cellDel" => (0, 1, 0, 0, 0, 0, 0),
             // Range start markers accompany moveFrom/moveTo containers; skip to avoid double-counting.
             _ => continue,
         };
@@ -433,6 +437,8 @@ const PROP_CHANGE_TAGS: &[&str] = &[
     "w:tcPrChange",
     "w:trPrChange",
     "w:tblGridChange",
+    "w:numberingChange",
+    "w:cellMerge",
 ];
 
 fn extract_rev_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, String) {
@@ -440,7 +446,7 @@ fn extract_rev_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     let mut author = String::new();
     let mut date = String::new();
     for attr in e.attributes().flatten() {
-        let v = attr.value.to_string();
+        let v = crate::sanitize::attr_str(&attr);
         match attr.key.as_ref() {
             "w:id" => id = v,
             "w:author" => author = v,
@@ -478,6 +484,8 @@ fn prop_change_kind_name(tag: &str) -> Option<&'static str> {
         "w:tcPrChange" => Some("tcPrChange"),
         "w:trPrChange" => Some("trPrChange"),
         "w:tblGridChange" => Some("tblGridChange"),
+        "w:numberingChange" => Some("numberingChange"),
+        "w:cellMerge" => Some("cellMerge"),
         _ => None,
     }
 }
@@ -623,11 +631,12 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             kind: rev_kind,
                         });
                     }
-                    "w:moveFromRangeStart" | "w:moveToRangeStart" => {
-                        let kind = if qn.as_ref() == "w:moveFromRangeStart" {
-                            "moveFromRangeStart"
-                        } else {
-                            "moveToRangeStart"
+                    "w:moveFromRangeStart" | "w:moveToRangeStart" | "w:cellIns" | "w:cellDel" => {
+                        let kind = match qn.as_ref() {
+                            "w:moveFromRangeStart" => "moveFromRangeStart",
+                            "w:moveToRangeStart" => "moveToRangeStart",
+                            "w:cellIns" => "cellIns",
+                            _ => "cellDel",
                         };
                         let (id, author, date) = extract_rev_attrs(e);
                         let parent_id = rev_stack
@@ -680,14 +689,18 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                     | "w:moveFrom"
                     | "w:moveTo"
                     | "w:moveFromRangeStart"
-                    | "w:moveToRangeStart" => {
+                    | "w:moveToRangeStart"
+                    | "w:cellIns"
+                    | "w:cellDel" => {
                         let kind = match qn.as_ref() {
                             "w:ins" => "ins",
                             "w:del" => "del",
                             "w:moveFrom" => "moveFrom",
                             "w:moveTo" => "moveTo",
                             "w:moveFromRangeStart" => "moveFromRangeStart",
-                            _ => "moveToRangeStart",
+                            "w:moveToRangeStart" => "moveToRangeStart",
+                            "w:cellIns" => "cellIns",
+                            _ => "cellDel",
                         };
                         let (id, author, date) = extract_rev_attrs(e);
                         let parent_id = rev_stack
@@ -1677,6 +1690,7 @@ pub fn accept_revisions(
 }
 
 struct TrFrame {
+    is_cell: bool,
     start: usize,
     tr_depth: usize,
     tr_pr_depth: Option<usize>,
@@ -1689,8 +1703,9 @@ struct TrFrame {
 }
 
 impl TrFrame {
-    fn new(start: usize, tr_depth: usize) -> Self {
+    fn new(is_cell: bool, start: usize, tr_depth: usize) -> Self {
         Self {
+            is_cell,
             start,
             tr_depth,
             tr_pr_depth: None,
@@ -1702,10 +1717,24 @@ impl TrFrame {
             matched_tags: Vec::new(),
         }
     }
+
+    fn pr_tag(&self) -> &'static str {
+        if self.is_cell { "w:tcPr" } else { "w:trPr" }
+    }
+
+    fn ins_tag(&self) -> &'static str {
+        if self.is_cell { "w:cellIns" } else { "w:ins" }
+    }
+
+    fn del_tag(&self) -> &'static str {
+        if self.is_cell { "w:cellDel" } else { "w:del" }
+    }
 }
 
 enum TrStartOutcome {
-    Consumed { entered_tr_pr: bool },
+    Consumed {
+        entered_pr_tag: Option<&'static str>,
+    },
     Continue,
 }
 
@@ -1812,12 +1841,12 @@ fn handle_rev_start_tr_and_guards(
     if qn == "mc:Fallback" {
         *fallback_depth += 1;
         return TrStartOutcome::Consumed {
-            entered_tr_pr: false,
+            entered_pr_tag: None,
         };
     }
     if *fallback_depth > 0 {
         return TrStartOutcome::Consumed {
-            entered_tr_pr: false,
+            entered_pr_tag: None,
         };
     }
     if *prop_snapshot_depth > 0 {
@@ -1825,30 +1854,39 @@ fn handle_rev_start_tr_and_guards(
             *prop_snapshot_depth += 1;
         }
         return TrStartOutcome::Consumed {
-            entered_tr_pr: false,
+            entered_pr_tag: None,
         };
     }
     if qn == "w:tr" {
-        tr_stack.push(TrFrame::new(ev_start, depth));
+        tr_stack.push(TrFrame::new(false, ev_start, depth));
         return TrStartOutcome::Consumed {
-            entered_tr_pr: false,
+            entered_pr_tag: None,
+        };
+    }
+    if qn == "w:tc" {
+        tr_stack.push(TrFrame::new(true, ev_start, depth));
+        return TrStartOutcome::Consumed {
+            entered_pr_tag: None,
         };
     }
     if let Some(tr) = tr_stack.last_mut() {
-        if tr.tr_pr_depth.is_none() && depth == tr.tr_depth + 1 && qn == "w:trPr" {
+        let pr_tag = tr.pr_tag();
+        let ins_tag = tr.ins_tag();
+        let del_tag = tr.del_tag();
+        if tr.tr_pr_depth.is_none() && depth == tr.tr_depth + 1 && qn == pr_tag {
             tr.tr_pr_depth = Some(depth);
             tr.tr_pr_span_start = Some(ev_start);
             return TrStartOutcome::Consumed {
-                entered_tr_pr: true,
+                entered_pr_tag: Some(pr_tag),
             };
         }
         if let Some(pr_d) = tr.tr_pr_depth {
-            if depth == pr_d + 1 && matches!(qn, "w:ins" | "w:del") {
+            if depth == pr_d + 1 && (qn == ins_tag || qn == del_tag) {
                 let (m, _) = matches_rev_filter(e, filter);
                 let matched = !rev_ancestor_deleting(rev_stack, is_accept) && m;
-                tr.pending_tr_tag = Some((ev_start, depth, qn == "w:ins", matched));
+                tr.pending_tr_tag = Some((ev_start, depth, qn == ins_tag, matched));
                 return TrStartOutcome::Consumed {
-                    entered_tr_pr: false,
+                    entered_pr_tag: None,
                 };
             } else if depth == pr_d + 1 && !PROP_CHANGE_TAGS.contains(&qn) {
                 tr.tr_pr_has_other_children = true;
@@ -1998,40 +2036,37 @@ fn accept_revisions_impl(
                 let empty_depth = depth + 1;
                 if let Some(tr) = tr_stack.last_mut() {
                     if tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1) {
-                        match qn.as_ref() {
-                            "w:ins" => {
-                                let (m, _) = matches_filter(e);
-                                if m {
-                                    tr.matched_ins = true;
-                                    tr.matched_tags.push(ByteSpan {
-                                        start: ev_start,
-                                        end: ev_end,
-                                    });
-                                    ins_unwrapped += 1;
-                                } else {
-                                    tr.tr_pr_has_other_children = true;
-                                }
-                                continue;
-                            }
-                            "w:del" => {
-                                let (m, _) = matches_filter(e);
-                                if m {
-                                    tr.matched_del = true;
-                                    del_removed += 1;
-                                } else {
-                                    tr.tr_pr_has_other_children = true;
-                                }
-                                continue;
-                            }
-                            t if PROP_CHANGE_TAGS.contains(&t) => {
-                                let (m, _) = matches_filter(e);
-                                if !m {
-                                    tr.tr_pr_has_other_children = true;
-                                }
-                            }
-                            _ => {
+                        let ins_tag = tr.ins_tag();
+                        let del_tag = tr.del_tag();
+                        if qn.as_ref() == ins_tag {
+                            let (m, _) = matches_filter(e);
+                            if m {
+                                tr.matched_ins = true;
+                                tr.matched_tags.push(ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                });
+                                ins_unwrapped += 1;
+                            } else {
                                 tr.tr_pr_has_other_children = true;
                             }
+                            continue;
+                        } else if qn.as_ref() == del_tag {
+                            let (m, _) = matches_filter(e);
+                            if m {
+                                tr.matched_del = true;
+                                del_removed += 1;
+                            } else {
+                                tr.tr_pr_has_other_children = true;
+                            }
+                            continue;
+                        } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                            let (m, _) = matches_filter(e);
+                            if !m {
+                                tr.tr_pr_has_other_children = true;
+                            }
+                        } else {
+                            tr.tr_pr_has_other_children = true;
                         }
                     }
                 }
@@ -2105,8 +2140,14 @@ fn accept_revisions_impl(
                 }
 
                 if let Some(tr) = tr_stack.last_mut() {
+                    let ins_tag = tr.ins_tag();
+                    let del_tag = tr.del_tag();
+                    let pr_tag = tr.pr_tag();
+                    let elem_tag = if tr.is_cell { "w:tc" } else { "w:tr" };
                     if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag {
-                        if closing_depth == tag_d && matches!(qn.as_ref(), "w:ins" | "w:del") {
+                        if closing_depth == tag_d
+                            && (qn.as_ref() == ins_tag || qn.as_ref() == del_tag)
+                        {
                             tr.pending_tr_tag = None;
                             if matched {
                                 if is_ins {
@@ -2126,7 +2167,7 @@ fn accept_revisions_impl(
                             continue;
                         }
                     }
-                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == "w:trPr" {
+                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == pr_tag {
                         tr.tr_pr_depth = None;
                         if !tr.matched_del && !tr.matched_tags.is_empty() {
                             if !tr.tr_pr_has_other_children {
@@ -2142,7 +2183,7 @@ fn accept_revisions_impl(
                         }
                         continue;
                     }
-                    if tr.tr_depth == closing_depth && qn.as_ref() == "w:tr" {
+                    if tr.tr_depth == closing_depth && qn.as_ref() == elem_tag {
                         if let Some(done_tr) = tr_stack.pop()
                             && done_tr.matched_del
                         {
@@ -2205,6 +2246,7 @@ fn accept_revisions_impl(
     }
 
     let outer_trs = outermost_spans(deleted_tr_spans);
+    let outer_deletes = outermost_spans(pending_deletes);
     let mut patches = PatchSet::new();
     let mut applied_ops: Vec<AppliedOp> = Vec::new();
     for sp in &outer_trs {
@@ -2214,7 +2256,7 @@ fn accept_revisions_impl(
             repl_len: 0,
         });
     }
-    for sp in pending_deletes {
+    for sp in outer_deletes {
         if outer_trs
             .iter()
             .any(|outer| sp.start >= outer.start && sp.end <= outer.end)
@@ -2313,12 +2355,14 @@ pub fn reject_revisions(
 
     let ancestor_deleting = |stack: &[RevFrame]| -> bool { rev_ancestor_deleting(stack, false) };
 
-    let nearest_del_matched = |stack: &[RevFrame]| -> bool {
-        stack
-            .iter()
-            .rev()
-            .find(|f| matches!(f.kind, RevKind::Del | RevKind::MoveFrom))
-            .is_some_and(|f| f.matched && !f.ancestor_deleting)
+    let should_revert_del_text = |stack: &[RevFrame]| -> bool {
+        !rev_ancestor_deleting(stack, false)
+            && !stack
+                .iter()
+                .any(|f| !f.matched && matches!(f.kind, RevKind::Del | RevKind::MoveFrom))
+            && stack
+                .iter()
+                .any(|f| f.matched && matches!(f.kind, RevKind::Del | RevKind::MoveFrom))
     };
 
     loop {
@@ -2333,7 +2377,7 @@ pub fn reject_revisions(
             Event::Start(ref e) => {
                 depth += 1;
                 let qn = e.name();
-                if let TrStartOutcome::Consumed { entered_tr_pr } = handle_rev_start_tr_and_guards(
+                if let TrStartOutcome::Consumed { entered_pr_tag } = handle_rev_start_tr_and_guards(
                     qn.as_ref(),
                     e,
                     ev_start,
@@ -2345,9 +2389,9 @@ pub fn reject_revisions(
                     eff_filter,
                     false,
                 ) {
-                    if entered_tr_pr {
-                        // Also push onto pr_stack so w:trPrChange rollback works seamlessly.
-                        pr_stack.push((ev_start, "w:trPr"));
+                    if let Some(pr_tag) = entered_pr_tag {
+                        // Also push onto pr_stack so w:trPrChange / w:tcPrChange rollback works seamlessly.
+                        pr_stack.push((ev_start, pr_tag));
                     }
                     continue;
                 }
@@ -2416,7 +2460,7 @@ pub fn reject_revisions(
                     continue;
                 }
 
-                if !ancestor_deleting(&rev_stack) && nearest_del_matched(&rev_stack) {
+                if should_revert_del_text(&rev_stack) {
                     if qn.as_ref() == "w:delText" {
                         pending_ops.push((
                             ByteSpan {
@@ -2444,40 +2488,37 @@ pub fn reject_revisions(
                 let empty_depth = depth + 1;
                 if let Some(tr) = tr_stack.last_mut() {
                     if tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1) {
-                        match qn.as_ref() {
-                            "w:ins" => {
-                                let (matched, _) = matches_target(e);
-                                if matched {
-                                    tr.matched_ins = true;
-                                    ins_removed += 1;
-                                } else {
-                                    tr.tr_pr_has_other_children = true;
-                                }
-                                continue;
-                            }
-                            "w:del" => {
-                                let (matched, _) = matches_target(e);
-                                if matched {
-                                    tr.matched_del = true;
-                                    tr.matched_tags.push(ByteSpan {
-                                        start: ev_start,
-                                        end: ev_end,
-                                    });
-                                    del_restored += 1;
-                                } else {
-                                    tr.tr_pr_has_other_children = true;
-                                }
-                                continue;
-                            }
-                            t if PROP_CHANGE_TAGS.contains(&t) => {
-                                let (matched, _) = matches_target(e);
-                                if !matched {
-                                    tr.tr_pr_has_other_children = true;
-                                }
-                            }
-                            _ => {
+                        let ins_tag = tr.ins_tag();
+                        let del_tag = tr.del_tag();
+                        if qn.as_ref() == ins_tag {
+                            let (matched, _) = matches_target(e);
+                            if matched {
+                                tr.matched_ins = true;
+                                ins_removed += 1;
+                            } else {
                                 tr.tr_pr_has_other_children = true;
                             }
+                            continue;
+                        } else if qn.as_ref() == del_tag {
+                            let (matched, _) = matches_target(e);
+                            if matched {
+                                tr.matched_del = true;
+                                tr.matched_tags.push(ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                });
+                                del_restored += 1;
+                            } else {
+                                tr.tr_pr_has_other_children = true;
+                            }
+                            continue;
+                        } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                            let (matched, _) = matches_target(e);
+                            if !matched {
+                                tr.tr_pr_has_other_children = true;
+                            }
+                        } else {
+                            tr.tr_pr_has_other_children = true;
                         }
                     }
                 }
@@ -2527,7 +2568,7 @@ pub fn reject_revisions(
                             ));
                         }
                     }
-                    "w:delText" if nearest_del_matched(&rev_stack) => {
+                    "w:delText" if should_revert_del_text(&rev_stack) => {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -2536,7 +2577,7 @@ pub fn reject_revisions(
                             "<w:t".to_string(),
                         ));
                     }
-                    "w:delInstrText" if nearest_del_matched(&rev_stack) => {
+                    "w:delInstrText" if should_revert_del_text(&rev_stack) => {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -2664,8 +2705,14 @@ pub fn reject_revisions(
                 }
 
                 if let Some(tr) = tr_stack.last_mut() {
+                    let ins_tag = tr.ins_tag();
+                    let del_tag = tr.del_tag();
+                    let pr_tag = tr.pr_tag();
+                    let elem_tag = if tr.is_cell { "w:tc" } else { "w:tr" };
                     if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag {
-                        if closing_depth == tag_d && matches!(qn.as_ref(), "w:ins" | "w:del") {
+                        if closing_depth == tag_d
+                            && (qn.as_ref() == ins_tag || qn.as_ref() == del_tag)
+                        {
                             tr.pending_tr_tag = None;
                             if matched {
                                 if is_ins {
@@ -2685,9 +2732,9 @@ pub fn reject_revisions(
                             continue;
                         }
                     }
-                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == "w:trPr" {
+                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == pr_tag {
                         tr.tr_pr_depth = None;
-                        if let Some(pos) = pr_stack.iter().rposition(|(_, t)| *t == "w:trPr") {
+                        if let Some(pos) = pr_stack.iter().rposition(|(_, t)| *t == pr_tag) {
                             pr_stack.remove(pos);
                         }
                         if !tr.matched_ins && !tr.matched_tags.is_empty() {
@@ -2709,7 +2756,7 @@ pub fn reject_revisions(
                         }
                         continue;
                     }
-                    if tr.tr_depth == closing_depth && qn.as_ref() == "w:tr" {
+                    if tr.tr_depth == closing_depth && qn.as_ref() == elem_tag {
                         if let Some(done_tr) = tr_stack.pop()
                             && done_tr.matched_ins
                         {
@@ -2786,7 +2833,7 @@ pub fn reject_revisions(
                     continue;
                 }
 
-                if !ancestor_deleting(&rev_stack) && nearest_del_matched(&rev_stack) {
+                if should_revert_del_text(&rev_stack) {
                     if qn.as_ref() == "w:delText" {
                         pending_ops.push((
                             ByteSpan {
@@ -2847,6 +2894,8 @@ pub fn reject_revisions(
         });
         patches.replace(*sp, repl.clone());
     }
+    pending_ops.sort_by_key(|(sp, _)| (sp.start, std::cmp::Reverse(sp.end)));
+    let mut kept_empty_ops: Vec<ByteSpan> = Vec::new();
     for (sp, repl) in pending_ops {
         if outer_trs
             .iter()
@@ -2856,6 +2905,15 @@ pub fn reject_revisions(
                 .any(|(outer, _)| sp.start >= outer.start && sp.end <= outer.end)
         {
             continue;
+        }
+        if repl.is_empty() {
+            if kept_empty_ops
+                .iter()
+                .any(|outer| sp.start >= outer.start && sp.end <= outer.end)
+            {
+                continue;
+            }
+            kept_empty_ops.push(sp);
         }
         applied_ops.push(AppliedOp {
             span: sp,
@@ -3413,7 +3471,7 @@ fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
                 "w:tag" => {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "w:val" {
-                            let v = attr.value.as_ref();
+                            let v = crate::sanitize::attr_str(&attr);
                             if v.contains("ZOTERO")
                                 || v.contains("MENDELEY")
                                 || v.contains("CITATION")
@@ -3566,10 +3624,10 @@ fn extract_para_text_with_math_placeholder(para_xml: &str, final_view: bool) -> 
                     "w:br" | "w:cr" if math_depth == 0 => {
                         if final_view && del_depth == 0 {
                             out.push(' ');
-                        } else if !final_view {
+                        } else if !final_view && ins_depth == 0 {
                             if del_depth > 0 {
                                 out.push('\n');
-                            } else if ins_depth == 0 {
+                            } else {
                                 out.push(' ');
                             }
                         }
@@ -3591,7 +3649,7 @@ fn extract_para_text_with_math_placeholder(para_xml: &str, final_view: bool) -> 
                     if in_t && del_depth == 0 {
                         out.push_str(txt.as_ref());
                     }
-                } else if in_del_t || (in_t && ins_depth == 0) {
+                } else if (in_del_t || in_t) && ins_depth == 0 {
                     out.push_str(txt.as_ref());
                 }
             }
@@ -3604,7 +3662,7 @@ fn extract_para_text_with_math_placeholder(para_xml: &str, final_view: bool) -> 
                         if in_t && del_depth == 0 {
                             out.push_str(&txt);
                         }
-                    } else if in_del_t || (in_t && ins_depth == 0) {
+                    } else if (in_del_t || in_t) && ins_depth == 0 {
                         out.push_str(&txt);
                     }
                 }
@@ -3773,124 +3831,32 @@ fn audit_post_revision_hazards(
 /// Surgically removes `<w:commentRangeStart/>`, `<w:commentRangeEnd/>`, and
 /// `<w:commentReference/>` runs from `word/document.xml` without touching root namespaces.
 pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize), ReviewError> {
-    let mut reader = Reader::from_str(doc_xml);
-    reader.config_mut().trim_text(false);
-    let mut patches = PatchSet::new();
-    let mut stripped = 0usize;
-
-    let mut run_start = 0usize;
-    let mut in_run = false;
-    let mut run_has_other_content = false;
-    let mut comment_ref_spans: Vec<ByteSpan> = Vec::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:r" => {
-                    in_run = true;
-                    run_start = ev_start;
-                    run_has_other_content = false;
-                    comment_ref_spans.clear();
-                }
-                "w:t"
-                | "w:delText"
-                | "w:instrText"
-                | "w:fldChar"
-                | "w:drawing"
-                | "w:sym"
-                | "w:tab"
-                | "w:br"
-                | "w:cr"
-                | "w:noBreakHyphen"
-                | "w:softHyphen"
-                | "w:footnoteReference"
-                | "w:endnoteReference"
-                | "w:pict"
-                | "w:object"
-                    if in_run =>
-                {
-                    run_has_other_content = true;
-                }
-                _ => {}
-            },
-            Event::Empty(ref e) => match e.name().as_ref() {
-                "w:commentRangeStart" | "w:commentRangeEnd" => {
-                    patches.delete(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                    stripped += 1;
-                }
-                "w:commentReference" => {
-                    if in_run {
-                        comment_ref_spans.push(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                    } else {
-                        patches.delete(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                    }
-                    stripped += 1;
-                }
-                "w:t"
-                | "w:delText"
-                | "w:instrText"
-                | "w:fldChar"
-                | "w:drawing"
-                | "w:sym"
-                | "w:tab"
-                | "w:br"
-                | "w:cr"
-                | "w:noBreakHyphen"
-                | "w:softHyphen"
-                | "w:footnoteReference"
-                | "w:endnoteReference"
-                | "w:pict"
-                | "w:object"
-                    if in_run =>
-                {
-                    run_has_other_content = true;
-                }
-                _ => {}
-            },
-            Event::End(ref e) if e.name().as_ref() == "w:r" => {
-                if in_run && !comment_ref_spans.is_empty() {
-                    if !run_has_other_content {
-                        patches.delete(ByteSpan {
-                            start: run_start,
-                            end: ev_end,
-                        });
-                    } else {
-                        for sp in comment_ref_spans.drain(..) {
-                            patches.delete(sp);
-                        }
-                    }
-                }
-                in_run = false;
-            }
-            _ => {}
-        }
-    }
-
-    let updated = patches.apply(doc_xml)?;
-    Ok((updated, stripped))
+    crate::comments::strip_comment_markers_in_doc_xml(doc_xml, None)
 }
+
+const COMMENT_REL_TYPES: [&str; 4] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments",
+    "http://schemas.microsoft.com/office/2011/relationships/commentsExtended",
+    "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds",
+    "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible",
+];
+
+const COMMENT_PART_PATHS: [&str; 4] = [
+    "word/comments.xml",
+    "word/commentsExtended.xml",
+    "word/commentsIds.xml",
+    "word/commentsExtensible.xml",
+];
 
 /// Removes `comments*.xml` relationships from `word/_rels/document.xml.rels`.
 pub fn strip_comment_entries_from_rels(rels_xml: &str) -> Result<String, ReviewError> {
     strip_empty_tags_matching(rels_xml, "Relationship", |attrs| {
         attrs.iter().any(|(k, v)| {
-            (k == "Target" && v.contains("comments")) || (k == "Type" && v.ends_with("/comments"))
+            (k == "Target"
+                && COMMENT_PART_PATHS.contains(
+                    &crate::sanitize::resolve_rel_target("word/document.xml", v).as_str(),
+                ))
+                || (k == "Type" && COMMENT_REL_TYPES.contains(&v.as_str()))
         })
     })
 }
@@ -3898,9 +3864,9 @@ pub fn strip_comment_entries_from_rels(rels_xml: &str) -> Result<String, ReviewE
 /// Removes `/word/comments*.xml` overrides from `[Content_Types].xml`.
 pub fn strip_comment_entries_from_content_types(ct_xml: &str) -> Result<String, ReviewError> {
     strip_empty_tags_matching(ct_xml, "Override", |attrs| {
-        attrs
-            .iter()
-            .any(|(k, v)| k == "PartName" && v.contains("comments"))
+        attrs.iter().any(|(k, v)| {
+            k == "PartName" && COMMENT_PART_PATHS.contains(&v.trim_start_matches('/'))
+        })
     })
 }
 
@@ -3911,6 +3877,8 @@ where
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
+    let mut depth = 0usize;
+    let mut deleting: Option<(usize, usize)> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -3921,17 +3889,41 @@ where
 
         match ev {
             Event::Eof => break,
-            Event::Empty(ref e) if e.name().as_ref() == tag => {
+            Event::Start(ref e) => {
+                depth += 1;
+                if deleting.is_none() && e.name().as_ref() == tag {
+                    let attrs: Vec<(String, String)> = e
+                        .attributes()
+                        .flatten()
+                        .map(|a| (a.key.as_ref().to_string(), crate::sanitize::attr_str(&a)))
+                        .collect();
+                    if pred(&attrs) {
+                        deleting = Some((ev_start, depth));
+                    }
+                }
+            }
+            Event::Empty(ref e) if deleting.is_none() && e.name().as_ref() == tag => {
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
+                    .map(|a| (a.key.as_ref().to_string(), crate::sanitize::attr_str(&a)))
                     .collect();
                 if pred(&attrs) {
                     patches.delete(ByteSpan {
                         start: ev_start,
                         end: ev_end,
                     });
+                }
+            }
+            Event::End(ref e) => {
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                if let Some((start, del_depth)) = deleting
+                    && closing_depth == del_depth
+                    && e.name().as_ref() == tag
+                {
+                    patches.delete(ByteSpan { start, end: ev_end });
+                    deleting = None;
                 }
             }
             _ => {}
@@ -3994,7 +3986,9 @@ fn is_review_markup_hex(raw: &str) -> bool {
 fn is_hyperlink_rstyle(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == "val"
-            && attr.value.trim().eq_ignore_ascii_case("Hyperlink")
+            && crate::sanitize::attr_str(&attr)
+                .trim()
+                .eq_ignore_ascii_case("Hyperlink")
         {
             return true;
         }
@@ -4005,7 +3999,7 @@ fn is_hyperlink_rstyle(e: &quick_xml::events::BytesStart<'_>) -> bool {
 fn color_val_is_review_markup(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == "val" {
-            return is_review_markup_hex(attr.value.as_ref());
+            return is_review_markup_hex(&crate::sanitize::attr_str(&attr));
         }
     }
     false
@@ -4022,7 +4016,15 @@ pub fn scan_and_clean_review_colors(
     xml: &str,
     normalize: bool,
 ) -> Result<(String, usize, usize), ReviewError> {
+    struct StoryColorScope {
+        txbx_depth: usize,
+        math_depth: usize,
+        hyperlink_depth: usize,
+        pr_change_depth: usize,
+    }
+
     struct RunColorState {
+        run_depth: usize,
         rpr_depth: usize,
         is_hyperlink: bool,
         review_color_spans: Vec<ByteSpan>,
@@ -4034,9 +4036,12 @@ pub fn scan_and_clean_review_colors(
 
     let mut depth = 0usize;
     let mut fallback_depth = 0usize;
-    let mut math_depth = 0usize;
-    let mut hyperlink_depth = 0usize;
-    let mut pr_change_depth = 0usize;
+    let mut scopes: Vec<StoryColorScope> = vec![StoryColorScope {
+        txbx_depth: 0,
+        math_depth: 0,
+        hyperlink_depth: 0,
+        pr_change_depth: 0,
+    }];
     let mut run_stack: Vec<RunColorState> = Vec::new();
     let mut pending_color_start: Option<(usize, usize)> = None;
     let mut matched_runs = 0usize;
@@ -4053,36 +4058,51 @@ pub fn scan_and_clean_review_colors(
             Event::Start(ref e) => {
                 depth += 1;
                 let qname = e.name();
-                let local = e.local_name();
-                let local_bytes = local.as_ref();
+                let qn = qname.as_ref();
 
-                if qname.as_ref() == "mc:Fallback" {
+                if qn == "mc:Fallback" {
                     fallback_depth += 1;
-                } else if qname.as_ref() == "m:oMath" || qname.as_ref() == "m:oMathPara" {
-                    math_depth += 1;
-                } else if local_bytes == "hyperlink" {
-                    hyperlink_depth += 1;
-                } else if local_bytes.ends_with("PrChange") {
-                    pr_change_depth += 1;
-                } else if fallback_depth == 0
-                    && math_depth == 0
-                    && hyperlink_depth == 0
-                    && pr_change_depth == 0
-                {
-                    if local_bytes == "r" {
-                        run_stack.push(RunColorState {
-                            rpr_depth: 0,
-                            is_hyperlink: false,
-                            review_color_spans: Vec::new(),
-                        });
-                    } else if let Some(top) = run_stack.last_mut() {
-                        if local_bytes == "rPr" && top.rpr_depth == 0 {
-                            top.rpr_depth = depth;
-                        } else if top.rpr_depth > 0 && depth == top.rpr_depth + 1 {
-                            if local_bytes == "rStyle" && is_hyperlink_rstyle(e) {
-                                top.is_hyperlink = true;
-                            } else if local_bytes == "color" && color_val_is_review_markup(e) {
-                                pending_color_start = Some((ev_start, depth));
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn == "w:txbxContent" {
+                    scopes.push(StoryColorScope {
+                        txbx_depth: depth,
+                        math_depth: 0,
+                        hyperlink_depth: 0,
+                        pr_change_depth: 0,
+                    });
+                    continue;
+                }
+                if let Some(scope) = scopes.last_mut() {
+                    if qn == "m:oMath" || qn == "m:oMathPara" {
+                        scope.math_depth += 1;
+                    } else if qn == "w:hyperlink" {
+                        scope.hyperlink_depth += 1;
+                    } else if qn.starts_with("w:") && qn.ends_with("PrChange") {
+                        scope.pr_change_depth += 1;
+                    } else if scope.math_depth == 0
+                        && scope.hyperlink_depth == 0
+                        && scope.pr_change_depth == 0
+                    {
+                        if qn == "w:r" {
+                            run_stack.push(RunColorState {
+                                run_depth: depth,
+                                rpr_depth: 0,
+                                is_hyperlink: false,
+                                review_color_spans: Vec::new(),
+                            });
+                        } else if let Some(top) = run_stack.last_mut() {
+                            if qn == "w:rPr" && top.rpr_depth == 0 && depth == top.run_depth + 1 {
+                                top.rpr_depth = depth;
+                            } else if top.rpr_depth > 0 && depth == top.rpr_depth + 1 {
+                                if qn == "w:rStyle" && is_hyperlink_rstyle(e) {
+                                    top.is_hyperlink = true;
+                                } else if qn == "w:color" && color_val_is_review_markup(e) {
+                                    pending_color_start = Some((ev_start, depth));
+                                }
                             }
                         }
                     }
@@ -4090,71 +4110,87 @@ pub fn scan_and_clean_review_colors(
             }
             Event::Empty(ref e) => {
                 let qname = e.name();
-                let local = e.local_name();
-                let local_bytes = local.as_ref();
+                let qn = qname.as_ref();
                 let child_depth = depth + 1;
                 if fallback_depth == 0
-                    && math_depth == 0
-                    && hyperlink_depth == 0
-                    && pr_change_depth == 0
-                    && qname.as_ref() != "mc:Fallback"
+                    && let Some(scope) = scopes.last()
+                    && scope.math_depth == 0
+                    && scope.hyperlink_depth == 0
+                    && scope.pr_change_depth == 0
+                    && qn != "mc:Fallback"
+                    && let Some(top) = run_stack.last_mut()
+                    && top.rpr_depth > 0
+                    && child_depth == top.rpr_depth + 1
                 {
-                    if let Some(top) = run_stack.last_mut() {
-                        if top.rpr_depth > 0 && child_depth == top.rpr_depth + 1 {
-                            if local_bytes == "rStyle" && is_hyperlink_rstyle(e) {
-                                top.is_hyperlink = true;
-                            } else if local_bytes == "color" && color_val_is_review_markup(e) {
-                                top.review_color_spans.push(ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                });
-                            }
-                        }
+                    if qn == "w:rStyle" && is_hyperlink_rstyle(e) {
+                        top.is_hyperlink = true;
+                    } else if qn == "w:color" && color_val_is_review_markup(e) {
+                        top.review_color_spans.push(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
                     }
                 }
             }
             Event::End(ref e) => {
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
                 let qname = e.name();
-                let local = e.local_name();
-                let local_bytes = local.as_ref();
+                let qn = qname.as_ref();
 
-                if let Some((c_start, c_depth)) = pending_color_start {
-                    if depth == c_depth && local_bytes == "color" {
-                        if let Some(top) = run_stack.last_mut() {
-                            top.review_color_spans.push(ByteSpan {
-                                start: c_start,
-                                end: ev_end,
-                            });
-                        }
-                        pending_color_start = None;
-                    }
+                if qn == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn == "w:txbxContent"
+                    && scopes
+                        .last()
+                        .is_some_and(|s| s.txbx_depth == closing_depth && s.txbx_depth > 0)
+                {
+                    scopes.pop();
+                    continue;
                 }
 
-                if qname.as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                } else if qname.as_ref() == "m:oMath" || qname.as_ref() == "m:oMathPara" {
-                    math_depth = math_depth.saturating_sub(1);
-                } else if local_bytes == "hyperlink" {
-                    hyperlink_depth = hyperlink_depth.saturating_sub(1);
-                } else if local_bytes.ends_with("PrChange") {
-                    pr_change_depth = pr_change_depth.saturating_sub(1);
-                } else if let Some(top) = run_stack.last_mut() {
-                    if top.rpr_depth == depth && local_bytes == "rPr" {
-                        top.rpr_depth = 0;
-                    } else if local_bytes == "r" && top.rpr_depth == 0 {
-                        if let Some(done) = run_stack.pop() {
-                            if !done.is_hyperlink && !done.review_color_spans.is_empty() {
-                                matched_runs += 1;
-                                if normalize {
-                                    for sp in done.review_color_spans {
-                                        patches.delete(sp);
+                if let Some((c_start, c_depth)) = pending_color_start
+                    && closing_depth == c_depth
+                    && qn == "w:color"
+                {
+                    if let Some(top) = run_stack.last_mut() {
+                        top.review_color_spans.push(ByteSpan {
+                            start: c_start,
+                            end: ev_end,
+                        });
+                    }
+                    pending_color_start = None;
+                }
+
+                if let Some(scope) = scopes.last_mut() {
+                    if qn == "m:oMath" || qn == "m:oMathPara" {
+                        scope.math_depth = scope.math_depth.saturating_sub(1);
+                    } else if qn == "w:hyperlink" {
+                        scope.hyperlink_depth = scope.hyperlink_depth.saturating_sub(1);
+                    } else if qn.starts_with("w:") && qn.ends_with("PrChange") {
+                        scope.pr_change_depth = scope.pr_change_depth.saturating_sub(1);
+                    } else if let Some(top) = run_stack.last_mut() {
+                        if top.rpr_depth == closing_depth && qn == "w:rPr" {
+                            top.rpr_depth = 0;
+                        } else if qn == "w:r" && top.run_depth == closing_depth {
+                            if let Some(done) = run_stack.pop() {
+                                if !done.is_hyperlink && !done.review_color_spans.is_empty() {
+                                    matched_runs += 1;
+                                    if normalize {
+                                        for sp in done.review_color_spans {
+                                            patches.delete(sp);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                depth = depth.saturating_sub(1);
             }
             _ => {}
         }
