@@ -1683,7 +1683,8 @@ pub(crate) fn strip_comment_markers_in_doc_xml(
         start: usize,
         has_other_content: bool,
         has_kept_comment_ref: bool,
-        matched_ref_spans: Vec<ByteSpan>,
+        has_matched_ref: bool,
+        matched_marker_spans: Vec<ByteSpan>,
     }
 
     let mut reader = Reader::from_str(doc_xml);
@@ -1726,7 +1727,8 @@ pub(crate) fn strip_comment_markers_in_doc_xml(
                         start: ev_start,
                         has_other_content: false,
                         has_kept_comment_ref: false,
-                        matched_ref_spans: Vec::new(),
+                        has_matched_ref: false,
+                        matched_marker_spans: Vec::new(),
                     });
                 } else if matches!(tag, "w:commentRangeStart" | "w:commentRangeEnd") {
                     let matched = id_matches(e);
@@ -1753,16 +1755,23 @@ pub(crate) fn strip_comment_markers_in_doc_xml(
                 let tag = qn.as_ref();
                 match tag {
                     "w:commentRangeStart" | "w:commentRangeEnd" => {
-                        if id_matches(e) {
-                            patches.delete(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
-                            removed += 1;
-                        } else if let Some(top) = run_stack.last_mut()
+                        let matched = id_matches(e);
+                        let sp = ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        };
+                        if let Some(top) = run_stack.last_mut()
                             && child_depth == top.depth + 1
                         {
-                            top.has_other_content = true;
+                            if matched {
+                                top.matched_marker_spans.push(sp);
+                                removed += 1;
+                            } else {
+                                top.has_other_content = true;
+                            }
+                        } else if matched {
+                            patches.delete(sp);
+                            removed += 1;
                         }
                     }
                     "w:commentReference" => {
@@ -1775,7 +1784,8 @@ pub(crate) fn strip_comment_markers_in_doc_xml(
                             && child_depth == top.depth + 1
                         {
                             if matched {
-                                top.matched_ref_spans.push(sp);
+                                top.has_matched_ref = true;
+                                top.matched_marker_spans.push(sp);
                                 removed += 1;
                             } else {
                                 top.has_kept_comment_ref = true;
@@ -1815,13 +1825,21 @@ pub(crate) fn strip_comment_markers_in_doc_xml(
                             && closing_depth == top.depth + 1
                         {
                             if matched {
-                                top.matched_ref_spans.push(sp);
+                                top.has_matched_ref = true;
+                                top.matched_marker_spans.push(sp);
                                 removed += 1;
                             } else {
                                 top.has_kept_comment_ref = true;
                             }
                         } else if matched {
                             patches.delete(sp);
+                            removed += 1;
+                        }
+                    } else if let Some(top) = run_stack.last_mut()
+                        && closing_depth == top.depth + 1
+                    {
+                        if matched {
+                            top.matched_marker_spans.push(sp);
                             removed += 1;
                         }
                     } else if matched {
@@ -1836,15 +1854,16 @@ pub(crate) fn strip_comment_markers_in_doc_xml(
                         .last()
                         .is_some_and(|top| top.depth == closing_depth)
                     && let Some(done) = run_stack.pop()
-                    && !done.matched_ref_spans.is_empty()
+                    && !done.matched_marker_spans.is_empty()
                 {
-                    if !done.has_other_content && !done.has_kept_comment_ref {
+                    if done.has_matched_ref && !done.has_other_content && !done.has_kept_comment_ref
+                    {
                         patches.delete(ByteSpan {
                             start: done.start,
                             end: ev_end,
                         });
                     } else {
-                        for sp in done.matched_ref_spans {
+                        for sp in done.matched_marker_spans {
                             patches.delete(sp);
                         }
                     }

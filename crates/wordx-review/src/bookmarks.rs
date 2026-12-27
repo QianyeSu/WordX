@@ -324,12 +324,13 @@ pub fn delete_bookmark(
                 match qn.as_ref() {
                     "w:bookmarkStart" => {
                         if let Some(bm_id) = attr_str(e, "w:id") {
-                            open_start = Some((ev_start, bm_id, attr_str(e, "w:name")));
+                            open_start =
+                                Some((ev_start, bm_id.trim().to_string(), attr_str(e, "w:name")));
                         }
                     }
                     "w:bookmarkEnd" => {
                         if let Some(bm_id) = attr_str(e, "w:id") {
-                            open_end = Some((ev_start, bm_id));
+                            open_end = Some((ev_start, bm_id.trim().to_string()));
                         }
                     }
                     _ => {}
@@ -344,7 +345,7 @@ pub fn delete_bookmark(
                         if let Some(bm_id) = attr_str(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: true,
-                                id: bm_id,
+                                id: bm_id.trim().to_string(),
                                 name: attr_str(e, "w:name"),
                                 span: ByteSpan {
                                     start: ev_start,
@@ -357,7 +358,7 @@ pub fn delete_bookmark(
                         if let Some(bm_id) = attr_str(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: false,
-                                id: bm_id,
+                                id: bm_id.trim().to_string(),
                                 name: None,
                                 span: ByteSpan {
                                     start: ev_start,

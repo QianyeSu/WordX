@@ -128,6 +128,7 @@ where
             pair_states[b_i] = Some((i_i, f_i, into_changed, from_changed));
         }
 
+        let mut splice_targets: Vec<(usize, usize)> = Vec::new();
         for (b_i, base_p) in base_idx.paragraphs.iter().enumerate() {
             let Some((i_i, f_i, into_changed, from_changed)) = pair_states[b_i] else {
                 continue;
@@ -169,25 +170,37 @@ where
                 for cid in collect_comment_ids_in_xml(into_p_xml)? {
                     reanchor_cids.insert(cid);
                 }
-
-                let from_p_xml = from_p.span.slice(&from_doc_xml);
-                let into_pid_upper = norm_para_id(into_p.para_id.as_deref());
-                let prepared = prepare_spliced_paragraph(
-                    from_p_xml,
-                    into_p.para_id.as_deref(),
-                    into_pid_upper.as_deref(),
-                    into_pkg,
-                    from_pkg,
-                    &mut splice_ctx,
-                )?;
                 if !into_p.in_textbox {
                     scheduled_outer_spans.push(into_p.span);
                     replaced_outer_pairs.push((into_p.index, from_p.index));
                 }
-                applied_ops.push((into_p.span, prepared.len()));
-                doc_patches.replace(into_p.span, prepared);
-                report.merged_paragraphs += 1;
+                splice_targets.push((i_i, f_i));
             }
+        }
+
+        preallocate_spliced_bookmark_names(
+            &from_doc_xml,
+            &from_idx,
+            &splice_targets,
+            &mut splice_ctx,
+        )?;
+
+        for (i_i, f_i) in splice_targets {
+            let into_p = &into_idx.paragraphs[i_i];
+            let from_p = &from_idx.paragraphs[f_i];
+            let from_p_xml = from_p.span.slice(&from_doc_xml);
+            let into_pid_upper = norm_para_id(into_p.para_id.as_deref());
+            let prepared = prepare_spliced_paragraph(
+                from_p_xml,
+                into_p.para_id.as_deref(),
+                into_pid_upper.as_deref(),
+                into_pkg,
+                from_pkg,
+                &mut splice_ctx,
+            )?;
+            applied_ops.push((into_p.span, prepared.len()));
+            doc_patches.replace(into_p.span, prepared);
+            report.merged_paragraphs += 1;
         }
 
         if report.merged_paragraphs > 0 {
@@ -200,21 +213,26 @@ where
             commit_splice_rels_and_content_types(into_pkg, &splice_ctx)?;
 
             let post_idx = DocumentIndex::parse(&into_doc_xml)?;
-            let orig_to_post = map_pre_to_post_para_indices(
+            let mut orig_to_post = map_pre_to_post_para_indices(
                 &into_idx.paragraphs,
                 &post_idx.paragraphs,
                 &applied_ops,
                 root_shift,
             );
-            for (_, v) in &mut from_to_into_para {
-                if let Some(&mapped) = orig_to_post.get(v) {
-                    *v = mapped;
-                }
-            }
             for (orig_outer_i, f_outer_i) in replaced_outer_pairs {
                 if let Some(&post_outer_i) = orig_to_post.get(&orig_outer_i) {
+                    let orig_outer_span = into_idx.paragraphs[orig_outer_i].span;
                     let f_outer_span = from_idx.paragraphs[f_outer_i].span;
                     let p_outer_span = post_idx.paragraphs[post_outer_i].span;
+                    let orig_inners: Vec<&ParagraphSpan> = into_idx
+                        .paragraphs
+                        .iter()
+                        .filter(|p| {
+                            p.in_textbox
+                                && p.span.start >= orig_outer_span.start
+                                && p.span.end <= orig_outer_span.end
+                        })
+                        .collect();
                     let f_inners: Vec<usize> = from_idx
                         .paragraphs
                         .iter()
@@ -225,7 +243,7 @@ where
                         })
                         .map(|p| p.index)
                         .collect();
-                    let p_inners: Vec<usize> = post_idx
+                    let p_inners: Vec<&ParagraphSpan> = post_idx
                         .paragraphs
                         .iter()
                         .filter(|p| {
@@ -233,11 +251,32 @@ where
                                 && p.span.start >= p_outer_span.start
                                 && p.span.end <= p_outer_span.end
                         })
-                        .map(|p| p.index)
                         .collect();
-                    for (f_in, p_in) in f_inners.into_iter().zip(p_inners.into_iter()) {
+                    for (pos, orig_in) in orig_inners.iter().enumerate() {
+                        let mapped = norm_para_id(orig_in.para_id.as_deref())
+                            .and_then(|pid| {
+                                p_inners
+                                    .iter()
+                                    .find(|pp| {
+                                        norm_para_id(pp.para_id.as_deref()) == Some(pid.clone())
+                                    })
+                                    .map(|pp| pp.index)
+                            })
+                            .or_else(|| {
+                                (!p_inners.is_empty())
+                                    .then(|| p_inners[pos.min(p_inners.len() - 1)].index)
+                            })
+                            .unwrap_or(post_outer_i);
+                        orig_to_post.insert(orig_in.index, mapped);
+                    }
+                    for (f_in, p_in) in f_inners.into_iter().zip(p_inners.iter().map(|p| p.index)) {
                         from_to_into_para.insert(f_in, p_in);
                     }
+                }
+            }
+            for (_, v) in &mut from_to_into_para {
+                if let Some(&mapped) = orig_to_post.get(v) {
+                    *v = mapped;
                 }
             }
             for loc in into_comment_markers.values_mut() {
@@ -568,6 +607,7 @@ fn scan_comment_marker_locations(
     let mut next_para_idx = 0usize;
     let mut para_stack: Vec<usize> = Vec::new();
     let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
 
     loop {
         match reader.read_event() {
@@ -588,7 +628,10 @@ fn scan_comment_marker_locations(
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference" => {
+                    "w:del" | "w:moveFrom" => del_depth += 1,
+                    "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
+                        if del_depth == 0 =>
+                    {
                         if let Some(id) = attr_decoded(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
@@ -617,7 +660,9 @@ fn scan_comment_marker_locations(
                 let tag = qn.as_ref();
                 match tag {
                     "w:p" => next_para_idx += 1,
-                    "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference" => {
+                    "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
+                        if del_depth == 0 =>
+                    {
                         if let Some(id) = attr_decoded(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
@@ -640,10 +685,15 @@ fn scan_comment_marker_locations(
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
+                let tag = qn.as_ref();
+                if tag == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
-                } else if fallback_depth == 0 && qn.as_ref() == "w:p" {
-                    para_stack.pop();
+                } else if fallback_depth == 0 {
+                    if tag == "w:p" {
+                        para_stack.pop();
+                    } else if matches!(tag, "w:del" | "w:moveFrom") {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
                 }
             }
             Err(e) => return Err(ReviewError::Xml(e.to_string())),
@@ -1071,33 +1121,15 @@ fn prepare_spliced_paragraph<B: MergePackageWrite, R2: MergePackageRead>(
                     } else if qn == "w:bookmarkStart" && attr.name == "w:name" {
                         let clean = decoded.trim();
                         if !clean.is_empty() {
-                            let target_name = if let Some(mapped) = ctx.bm_name_map.get(clean) {
-                                mapped.clone()
-                            } else {
-                                let lower = clean.to_lowercase();
-                                if ctx.used_bookmark_names.insert(lower) {
-                                    ctx.bm_name_map.insert(clean.to_string(), clean.to_string());
-                                    clean.to_string()
-                                } else {
-                                    let mut k = 1usize;
-                                    let cand = loop {
-                                        let c = format!("{clean}_m{k}");
-                                        if ctx.used_bookmark_names.insert(c.to_lowercase()) {
-                                            break c;
-                                        }
-                                        k += 1;
-                                    };
-                                    ctx.bm_name_map.insert(clean.to_string(), cand.clone());
-                                    cand
-                                }
-                            };
+                            let target_name = alloc_bookmark_name_mapping(ctx, clean);
                             if target_name != clean {
                                 patches.replace(val_span, escape_xml_attr(&target_name));
                             }
                         }
                     } else if qn == "w:hyperlink" && attr.name == "w:anchor" {
-                        if let Some(mapped) = ctx.bm_name_map.get(decoded.trim())
-                            && mapped != decoded.trim()
+                        let clean = decoded.trim();
+                        if let Some(mapped) = ctx.bm_name_map.get(&clean.to_lowercase())
+                            && !mapped.eq_ignore_ascii_case(clean)
                         {
                             patches.replace(val_span, escape_xml_attr(mapped));
                         }
@@ -1127,6 +1159,58 @@ fn prepare_spliced_paragraph<B: MergePackageWrite, R2: MergePackageRead>(
     }
 
     patches.apply(&stripped).map_err(ReviewError::from)
+}
+
+fn alloc_bookmark_name_mapping(ctx: &mut SpliceContext, clean: &str) -> String {
+    let lower = clean.to_lowercase();
+    if let Some(mapped) = ctx.bm_name_map.get(&lower) {
+        return mapped.clone();
+    }
+    let assigned = if ctx.used_bookmark_names.insert(lower.clone()) {
+        clean.to_string()
+    } else {
+        let mut k = 1usize;
+        loop {
+            let c = format!("{clean}_m{k}");
+            if ctx.used_bookmark_names.insert(c.to_lowercase()) {
+                break c;
+            }
+            k += 1;
+        }
+    };
+    ctx.bm_name_map.insert(lower, assigned.clone());
+    assigned
+}
+
+fn preallocate_spliced_bookmark_names(
+    from_doc_xml: &str,
+    from_idx: &DocumentIndex,
+    splice_targets: &[(usize, usize)],
+    ctx: &mut SpliceContext,
+) -> Result<(), ReviewError> {
+    for &(_, f_i) in splice_targets {
+        let from_p_xml = from_idx.paragraphs[f_i].span.slice(from_doc_xml);
+        let mut reader = Reader::from_str(from_p_xml);
+        reader.config_mut().trim_text(false);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => break,
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                    if e.name().as_ref() == "w:bookmarkStart" =>
+                {
+                    if let Some(name) = attr_decoded(e, "w:name") {
+                        let clean = name.trim();
+                        if !clean.is_empty() {
+                            alloc_bookmark_name_mapping(ctx, clean);
+                        }
+                    }
+                }
+                Err(e) => return Err(ReviewError::Xml(e.to_string())),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn alloc_unique_part_para_id(used: &mut HashSet<String>) -> String {

@@ -605,3 +605,168 @@ fn merge_feedback_isolates_textbox_edits_and_remaps_media_and_multiparacomments(
     .unwrap();
     assert_eq!(parsed_c.len(), 1);
 }
+
+#[test]
+fn strip_comments_handles_run_containing_both_range_marker_and_reference() {
+    let doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+        r#"<w:r><w:commentRangeStart w:id="1"/><w:t>Hello</w:t></w:r>"#,
+        r#"<w:r><w:commentRangeEnd w:id="1"/><w:commentReference w:id="1"/></w:r>"#,
+        r#"</w:p></w:body></w:document>"#,
+    );
+    let (stripped, count) = strip_comments_from_document_xml(doc).unwrap();
+    assert_eq!(count, 3);
+    assert!(!stripped.contains("commentRange"));
+    assert!(!stripped.contains("commentReference"));
+    verify_well_formed_part_xml(&stripped).unwrap();
+}
+
+#[test]
+fn merge_feedback_preserves_inner_textbox_comment_when_outer_para_spliced() {
+    let base_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer base</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Txbx"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="00000010"><w:r><w:t>Inner box</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    // `into` has an existing comment anchored on the inner textbox paragraph (`p1`) without editing text.
+    let into_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer base</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Txbx"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="00000010"><w:commentRangeStart w:id="1"/><w:r><w:t>Inner box</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let into_comments = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14">"#,
+        r#"<w:comment w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z" w:initials="A"><w:p w14:paraId="AAAA0001"><w:r><w:t>Keep inner note</w:t></w:r></w:p></w:comment>"#,
+        r#"</w:comments>"#,
+    );
+    // `from` edits outer paragraph text while keeping the textbox.
+    let from_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+        r#"<w:p w14:paraId="00000001"><w:ins w:id="1" w:author="Bob" w:date="2026-12-01T01:00:00Z"><w:r><w:t>Updated </w:t></w:r></w:ins><w:r><w:t>Outer base</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Txbx"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="00000010"><w:r><w:t>Inner box</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    let base_pkg = MemPkg::with_xml(&[("word/document.xml", base_doc)]);
+    let mut into_pkg = MemPkg::with_xml(&[
+        ("word/document.xml", into_doc),
+        ("word/comments.xml", into_comments),
+    ]);
+    let from_pkg = MemPkg::with_xml(&[("word/document.xml", from_doc)]);
+
+    let rep = merge_coauthor_feedback(
+        &base_pkg,
+        &mut into_pkg,
+        &from_pkg,
+        &MergeFeedbackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep.merged_paragraphs, 1);
+
+    let merged_doc = into_pkg.read_part_string("word/document.xml").unwrap();
+    verify_well_formed_part_xml(&merged_doc).unwrap();
+    let parsed_c = parse_comments_with_anchors(
+        &into_pkg.read_part_string("word/comments.xml").unwrap(),
+        &merged_doc,
+    )
+    .unwrap();
+    assert_eq!(parsed_c.len(), 1);
+    assert_eq!(parsed_c[0].para_idx, Some(1));
+    assert_eq!(parsed_c[0].anchored_text.as_deref(), Some("Inner box"));
+}
+
+#[test]
+fn merge_feedback_remaps_hyperlink_anchor_before_colliding_bookmark() {
+    let base_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>Link para</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="00000002"><w:r><w:t>Target para</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="00000003"><w:bookmarkStart w:id="1" w:name="secTarget"/><w:r><w:t>Existing</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let from_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+        r#"<w:p w14:paraId="00000001"><w:hyperlink w:anchor="sectarget"><w:r><w:t>Link para</w:t></w:r></w:hyperlink></w:p>"#,
+        r#"<w:p w14:paraId="00000002"><w:bookmarkStart w:id="1" w:name="SecTarget"/><w:r><w:t>Target para</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+        r#"<w:p w14:paraId="00000003"><w:bookmarkStart w:id="1" w:name="secTarget"/><w:r><w:t>Existing</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let base_pkg = MemPkg::with_xml(&[("word/document.xml", base_doc)]);
+    let mut into_pkg = MemPkg::with_xml(&[("word/document.xml", base_doc)]);
+    let from_pkg = MemPkg::with_xml(&[("word/document.xml", from_doc)]);
+
+    let rep = merge_coauthor_feedback(
+        &base_pkg,
+        &mut into_pkg,
+        &from_pkg,
+        &MergeFeedbackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep.merged_paragraphs, 2);
+    let merged_doc = into_pkg.read_part_string("word/document.xml").unwrap();
+    verify_well_formed_part_xml(&merged_doc).unwrap();
+    assert!(merged_doc.contains(r#"w:name="SecTarget_m1""#));
+    assert!(merged_doc.contains(r#"w:anchor="SecTarget_m1""#));
+}
+
+#[test]
+fn merge_feedback_skips_deleted_comment_markers_and_bookmarks_trims_id_on_delete() {
+    let base_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+        r#"<w:p w14:paraId="00000001"><w:r><w:t>One</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="00000002"><w:r><w:t>Two</w:t></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let from_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+        r#"<w:p w14:paraId="00000001"><w:del><w:commentRangeStart w:id="10"/><w:r><w:delText>Old</w:delText></w:r></w:del><w:r><w:t>One</w:t></w:r></w:p>"#,
+        r#"<w:p w14:paraId="00000002"><w:commentRangeStart w:id="10"/><w:r><w:t>Two</w:t></w:r><w:commentRangeEnd w:id="10"/><w:r><w:commentReference w:id="10"/></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let from_comments = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:comment w:id="10" w:author="B" w:date="2026-12-01T00:00:00Z" w:initials="B"><w:p w14:paraId="AAAA0001"><w:r><w:t>Live anchor</w:t></w:r></w:p></w:comment></w:comments>"#,
+    );
+    let base_pkg = MemPkg::with_xml(&[("word/document.xml", base_doc)]);
+    let mut into_pkg = MemPkg::with_xml(&[("word/document.xml", base_doc)]);
+    let from_pkg = MemPkg::with_xml(&[
+        ("word/document.xml", from_doc),
+        ("word/comments.xml", from_comments),
+    ]);
+    let rep = merge_coauthor_feedback(
+        &base_pkg,
+        &mut into_pkg,
+        &from_pkg,
+        &MergeFeedbackOptions {
+            comments_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.comments_imported, 1);
+    let merged_doc = into_pkg.read_part_string("word/document.xml").unwrap();
+    let parsed_c = parse_comments_with_anchors(
+        &into_pkg.read_part_string("word/comments.xml").unwrap(),
+        &merged_doc,
+    )
+    .unwrap();
+    assert_eq!(parsed_c[0].para_idx, Some(1));
+
+    let bm_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p><w:bookmarkStart w:id=" 5 " w:name="BmPad"/><w:r><w:t>Text</w:t></w:r><w:bookmarkEnd w:id=" 5 "/></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let del_bm = delete_bookmark(bm_doc, None, Some("5")).unwrap();
+    assert_eq!(del_bm.removed_starts, 1);
+    assert_eq!(del_bm.removed_ends, 1);
+}

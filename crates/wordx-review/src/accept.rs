@@ -3624,10 +3624,10 @@ fn extract_para_text_with_math_placeholder(para_xml: &str, final_view: bool) -> 
                     "w:br" | "w:cr" if math_depth == 0 => {
                         if final_view && del_depth == 0 {
                             out.push(' ');
-                        } else if !final_view {
+                        } else if !final_view && ins_depth == 0 {
                             if del_depth > 0 {
                                 out.push('\n');
-                            } else if ins_depth == 0 {
+                            } else {
                                 out.push(' ');
                             }
                         }
