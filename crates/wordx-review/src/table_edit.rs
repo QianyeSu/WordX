@@ -547,6 +547,11 @@ pub fn table_delete_row_tracked(
     }
 
     let mut patches = PatchSet::new();
+    if !opts.track_changes && rows.len() <= 1 {
+        return Err(ReviewError::Edit(format!(
+            "refusing to delete the only remaining row ({row_idx}) of table {table_idx} without track changes: an empty <w:tbl> with 0 <w:tr> rows is invalid OOXML"
+        )));
+    }
     if !opts.track_changes {
         patches.delete(row.span);
         let updated = patches.apply(doc_xml)?;
@@ -1152,6 +1157,7 @@ fn scan_table_pr_slots(
     let mut tbl_grid_span: Option<ByteSpan> = None;
     let mut tbl_grid_start = 0usize;
     let mut in_tbl_grid = false;
+    let mut tbl_grid_change_depth = 0usize;
 
     let mut cur_row_idx: Option<usize> = None;
     let mut next_row_idx = 0usize;
@@ -1224,7 +1230,11 @@ fn scan_table_pr_slots(
                             && !in_tbl_grid =>
                     {
                         in_tbl_grid = true;
+                        tbl_grid_change_depth = 0;
                         tbl_grid_start = base + ev_start;
+                    }
+                    "w:tblGridChange" if in_tbl_grid => {
+                        tbl_grid_change_depth += 1;
                     }
                     "w:tr" if cur_row_idx.is_none() && tbl_pr_change_depth == 0 => {
                         cur_row_idx = Some(next_row_idx);
@@ -1424,7 +1434,10 @@ fn scan_table_pr_slots(
                             end: base + ev_end,
                         });
                     }
-                    "w:tblGrid" if in_tbl_grid => {
+                    "w:tblGridChange" if in_tbl_grid => {
+                        tbl_grid_change_depth = tbl_grid_change_depth.saturating_sub(1);
+                    }
+                    "w:tblGrid" if in_tbl_grid && tbl_grid_change_depth == 0 => {
                         in_tbl_grid = false;
                         tbl_grid_span = Some(ByteSpan {
                             start: tbl_grid_start,
@@ -3395,6 +3408,7 @@ pub fn table_from_csv(
     let num_cols = rows[0].len().max(1);
 
     let index = DocumentIndex::parse(doc_xml)?;
+    let mut after_para_in_table: Option<wordx_span::ParagraphSpan> = None;
     let (insert_offset, base_run_style) = if let Some(ref sel_raw) = opts.after {
         let sel = parse_flexible_selector(sel_raw)?;
         let p = resolve_paragraph(&index, &sel)?;
@@ -3403,6 +3417,9 @@ pub fn table_from_csv(
                 "cannot insert table after textbox paragraph p{}",
                 p.index
             )));
+        }
+        if p.in_table {
+            after_para_in_table = Some(p.clone());
         }
         let tpl = extract_para_style_template(p.span.slice(doc_xml));
         (p.span.end, tpl.run_style)
@@ -3470,9 +3487,14 @@ pub fn table_from_csv(
         rows_xml.push_str(&format!("<w:tr>{tr_pr}{cells_xml}</w:tr>"));
     }
 
-    let tbl_xml = format!(
+    let mut tbl_xml = format!(
         r#"<w:tbl><w:tblPr><w:tblW w:w="{total_w}" w:type="dxa"/><w:jc w:val="center"/>{tbl_borders}<w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{rows_xml}</w:tbl>"#
     );
+    if let Some(ref p) = after_para_in_table
+        && tc_needs_trailing_para_for_para(doc_xml, &index, p)
+    {
+        tbl_xml.push_str("<w:p/>");
+    }
 
     let mut patches = PatchSet::new();
     patches.insert_at(insert_offset, tbl_xml);
@@ -3585,6 +3607,35 @@ pub fn table_merge_cells(
                 return Err(ReviewError::Edit(format!(
                     "cannot merge cell ({}, {}) in table {table_idx}: absorbed cell contains a nested <w:tbl>",
                     cell.row_idx, cell.col_idx
+                )));
+            }
+        }
+    }
+
+    if let Some(first_row_cells) = per_row_cells.first()
+        && let Some(cont_cell) = first_row_cells
+            .iter()
+            .find(|c| c.v_merge.as_deref() == Some("continue"))
+    {
+        return Err(ReviewError::Edit(format!(
+            "cannot merge across <w:vMerge> top boundary at row {} col {} in table {table_idx} (cell continues a vertical merge from an earlier row)",
+            cont_cell.row_idx, cont_cell.col_idx
+        )));
+    }
+    if r_max + 1 < rows.len()
+        && let Some(last_row_cells) = per_row_cells.last()
+        && last_row_cells.iter().any(|c| c.v_merge.is_some())
+    {
+        for (next_start, next_end, next_cell) in logical_cells_in_row(&rows[r_max + 1]) {
+            if next_end > c_min
+                && next_start <= c_max
+                && next_cell.v_merge.as_deref() == Some("continue")
+            {
+                return Err(ReviewError::Edit(format!(
+                    "cannot merge across <w:vMerge> bottom boundary at row {} col {} in table {table_idx} (vertical merge continues into row {})",
+                    r_max,
+                    next_cell.col_idx,
+                    r_max + 1
                 )));
             }
         }
@@ -3717,38 +3768,143 @@ pub fn table_merge_cells(
     Ok(patches.apply(doc_xml)?)
 }
 
+fn tc_needs_trailing_para_for_para(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    p: &wordx_span::ParagraphSpan,
+) -> bool {
+    if !p.in_table {
+        return false;
+    }
+    let (Some(t_idx), Some(r_idx)) = (p.table_idx, p.row_idx) else {
+        return false;
+    };
+    let Some(tbl) = index.tables.get(t_idx) else {
+        return false;
+    };
+    let Ok(rows) = parse_table_structure(doc_xml, tbl.span) else {
+        return false;
+    };
+    let Some(row) = rows.get(r_idx) else {
+        return false;
+    };
+    let Some(cell) = row
+        .cells
+        .iter()
+        .find(|c| c.span.start <= p.span.start && p.span.end <= c.span.end)
+    else {
+        return false;
+    };
+    !cell.paragraph_spans.iter().any(|sp| sp.start >= p.span.end)
+}
+
+fn extract_tbl_grid_change_xml(grid_xml: &str) -> String {
+    let mut reader = Reader::from_str(grid_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut change_start: Option<usize> = None;
+    let mut change_depth = 0usize;
+    let mut out = String::new();
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(e) => e,
+            Err(_) => break,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                if depth == 2 && e.name().as_ref() == "w:tblGridChange" && change_start.is_none() {
+                    change_start = Some(ev_start);
+                    change_depth = depth;
+                }
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 && e.name().as_ref() == "w:tblGridChange" {
+                    out.push_str(&grid_xml[ev_start..ev_end]);
+                }
+            }
+            Event::End(ref e) => {
+                if change_depth == depth && e.name().as_ref() == "w:tblGridChange" {
+                    if let Some(s) = change_start.take() {
+                        out.push_str(&grid_xml[s..ev_end]);
+                    }
+                    change_depth = 0;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn parse_tbl_grid_col_widths(doc_xml: &str, tbl_span: ByteSpan) -> Vec<u32> {
     let mut reader = Reader::from_str(tbl_span.slice(doc_xml));
     reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
     let mut tbl_depth = 0usize;
     let mut in_grid = false;
+    let mut tbl_grid_change_depth = 0usize;
     let mut widths = Vec::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
-                if e.name().as_ref() == "w:tbl" {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                } else if fallback_depth > 0 {
+                    continue;
+                } else if qn.as_ref() == "w:tbl" {
                     tbl_depth += 1;
-                } else if tbl_depth == 1 && e.name().as_ref() == "w:tblGrid" {
+                } else if tbl_depth == 1 && qn.as_ref() == "w:tblGrid" && !in_grid {
                     in_grid = true;
-                } else if tbl_depth == 1 && in_grid && e.name().as_ref() == "w:gridCol" {
+                    tbl_grid_change_depth = 0;
+                } else if tbl_depth == 1 && in_grid && qn.as_ref() == "w:tblGridChange" {
+                    tbl_grid_change_depth += 1;
+                } else if tbl_depth == 1
+                    && in_grid
+                    && tbl_grid_change_depth == 0
+                    && qn.as_ref() == "w:gridCol"
+                {
                     if let Some(w) = read_attr_str(e, "w:w").and_then(|v| v.parse::<u32>().ok()) {
                         widths.push(w);
                     }
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if tbl_depth == 1 && in_grid && e.name().as_ref() == "w:gridCol" {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if tbl_depth == 1
+                    && in_grid
+                    && tbl_grid_change_depth == 0
+                    && e.name().as_ref() == "w:gridCol"
+                {
                     if let Some(w) = read_attr_str(e, "w:w").and_then(|v| v.parse::<u32>().ok()) {
                         widths.push(w);
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == "w:tbl" {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                } else if fallback_depth > 0 {
+                    continue;
+                } else if qn.as_ref() == "w:tbl" {
                     tbl_depth = tbl_depth.saturating_sub(1);
-                } else if tbl_depth == 1 && e.name().as_ref() == "w:tblGrid" {
+                } else if tbl_depth == 1 && in_grid && qn.as_ref() == "w:tblGridChange" {
+                    tbl_grid_change_depth = tbl_grid_change_depth.saturating_sub(1);
+                } else if tbl_depth == 1
+                    && in_grid
+                    && tbl_grid_change_depth == 0
+                    && qn.as_ref() == "w:tblGrid"
+                {
                     break;
                 }
             }
@@ -4026,7 +4182,10 @@ pub fn table_set_col_widths(
         .iter()
         .map(|w| format!(r#"<w:gridCol w:w="{w}"/>"#))
         .collect();
-    let new_grid = format!("<w:tblGrid>{grid_cols}</w:tblGrid>");
+    let preserved_grid_change = tbl_grid_span
+        .map(|gs| extract_tbl_grid_change_xml(gs.slice(doc_xml)))
+        .unwrap_or_default();
+    let new_grid = format!("<w:tblGrid>{grid_cols}{preserved_grid_change}</w:tblGrid>");
     match (tbl_pr_span, tbl_grid_span) {
         (Some(pr_sp), Some(gs)) => {
             patches.replace(pr_sp, new_tbl_pr);
@@ -4154,8 +4313,20 @@ pub fn toggle_checkbox(
 
 struct SdtCheckboxMatch {
     para_idx: usize,
-    checked_span: ByteSpan,
+    checked_span: Option<ByteSpan>,
+    checkbox_span: Option<ByteSpan>,
     content_text_span: Option<ByteSpan>,
+    content_text_is_empty_tag: bool,
+}
+
+struct ParaSdtCheckbox {
+    checked_span: Option<ByteSpan>,
+    checkbox_span: Option<ByteSpan>,
+    content_t_span: Option<ByteSpan>,
+    content_t_is_empty: bool,
+    alias_or_tag_matches: bool,
+    text_start: usize,
+    text_end: usize,
 }
 
 fn try_toggle_w14_checkbox(
@@ -4175,13 +4346,23 @@ fn try_toggle_w14_checkbox(
         let mut reader = Reader::from_str(p_xml);
         reader.config_mut().trim_text(false);
 
-        let mut in_sdt = false;
+        let mut fallback_depth = 0usize;
+        let mut del_depth = 0usize;
+        let mut visible_text = String::new();
+        let mut para_sdts: Vec<ParaSdtCheckbox> = Vec::new();
+
         let mut sdt_depth = 0usize;
+        let mut in_sdt_pr = false;
         let mut in_sdt_content = false;
         let mut has_checkbox = false;
         let mut alias_or_tag_matches = false;
+        let mut sdt_text_start = 0usize;
+        let mut checked_start: Option<usize> = None;
         let mut checked_span: Option<ByteSpan> = None;
+        let mut checkbox_start: Option<usize> = None;
+        let mut checkbox_span: Option<ByteSpan> = None;
         let mut content_t_span: Option<ByteSpan> = None;
+        let mut content_t_is_empty = false;
         let mut in_t = false;
         let mut t_text_start = 0usize;
 
@@ -4194,83 +4375,250 @@ fn try_toggle_w14_checkbox(
 
             match ev {
                 Event::Eof => break,
-                Event::Start(ref e) | Event::Empty(ref e) => {
-                    let is_start = matches!(ev, Event::Start(_));
-                    match e.name().as_ref() {
+                Event::Start(ref e) => {
+                    let qname = e.name();
+                    let qn = qname.as_ref();
+                    if qn == "mc:Fallback" {
+                        fallback_depth += 1;
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    if qn == "w:del" || qn == "w:moveFrom" {
+                        del_depth += 1;
+                        continue;
+                    }
+                    if del_depth > 0 {
+                        continue;
+                    }
+                    match qn {
                         "w:sdt" => {
-                            if is_start {
-                                if sdt_depth == 0 {
-                                    in_sdt = true;
-                                    has_checkbox = false;
-                                    alias_or_tag_matches = false;
-                                    checked_span = None;
-                                    content_t_span = None;
-                                }
-                                sdt_depth += 1;
+                            if sdt_depth == 0 {
+                                in_sdt_pr = false;
+                                in_sdt_content = false;
+                                has_checkbox = false;
+                                alias_or_tag_matches = false;
+                                sdt_text_start = visible_text.len();
+                                checked_start = None;
+                                checked_span = None;
+                                checkbox_start = None;
+                                checkbox_span = None;
+                                content_t_span = None;
+                                content_t_is_empty = false;
                             }
+                            sdt_depth += 1;
                         }
-                        "w:sdtContent" if in_sdt && is_start => {
+                        "w:sdtPr" if sdt_depth == 1 && !in_sdt_content => {
+                            in_sdt_pr = true;
+                        }
+                        "w:sdtContent" if sdt_depth == 1 => {
                             in_sdt_content = true;
                         }
-                        "w14:checkbox" if in_sdt => {
+                        "w14:checkbox" if sdt_depth == 1 && in_sdt_pr => {
                             has_checkbox = true;
+                            checkbox_start = Some(ev_start);
                         }
-                        "w14:checked" if in_sdt => {
-                            checked_span = Some(ByteSpan {
-                                start: para.span.start + ev_start,
-                                end: para.span.start + ev_end,
-                            });
+                        "w14:checked" if sdt_depth == 1 && in_sdt_pr => {
+                            checked_start = Some(ev_start);
                         }
-                        "w:alias" | "w:tag" if in_sdt => {
-                            for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == "w:val" {
-                                    if attr.value.contains(label) {
-                                        alias_or_tag_matches = true;
-                                    }
-                                }
+                        "w:alias" | "w:tag" if sdt_depth == 1 && in_sdt_pr => {
+                            if read_attr_str(e, "w:val").is_some_and(|v| v.contains(label)) {
+                                alias_or_tag_matches = true;
                             }
                         }
-                        "w:t" if in_sdt_content && is_start => {
+                        "w:t" => {
                             in_t = true;
                             t_text_start = ev_end;
                         }
                         _ => {}
                     }
                 }
-                Event::End(ref e) => match e.name().as_ref() {
-                    "w:t" if in_t => {
-                        in_t = false;
-                        if content_t_span.is_none() {
-                            content_t_span = Some(ByteSpan {
-                                start: para.span.start + t_text_start,
-                                end: para.span.start + ev_start,
+                Event::Empty(ref e) => {
+                    if fallback_depth > 0 || del_depth > 0 {
+                        continue;
+                    }
+                    let qname = e.name();
+                    match qname.as_ref() {
+                        "w14:checkbox" if sdt_depth == 1 && in_sdt_pr => {
+                            has_checkbox = true;
+                            checkbox_span = Some(ByteSpan {
+                                start: para.span.start + ev_start,
+                                end: para.span.start + ev_end,
                             });
                         }
+                        "w14:checked" if sdt_depth == 1 && in_sdt_pr => {
+                            checked_span = Some(ByteSpan {
+                                start: para.span.start + ev_start,
+                                end: para.span.start + ev_end,
+                            });
+                        }
+                        "w:alias" | "w:tag" if sdt_depth == 1 && in_sdt_pr => {
+                            if read_attr_str(e, "w:val").is_some_and(|v| v.contains(label)) {
+                                alias_or_tag_matches = true;
+                            }
+                        }
+                        "w:t" if sdt_depth == 1 && in_sdt_content && content_t_span.is_none() => {
+                            content_t_span = Some(ByteSpan {
+                                start: para.span.start + ev_start,
+                                end: para.span.start + ev_end,
+                            });
+                            content_t_is_empty = true;
+                        }
+                        "w:tab" => visible_text.push('\t'),
+                        _ => {}
                     }
-                    "w:sdtContent" if in_sdt => {
-                        in_sdt_content = false;
+                }
+                Event::Text(ref t) if in_t && fallback_depth == 0 && del_depth == 0 => {
+                    visible_text.push_str(&t.xml10_content());
+                }
+                Event::GeneralRef(ref g) if in_t && fallback_depth == 0 && del_depth == 0 => {
+                    if let Ok(decoded) = wordx_span::decode_general_ref(g) {
+                        visible_text.push_str(&decoded);
                     }
-                    "w:sdt" if sdt_depth > 0 => {
-                        sdt_depth -= 1;
-                        if sdt_depth == 0 {
-                            if has_checkbox
-                                && (alias_or_tag_matches || para.final_text.contains(label))
-                            {
-                                if let Some(cs) = checked_span.take() {
-                                    matches.push(SdtCheckboxMatch {
-                                        para_idx: p_idx,
-                                        checked_span: cs,
-                                        content_text_span: content_t_span.take(),
+                }
+                Event::End(ref e) => {
+                    let qname = e.name();
+                    let qn = qname.as_ref();
+                    if qn == "mc:Fallback" {
+                        fallback_depth = fallback_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    if qn == "w:del" || qn == "w:moveFrom" {
+                        del_depth = del_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if del_depth > 0 {
+                        continue;
+                    }
+                    match qn {
+                        "w:t" if in_t => {
+                            in_t = false;
+                            if sdt_depth == 1 && in_sdt_content && content_t_span.is_none() {
+                                content_t_span = Some(ByteSpan {
+                                    start: para.span.start + t_text_start,
+                                    end: para.span.start + ev_start,
+                                });
+                                content_t_is_empty = false;
+                            }
+                        }
+                        "w14:checked" if sdt_depth == 1 && in_sdt_pr => {
+                            if let Some(cs) = checked_start.take() {
+                                checked_span = Some(ByteSpan {
+                                    start: para.span.start + cs,
+                                    end: para.span.start + ev_end,
+                                });
+                            }
+                        }
+                        "w14:checkbox" if sdt_depth == 1 && in_sdt_pr => {
+                            if let Some(cbs) = checkbox_start.take() {
+                                checkbox_span = Some(ByteSpan {
+                                    start: para.span.start + cbs,
+                                    end: para.span.start + ev_end,
+                                });
+                            }
+                        }
+                        "w:sdtPr" if sdt_depth == 1 => {
+                            in_sdt_pr = false;
+                        }
+                        "w:sdtContent" if sdt_depth == 1 => {
+                            in_sdt_content = false;
+                        }
+                        "w:sdt" if sdt_depth > 0 => {
+                            sdt_depth -= 1;
+                            if sdt_depth == 0 {
+                                if has_checkbox
+                                    && (checked_span.is_some() || checkbox_span.is_some())
+                                {
+                                    para_sdts.push(ParaSdtCheckbox {
+                                        checked_span: checked_span.take(),
+                                        checkbox_span: checkbox_span.take(),
+                                        content_t_span: content_t_span.take(),
+                                        content_t_is_empty,
+                                        alias_or_tag_matches,
+                                        text_start: sdt_text_start,
+                                        text_end: visible_text.len(),
                                     });
                                 }
                             }
-                            in_sdt = false;
                         }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 _ => {}
             }
+        }
+
+        if para_sdts.is_empty() {
+            continue;
+        }
+
+        let alias_hits: Vec<ParaSdtCheckbox> = para_sdts
+            .iter()
+            .filter(|s| s.alias_or_tag_matches)
+            .map(|s| ParaSdtCheckbox {
+                checked_span: s.checked_span,
+                checkbox_span: s.checkbox_span,
+                content_t_span: s.content_t_span,
+                content_t_is_empty: s.content_t_is_empty,
+                alias_or_tag_matches: s.alias_or_tag_matches,
+                text_start: s.text_start,
+                text_end: s.text_end,
+            })
+            .collect();
+
+        if !alias_hits.is_empty() {
+            for s in alias_hits {
+                matches.push(SdtCheckboxMatch {
+                    para_idx: p_idx,
+                    checked_span: s.checked_span,
+                    checkbox_span: s.checkbox_span,
+                    content_text_span: s.content_t_span,
+                    content_text_is_empty_tag: s.content_t_is_empty,
+                });
+            }
+            continue;
+        }
+
+        let Some(label_pos) = visible_text.find(label) else {
+            continue;
+        };
+        let before = &visible_text[..label_pos];
+        let box_chars = ['\u{2610}', '\u{2611}', '\u{2612}', '\u{25A1}'];
+        let has_outside_box = visible_text.char_indices().any(|(idx, ch)| {
+            box_chars.contains(&ch)
+                && !para_sdts
+                    .iter()
+                    .any(|s| idx >= s.text_start && idx < s.text_end)
+        });
+        if let Some(box_pos) = before.rfind(box_chars) {
+            if let Some(hit) = para_sdts
+                .iter()
+                .find(|s| box_pos >= s.text_start && box_pos < s.text_end)
+            {
+                matches.push(SdtCheckboxMatch {
+                    para_idx: p_idx,
+                    checked_span: hit.checked_span,
+                    checkbox_span: hit.checkbox_span,
+                    content_text_span: hit.content_t_span,
+                    content_text_is_empty_tag: hit.content_t_is_empty,
+                });
+            }
+        } else if let Some(hit) = para_sdts
+            .iter()
+            .find(|s| label_pos >= s.text_start && label_pos < s.text_end)
+            .or_else(|| (para_sdts.len() == 1 && !has_outside_box).then(|| &para_sdts[0]))
+        {
+            matches.push(SdtCheckboxMatch {
+                para_idx: p_idx,
+                checked_span: hit.checked_span,
+                checkbox_span: hit.checkbox_span,
+                content_text_span: hit.content_t_span,
+                content_text_is_empty_tag: hit.content_t_is_empty,
+            });
         }
     }
 
@@ -4289,18 +4637,28 @@ fn try_toggle_w14_checkbox(
     let new_val = if checked { "1" } else { "0" };
     let new_glyph = if checked { "\u{2612}" } else { "\u{2610}" };
 
-    let orig_checked = m.checked_span.slice(doc_xml);
-    let close = if orig_checked.trim_end().ends_with("/>") {
-        "/>"
-    } else {
-        ">"
-    };
-    patches.replace(
-        m.checked_span,
-        format!(r#"<w14:checked w14:val="{new_val}"{close}"#),
-    );
+    if let Some(cs) = m.checked_span {
+        patches.replace(cs, format!(r#"<w14:checked w14:val="{new_val}"/>"#));
+    } else if let Some(cb_span) = m.checkbox_span {
+        let raw_cb = cb_span.slice(doc_xml);
+        if let Some(prefix) = raw_cb.trim_end().strip_suffix("/>") {
+            patches.replace(
+                cb_span,
+                format!(r#"{prefix}><w14:checked w14:val="{new_val}"/></w14:checkbox>"#),
+            );
+        } else if let Some(open_end_rel) = raw_cb.find('>') {
+            patches.insert_at(
+                cb_span.start + open_end_rel + 1,
+                format!(r#"<w14:checked w14:val="{new_val}"/>"#),
+            );
+        }
+    }
     if let Some(t_span) = m.content_text_span {
-        patches.replace(t_span, new_glyph);
+        if m.content_text_is_empty_tag {
+            patches.replace(t_span, format!("<w:t>{new_glyph}</w:t>"));
+        } else {
+            patches.replace(t_span, new_glyph);
+        }
     }
 
     let updated = patches.apply(doc_xml)?;

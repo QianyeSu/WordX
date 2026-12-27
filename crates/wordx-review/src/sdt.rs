@@ -136,6 +136,9 @@ struct ParsedSdt {
     text: String,
     para_idx: Option<usize>,
     inside_para: bool,
+    showing_plc_hdr_span: Option<ByteSpan>,
+    checkbox_span: Option<ByteSpan>,
+    checked_span: Option<ByteSpan>,
     content_open_end: Option<usize>,
     content_close_start: Option<usize>,
     content_self_closing_span: Option<ByteSpan>,
@@ -204,12 +207,67 @@ pub fn sdt_set(
         )));
     }
 
+    let (checkbox_toggle, effective_text) = if target.kind == SdtKind::Checkbox {
+        let lower = new_text.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "1" | "true" | "yes" | "on" | "checked" | "☒" | "☑"
+        ) {
+            let glyph = if matches!(new_text.trim(), "☒" | "☑") {
+                new_text
+            } else {
+                "\u{2612}"
+            };
+            (Some(true), glyph)
+        } else if matches!(
+            lower.as_str(),
+            "0" | "false" | "no" | "off" | "unchecked" | "☐" | "□"
+        ) {
+            let glyph = if matches!(new_text.trim(), "☐" | "□") {
+                new_text
+            } else {
+                "\u{2610}"
+            };
+            (Some(false), glyph)
+        } else {
+            (None, new_text)
+        }
+    } else {
+        (None, new_text)
+    };
+
     let mut patches = PatchSet::new();
+    if !effective_text.is_empty()
+        && let Some(plc_span) = target.showing_plc_hdr_span
+    {
+        patches.delete(plc_span);
+    }
+
+    if let Some(checked) = checkbox_toggle {
+        let new_val = if checked { "1" } else { "0" };
+        if let Some(cs) = target.checked_span {
+            patches.replace(cs, format!(r#"<w14:checked w14:val="{new_val}"/>"#));
+        } else if let Some(cb_span) = target.checkbox_span {
+            let raw_cb = cb_span.slice(xml);
+            if let Some(prefix) = raw_cb.trim_end().strip_suffix("/>") {
+                patches.replace(
+                    cb_span,
+                    format!(r#"{prefix}><w14:checked w14:val="{new_val}"/></w14:checkbox>"#),
+                );
+            } else if let Some(open_end_rel) = raw_cb.find('>') {
+                patches.insert_at(
+                    cb_span.start + open_end_rel + 1,
+                    format!(r#"<w14:checked w14:val="{new_val}"/>"#),
+                );
+            }
+        }
+    }
+
     if let Some(self_close_span) = target.content_self_closing_span {
         let inner = if target.inside_para {
-            build_inline_runs_xml(new_text, "")
+            build_inline_runs_xml(effective_text, "")
         } else {
-            build_block_paras_xml(new_text, "", &Default::default())
+            build_block_paras_xml(effective_text, "", &Default::default())
         };
         let open_slice = self_close_span.slice(xml);
         let open_prefix = open_slice
@@ -226,26 +284,56 @@ pub fn sdt_set(
         let content_inner = &xml[c_open_end..c_close_start];
         let para_spans = collect_direct_para_spans(content_inner, c_open_end);
 
-        if let (Some(first_p), Some(last_p)) = (para_spans.first(), para_spans.last()) {
+        if let Some(first_p) = para_spans.first() {
             let tpl = extract_para_style_template(first_p.slice(xml));
-            let rebuilt = build_block_paras_xml(new_text, &tpl.p_pr_xml, &tpl.run_style);
-            patches.replace(
-                ByteSpan {
-                    start: first_p.start,
-                    end: last_p.end,
-                },
-                rebuilt,
-            );
+            let rebuilt = build_block_paras_xml(effective_text, &tpl.p_pr_xml, &tpl.run_style);
+            patches.replace(*first_p, rebuilt);
+            for extra_p in &para_spans[1..] {
+                patches.delete(*extra_p);
+            }
+        } else if !target.inside_para {
+            if !collect_direct_child_spans(content_inner, c_open_end, "w:tr").is_empty()
+                || !collect_direct_child_spans(content_inner, c_open_end, "w:tc").is_empty()
+            {
+                return Err(ReviewError::Edit(format!(
+                    "refusing to overwrite structural row/cell content control #{} with plain paragraphs",
+                    target.idx
+                )));
+            }
+            let rebuilt = build_block_paras_xml(effective_text, "", &Default::default());
+            if content_inner.contains("<w:tbl") || content_inner.contains("<w:sdt") {
+                patches.insert_at(c_open_end, rebuilt);
+            } else {
+                patches.replace(
+                    ByteSpan {
+                        start: c_open_end,
+                        end: c_close_start,
+                    },
+                    rebuilt,
+                );
+            }
         } else {
             let first_rpr = extract_first_rpr_xml(content_inner).unwrap_or_default();
-            let rebuilt = build_inline_runs_xml(new_text, &first_rpr);
-            patches.replace(
-                ByteSpan {
-                    start: c_open_end,
-                    end: c_close_start,
-                },
-                rebuilt,
-            );
+            let rebuilt = build_inline_runs_xml(effective_text, &first_rpr);
+            if content_inner.contains("<w:sdt") {
+                let direct_run_spans = collect_direct_run_spans(content_inner, c_open_end);
+                if let Some(first_r) = direct_run_spans.first() {
+                    patches.replace(*first_r, rebuilt);
+                    for extra_r in &direct_run_spans[1..] {
+                        patches.delete(*extra_r);
+                    }
+                } else {
+                    patches.insert_at(c_open_end, rebuilt);
+                }
+            } else {
+                patches.replace(
+                    ByteSpan {
+                        start: c_open_end,
+                        end: c_close_start,
+                    },
+                    rebuilt,
+                );
+            }
         }
     } else {
         return Err(ReviewError::Edit(format!(
@@ -264,7 +352,7 @@ pub fn sdt_set(
             alias: target.alias.clone(),
             kind: target.kind,
             previous_text: target.text.clone(),
-            new_text: new_text.to_string(),
+            new_text: effective_text.to_string(),
             forced: force,
         },
     ))
@@ -312,6 +400,12 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
         inside_para: bool,
         pr_depth: usize,
         content_depth: usize,
+        showing_plc_hdr_start: Option<usize>,
+        showing_plc_hdr_span: Option<ByteSpan>,
+        checkbox_start: Option<usize>,
+        checkbox_span: Option<ByteSpan>,
+        checked_start: Option<usize>,
+        checked_span: Option<ByteSpan>,
         content_open_end: Option<usize>,
         content_close_start: Option<usize>,
         content_self_closing_span: Option<ByteSpan>,
@@ -350,16 +444,16 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         let p_idx = next_para_idx;
                         next_para_idx += 1;
                         para_stack.push(p_idx);
-                        if let Some(top) = stack.last_mut() {
-                            if top.content_depth > 0
-                                && !top.text.is_empty()
-                                && !top.text.ends_with('\n')
+                        for active in &mut stack {
+                            if active.content_depth > 0
+                                && !active.text.is_empty()
+                                && !active.text.ends_with('\n')
                             {
-                                top.text.push('\n');
+                                active.text.push('\n');
                             }
                         }
                     }
-                    "w:del" => del_depth += 1,
+                    "w:del" | "w:moveFrom" => del_depth += 1,
                     "w:t" => in_t = true,
                     "w:sdt" => {
                         let idx = next_sdt_idx;
@@ -377,6 +471,12 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                             inside_para: !para_stack.is_empty(),
                             pr_depth: 0,
                             content_depth: 0,
+                            showing_plc_hdr_start: None,
+                            showing_plc_hdr_span: None,
+                            checkbox_start: None,
+                            checkbox_span: None,
+                            checked_start: None,
+                            checked_span: None,
                             content_open_end: None,
                             content_close_start: None,
                             content_self_closing_span: None,
@@ -400,6 +500,18 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                     _ => {
                         if let Some(top) = stack.last_mut() {
                             if top.pr_depth > 0 && top.content_depth == 0 {
+                                match qn.as_ref() {
+                                    "w:showingPlcHdr" if top.showing_plc_hdr_span.is_none() => {
+                                        top.showing_plc_hdr_start = Some(ev_start);
+                                    }
+                                    "w14:checkbox" if top.checkbox_span.is_none() => {
+                                        top.checkbox_start = Some(ev_start);
+                                    }
+                                    "w14:checked" if top.checked_span.is_none() => {
+                                        top.checked_start = Some(ev_start);
+                                    }
+                                    _ => {}
+                                }
                                 apply_sdt_pr_element(
                                     e,
                                     &mut top.id,
@@ -436,6 +548,9 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                             text: String::new(),
                             para_idx: para_stack.last().copied(),
                             inside_para: !para_stack.is_empty(),
+                            showing_plc_hdr_span: None,
+                            checkbox_span: None,
+                            checked_span: None,
                             content_open_end: None,
                             content_close_start: None,
                             content_self_closing_span: None,
@@ -452,15 +567,36 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         }
                     }
                     "w:br" | "w:cr" if del_depth == 0 => {
-                        if let Some(top) = stack.last_mut() {
-                            if top.content_depth > 0 {
-                                top.text.push('\n');
+                        for active in &mut stack {
+                            if active.content_depth > 0 {
+                                active.text.push('\n');
                             }
                         }
                     }
                     _ => {
                         if let Some(top) = stack.last_mut() {
                             if top.pr_depth > 0 && top.content_depth == 0 {
+                                match qn.as_ref() {
+                                    "w:showingPlcHdr" if top.showing_plc_hdr_span.is_none() => {
+                                        top.showing_plc_hdr_span = Some(ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        });
+                                    }
+                                    "w14:checkbox" if top.checkbox_span.is_none() => {
+                                        top.checkbox_span = Some(ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        });
+                                    }
+                                    "w14:checked" if top.checked_span.is_none() => {
+                                        top.checked_span = Some(ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        });
+                                    }
+                                    _ => {}
+                                }
                                 apply_sdt_pr_element(
                                     e,
                                     &mut top.id,
@@ -506,8 +642,44 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                     "w:p" => {
                         para_stack.pop();
                     }
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
                     "w:t" => in_t = false,
+                    "w:showingPlcHdr" => {
+                        if let Some(top) = stack.last_mut()
+                            && top.pr_depth > 0
+                            && top.content_depth == 0
+                            && let Some(s) = top.showing_plc_hdr_start.take()
+                        {
+                            top.showing_plc_hdr_span = Some(ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            });
+                        }
+                    }
+                    "w14:checkbox" => {
+                        if let Some(top) = stack.last_mut()
+                            && top.pr_depth > 0
+                            && top.content_depth == 0
+                            && let Some(s) = top.checkbox_start.take()
+                        {
+                            top.checkbox_span = Some(ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            });
+                        }
+                    }
+                    "w14:checked" => {
+                        if let Some(top) = stack.last_mut()
+                            && top.pr_depth > 0
+                            && top.content_depth == 0
+                            && let Some(s) = top.checked_start.take()
+                        {
+                            top.checked_span = Some(ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            });
+                        }
+                    }
                     "w:sdtPr" => {
                         if let Some(top) = stack.last_mut() {
                             if top.content_depth == 0 {
@@ -525,12 +697,13 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                     }
                     "w:sdt" => {
                         if let Some(finished) = stack.pop() {
-                            let is_citation = finished.tag.as_deref().is_some_and(|t| {
-                                let up = t.to_ascii_uppercase();
-                                up.contains("MENDELEY")
-                                    || up.contains("ZOTERO")
-                                    || up.contains("CITATION")
-                            });
+                            let is_citation = finished.explicit_kind == Some(SdtKind::Citation)
+                                || finished.tag.as_deref().is_some_and(|t| {
+                                    let up = t.to_ascii_uppercase();
+                                    up.contains("MENDELEY")
+                                        || up.contains("ZOTERO")
+                                        || up.contains("CITATION")
+                                });
                             let kind = if is_citation {
                                 SdtKind::Citation
                             } else {
@@ -552,6 +725,9 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                                 text: finished.text,
                                 para_idx: finished.para_idx,
                                 inside_para: finished.inside_para,
+                                showing_plc_hdr_span: finished.showing_plc_hdr_span,
+                                checkbox_span: finished.checkbox_span,
+                                checked_span: finished.checked_span,
                                 content_open_end: finished.content_open_end,
                                 content_close_start: finished.content_close_start,
                                 content_self_closing_span: finished.content_self_closing_span,
@@ -586,6 +762,7 @@ fn apply_sdt_pr_element(
         "lock" => *lock = attr_val(e, "w:val"),
         "dataBinding" => *has_data_binding = true,
         "checkbox" => *explicit_kind = Some(SdtKind::Checkbox),
+        "citation" | "bibliography" => *explicit_kind = Some(SdtKind::Citation),
         "date" => *explicit_kind = Some(SdtKind::Date),
         "dropDownList" | "comboBox" => *explicit_kind = Some(SdtKind::Dropdown),
         "text" => {
@@ -626,13 +803,16 @@ fn make_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn collect_direct_para_spans(content_inner: &str, base_offset: usize) -> Vec<ByteSpan> {
+fn collect_direct_child_spans(
+    content_inner: &str,
+    base_offset: usize,
+    target_tag: &str,
+) -> Vec<ByteSpan> {
     let mut reader = Reader::from_str(content_inner);
     reader.config_mut().trim_text(false);
     let mut spans = Vec::new();
     let mut depth = 0usize;
-    let mut p_start = 0usize;
-    let mut sdt_depth = 0usize;
+    let mut target_start = 0usize;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -643,47 +823,52 @@ fn collect_direct_para_spans(content_inner: &str, base_offset: usize) -> Vec<Byt
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:sdt" => sdt_depth += 1,
-                "w:p" if sdt_depth == 0 => {
-                    if depth == 0 {
-                        p_start = ev_start;
-                    }
-                    depth += 1;
+            Event::Start(ref e) => {
+                depth += 1;
+                if depth == 1 && e.name().as_ref() == target_tag {
+                    target_start = ev_start;
                 }
-                _ => {}
-            },
+            }
             Event::Empty(ref e) => {
-                if e.name().as_ref() == "w:p" && sdt_depth == 0 && depth == 0 {
+                if depth == 0 && e.name().as_ref() == target_tag {
                     spans.push(ByteSpan {
                         start: base_offset + ev_start,
                         end: base_offset + ev_end,
                     });
                 }
             }
-            Event::End(ref e) => match e.name().as_ref() {
-                "w:sdt" => sdt_depth = sdt_depth.saturating_sub(1),
-                "w:p" if sdt_depth == 0 => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        spans.push(ByteSpan {
-                            start: base_offset + p_start,
-                            end: base_offset + ev_end,
-                        });
-                    }
+            Event::End(ref e) => {
+                if depth == 1 && e.name().as_ref() == target_tag {
+                    spans.push(ByteSpan {
+                        start: base_offset + target_start,
+                        end: base_offset + ev_end,
+                    });
                 }
-                _ => {}
-            },
+                depth = depth.saturating_sub(1);
+            }
             _ => {}
         }
     }
     spans
 }
 
+fn collect_direct_para_spans(content_inner: &str, base_offset: usize) -> Vec<ByteSpan> {
+    collect_direct_child_spans(content_inner, base_offset, "w:p")
+}
+
+fn collect_direct_run_spans(content_inner: &str, base_offset: usize) -> Vec<ByteSpan> {
+    collect_direct_child_spans(content_inner, base_offset, "w:r")
+}
+
 fn extract_first_rpr_xml(content_inner: &str) -> Option<String> {
     let mut reader = Reader::from_str(content_inner);
     reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut sdt_depth = 0usize;
     let mut in_run = false;
+    let mut rpr_depth = 0usize;
+    let mut rpr_change_depth = 0usize;
     let mut rpr_start: Option<usize> = None;
 
     loop {
@@ -695,23 +880,91 @@ fn extract_first_rpr_xml(content_inner: &str) -> Option<String> {
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:r" => in_run = true,
-                "w:rPr" if in_run => rpr_start = Some(ev_start),
-                _ => {}
-            },
-            Event::Empty(ref e) if in_run && e.name().as_ref() == "w:rPr" => {
-                return Some(content_inner[ev_start..ev_end].to_string());
-            }
-            Event::End(ref e) => match e.name().as_ref() {
-                "w:rPr" => {
-                    if let Some(start) = rpr_start.take() {
-                        return Some(content_inner[start..ev_end].to_string());
-                    }
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
                 }
-                "w:r" => in_run = false,
-                _ => {}
-            },
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:del" || qname == "w:moveFrom" {
+                    del_depth += 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                if qname == "w:sdt" {
+                    sdt_depth += 1;
+                    continue;
+                }
+                if sdt_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:r" => in_run = true,
+                    "w:rPrChange" if rpr_depth > 0 => rpr_change_depth += 1,
+                    "w:rPr" if in_run && rpr_change_depth == 0 => {
+                        if rpr_depth == 0 {
+                            rpr_start = Some(ev_start);
+                        }
+                        rpr_depth += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || del_depth > 0 || sdt_depth > 0 {
+                    continue;
+                }
+                if in_run && rpr_change_depth == 0 && rpr_depth == 0 && e.name().as_ref() == "w:rPr"
+                {
+                    return Some(content_inner[ev_start..ev_end].to_string());
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:del" || qname == "w:moveFrom" {
+                    del_depth = del_depth.saturating_sub(1);
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                if qname == "w:sdt" {
+                    sdt_depth = sdt_depth.saturating_sub(1);
+                    continue;
+                }
+                if sdt_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    "w:rPrChange" if rpr_change_depth > 0 => {
+                        rpr_change_depth -= 1;
+                    }
+                    "w:rPr" if rpr_change_depth == 0 && rpr_depth > 0 => {
+                        rpr_depth -= 1;
+                        if rpr_depth == 0
+                            && let Some(start) = rpr_start.take()
+                        {
+                            return Some(content_inner[start..ev_end].to_string());
+                        }
+                    }
+                    "w:r" if rpr_depth == 0 => in_run = false,
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }

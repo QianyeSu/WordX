@@ -723,6 +723,41 @@ fn scan_rpr_direct_children(
     root_seen.then_some((false, root_close_start, rpr_xml.len(), children))
 }
 
+fn rpr_child_w_val(child_xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(child_xml);
+    reader.config_mut().trim_text(false);
+    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == "w:val" {
+                return wordx_span::decode_attr_value(&attr)
+                    .ok()
+                    .map(|v| v.into_owned())
+                    .or_else(|| Some(attr.value.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn queue_on_off_rpr_edit(
+    out: &str,
+    children: &[(String, ByteSpan)],
+    tag: &str,
+    insert_offset: usize,
+    ord: usize,
+    edits: &mut Vec<(usize, usize, usize, String)>,
+) {
+    if let Some((_, sp)) = children.iter().find(|(n, _)| n == tag) {
+        if rpr_child_w_val(&out[sp.start..sp.end])
+            .is_some_and(|v| crate::is_bytes_disabled_on_off(v.as_bytes()))
+        {
+            edits.push((sp.start, sp.end, ord, format!("<{tag}/>")));
+        }
+    } else {
+        edits.push((insert_offset, insert_offset, ord, format!("<{tag}/>")));
+    }
+}
+
 fn merge_rpr_with_inline(
     base_rpr: Option<&str>,
     default_style: &RunStyle,
@@ -772,7 +807,6 @@ fn merge_rpr_with_inline(
             (raw.to_string(), raw_close_start)
         };
 
-    let has_child = |tag: &str| children.iter().any(|(n, _)| n == tag);
     let insert_pos = |rank: usize| {
         children
             .iter()
@@ -782,36 +816,56 @@ fn merge_rpr_with_inline(
             .unwrap_or(close_start)
     };
 
-    let mut insertions: Vec<(usize, usize, String)> = Vec::new();
-    if bold && !has_child("w:b") {
-        let frag = if has_child("w:bCs") {
-            "<w:b/>".to_string()
+    let mut edits: Vec<(usize, usize, usize, String)> = Vec::new();
+    if bold {
+        let pos_b = insert_pos(rpr_child_order("w:b"));
+        queue_on_off_rpr_edit(&out, &children, "w:b", pos_b, 0, &mut edits);
+        let pos_bcs = if children.iter().any(|(n, _)| n == "w:b") {
+            insert_pos(rpr_child_order("w:bCs"))
         } else {
-            "<w:b/><w:bCs/>".to_string()
+            pos_b
         };
-        insertions.push((insert_pos(rpr_child_order("w:b")), 0, frag));
+        queue_on_off_rpr_edit(&out, &children, "w:bCs", pos_bcs, 1, &mut edits);
     }
-    if italic && !has_child("w:i") {
-        let frag = if has_child("w:iCs") {
-            "<w:i/>".to_string()
+    if italic {
+        let pos_i = insert_pos(rpr_child_order("w:i"));
+        queue_on_off_rpr_edit(&out, &children, "w:i", pos_i, 2, &mut edits);
+        let pos_ics = if children.iter().any(|(n, _)| n == "w:i") {
+            insert_pos(rpr_child_order("w:iCs"))
         } else {
-            "<w:i/><w:iCs/>".to_string()
+            pos_i
         };
-        insertions.push((insert_pos(rpr_child_order("w:i")), 1, frag));
+        queue_on_off_rpr_edit(&out, &children, "w:iCs", pos_ics, 3, &mut edits);
     }
-    if let Some(va) = vert_align
-        && !has_child("w:vertAlign")
-    {
-        insertions.push((
-            insert_pos(rpr_child_order("w:vertAlign")),
-            2,
-            format!(r#"<w:vertAlign w:val="{va}"/>"#),
-        ));
+    if let Some(va) = vert_align {
+        if let Some((_, sp)) = children.iter().find(|(n, _)| n == "w:vertAlign") {
+            if rpr_child_w_val(&out[sp.start..sp.end]).as_deref() != Some(va) {
+                edits.push((
+                    sp.start,
+                    sp.end,
+                    4,
+                    format!(r#"<w:vertAlign w:val="{va}"/>"#),
+                ));
+            }
+        } else {
+            edits.push((
+                insert_pos(rpr_child_order("w:vertAlign")),
+                insert_pos(rpr_child_order("w:vertAlign")),
+                4,
+                format!(r#"<w:vertAlign w:val="{va}"/>"#),
+            ));
+        }
     }
 
-    insertions.sort_by_key(|(pos, ord, _)| (std::cmp::Reverse(*pos), std::cmp::Reverse(*ord)));
-    for (pos, _, frag) in insertions {
-        out.insert_str(pos, &frag);
+    edits.sort_by_key(|(start, end, ord, _)| {
+        (
+            std::cmp::Reverse(*start),
+            std::cmp::Reverse(*end),
+            std::cmp::Reverse(*ord),
+        )
+    });
+    for (start, end, _, frag) in edits {
+        out.replace_range(start..end, &frag);
     }
     out
 }
@@ -1351,14 +1405,108 @@ fn alloc_unique_para_id(used: &mut BTreeSet<String>, seed: &mut u32) -> String {
     }
 }
 
+fn find_attr_value_span(tag: &str, attr_name: &str) -> Option<(usize, usize, String)> {
+    let bytes = tag.as_bytes();
+    let needle = format!("{attr_name}=");
+    let mut search_from = 0usize;
+    while let Some(rel) = tag[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let boundary_ok = pos > 0 && bytes[pos - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let val_prefix = pos + needle.len();
+            let after = &tag[val_prefix..];
+            if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'')
+                && let Some(end_rel) = after[1..].find(q)
+            {
+                let val_start = val_prefix + 1;
+                let val_end = val_start + end_rel;
+                return Some((val_start, val_end, tag[val_start..val_end].to_string()));
+            }
+        }
+        search_from = pos + needle.len();
+    }
+    None
+}
+
+fn paired_range_family(qname: &str) -> Option<&'static str> {
+    match qname {
+        "w:bookmarkStart" | "w:bookmarkEnd" => Some("bookmark"),
+        "w:moveFromRangeStart" | "w:moveFromRangeEnd" => Some("moveFromRange"),
+        "w:moveToRangeStart" | "w:moveToRangeEnd" => Some("moveToRange"),
+        "w:customXmlInsRangeStart" | "w:customXmlInsRangeEnd" => Some("customXmlInsRange"),
+        "w:customXmlDelRangeStart" | "w:customXmlDelRangeEnd" => Some("customXmlDelRange"),
+        "w:customXmlMoveFromRangeStart" | "w:customXmlMoveFromRangeEnd" => {
+            Some("customXmlMoveFromRange")
+        }
+        "w:customXmlMoveToRangeStart" | "w:customXmlMoveToRangeEnd" => Some("customXmlMoveToRange"),
+        _ => None,
+    }
+}
+
+fn is_single_revision_element(qname: &str) -> bool {
+    matches!(
+        qname,
+        "w:ins"
+            | "w:del"
+            | "w:moveFrom"
+            | "w:moveTo"
+            | "w:rPrChange"
+            | "w:pPrChange"
+            | "w:sectPrChange"
+            | "w:tblPrChange"
+            | "w:tcPrChange"
+            | "w:trPrChange"
+            | "w:tblGridChange"
+            | "w:cellIns"
+            | "w:cellDel"
+            | "w:cellMerge"
+    )
+}
+
+fn collect_used_para_ids_and_max_id(xml: &str) -> (BTreeSet<String>, u64) {
+    let mut used_para_ids = BTreeSet::new();
+    let mut max_id = 0u64;
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e) | Event::Empty(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "w:p" || qname == "w:tr" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w14:paraId" {
+                            used_para_ids.insert(attr.value.to_ascii_uppercase());
+                        }
+                    }
+                } else if paired_range_family(qname).is_some() || is_single_revision_element(qname)
+                {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "w:id"
+                            && let Ok(n) = attr.value.trim().parse::<u64>()
+                        {
+                            max_id = max_id.max(n);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (used_para_ids, max_id)
+}
+
 fn mint_unique_para_ids_in_cloned_row(
     row_xml: &str,
     used_para_ids: &mut BTreeSet<String>,
     seed: &mut u32,
+    alloc_id: &mut impl FnMut() -> u64,
 ) -> Result<String, ReviewError> {
     let mut reader = Reader::from_str(row_xml);
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
+    let mut paired_map: BTreeMap<(&'static str, String), u64> = BTreeMap::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1369,24 +1517,45 @@ fn mint_unique_para_ids_in_cloned_row(
 
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) | Event::Empty(ref e) if e.name().as_ref() == "w:p" => {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
                 let tag = &row_xml[ev_start..ev_end];
-                if let Some(pos) = tag.find("w14:paraId=") {
-                    let after = &tag[pos + "w14:paraId=".len()..];
-                    if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                        if let Some(end_rel) = after[1..].find(q) {
-                            let val_start = pos + "w14:paraId=".len() + 1;
-                            let val_end = val_start + end_rel;
-                            let fresh = alloc_unique_para_id(used_para_ids, seed);
-                            patches.replace(
-                                ByteSpan {
-                                    start: ev_start + val_start,
-                                    end: ev_start + val_end,
-                                },
-                                fresh,
-                            );
-                        }
+                if qname == "w:p" || qname == "w:tr" {
+                    if let Some((val_start, val_end, _)) = find_attr_value_span(tag, "w14:paraId") {
+                        let fresh = alloc_unique_para_id(used_para_ids, seed);
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start + val_start,
+                                end: ev_start + val_end,
+                            },
+                            fresh,
+                        );
                     }
+                } else if let Some(family) = paired_range_family(qname) {
+                    if let Some((val_start, val_end, old_id)) = find_attr_value_span(tag, "w:id") {
+                        let new_id = *paired_map
+                            .entry((family, old_id))
+                            .or_insert_with(&mut *alloc_id);
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start + val_start,
+                                end: ev_start + val_end,
+                            },
+                            new_id.to_string(),
+                        );
+                    }
+                } else if is_single_revision_element(qname)
+                    && let Some((val_start, val_end, _)) = find_attr_value_span(tag, "w:id")
+                {
+                    let new_id = alloc_id();
+                    patches.replace(
+                        ByteSpan {
+                            start: ev_start + val_start,
+                            end: ev_start + val_end,
+                        },
+                        new_id.to_string(),
+                    );
                 }
             }
             _ => {}
@@ -1563,6 +1732,235 @@ fn fill_scalar_paragraphs_in_xml(
     Ok(())
 }
 
+fn table_in_tc_without_sibling_para(xml: &str, tbl_span: ByteSpan) -> bool {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut tc_stack: Vec<(usize, bool)> = Vec::new();
+    let mut target_tc_idx: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(e) => e,
+            Err(_) => return false,
+        };
+        if ev_start == tbl_span.start && target_tc_idx.is_none() {
+            if tc_stack.is_empty() {
+                return false;
+            }
+            target_tc_idx = Some(tc_stack.len() - 1);
+        }
+        match ev {
+            Event::Eof => return false,
+            Event::Start(ref e) => {
+                depth += 1;
+                match e.name().as_ref() {
+                    "w:tc" => tc_stack.push((depth, false)),
+                    "w:p" => {
+                        if let Some((tc_d, has_p)) = tc_stack.last_mut()
+                            && depth == *tc_d + 1
+                        {
+                            *has_p = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if e.name().as_ref() == "w:p"
+                    && let Some((tc_d, has_p)) = tc_stack.last_mut()
+                    && depth == *tc_d
+                {
+                    *has_p = true;
+                }
+            }
+            Event::End(ref e) => {
+                if e.name().as_ref() == "w:tc" {
+                    if let Some(t_idx) = target_tc_idx
+                        && tc_stack.len() == t_idx + 1
+                        && let Some((_, has_p)) = tc_stack.pop()
+                    {
+                        return !has_p;
+                    }
+                    tc_stack.pop();
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+enum PlannedRowOp<'a> {
+    Keep,
+    Remove,
+    Clone {
+        arr_key: String,
+        is_section: bool,
+        arr_val: &'a [TemplateValue],
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_fragment_recursive(
+    part_name: &str,
+    xml: &str,
+    data: &TemplateValue,
+    opts: &TemplateFillOptions,
+    tb: &mut Option<TrackChangeBuilder>,
+    fallback_next_id: &mut u64,
+    used_para_ids: &mut BTreeSet<String>,
+    para_id_seed: &mut u32,
+    report: &mut TemplateFillReport,
+    missing_keys: &mut BTreeSet<String>,
+) -> Result<Option<String>, ReviewError> {
+    let idx = DocumentIndex::parse(xml)?;
+    let mut patches = PatchSet::new();
+    let mut handled_spans: Vec<ByteSpan> = Vec::new();
+
+    for tbl in &idx.tables {
+        if handled_spans
+            .iter()
+            .any(|sp| tbl.span.start >= sp.start && tbl.span.end <= sp.end)
+        {
+            continue;
+        }
+        let rows = parse_table_structure(xml, tbl.span)?;
+        let mut planned: Vec<PlannedRowOp<'_>> = Vec::with_capacity(rows.len());
+        let mut removed_count = 0usize;
+
+        for row in &rows {
+            let Some(row_match) = detect_array_row_match(xml, row, data, opts.include_sdt)? else {
+                planned.push(PlannedRowOp::Keep);
+                continue;
+            };
+            let (arr_key, is_section) = match row_match {
+                ArrayRowMatch::Section(k) => (k, true),
+                ArrayRowMatch::DotPrefix(k) => (k, false),
+            };
+            let Some(arr_val) = resolve_data_key(data, &arr_key).and_then(TemplateValue::as_array)
+            else {
+                handled_spans.push(row.span);
+                missing_keys.insert(arr_key);
+                planned.push(PlannedRowOp::Keep);
+                continue;
+            };
+
+            if arr_val.is_empty() {
+                removed_count += 1;
+                planned.push(PlannedRowOp::Remove);
+            } else {
+                planned.push(PlannedRowOp::Clone {
+                    arr_key,
+                    is_section,
+                    arr_val,
+                });
+            }
+        }
+
+        if !rows.is_empty() && removed_count == rows.len() {
+            if table_in_tc_without_sibling_para(xml, tbl.span) {
+                patches.replace(tbl.span, "<w:p/>");
+            } else {
+                patches.delete(tbl.span);
+            }
+            handled_spans.push(tbl.span);
+            report.rows_removed += removed_count;
+            continue;
+        }
+
+        for (row, op) in rows.iter().zip(planned) {
+            match op {
+                PlannedRowOp::Keep => {}
+                PlannedRowOp::Remove => {
+                    handled_spans.push(row.span);
+                    patches.delete(row.span);
+                    report.rows_removed += 1;
+                }
+                PlannedRowOp::Clone {
+                    arr_key,
+                    is_section,
+                    arr_val,
+                } => {
+                    handled_spans.push(row.span);
+                    let base_row_xml = if is_section {
+                        strip_section_tags_from_row(
+                            row.span.slice(xml),
+                            &arr_key,
+                            opts.include_sdt,
+                        )?
+                    } else {
+                        row.span.slice(xml).to_string()
+                    };
+
+                    let mut cloned_xml = String::new();
+                    for (elem_idx, item) in arr_val.iter().enumerate() {
+                        let row_src = if elem_idx > 0 {
+                            let mut alloc_id = || {
+                                if let Some(tb_ref) = tb.as_mut() {
+                                    let id = tb_ref.alloc_id();
+                                    *fallback_next_id = (*fallback_next_id).max(id + 1);
+                                    id
+                                } else {
+                                    let id = *fallback_next_id;
+                                    *fallback_next_id += 1;
+                                    id
+                                }
+                            };
+                            mint_unique_para_ids_in_cloned_row(
+                                &base_row_xml,
+                                used_para_ids,
+                                para_id_seed,
+                                &mut alloc_id,
+                            )?
+                        } else {
+                            base_row_xml.clone()
+                        };
+                        let scoped = build_row_scoped_data(data, &arr_key, item);
+                        let filled_row = fill_fragment_recursive(
+                            part_name,
+                            &row_src,
+                            &scoped,
+                            opts,
+                            tb,
+                            fallback_next_id,
+                            used_para_ids,
+                            para_id_seed,
+                            report,
+                            missing_keys,
+                        )?
+                        .unwrap_or(row_src);
+                        cloned_xml.push_str(&filled_row);
+                    }
+                    patches.replace(row.span, cloned_xml);
+                    report.rows_cloned += arr_val.len();
+                }
+            }
+        }
+    }
+
+    fill_scalar_paragraphs_in_xml(
+        part_name,
+        xml,
+        data,
+        opts,
+        &handled_spans,
+        tb.as_mut(),
+        fallback_next_id,
+        &mut patches,
+        &mut report.placeholders_replaced,
+        missing_keys,
+        &mut report.warnings,
+    )?;
+
+    if patches.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(patches.apply(xml)?))
+    }
+}
+
 fn fill_single_part(
     part_name: &str,
     xml: &str,
@@ -1573,114 +1971,32 @@ fn fill_single_part(
     missing_keys: &mut BTreeSet<String>,
 ) -> Result<Option<String>, ReviewError> {
     let idx = DocumentIndex::parse(xml)?;
+    let (mut used_para_ids, max_seen_id) = collect_used_para_ids_and_max_id(xml);
+    let max_id = idx.revision_stats.max_id.max(max_seen_id);
     let mut tb = if opts.track_changes {
-        Some(TrackChangeBuilder::new(
-            &opts.author,
-            date_iso,
-            idx.revision_stats.max_id,
-        ))
+        Some(TrackChangeBuilder::new(&opts.author, date_iso, max_id))
     } else {
         None
     };
-    let mut fallback_next_id = idx.revision_stats.max_id + 1;
-
-    let mut patches = PatchSet::new();
-    let mut handled_row_spans: Vec<ByteSpan> = Vec::new();
-    let mut used_para_ids: BTreeSet<String> = idx
-        .paragraphs
-        .iter()
-        .filter_map(|p| p.para_id.as_deref().map(|s| s.to_ascii_uppercase()))
-        .collect();
+    let mut fallback_next_id = max_id + 1;
     let mut para_id_seed: u32 = 0x1000_0001;
 
-    // 1. Array table-row cloning pass
-    for tbl in &idx.tables {
-        let rows = parse_table_structure(xml, tbl.span)?;
-        for row in &rows {
-            let Some(row_match) = detect_array_row_match(xml, row, data, opts.include_sdt)? else {
-                continue;
-            };
-            handled_row_spans.push(row.span);
-            let (arr_key, is_section) = match row_match {
-                ArrayRowMatch::Section(k) => (k, true),
-                ArrayRowMatch::DotPrefix(k) => (k, false),
-            };
-
-            let Some(arr_val) = resolve_data_key(data, &arr_key).and_then(TemplateValue::as_array)
-            else {
-                missing_keys.insert(arr_key);
-                continue;
-            };
-
-            if arr_val.is_empty() {
-                patches.delete(row.span);
-                report.rows_removed += 1;
-                continue;
-            }
-
-            let base_row_xml = if is_section {
-                strip_section_tags_from_row(row.span.slice(xml), &arr_key, opts.include_sdt)?
-            } else {
-                row.span.slice(xml).to_string()
-            };
-
-            let mut cloned_xml = String::new();
-            for (elem_idx, item) in arr_val.iter().enumerate() {
-                let row_src = if elem_idx > 0 {
-                    mint_unique_para_ids_in_cloned_row(
-                        &base_row_xml,
-                        &mut used_para_ids,
-                        &mut para_id_seed,
-                    )?
-                } else {
-                    base_row_xml.clone()
-                };
-                let scoped = build_row_scoped_data(data, &arr_key, item);
-                let mut row_patches = PatchSet::new();
-                fill_scalar_paragraphs_in_xml(
-                    part_name,
-                    &row_src,
-                    &scoped,
-                    opts,
-                    &[],
-                    tb.as_mut(),
-                    &mut fallback_next_id,
-                    &mut row_patches,
-                    &mut report.placeholders_replaced,
-                    missing_keys,
-                    &mut report.warnings,
-                )?;
-                let filled_row = if row_patches.is_empty() {
-                    row_src
-                } else {
-                    row_patches.apply(&row_src)?
-                };
-                cloned_xml.push_str(&filled_row);
-            }
-            patches.replace(row.span, cloned_xml);
-            report.rows_cloned += arr_val.len();
-        }
-    }
-
-    // 2. Remaining paragraphs (body, non-array table rows, headers/footers, footnotes, textboxes)
-    fill_scalar_paragraphs_in_xml(
+    let Some(mut updated) = fill_fragment_recursive(
         part_name,
         xml,
         data,
         opts,
-        &handled_row_spans,
-        tb.as_mut(),
+        &mut tb,
         &mut fallback_next_id,
-        &mut patches,
-        &mut report.placeholders_replaced,
+        &mut used_para_ids,
+        &mut para_id_seed,
+        report,
         missing_keys,
-        &mut report.warnings,
-    )?;
-
-    if patches.is_empty() {
+    )?
+    else {
         return Ok(None);
-    }
-    let mut updated = patches.apply(xml)?;
+    };
+
     if updated.contains("<m:") {
         updated = ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)?;
     }
