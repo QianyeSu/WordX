@@ -3,12 +3,22 @@ use std::collections::BTreeMap;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_span::{ByteSpan, PatchSet, escape_xml_attr, escape_xml_text, verify_well_formed_xml};
+use wordx_span::{
+    ByteSpan, PatchSet, decode_attr_value, escape_xml_attr, escape_xml_text, verify_well_formed_xml,
+};
 
 use crate::ReviewError;
 use crate::sanitize::{MetadataReport, inspect_metadata};
 
 const CUSTOM_PROPS_FMTID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
+const CORE_PROPS_NS: &str =
+    "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+const DC_ELEMENTS_NS: &str = "http://purl.org/dc/elements/1.1/";
+const APP_PROPS_NS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
+const CUSTOM_PROPS_NS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+const VT_PROPS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
 const CORE_PROPS_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 const CORE_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.core-properties+xml";
@@ -96,6 +106,12 @@ pub struct MetaSetResult {
     pub zotero_prefs_preserved: usize,
 }
 
+fn decode_attr(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    decode_attr_value(attr)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
 fn is_zotero_pref_name(name: &str) -> bool {
     name == "ZOTERO_PREF" || name.starts_with("ZOTERO_PREF_")
 }
@@ -111,6 +127,7 @@ pub fn parse_custom_properties(
     let mut zotero_pref_count = 0usize;
     let mut active: Option<(String, bool, String)> = None; // (name, is_zotero, text_buf)
     let mut prop_depth = 0usize;
+    let mut val_depth = 0usize;
 
     loop {
         match reader
@@ -118,60 +135,85 @@ pub fn parse_custom_properties(
             .map_err(|e| ReviewError::Xml(e.to_string()))?
         {
             Event::Eof => break,
-            Event::Start(ref e) if e.local_name().as_ref() == "property" => {
-                prop_depth += 1;
-                if prop_depth == 1 {
+            Event::Start(ref e) => {
+                if e.local_name().as_ref() == "property" {
+                    prop_depth += 1;
+                    if prop_depth == 1 {
+                        let name = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "name")
+                            .map(|a| decode_attr(&a))
+                            .unwrap_or_default();
+                        let is_zot = is_zotero_pref_name(name.trim());
+                        if is_zot {
+                            zotero_pref_count += 1;
+                        }
+                        active = Some((name, is_zot, String::new()));
+                        val_depth = 0;
+                    } else if prop_depth > 1 {
+                        val_depth += 1;
+                    }
+                } else if prop_depth == 1 {
+                    val_depth += 1;
+                }
+            }
+            Event::Empty(ref e) => {
+                if e.local_name().as_ref() == "property" && prop_depth == 0 {
                     let name = e
                         .attributes()
                         .flatten()
                         .find(|a| a.key.as_ref() == "name")
-                        .map(|a| a.value.to_string())
+                        .map(|a| decode_attr(&a))
                         .unwrap_or_default();
-                    let is_zot = is_zotero_pref_name(name.trim());
-                    if is_zot {
+                    if is_zotero_pref_name(name.trim()) {
                         zotero_pref_count += 1;
+                    } else if !name.is_empty() {
+                        custom.insert(name, String::new());
                     }
-                    active = Some((name, is_zot, String::new()));
-                }
-            }
-            Event::Empty(ref e) if e.local_name().as_ref() == "property" && prop_depth == 0 => {
-                let name = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref() == "name")
-                    .map(|a| a.value.to_string())
-                    .unwrap_or_default();
-                if is_zotero_pref_name(name.trim()) {
-                    zotero_pref_count += 1;
-                } else if !name.is_empty() {
-                    custom.insert(name, String::new());
                 }
             }
             Event::Text(ref e) => {
-                if let Some((_, is_zot, ref mut buf)) = active {
-                    if !is_zot {
-                        buf.push_str(&e.xml10_content());
-                    }
+                if val_depth > 0
+                    && let Some((_, is_zot, ref mut buf)) = active
+                    && !is_zot
+                {
+                    buf.push_str(&e.xml10_content());
+                }
+            }
+            Event::CData(ref e) => {
+                if val_depth > 0
+                    && let Some((_, is_zot, ref mut buf)) = active
+                    && !is_zot
+                {
+                    buf.push_str(e.as_ref());
                 }
             }
             Event::GeneralRef(ref e) => {
-                if let Some((_, is_zot, ref mut buf)) = active {
-                    if !is_zot {
-                        if let Ok(t) = wordx_span::decode_general_ref(e) {
-                            buf.push_str(&t);
-                        }
-                    }
+                if val_depth > 0
+                    && let Some((_, is_zot, ref mut buf)) = active
+                    && !is_zot
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    buf.push_str(&t);
                 }
             }
-            Event::End(ref e) if e.local_name().as_ref() == "property" => {
-                if prop_depth == 1 {
-                    if let Some((name, is_zot, buf)) = active.take() {
-                        if !is_zot && !name.is_empty() {
-                            custom.insert(name, buf);
+            Event::End(ref e) => {
+                if e.local_name().as_ref() == "property" {
+                    if prop_depth == 1 {
+                        if let Some((name, is_zot, buf)) = active.take() {
+                            if !is_zot && !name.is_empty() {
+                                custom.insert(name, buf);
+                            }
                         }
+                        val_depth = 0;
+                    } else if prop_depth > 1 {
+                        val_depth = val_depth.saturating_sub(1);
                     }
+                    prop_depth = prop_depth.saturating_sub(1);
+                } else if prop_depth == 1 {
+                    val_depth = val_depth.saturating_sub(1);
                 }
-                prop_depth = prop_depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -199,10 +241,67 @@ pub fn inspect_full_metadata(
     })
 }
 
+struct RootNsInfo {
+    root_qname: String,
+    default_ns: Option<String>,
+    prefixes: BTreeMap<String, String>, // ns_uri -> prefix ("" for default, "dc" for xmlns:dc)
+}
+
+impl RootNsInfo {
+    fn prefix_for(&self, uri: &str) -> Option<String> {
+        if let Some(p) = self.prefixes.get(uri) {
+            return Some(if p.is_empty() {
+                String::new()
+            } else {
+                format!("{p}:")
+            });
+        }
+        if self.default_ns.as_deref() == Some(uri) {
+            return Some(String::new());
+        }
+        None
+    }
+}
+
+fn inspect_root_ns(xml: &str) -> Result<RootNsInfo, ReviewError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let root_qname = e.name().as_ref().to_string();
+                let mut default_ns = None;
+                let mut prefixes = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let k = attr.key.as_ref();
+                    let val = decode_attr(&attr);
+                    if k == "xmlns" {
+                        default_ns = Some(val);
+                    } else if let Some(p) = k.strip_prefix("xmlns:") {
+                        prefixes.insert(val, p.to_string());
+                    }
+                }
+                return Ok(RootNsInfo {
+                    root_qname,
+                    default_ns,
+                    prefixes,
+                });
+            }
+            _ => {}
+        }
+    }
+    Err(ReviewError::Xml("missing root XML element".to_string()))
+}
+
 fn upsert_flat_xml_elements(
     xml: &str,
-    root_close_tag: &str,
-    fields: &[(&str, &str, &str)], // (local_name, tag_qname, new_value)
+    expected_root_local: &str,
+    fields: &[(&str, String, &str)], // (local_name, tag_qname, new_value)
+    extra_xmlns: &str,
 ) -> Result<(String, Vec<String>), ReviewError> {
     if fields.is_empty() {
         return Ok((xml.to_string(), Vec::new()));
@@ -220,6 +319,8 @@ fn upsert_flat_xml_elements(
     let mut found: BTreeMap<String, FoundElem> = BTreeMap::new();
     let mut depth = 0usize;
     let mut active: Option<(String, String, usize)> = None; // (local, qname, inner_start)
+    let mut root_qname: Option<String> = None;
+    let mut root_open_end: Option<usize> = None;
     let mut root_close_pos: Option<usize> = None;
     let mut root_empty_span: Option<ByteSpan> = None;
 
@@ -233,37 +334,42 @@ fn upsert_flat_xml_elements(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
+                if depth == 0 {
+                    root_qname = Some(e.name().as_ref().to_string());
+                    root_open_end = Some(ev_end);
+                }
                 depth += 1;
                 if depth == 2 {
                     let local_bytes = e.local_name();
-                    if let Some(&(local_name, _, _)) = fields
+                    if let Some((local_name, _, _)) = fields
                         .iter()
                         .find(|(loc, _, _)| *loc == local_bytes.as_ref())
                     {
                         let qn = e.name().as_ref().to_string();
-                        active = Some((local_name.to_string(), qn, ev_end));
+                        active = Some(((*local_name).to_string(), qn, ev_end));
                     }
                 }
             }
             Event::Empty(ref e) => {
                 if depth == 0 {
+                    root_qname = Some(e.name().as_ref().to_string());
                     root_empty_span = Some(ByteSpan {
                         start: ev_start,
                         end: ev_end,
                     });
                 } else if depth == 1 {
                     let local_bytes = e.local_name();
-                    if let Some(&(local_name, tag_qname, _)) = fields
+                    if let Some((local_name, _, _)) = fields
                         .iter()
                         .find(|(loc, _, _)| *loc == local_bytes.as_ref())
                     {
-                        found.entry(local_name.to_string()).or_insert(FoundElem {
+                        found.entry((*local_name).to_string()).or_insert(FoundElem {
                             inner_or_empty_span: ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             },
                             is_empty: true,
-                            tag_qname: tag_qname.to_string(),
+                            tag_qname: e.name().as_ref().to_string(),
                         });
                     }
                 }
@@ -292,10 +398,11 @@ fn upsert_flat_xml_elements(
     let mut patches = PatchSet::new();
     let mut appended = String::new();
     let mut set_names = Vec::new();
+    let mut appended_any = false;
 
-    for &(local, qname, val) in fields {
+    for (local, qname, val) in fields {
         let escaped = escape_xml_text(val);
-        if let Some(elem) = found.get(local) {
+        if let Some(elem) = found.get(*local) {
             if elem.is_empty {
                 patches.replace(
                     elem.inner_or_empty_span,
@@ -306,20 +413,32 @@ fn upsert_flat_xml_elements(
             }
         } else {
             appended.push_str(&format!("<{qname}>{escaped}</{qname}>"));
+            appended_any = true;
         }
-        set_names.push(local.to_string());
+        set_names.push((*local).to_string());
     }
 
-    if !appended.is_empty() {
-        if let Some(pos) = root_close_pos {
-            patches.insert_at(pos, appended);
-        } else if let Some(empty_sp) = root_empty_span {
+    let effective_root_qname = root_qname.as_deref().unwrap_or(expected_root_local);
+    if appended_any || !extra_xmlns.is_empty() {
+        if let Some(empty_sp) = root_empty_span {
             let tag = empty_sp.slice(xml);
             let open = tag.trim_end_matches("/>").trim_end();
-            patches.replace(empty_sp, format!("{open}>{appended}{root_close_tag}"));
+            patches.replace(
+                empty_sp,
+                format!("{open}{extra_xmlns}>{appended}</{effective_root_qname}>"),
+            );
+        } else if let Some(pos) = root_close_pos {
+            if !extra_xmlns.is_empty()
+                && let Some(open_end) = root_open_end
+            {
+                patches.insert_at(open_end.saturating_sub(1), extra_xmlns.to_string());
+            }
+            if !appended.is_empty() {
+                patches.insert_at(pos, appended);
+            }
         } else {
             return Err(ReviewError::Xml(format!(
-                "missing closing '{root_close_tag}' tag"
+                "missing closing '</{effective_root_qname}>' tag"
             )));
         }
     }
@@ -339,6 +458,19 @@ fn upsert_custom_xml(
         open_tag: String,
     }
 
+    let root_ns = inspect_root_ns(custom_xml)?;
+    let prop_prefix = root_ns.prefix_for(CUSTOM_PROPS_NS).unwrap_or_else(|| {
+        root_ns
+            .root_qname
+            .split_once(':')
+            .map(|(p, _)| format!("{p}:"))
+            .unwrap_or_default()
+    });
+    let (vt_prefix, extra_vt_xmlns) = match root_ns.prefix_for(VT_PROPS_NS) {
+        Some(p) => (p, String::new()),
+        None => ("vt:".to_string(), format!(r#" xmlns:vt="{VT_PROPS_NS}""#)),
+    };
+
     let mut reader = Reader::from_str(custom_xml);
     reader.config_mut().trim_text(false);
 
@@ -347,8 +479,10 @@ fn upsert_custom_xml(
     let mut zotero_prefs_preserved = 0usize;
     let mut depth = 0usize;
     let mut active: Option<(String, String, usize)> = None; // (name, open_tag, inner_start)
+    let mut root_open_end: Option<usize> = None;
     let mut root_close_pos: Option<usize> = None;
     let mut root_empty_span: Option<ByteSpan> = None;
+    let mut root_qname: Option<String> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -360,14 +494,18 @@ fn upsert_custom_xml(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
+                if depth == 0 {
+                    root_qname = Some(e.name().as_ref().to_string());
+                    root_open_end = Some(ev_end);
+                }
                 depth += 1;
                 if depth == 2 && e.local_name().as_ref() == "property" {
                     let mut name = String::new();
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            "name" => name = attr.value.to_string(),
+                            "name" => name = decode_attr(&attr),
                             "pid" => {
-                                if let Ok(v) = attr.value.parse::<i64>() {
+                                if let Ok(v) = decode_attr(&attr).trim().parse::<i64>() {
                                     max_pid = max_pid.max(v);
                                 }
                             }
@@ -383,6 +521,7 @@ fn upsert_custom_xml(
             }
             Event::Empty(ref e) => {
                 if depth == 0 {
+                    root_qname = Some(e.name().as_ref().to_string());
                     root_empty_span = Some(ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -391,9 +530,9 @@ fn upsert_custom_xml(
                     let mut name = String::new();
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            "name" => name = attr.value.to_string(),
+                            "name" => name = decode_attr(&attr),
                             "pid" => {
-                                if let Ok(v) = attr.value.parse::<i64>() {
+                                if let Ok(v) = decode_attr(&attr).trim().parse::<i64>() {
                                     max_pid = max_pid.max(v);
                                 }
                             }
@@ -463,36 +602,49 @@ fn upsert_custom_xml(
         }
     }
 
+    let prop_tag = format!("{prop_prefix}property");
+    let vt_tag = format!("{vt_prefix}lpwstr");
     for (k, v) in ordered {
-        let val_xml = format!("<vt:lpwstr>{}</vt:lpwstr>", escape_xml_text(v));
+        let val_xml = format!("<{vt_tag}>{}</{vt_tag}>", escape_xml_text(v));
         if let Some(prop) = existing.get(k) {
             if let Some(inner) = prop.inner_span {
                 patches.replace(inner, val_xml);
             } else if let Some(empty_sp) = prop.full_empty_span {
-                patches.replace(empty_sp, format!("{}{val_xml}</property>", prop.open_tag));
+                patches.replace(empty_sp, format!("{}{val_xml}</{prop_tag}>", prop.open_tag));
             }
         } else {
             let pid = next_pid;
             next_pid += 1;
             appended.push_str(&format!(
-                r#"<property fmtid="{CUSTOM_PROPS_FMTID}" pid="{pid}" name="{}">{val_xml}</property>"#,
+                r#"<{prop_tag} fmtid="{CUSTOM_PROPS_FMTID}" pid="{pid}" name="{}">{val_xml}</{prop_tag}>"#,
                 escape_xml_attr(k)
             ));
         }
         updated_names.push(k.to_string());
     }
 
-    if !appended.is_empty() {
-        if let Some(pos) = root_close_pos {
-            patches.insert_at(pos, appended);
-        } else if let Some(empty_sp) = root_empty_span {
+    let effective_root_qname = root_qname.as_deref().unwrap_or("Properties");
+    if !appended.is_empty() || !extra_vt_xmlns.is_empty() {
+        if let Some(empty_sp) = root_empty_span {
             let tag = empty_sp.slice(custom_xml);
             let open = tag.trim_end_matches("/>").trim_end();
-            patches.replace(empty_sp, format!("{open}>{appended}</Properties>"));
+            patches.replace(
+                empty_sp,
+                format!("{open}{extra_vt_xmlns}>{appended}</{effective_root_qname}>"),
+            );
+        } else if let Some(pos) = root_close_pos {
+            if !extra_vt_xmlns.is_empty()
+                && let Some(open_end) = root_open_end
+            {
+                patches.insert_at(open_end.saturating_sub(1), extra_vt_xmlns);
+            }
+            if !appended.is_empty() {
+                patches.insert_at(pos, appended);
+            }
         } else {
-            return Err(ReviewError::Xml(
-                "missing closing </Properties> tag in docProps/custom.xml".to_string(),
-            ));
+            return Err(ReviewError::Xml(format!(
+                "missing closing '</{effective_root_qname}>' tag in docProps/custom.xml"
+            )));
         }
     }
 
@@ -507,34 +659,78 @@ pub(crate) fn ensure_override_in_ct(
     content_type: &str,
 ) -> Result<(String, bool), ReviewError> {
     let mut reader = Reader::from_str(ct_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut root_qname = String::from("Types");
+    let mut root_close_pos: Option<usize> = None;
+    let mut root_empty_span: Option<ByteSpan> = None;
+
     loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == "Override" =>
-            {
-                for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == "PartName" && attr.value.as_ref() == part_name {
-                        return Ok((ct_xml.to_string(), false));
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    root_qname = e.name().as_ref().to_string();
+                } else if e.local_name().as_ref() == "Override" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "PartName" && decode_attr(&attr) == part_name {
+                            return Ok((ct_xml.to_string(), false));
+                        }
+                    }
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    root_qname = e.name().as_ref().to_string();
+                    root_empty_span = Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                } else if e.local_name().as_ref() == "Override" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "PartName" && decode_attr(&attr) == part_name {
+                            return Ok((ct_xml.to_string(), false));
+                        }
                     }
                 }
             }
-            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    root_close_pos = Some(ev_start);
+                }
+            }
             _ => {}
         }
     }
-    let close_idx = ct_xml
-        .rfind("</Types>")
-        .ok_or_else(|| ReviewError::Xml("missing </Types> in [Content_Types].xml".into()))?;
+
+    let child_prefix = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
     let tag = format!(
-        r#"<Override PartName="{}" ContentType="{}"/>"#,
+        r#"<{child_prefix}Override PartName="{}" ContentType="{}"/>"#,
         escape_xml_attr(part_name),
         escape_xml_attr(content_type)
     );
-    let mut out = String::with_capacity(ct_xml.len() + tag.len());
-    out.push_str(&ct_xml[..close_idx]);
-    out.push_str(&tag);
-    out.push_str(&ct_xml[close_idx..]);
+    let mut patches = PatchSet::new();
+    if let Some(empty_sp) = root_empty_span {
+        let open = empty_sp.slice(ct_xml).trim_end_matches("/>").trim_end();
+        patches.replace(empty_sp, format!("{open}>{tag}</{root_qname}>"));
+    } else if let Some(close_idx) = root_close_pos {
+        patches.insert_at(close_idx, tag);
+    } else {
+        return Err(ReviewError::Xml(
+            "missing </Types> in [Content_Types].xml".into(),
+        ));
+    }
+    let out = patches.apply(ct_xml)?;
     verify_well_formed_xml(&out)?;
     Ok((out, true))
 }
@@ -545,53 +741,93 @@ pub(crate) fn ensure_rel_in_rels(
     target: &str,
 ) -> Result<(String, bool), ReviewError> {
     let mut reader = Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(false);
     let mut max_id = 0usize;
+    let mut depth = 0usize;
+    let mut root_qname = String::from("Relationships");
+    let mut root_close_pos: Option<usize> = None;
+    let mut root_empty_span: Option<ByteSpan> = None;
+
     loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == "Relationship" =>
-            {
-                let mut is_match = false;
-                for attr in e.attributes().flatten() {
-                    match attr.key.as_ref() {
-                        "Id" => {
-                            if let Some(n) =
-                                attr.value.strip_prefix("rId").and_then(|d| d.parse().ok())
-                            {
-                                max_id = max_id.max(n);
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(ev, Event::Empty(_));
+                if depth == 0 && e.local_name().as_ref() == "Relationships" {
+                    root_qname = e.name().as_ref().to_string();
+                    if is_empty {
+                        root_empty_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                } else if e.local_name().as_ref() == "Relationship" {
+                    let mut is_match = false;
+                    for attr in e.attributes().flatten() {
+                        let val = decode_attr(&attr);
+                        match attr.key.as_ref() {
+                            "Id" => {
+                                if let Some(n) =
+                                    val.strip_prefix("rId").and_then(|d| d.parse().ok())
+                                {
+                                    max_id = max_id.max(n);
+                                }
                             }
+                            "Type" if val == rel_type => {
+                                is_match = true;
+                            }
+                            "Target"
+                                if val.trim_start_matches('/')
+                                    == target.trim_start_matches('/') =>
+                            {
+                                is_match = true;
+                            }
+                            _ => {}
                         }
-                        "Type" if attr.value.as_ref() == rel_type => {
-                            is_match = true;
-                        }
-                        "Target" if attr.value.as_ref() == target => {
-                            is_match = true;
-                        }
-                        _ => {}
+                    }
+                    if is_match {
+                        return Ok((rels_xml.to_string(), false));
                     }
                 }
-                if is_match {
-                    return Ok((rels_xml.to_string(), false));
+                if !is_empty {
+                    depth += 1;
                 }
             }
-            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && e.local_name().as_ref() == "Relationships" {
+                    root_close_pos = Some(ev_start);
+                }
+            }
             _ => {}
         }
     }
-    let close_idx = rels_xml
-        .rfind("</Relationships>")
-        .ok_or_else(|| ReviewError::Xml("missing </Relationships>".into()))?;
+
+    let child_prefix = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
     let tag = format!(
-        r#"<Relationship Id="rId{}" Type="{}" Target="{}"/>"#,
+        r#"<{child_prefix}Relationship Id="rId{}" Type="{}" Target="{}"/>"#,
         max_id + 1,
         escape_xml_attr(rel_type),
         escape_xml_attr(target)
     );
-    let mut out = String::with_capacity(rels_xml.len() + tag.len());
-    out.push_str(&rels_xml[..close_idx]);
-    out.push_str(&tag);
-    out.push_str(&rels_xml[close_idx..]);
+    let mut patches = PatchSet::new();
+    if let Some(empty_sp) = root_empty_span {
+        let open = empty_sp.slice(rels_xml).trim_end_matches("/>").trim_end();
+        patches.replace(empty_sp, format!("{open}>{tag}</{root_qname}>"));
+    } else if let Some(close_idx) = root_close_pos {
+        patches.insert_at(close_idx, tag);
+    } else {
+        return Err(ReviewError::Xml("missing </Relationships>".into()));
+    }
+    let out = patches.apply(rels_xml)?;
     verify_well_formed_xml(&out)?;
     Ok((out, true))
 }
@@ -634,33 +870,62 @@ pub fn apply_meta_set(
     let mut rels_changed = false;
     let mut ct_changed = false;
 
-    let mut core_fields: Vec<(&str, &str, &str)> = Vec::new();
-    if let Some(ref v) = spec.title {
-        core_fields.push(("title", "dc:title", v));
-    }
-    if let Some(ref v) = spec.creator {
-        core_fields.push(("creator", "dc:creator", v));
-    }
-    if let Some(ref v) = spec.subject {
-        core_fields.push(("subject", "dc:subject", v));
-    }
-    if let Some(ref v) = spec.description {
-        core_fields.push(("description", "dc:description", v));
-    }
-    if let Some(ref v) = spec.keywords {
-        core_fields.push(("keywords", "cp:keywords", v));
-    }
-    if let Some(ref v) = spec.category {
-        core_fields.push(("category", "cp:category", v));
-    }
-    if let Some(ref v) = spec.last_modified_by {
-        core_fields.push(("lastModifiedBy", "cp:lastModifiedBy", v));
-    }
+    let has_core_updates = spec.title.is_some()
+        || spec.creator.is_some()
+        || spec.subject.is_some()
+        || spec.description.is_some()
+        || spec.keywords.is_some()
+        || spec.category.is_some()
+        || spec.last_modified_by.is_some();
 
-    if !core_fields.is_empty() {
+    if has_core_updates {
         let base = core_xml.unwrap_or(DEFAULT_CORE_XML);
+        let root_ns = inspect_root_ns(base)?;
+        let cp_prefix = root_ns.prefix_for(CORE_PROPS_NS).unwrap_or_else(|| {
+            root_ns
+                .root_qname
+                .split_once(':')
+                .map(|(p, _)| format!("{p}:"))
+                .unwrap_or_default()
+        });
+        let has_dc_updates = spec.title.is_some()
+            || spec.creator.is_some()
+            || spec.subject.is_some()
+            || spec.description.is_some();
+        let (dc_prefix, extra_dc_xmlns) = match root_ns.prefix_for(DC_ELEMENTS_NS) {
+            Some(p) => (p, String::new()),
+            None if has_dc_updates => (
+                "dc:".to_string(),
+                format!(r#" xmlns:dc="{DC_ELEMENTS_NS}""#),
+            ),
+            None => ("dc:".to_string(), String::new()),
+        };
+
+        let mut core_fields: Vec<(&str, String, &str)> = Vec::new();
+        if let Some(ref v) = spec.title {
+            core_fields.push(("title", format!("{dc_prefix}title"), v));
+        }
+        if let Some(ref v) = spec.creator {
+            core_fields.push(("creator", format!("{dc_prefix}creator"), v));
+        }
+        if let Some(ref v) = spec.subject {
+            core_fields.push(("subject", format!("{dc_prefix}subject"), v));
+        }
+        if let Some(ref v) = spec.description {
+            core_fields.push(("description", format!("{dc_prefix}description"), v));
+        }
+        if let Some(ref v) = spec.keywords {
+            core_fields.push(("keywords", format!("{cp_prefix}keywords"), v));
+        }
+        if let Some(ref v) = spec.category {
+            core_fields.push(("category", format!("{cp_prefix}category"), v));
+        }
+        if let Some(ref v) = spec.last_modified_by {
+            core_fields.push(("lastModifiedBy", format!("{cp_prefix}lastModifiedBy"), v));
+        }
+
         let (updated, set_names) =
-            upsert_flat_xml_elements(base, "</cp:coreProperties>", &core_fields)?;
+            upsert_flat_xml_elements(base, "coreProperties", &core_fields, &extra_dc_xmlns)?;
         res.updated_core_xml = Some(updated);
         res.core_fields_set = set_names;
         if core_xml.is_none() {
@@ -683,16 +948,24 @@ pub fn apply_meta_set(
         }
     }
 
-    let mut app_fields: Vec<(&str, &str, &str)> = Vec::new();
-    if let Some(ref v) = spec.company {
-        app_fields.push(("Company", "Company", v));
-    }
-    if let Some(ref v) = spec.manager {
-        app_fields.push(("Manager", "Manager", v));
-    }
-    if !app_fields.is_empty() {
+    if spec.company.is_some() || spec.manager.is_some() {
         let base = app_xml.unwrap_or(DEFAULT_APP_XML);
-        let (updated, set_names) = upsert_flat_xml_elements(base, "</Properties>", &app_fields)?;
+        let root_ns = inspect_root_ns(base)?;
+        let app_prefix = root_ns.prefix_for(APP_PROPS_NS).unwrap_or_else(|| {
+            root_ns
+                .root_qname
+                .split_once(':')
+                .map(|(p, _)| format!("{p}:"))
+                .unwrap_or_default()
+        });
+        let mut app_fields: Vec<(&str, String, &str)> = Vec::new();
+        if let Some(ref v) = spec.company {
+            app_fields.push(("Company", format!("{app_prefix}Company"), v));
+        }
+        if let Some(ref v) = spec.manager {
+            app_fields.push(("Manager", format!("{app_prefix}Manager"), v));
+        }
+        let (updated, set_names) = upsert_flat_xml_elements(base, "Properties", &app_fields, "")?;
         res.updated_app_xml = Some(updated);
         res.app_fields_set = set_names;
         if app_xml.is_none() {

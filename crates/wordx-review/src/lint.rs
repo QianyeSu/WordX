@@ -219,6 +219,8 @@ fn scan_xml_spacing_and_rfonts(
     let mut ppr_depth = 0usize;
     let mut math_depth = 0usize;
     let mut del_depth = 0usize;
+    let mut pr_change_depth = 0usize;
+    let mut sect_pr_change_depth = 0usize;
     let mut run_stack: Vec<PendingRunScan> = Vec::new();
     let mut in_wt = false;
     let mut has_preserve = false;
@@ -239,13 +241,15 @@ fn scan_xml_spacing_and_rfonts(
                     continue;
                 }
                 match qn.as_ref() {
+                    "w:pPrChange" | "w:rPrChange" => pr_change_depth += 1,
+                    "w:sectPrChange" => sect_pr_change_depth += 1,
                     "w:p" if is_doc => {
                         p_stack.push(next_para_idx);
                         next_para_idx += 1;
                     }
-                    "w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
+                    "w:pPr" if !p_stack.is_empty() && pr_change_depth == 0 => ppr_depth += 1,
                     "m:oMath" | "m:oMathPara" => math_depth += 1,
-                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:del" | "w:moveFrom" if ppr_depth == 0 => del_depth += 1,
                     "w:r" if is_doc && ppr_depth == 0 && math_depth == 0 => {
                         run_stack.push(PendingRunScan {
                             para_idx: p_stack.last().copied(),
@@ -254,12 +258,12 @@ fn scan_xml_spacing_and_rfonts(
                             rfonts_entries: Vec::new(),
                         });
                     }
-                    "w:docGrid" => {
+                    "w:docGrid" if sect_pr_change_depth == 0 => {
                         if let Some(st) = cjk.as_deref_mut() {
                             st.has_doc_grid = true;
                         }
                     }
-                    "w:rFonts" => {
+                    "w:rFonts" if pr_change_depth == 0 => {
                         handle_rfonts_event(
                             e,
                             is_doc,
@@ -286,6 +290,7 @@ fn scan_xml_spacing_and_rfonts(
                     | "w:footnoteReference"
                     | "w:endnoteReference"
                     | "w:pgNum"
+                    | "w:ruby"
                         if is_doc =>
                     {
                         if let Some(cur_run) =
@@ -304,11 +309,11 @@ fn scan_xml_spacing_and_rfonts(
                 let qn = e.name();
                 if is_doc && qn.as_ref() == "w:p" {
                     next_para_idx += 1;
-                } else if qn.as_ref() == "w:docGrid" {
+                } else if qn.as_ref() == "w:docGrid" && sect_pr_change_depth == 0 {
                     if let Some(st) = cjk.as_deref_mut() {
                         st.has_doc_grid = true;
                     }
-                } else if qn.as_ref() == "w:rFonts" {
+                } else if qn.as_ref() == "w:rFonts" && pr_change_depth == 0 {
                     handle_rfonts_event(
                         e,
                         is_doc,
@@ -419,9 +424,19 @@ fn scan_xml_spacing_and_rfonts(
                                 }
                             }
                         }
-                        "w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                        "w:pPrChange" | "w:rPrChange" => {
+                            pr_change_depth = pr_change_depth.saturating_sub(1);
+                        }
+                        "w:sectPrChange" => {
+                            sect_pr_change_depth = sect_pr_change_depth.saturating_sub(1);
+                        }
+                        "w:pPr" if !p_stack.is_empty() && pr_change_depth == 0 => {
+                            ppr_depth = ppr_depth.saturating_sub(1);
+                        }
                         "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                        "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                        "w:del" | "w:moveFrom" if ppr_depth == 0 => {
+                            del_depth = del_depth.saturating_sub(1);
+                        }
                         "w:p" if is_doc => {
                             p_stack.pop();
                         }
@@ -458,7 +473,10 @@ fn extract_rfonts_slots(e: &quick_xml::events::BytesStart<'_>) -> Vec<(&'static 
             _ => None,
         };
         if let Some(slot_name) = slot {
-            let val = attr.value.trim().to_string();
+            let decoded = wordx_span::decode_attr_value(&attr)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| attr.value.to_string());
+            let val = decoded.trim().to_string();
             if !val.is_empty() {
                 slot_values.push((slot_name, val));
             }
@@ -1778,6 +1796,7 @@ pub fn lint_mojibake_rfonts_in_xml(part_name: &str, xml: &str, is_doc: bool) -> 
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut fallback_depth = 0usize;
+    let mut pr_change_depth = 0usize;
     let mut p_stack: Vec<usize> = Vec::new();
     let mut next_para_idx = 0usize;
     let mut acc: BTreeMap<String, MojibakeAccum> = BTreeMap::new();
@@ -1822,11 +1841,12 @@ pub fn lint_mojibake_rfonts_in_xml(part_name: &str, xml: &str, is_doc: bool) -> 
                     continue;
                 }
                 match qn.as_ref() {
+                    "w:pPrChange" | "w:rPrChange" => pr_change_depth += 1,
                     "w:p" if is_doc => {
                         p_stack.push(next_para_idx);
                         next_para_idx += 1;
                     }
-                    "w:rFonts" => {
+                    "w:rFonts" if pr_change_depth == 0 => {
                         record_rfonts(
                             e,
                             if is_doc {
@@ -1840,7 +1860,7 @@ pub fn lint_mojibake_rfonts_in_xml(part_name: &str, xml: &str, is_doc: bool) -> 
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 {
+                if fallback_depth > 0 || pr_change_depth > 0 {
                     continue;
                 }
                 match e.name().as_ref() {
@@ -1864,8 +1884,12 @@ pub fn lint_mojibake_rfonts_in_xml(part_name: &str, xml: &str, is_doc: bool) -> 
                 let qn = e.name();
                 if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
-                } else if fallback_depth == 0 && is_doc && qn.as_ref() == "w:p" {
-                    p_stack.pop();
+                } else if fallback_depth == 0 {
+                    if matches!(qn.as_ref(), "w:pPrChange" | "w:rPrChange") {
+                        pr_change_depth = pr_change_depth.saturating_sub(1);
+                    } else if is_doc && qn.as_ref() == "w:p" {
+                        p_stack.pop();
+                    }
                 }
             }
             _ => {}
@@ -2025,6 +2049,8 @@ fn parse_styles_pagination_info(styles_xml: &str) -> StylesPaginationInfo {
     let mut reader = Reader::from_str(styles_xml);
     reader.config_mut().trim_text(false);
 
+    let mut fallback_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
     let mut in_doc_defaults = false;
     let mut in_ppr_default = false;
     let mut in_default_ppr = false;
@@ -2035,92 +2061,141 @@ fn parse_styles_pagination_info(styles_xml: &str) -> StylesPaginationInfo {
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "w:docDefaults" => in_doc_defaults = true,
-                "w:pPrDefault" if in_doc_defaults => in_ppr_default = true,
-                "w:pPr" if in_ppr_default => in_default_ppr = true,
-                "w:style" => {
-                    let mut is_para = true;
-                    let mut sid = None;
-                    for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            "w:type" => is_para = a.value.as_ref() == "paragraph",
-                            "w:styleId" => {
-                                sid = Some(a.value.to_string());
-                            }
-                            _ => {}
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:pPrChange" {
+                    ppr_change_depth += 1;
+                    continue;
+                }
+                if ppr_change_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:docDefaults" => in_doc_defaults = true,
+                    "w:pPrDefault" if in_doc_defaults => in_ppr_default = true,
+                    "w:pPr" if in_ppr_default => in_default_ppr = true,
+                    "w:style" => {
+                        let is_para =
+                            read_xml_attr(e, "w:type").is_none_or(|t| t.trim() == "paragraph");
+                        let sid = read_xml_attr(e, "w:styleId");
+                        cur_style_id = if is_para { sid } else { None };
+                        cur_node = StylePaginationNode::default();
+                        in_style_ppr = false;
+                    }
+                    "w:name" if cur_style_id.is_some() && !in_style_ppr => {
+                        if let Some(v) = read_xml_attr(e, "w:val") {
+                            cur_node.name = Some(v);
                         }
                     }
-                    cur_style_id = if is_para { sid } else { None };
-                    cur_node = StylePaginationNode::default();
-                    in_style_ppr = false;
-                }
-                "w:pPr" if cur_style_id.is_some() => in_style_ppr = true,
-                "w:keepNext" if in_default_ppr => {
-                    info.default_keep_next = Some(parse_w_on_off(e));
-                }
-                "w:widowControl" if in_default_ppr => {
-                    info.default_widow_control = Some(parse_w_on_off(e));
-                }
-                "w:keepNext" if in_style_ppr => {
-                    cur_node.keep_next = Some(parse_w_on_off(e));
-                }
-                "w:widowControl" if in_style_ppr => {
-                    cur_node.widow_control = Some(parse_w_on_off(e));
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                "w:name" if cur_style_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            cur_node.name = Some(a.value.to_string());
+                    "w:basedOn" if cur_style_id.is_some() && !in_style_ppr => {
+                        if let Some(v) = read_xml_attr(e, "w:val") {
+                            cur_node.based_on = Some(v);
                         }
                     }
-                }
-                "w:basedOn" if cur_style_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            cur_node.based_on = Some(a.value.to_string());
-                        }
-                    }
-                }
-                "w:outlineLvl" if in_style_ppr => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val"
-                            && let Ok(v) = a.value.trim().parse::<u8>()
+                    "w:pPr" if cur_style_id.is_some() => in_style_ppr = true,
+                    "w:outlineLvl" if in_style_ppr => {
+                        if let Some(v) =
+                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
                         {
                             cur_node.outline_lvl = Some(v);
                         }
                     }
-                }
-                "w:keepNext" if in_default_ppr => {
-                    info.default_keep_next = Some(parse_w_on_off(e));
-                }
-                "w:widowControl" if in_default_ppr => {
-                    info.default_widow_control = Some(parse_w_on_off(e));
-                }
-                "w:keepNext" if in_style_ppr => {
-                    cur_node.keep_next = Some(parse_w_on_off(e));
-                }
-                "w:widowControl" if in_style_ppr => {
-                    cur_node.widow_control = Some(parse_w_on_off(e));
-                }
-                _ => {}
-            },
-            Ok(Event::End(ref e)) => match e.name().as_ref() {
-                "w:pPr" if in_default_ppr => in_default_ppr = false,
-                "w:pPrDefault" => in_ppr_default = false,
-                "w:docDefaults" => in_doc_defaults = false,
-                "w:pPr" if in_style_ppr => in_style_ppr = false,
-                "w:style" => {
-                    if let Some(id) = cur_style_id.take() {
-                        info.styles.insert(id, std::mem::take(&mut cur_node));
+                    "w:keepNext" if in_default_ppr => {
+                        info.default_keep_next = Some(parse_w_on_off(e));
                     }
-                    in_style_ppr = false;
+                    "w:widowControl" if in_default_ppr => {
+                        info.default_widow_control = Some(parse_w_on_off(e));
+                    }
+                    "w:keepNext" if in_style_ppr => {
+                        cur_node.keep_next = Some(parse_w_on_off(e));
+                    }
+                    "w:widowControl" if in_style_ppr => {
+                        cur_node.widow_control = Some(parse_w_on_off(e));
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 || ppr_change_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    "w:style" => {
+                        let is_para =
+                            read_xml_attr(e, "w:type").is_none_or(|t| t.trim() == "paragraph");
+                        if is_para && let Some(id) = read_xml_attr(e, "w:styleId") {
+                            info.styles.insert(id, StylePaginationNode::default());
+                        }
+                    }
+                    "w:name" if cur_style_id.is_some() && !in_style_ppr => {
+                        if let Some(v) = read_xml_attr(e, "w:val") {
+                            cur_node.name = Some(v);
+                        }
+                    }
+                    "w:basedOn" if cur_style_id.is_some() && !in_style_ppr => {
+                        if let Some(v) = read_xml_attr(e, "w:val") {
+                            cur_node.based_on = Some(v);
+                        }
+                    }
+                    "w:outlineLvl" if in_style_ppr => {
+                        if let Some(v) =
+                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                        {
+                            cur_node.outline_lvl = Some(v);
+                        }
+                    }
+                    "w:keepNext" if in_default_ppr => {
+                        info.default_keep_next = Some(parse_w_on_off(e));
+                    }
+                    "w:widowControl" if in_default_ppr => {
+                        info.default_widow_control = Some(parse_w_on_off(e));
+                    }
+                    "w:keepNext" if in_style_ppr => {
+                        cur_node.keep_next = Some(parse_w_on_off(e));
+                    }
+                    "w:widowControl" if in_style_ppr => {
+                        cur_node.widow_control = Some(parse_w_on_off(e));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:pPrChange" {
+                    ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                    continue;
+                }
+                if ppr_change_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:pPr" if in_default_ppr => in_default_ppr = false,
+                    "w:pPrDefault" => in_ppr_default = false,
+                    "w:docDefaults" => in_doc_defaults = false,
+                    "w:pPr" if in_style_ppr => in_style_ppr = false,
+                    "w:style" => {
+                        if let Some(id) = cur_style_id.take() {
+                            info.styles.insert(id, std::mem::take(&mut cur_node));
+                        }
+                        in_style_ppr = false;
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -2134,31 +2209,89 @@ fn scan_inline_para_pagination(para_xml: &str) -> InlineParaPagination {
         return inline;
     }
     let mut reader = Reader::from_str(para_xml);
-    let mut in_ppr = false;
+    let mut fallback_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "w:pPr" => in_ppr = true,
-                "w:keepNext" if in_ppr => inline.keep_next = Some(parse_w_on_off(e)),
-                "w:widowControl" if in_ppr => inline.widow_control = Some(parse_w_on_off(e)),
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) if in_ppr => match e.name().as_ref() {
-                "w:keepNext" => inline.keep_next = Some(parse_w_on_off(e)),
-                "w:widowControl" => inline.widow_control = Some(parse_w_on_off(e)),
-                "w:outlineLvl" => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val"
-                            && let Ok(v) = a.value.trim().parse::<u8>()
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 && ppr_change_depth == 0 => ppr_depth += 1,
+                    "w:pPrChange" if p_depth == 1 && ppr_depth == 1 => ppr_change_depth += 1,
+                    "w:keepNext" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        inline.keep_next = Some(parse_w_on_off(e));
+                    }
+                    "w:widowControl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        inline.widow_control = Some(parse_w_on_off(e));
+                    }
+                    "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        if let Some(v) =
+                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
                         {
                             inline.outline_lvl = Some(v);
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.name().as_ref() == "w:pPr" => break,
+            }
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 1
+                    && ppr_change_depth == 0 =>
+            {
+                match e.name().as_ref() {
+                    "w:keepNext" => inline.keep_next = Some(parse_w_on_off(e)),
+                    "w:widowControl" => inline.widow_control = Some(parse_w_on_off(e)),
+                    "w:outlineLvl" => {
+                        if let Some(v) =
+                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                        {
+                            inline.outline_lvl = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:pPrChange" if p_depth == 1 && ppr_depth == 1 => {
+                        ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                    }
+                    "w:pPr" if p_depth == 1 && ppr_change_depth == 0 => {
+                        ppr_depth = ppr_depth.saturating_sub(1);
+                        if ppr_depth == 0 {
+                            break;
+                        }
+                    }
+                    "w:p" => {
+                        p_depth = p_depth.saturating_sub(1);
+                        if p_depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -2174,40 +2307,35 @@ impl StylesPaginationInfo {
         if let Some(lvl) = inline.outline_lvl {
             return (lvl <= 8).then_some(lvl + 1);
         }
-        let mut chain_outline_lvl: Option<u8> = None;
-        let mut chain_name_lvl: Option<u8> = None;
         if let Some(mut cur) = style_id {
             let mut visited: BTreeSet<&str> = BTreeSet::new();
             for _ in 0..32 {
                 if !visited.insert(cur) {
                     break;
                 }
-                if chain_name_lvl.is_none() {
-                    chain_name_lvl = crate::stats::infer_heading_level_from_name(cur);
-                }
-                let Some(node) = self.styles.get(cur) else {
-                    break;
-                };
-                if chain_name_lvl.is_none() {
-                    chain_name_lvl = node
-                        .name
-                        .as_deref()
-                        .and_then(crate::stats::infer_heading_level_from_name);
-                }
-                if chain_outline_lvl.is_none() {
-                    chain_outline_lvl = node.outline_lvl;
-                }
-                match node.based_on.as_deref() {
-                    Some(parent) => cur = parent,
-                    None => break,
+                if let Some(node) = self.styles.get(cur) {
+                    if let Some(lvl) = node.outline_lvl {
+                        return (lvl <= 8).then_some(lvl + 1);
+                    }
+                    if let Some(lvl) =
+                        crate::stats::infer_heading_level_from_name(cur).or_else(|| {
+                            node.name
+                                .as_deref()
+                                .and_then(crate::stats::infer_heading_level_from_name)
+                        })
+                    {
+                        return Some(lvl);
+                    }
+                    match node.based_on.as_deref() {
+                        Some(parent) => cur = parent,
+                        None => break,
+                    }
+                } else {
+                    return crate::stats::infer_heading_level_from_name(cur);
                 }
             }
         }
-        if let Some(lvl) = chain_outline_lvl {
-            (lvl <= 8).then_some(lvl + 1)
-        } else {
-            chain_name_lvl
-        }
+        None
     }
 
     fn resolve_para_pagination(
@@ -3656,9 +3784,11 @@ fn hidden_caps_unit_panel_regex() -> Option<&'static Regex> {
 fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.as_ref() == key {
-            if let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(v.into_owned());
-            }
+            return Some(
+                wordx_span::decode_attr_value(&a)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| a.value.to_string()),
+            );
         }
     }
     None
@@ -3826,6 +3956,7 @@ fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
 fn apply_scan_leaf_props(
     e: &quick_xml::events::BytesStart<'_>,
     ppr_depth: usize,
+    ppr_change_depth: usize,
     numpr_depth: usize,
     in_run_rpr: bool,
     rpr_change_depth: usize,
@@ -3834,14 +3965,14 @@ fn apply_scan_leaf_props(
     cur_run: &mut Option<ScannedRunFmt>,
 ) {
     match e.name().as_ref() {
-        "w:snapToGrid" if ppr_depth > 0 => {
+        "w:snapToGrid" if ppr_depth == 1 && ppr_change_depth == 0 => {
             if let Some(&p_idx) = p_stack.last()
                 && let Some(info) = para_scans.get_mut(&p_idx)
             {
                 info.inline_snap_to_grid = Some(parse_xml_on_off(e));
             }
         }
-        "w:outlineLvl" if ppr_depth > 0 => {
+        "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
             if let (Some(&p_idx), Some(lvl)) = (
                 p_stack.last(),
                 read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
@@ -3850,7 +3981,7 @@ fn apply_scan_leaf_props(
                 info.inline_outline_lvl = Some(lvl);
             }
         }
-        "w:numId" if numpr_depth > 0 => {
+        "w:numId" if ppr_depth == 1 && ppr_change_depth == 0 && numpr_depth > 0 => {
             if let (Some(&p_idx), Some(nid)) = (
                 p_stack.last(),
                 read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
@@ -3859,7 +3990,7 @@ fn apply_scan_leaf_props(
                 info.inline_num_id = Some(nid);
             }
         }
-        "w:ilvl" if numpr_depth > 0 => {
+        "w:ilvl" if ppr_depth == 1 && ppr_change_depth == 0 && numpr_depth > 0 => {
             if let (Some(&p_idx), Some(ilvl)) = (
                 p_stack.last(),
                 read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
@@ -3868,17 +3999,17 @@ fn apply_scan_leaf_props(
                 info.inline_ilvl = Some(ilvl);
             }
         }
-        "w:caps" if in_run_rpr => {
+        "w:caps" if in_run_rpr && rpr_change_depth == 0 => {
             if let Some(r) = cur_run.as_mut() {
                 r.caps = Some(parse_xml_on_off(e));
             }
         }
-        "w:b" if in_run_rpr => {
+        "w:b" if in_run_rpr && rpr_change_depth == 0 => {
             if let Some(r) = cur_run.as_mut() {
                 r.bold = Some(parse_xml_on_off(e));
             }
         }
-        "w:rFonts" if in_run_rpr => {
+        "w:rFonts" if in_run_rpr && rpr_change_depth == 0 => {
             if let Some(r) = cur_run.as_mut() {
                 if let Some(f) = read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
                 {
@@ -3895,7 +4026,7 @@ fn apply_scan_leaf_props(
                 }
             }
         }
-        "w:sz" if in_run_rpr => {
+        "w:sz" if in_run_rpr && rpr_change_depth == 0 => {
             if let Some(r) = cur_run.as_mut() {
                 r.size_half_pt =
                     read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok());
@@ -3978,6 +4109,9 @@ fn check_format_numbering_and_layout_rules(
     let mut pos_offset_buf = String::new();
 
     let mut cur_run: Option<ScannedRunFmt> = None;
+    let mut run_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
+    let mut sect_pr_change_depth = 0usize;
     let mut in_run_rpr = false;
     let mut rpr_change_depth = 0usize;
     let mut in_wt = false;
@@ -4089,20 +4223,24 @@ fn check_format_numbering_and_layout_rules(
                         }
                         para_scans.insert(idx, info);
                     }
-                    "w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
-                    "w:numPr" if ppr_depth > 0 => numpr_depth += 1,
+                    "w:pPr" if !p_stack.is_empty() && ppr_change_depth == 0 => ppr_depth += 1,
+                    "w:pPrChange" if ppr_depth > 0 => ppr_change_depth += 1,
+                    "w:numPr" if ppr_depth == 1 && ppr_change_depth == 0 => numpr_depth += 1,
                     "w:sectPr" => {
+                        if sect_depth == 0 {
+                            cur_sect_has_linenum = false;
+                        }
                         sect_depth += 1;
-                        cur_sect_has_linenum = false;
                     }
-                    "w:lnNumType" if sect_depth > 0 => {
+                    "w:sectPrChange" if sect_depth > 0 => sect_pr_change_depth += 1,
+                    "w:lnNumType" if sect_depth == 1 && sect_pr_change_depth == 0 => {
                         let count_zero =
                             read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
                         if !count_zero {
                             cur_sect_has_linenum = true;
                         }
                     }
-                    "w:docGrid" if sect_depth > 0 => {
+                    "w:docGrid" if sect_depth == 1 && sect_pr_change_depth == 0 => {
                         let is_default = read_xml_attr(e, "w:type")
                             .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
                         let has_pitch = read_xml_attr(e, "w:linePitch")
@@ -4124,22 +4262,24 @@ fn check_format_numbering_and_layout_rules(
                         }
                     }
                     "m:oMath" | "m:oMathPara" => math_depth += 1,
-                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:del" | "w:moveFrom" if ppr_depth == 0 => del_depth += 1,
                     "w:r"
                         if !p_stack.is_empty()
                             && ppr_depth == 0
                             && math_depth == 0
                             && del_depth == 0 =>
                     {
-                        cur_run = Some(ScannedRunFmt::default());
-                        in_run_rpr = false;
-                        rpr_change_depth = 0;
+                        if run_depth == 0 {
+                            cur_run = Some(ScannedRunFmt::default());
+                            in_run_rpr = false;
+                            rpr_change_depth = 0;
+                        }
+                        run_depth += 1;
                     }
-                    "w:rPr" if cur_run.is_some() => {
+                    "w:rPr" if cur_run.is_some() && run_depth == 1 && rpr_change_depth == 0 => {
                         in_run_rpr = true;
-                        rpr_change_depth = 0;
                     }
-                    "w:rPrChange" if in_run_rpr => rpr_change_depth += 1,
+                    "w:rPrChange" if in_run_rpr && run_depth == 1 => rpr_change_depth += 1,
                     "w:t" if cur_run.is_some() => in_wt = true,
                     "w:instrText" if !p_stack.is_empty() => {
                         in_instr = true;
@@ -4157,6 +4297,7 @@ fn check_format_numbering_and_layout_rules(
                     _ => apply_scan_leaf_props(
                         e,
                         ppr_depth,
+                        ppr_change_depth,
                         numpr_depth,
                         in_run_rpr,
                         rpr_change_depth,
@@ -4204,14 +4345,14 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
-                    "w:lnNumType" if sect_depth > 0 => {
+                    "w:lnNumType" if sect_depth == 1 && sect_pr_change_depth == 0 => {
                         let count_zero =
                             read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
                         if !count_zero {
                             cur_sect_has_linenum = true;
                         }
                     }
-                    "w:docGrid" if sect_depth > 0 => {
+                    "w:docGrid" if sect_depth == 1 && sect_pr_change_depth == 0 => {
                         let is_default = read_xml_attr(e, "w:type")
                             .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
                         let has_pitch = read_xml_attr(e, "w:linePitch")
@@ -4262,6 +4403,7 @@ fn check_format_numbering_and_layout_rules(
                     _ => apply_scan_leaf_props(
                         e,
                         ppr_depth,
+                        ppr_change_depth,
                         numpr_depth,
                         in_run_rpr,
                         rpr_change_depth,
@@ -4354,6 +4496,9 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
+                    "w:sectPrChange" if sect_depth > 0 => {
+                        sect_pr_change_depth = sect_pr_change_depth.saturating_sub(1);
+                    }
                     "w:sectPr" => {
                         sect_depth = sect_depth.saturating_sub(1);
                         if sect_depth == 0 {
@@ -4392,33 +4537,54 @@ fn check_format_numbering_and_layout_rules(
                         instr_buf.clear();
                     }
                     "w:t" => in_wt = false,
-                    "w:rPrChange" if in_run_rpr => {
+                    "w:rPrChange" if in_run_rpr && run_depth == 1 => {
                         rpr_change_depth = rpr_change_depth.saturating_sub(1);
                     }
-                    "w:rPr" if cur_run.is_some() && rpr_change_depth == 0 => in_run_rpr = false,
-                    "w:r" => {
-                        if let Some(r) = cur_run.take() {
-                            if r.text.chars().any(is_cjk_char)
-                                && let Some(tc) = tc_stack.last_mut()
-                                && tc.first_cjk_para_idx.is_none()
-                            {
-                                tc.first_cjk_para_idx = p_stack.last().copied();
-                                tc.first_cjk_snippet = r.text.trim().chars().take(100).collect();
-                            }
-                            if let Some(&p_idx) = p_stack.last()
-                                && let Some(info) = para_scans.get_mut(&p_idx)
-                            {
-                                info.runs.push(r);
-                            }
-                        }
+                    "w:rPr" if cur_run.is_some() && run_depth == 1 && rpr_change_depth == 0 => {
                         in_run_rpr = false;
-                        rpr_change_depth = 0;
-                        in_wt = false;
                     }
-                    "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    "w:r"
+                        if !p_stack.is_empty()
+                            && ppr_depth == 0
+                            && math_depth == 0
+                            && del_depth == 0
+                            && run_depth > 0 =>
+                    {
+                        run_depth -= 1;
+                        if run_depth == 0 {
+                            if let Some(r) = cur_run.take() {
+                                if r.text.chars().any(is_cjk_char)
+                                    && let Some(tc) = tc_stack.last_mut()
+                                    && tc.first_cjk_para_idx.is_none()
+                                {
+                                    tc.first_cjk_para_idx = p_stack.last().copied();
+                                    tc.first_cjk_snippet =
+                                        r.text.trim().chars().take(100).collect();
+                                }
+                                if let Some(&p_idx) = p_stack.last()
+                                    && let Some(info) = para_scans.get_mut(&p_idx)
+                                {
+                                    info.runs.push(r);
+                                }
+                            }
+                            in_run_rpr = false;
+                            rpr_change_depth = 0;
+                            in_wt = false;
+                        }
+                    }
+                    "w:del" | "w:moveFrom" if ppr_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
                     "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                    "w:numPr" => numpr_depth = numpr_depth.saturating_sub(1),
-                    "w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:numPr" if ppr_change_depth == 0 => {
+                        numpr_depth = numpr_depth.saturating_sub(1);
+                    }
+                    "w:pPrChange" if ppr_depth > 0 => {
+                        ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                    }
+                    "w:pPr" if !p_stack.is_empty() && ppr_change_depth == 0 => {
+                        ppr_depth = ppr_depth.saturating_sub(1);
+                    }
                     "w:p" => {
                         p_stack.pop();
                     }
@@ -4616,27 +4782,38 @@ fn check_format_numbering_and_layout_rules(
         }
 
         // 4. NUM_FONT_DESYNC & 5. NUM_DUPLICATE_HEADING for heading paragraphs.
-        let eff_outline_lvl = scan
-            .inline_outline_lvl
-            .filter(|&l| l <= 8)
-            .or_else(|| {
-                style_eff
-                    .as_ref()
-                    .and_then(|s| s.outline_lvl)
-                    .filter(|&l| l <= 8)
-            })
-            .or_else(|| {
-                eff_sid
-                    .and_then(crate::stats::infer_heading_level_from_name)
-                    .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
-            })
-            .or_else(|| {
-                style_eff
-                    .as_ref()
-                    .and_then(|s| s.name.as_deref())
-                    .and_then(crate::stats::infer_heading_level_from_name)
-                    .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
-            });
+        let eff_outline_lvl = if scan.inline_outline_lvl.is_some_and(|l| l >= 9) {
+            None
+        } else {
+            scan.inline_outline_lvl
+                .filter(|&l| l <= 8)
+                .or_else(|| {
+                    style_eff
+                        .as_ref()
+                        .and_then(|s| s.outline_lvl)
+                        .filter(|&l| l <= 8)
+                })
+                .or_else(|| {
+                    if style_eff
+                        .as_ref()
+                        .and_then(|s| s.outline_lvl)
+                        .is_some_and(|l| l >= 9)
+                    {
+                        None
+                    } else {
+                        eff_sid
+                            .and_then(crate::stats::infer_heading_level_from_name)
+                            .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+                            .or_else(|| {
+                                style_eff
+                                    .as_ref()
+                                    .and_then(|s| s.name.as_deref())
+                                    .and_then(crate::stats::infer_heading_level_from_name)
+                                    .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+                            })
+                    }
+                })
+        };
 
         let is_normal_like_style = match eff_sid {
             None => true,
