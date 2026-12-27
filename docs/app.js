@@ -1,5 +1,5 @@
 /* ==========================================================================
-   WordX v0.1.9 Docs — Theme Switcher, Bilingual EN/中文,
+   WordX v0.2.0 Docs — Theme Switcher, Bilingual EN/中文,
    4-Preset Interactive Split Live Stage, Marquee, Code Explorer &
    Interactive Right-Hand Vertical Scroll Ruler
    MIT OR Apache-2.0
@@ -26,7 +26,7 @@
       'nav.benchmarks': 'BENCHMARKS',
       'nav.quickstart': 'QUICKSTART',
       'eye.wordx': '01 / WORDX',
-      'eye.wordxMeta': 'PURE RUST · OOXML BYTE-SPAN · V0.1.9',
+      'eye.wordxMeta': 'PURE RUST · OOXML BYTE-SPAN · V0.2.0',
       'hero.title': 'Edit Word at <em class="accent">byte</em> precision.',
       'hero.sub': 'Surgical UTF-8 byte-span patching for .docx manuscripts—preserving native Cambria Math OMML, Track Changes, and offline Zotero fields intact.',
       'hero.ctaInstall': 'NPM INSTALL -G WORDX',
@@ -44,32 +44,32 @@
       'hl.title': 'Six primitives, <span class="accent">zero DOM drift.</span>',
       'hl.lead': 'Built to edit complex academic manuscripts safely without opening Word or re-serializing XML trees.',
       'hl.c1Title': 'OOXML Byte-Span Surgery',
-      'hl.c1Desc': 'Indexes UTF-8 byte offsets across body, headers, footers, and notes; supports targeted <code>wordx read --para</code> slicing while skipping textbox Fallback duplicates and stray heading layout inheritance.',
-      'hl.c2Title': 'Native OMML Math',
-      'hl.c2Desc': 'Compiles inline and display LaTeX into editable Word <code>&lt;m:oMath&gt;</code> fractions, delimiters, and right-aligned <code>#(n)</code> equations with native <code>Cambria Math</code> font validation.',
+      'hl.c1Desc': 'Hardened across all 7 pure-Rust crates (<code>pkg</code>, <code>span</code>, <code>omml</code>, <code>cite</code>, <code>review</code>, <code>bridge</code>, <code>cli</code>); supports <code>wordx read --part all</code> and <code>search --part all</code> multi-story slicing with depth-aware revision barriers.',
+      'hl.c2Title': 'Native OMML Math &amp; TOC',
+      'hl.c2Desc': 'Compiles inline and display LaTeX into editable Word <code>&lt;m:oMath&gt;</code> fractions, n-ary brackets, and <code>#(n)</code> equations with <code>Cambria Math</code> validation, plus <code>format toc-styles --levels</code> hardening.',
       'hl.c3Title': 'Offline Zotero &amp; Bilingual CJK Audit',
-      'hl.c3Desc': 'Reads <code>zotero.sqlite</code> strictly read-only, audits DB URI drift (<code>--check-db-uri-drift</code>), syncs CSL-JSON via <code>cite sync-itemdata</code>, and supports bilingual GB/T 7714 <code>--author-case title</code> &amp; <code>bib-style --keep-next-bilingual</code>.',
+      'hl.c3Desc': 'Reads <code>zotero.sqlite</code> read-only with hardened BibTeX/RIS &amp; CSL parsers, audits URI drift (<code>--check-db-uri-drift</code>), syncs via <code>cite sync-itemdata</code>, and supports GB/T 7714 <code>--author-case title</code> &amp; <code>--keep-next-bilingual</code>.',
       'hl.c4Title': 'Bilingual Thesis Cross-Refs',
-      'hl.c4Desc': 'Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via native <code>SEQ</code>/<code>REF \\h</code> fields with quiet-open cached sync.',
-      'hl.c5Title': 'Sandboxed 50-Tool MCP Server',
-      'hl.c5Desc': 'Exposes 50 stdio JSON-RPC 2.0 tools confined to <code>--allow-dir</code> roots with <code>--toolset</code> scoping, <code>--read-only</code> audits, and <code>--untrusted-fence</code> prompt-injection isolation.',
-      'hl.c6Title': 'Zero-SSD Saves &amp; Mojibake Hygiene',
-      'hl.c6Desc': 'Passthrough ZIP media copy, SHA-256 <code>--if-match</code> locks, clean <code>--word-sync</code> (skipping unmodified saves), <code>FONT_MOJIBAKE</code> CJK repair (<code>--replace-font</code>), and <code>format fonts --clean-unused</code>.',
+      'hl.c4Desc': 'Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via native <code>SEQ</code>/<code>REF \\h</code> fields, split-field reassembly, and quiet-open cached sync.',
+      'hl.c5Title': 'Split-Root 50-Tool MCP Server',
+      'hl.c5Desc': 'Exposes 50 stdio JSON-RPC 2.0 tools with split <code>--allow-read-dir</code> / <code>--allow-write-dir</code> roots, session <code>--author</code>, <code>--toolset</code> scoping, <code>--read-only</code> audits, and <code>--untrusted-fence</code> isolation.',
+      'hl.c6Title': 'Validation, Hygiene &amp; Terminal Safety',
+      'hl.c6Desc': '<code>wordx validate</code> checks structural OOXML invariants, ZIP case collisions, media magic bytes, and OLE2 <code>EncryptedPackage</code>; escapes C0/C1 &amp; Unicode Bidi output, adds global <code>--no-backup</code>, and repairs <code>FONT_MOJIBAKE</code>.',
       'eye.architecture': '03 / ARCHITECTURE',
       'eye.architectureMeta': '7-CRATE WORKSPACE · PRE-WRITE GATES',
       'arch.title': 'How bytes flow <span class="accent">untouched.</span>',
-      'arch.lead': 'Every mutation passes strict root, schema, and citation JSON gates before atomic replacement.',
+      'arch.lead': 'Hardened across pkg, span, omml, cite, review, bridge, and cli/mcp—every mutation passes root, schema, ZIP, and citation JSON gates before atomic replacement.',
       'arch.plateWhy': 'FIG 01 · WHY WORDX — BYTE-SPAN SURGERY VS FULL-DOM REWRITERS',
       'arch.platePipe': 'FIG 02 · BYTE-SPAN PIPELINE — PASSTHROUGH ZIP · PATCHSET · ATOMIC COMMIT',
       'arch.plateZotero': 'FIG 03 · OFFLINE ZOTERO FLOW — 6-LEVEL READ-ONLY SQLITE · LIVE CSL FIELDS',
       'eye.reference': '04 / REFERENCE',
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · FORMAT FIX',
       'ref.title': 'Four workflows, <span class="accent">one binary.</span>',
-      'ref.lead': 'Copy-ready v0.1.9 commands across surgical paragraph slicing, MCP sandboxing, bilingual Zotero sync, and font/redline hygiene.',
-      'tab.cli': 'CLI &amp; --para Read',
+      'ref.lead': 'Copy-ready v0.2.0 commands across multi-story reading, split-root MCP sandboxing, bilingual Zotero sync, and structural validation/format hygiene.',
+      'tab.cli': 'CLI &amp; --part all',
       'tab.mcp': 'MCP Sandbox',
       'tab.zotero': 'Zotero &amp; CJK Bilingual',
-      'tab.redline': 'Redline &amp; Format Fix',
+      'tab.redline': 'Validate &amp; Format Fix',
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED',
       'eye.benchmarks': '05 / BENCHMARKS',
@@ -114,7 +114,7 @@
       'qs.repoBtn': 'GITHUB REPO ↗',
       'qs.archBtn': 'ARCHITECTURE ↗',
       'qs.skillBtn': 'AGENT SKILL ↗',
-      'foot.copy': 'WORDX V0.1.9 · MIT OR APACHE-2.0 · PURE-RUST OOXML',
+      'foot.copy': 'WORDX V0.2.0 · MIT OR APACHE-2.0 · PURE-RUST OOXML',
       'foot.docs': 'DOCS',
       'foot.arch': 'ARCHITECTURE',
       'foot.skill': 'SKILL',
@@ -129,7 +129,7 @@
       'nav.benchmarks': '性能基准',
       'nav.quickstart': '快速开始',
       'eye.wordx': '01 / WORDX',
-      'eye.wordxMeta': '纯 RUST 内核 · OOXML 字节切片 · V0.1.9',
+      'eye.wordxMeta': '纯 RUST 内核 · OOXML 字节切片 · V0.2.0',
       'hero.title': '以<em class="accent">字节级</em>精度，手术式编辑 Word。',
       'hero.sub': '基于 UTF-8 字节跨度切片原地修订 .docx 手稿——原生 Cambria Math OMML 公式、Track Changes 修订与离线 Zotero 域分毫不损。',
       'hero.ctaInstall': 'NPM INSTALL -G WORDX',
@@ -147,32 +147,32 @@
       'hl.title': '六大原生能力，<span class="accent">零 DOM 漂移。</span>',
       'hl.lead': '专为高复杂度学术手稿打造，无需打开桌面 Word 或重序列化整棵 XML 树。',
       'hl.c1Title': 'OOXML 字节切片手术',
-      'hl.c1Desc': '精确索引正文、页眉页脚与注释的 UTF-8 字节偏移；支持 <code>wordx read --para</code> 段落精读，自动跳过文本框 Fallback 副本并阻断标题大纲属性误继承。',
-      'hl.c2Title': 'Word 原生 OMML 公式',
-      'hl.c2Desc': '将行内与行间 LaTeX 编译为可编辑 <code>&lt;m:oMath&gt;</code> 分式、自适应括号与 Nature 右对齐 <code>#(n)</code> 公式，原生识别 <code>Cambria Math</code> 字体规范（消除 <code>OMML002</code> 误报）。',
+      'hl.c1Desc': '全 7 个纯 Rust crate（<code>pkg</code>、<code>span</code>、<code>omml</code>、<code>cite</code>、<code>review</code>、<code>bridge</code>、<code>cli</code>）深度加固；支持 <code>wordx read --part all</code> 与 <code>search --part all</code> 跨故事统一精读及修订/文本框隔离屏障。',
+      'hl.c2Title': '原生 OMML 公式与目录',
+      'hl.c2Desc': '将行内与行间 LaTeX 编译为可编辑 <code>&lt;m:oMath&gt;</code> 分式、大型算符括号与 <code>#(n)</code> 公式并原生识别 <code>Cambria Math</code>，新增 <code>format toc-styles --levels</code> 目录分级样式加固。',
       'hl.c3Title': '离线 Zotero 与双语 CJK 审计同步',
-      'hl.c3Desc': '只读读取本地 <code>zotero.sqlite</code>，支持 <code>cite audit --check-db-uri-drift</code> 库漂移检测、<code>cite sync-itemdata</code> 同步、GB/T 7714 <code>--author-case title</code> 与 <code>bib-style --keep-next-bilingual</code>。',
+      'hl.c3Desc': '只读读取 <code>zotero.sqlite</code> 并加固 BibTeX/RIS 与 CSL 解析器，支持 <code>--check-db-uri-drift</code> 漂移检测、<code>cite sync-itemdata</code> 同步、GB/T 7714 <code>--author-case title</code> 与 <code>--keep-next-bilingual</code>。',
       'hl.c4Title': '中英双语论文交叉引用',
-      'hl.c4Desc': '基于原生 <code>SEQ</code> / <code>REF \\h</code> 书签域，统一同步 Nature 扩展数据与中文论文分章编号（图 1-2、表 2-1、式 (1-1)），默认静默缓存更新。',
-      'hl.c5Title': '沙箱化 50 工具 MCP 服务',
-      'hl.c5Desc': '通过 stdio JSON-RPC 2.0 暴露 50 个工具，支持 <code>--allow-dir</code> 目录白名单、<code>--toolset</code> 裁剪、<code>--read-only</code> 只读审计与 <code>--untrusted-fence</code> 提示注入隔离。',
-      'hl.c6Title': '零闪存损耗保存与乱码字体治理',
-      'hl.c6Desc': 'ZIP 媒体零重压缩透传、SHA-256 <code>--if-match</code> 锁、干净 <code>--word-sync</code>（跳过未修改文档保存）、<code>FONT_MOJIBAKE</code> 中文字体乱码修复（<code>--replace-font</code>）与 <code>format fonts --clean-unused</code>。',
+      'hl.c4Desc': '基于原生 <code>SEQ</code> / <code>REF \\h</code> 书签域与跨段域重组，统一同步 Nature 扩展数据与中文分章编号（图 1-2、表 2-1、式 (1-1)），默认静默缓存更新。',
+      'hl.c5Title': '双根沙箱 50 工具 MCP 服务',
+      'hl.c5Desc': '通过 stdio JSON-RPC 2.0 暴露 50 个工具，支持读写分离的 <code>--allow-read-dir</code> / <code>--allow-write-dir</code>、会话级 <code>--author</code>、<code>--toolset</code> 裁剪、<code>--read-only</code> 与 <code>--untrusted-fence</code> 隔离。',
+      'hl.c6Title': '结构校验、防呆与终端安全',
+      'hl.c6Desc': '<code>wordx validate</code> 新增 OOXML 结构不变量、ZIP 大小写冲突、媒体魔数与 OLE2 <code>EncryptedPackage</code> 检测；支持 C0/C1 与 Unicode Bidi 终端转义、全局 <code>--no-backup</code> 及 <code>FONT_MOJIBAKE</code> 修复。',
       'eye.architecture': '03 / 架构流水线',
       'eye.architectureMeta': '7-CRATE 工作区 · 写前三重门控',
       'arch.title': '字节如何在无损门控中<span class="accent">流转。</span>',
-      'arch.lead': '每一次修改均通过根节点一致、OOXML Schema 与引注 JSON 校验后再原子替换落盘。',
+      'arch.lead': '全面加固 pkg、span、omml、cite、review、bridge 与 cli/mcp 七大 crate——每次修改均通过根节点、Schema、ZIP 与引注 JSON 门控后再原子替换落盘。',
       'arch.plateWhy': 'FIG 01 · WHY WORDX — 字节切片手术对比全量 DOM 重写',
       'arch.platePipe': 'FIG 02 · 字节切片流水线 — ZIP 透传 · PATCHSET · 原子提交',
       'arch.plateZotero': 'FIG 03 · 离线 ZOTERO 流程 — 6 级只读 SQLITE · 原生 CSL 活域',
       'eye.reference': '04 / 参考命令',
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · 格式修复',
       'ref.title': '四套工作流，<span class="accent">单一二进制。</span>',
-      'ref.lead': '覆盖 v0.1.9 段落精读、MCP 沙箱、双语 Zotero 同步与乱码字体/红线修复的可直接复制命令。',
-      'tab.cli': 'CLI 与段落精读',
-      'tab.mcp': 'MCP 沙箱',
+      'ref.lead': '覆盖 v0.2.0 多故事精读、双根 MCP 沙箱、双语 Zotero 同步与结构校验/格式修复的可直接复制命令。',
+      'tab.cli': 'CLI 与 --part all',
+      'tab.mcp': 'MCP 双根沙箱',
       'tab.zotero': 'Zotero 与中英双语',
-      'tab.redline': '红线对比与格式修复',
+      'tab.redline': '校验、红线与格式修复',
       'btn.copy': '复制',
       'btn.copied': '已复制',
       'eye.benchmarks': '05 / 性能基准',
@@ -217,7 +217,7 @@
       'qs.repoBtn': 'GITHUB 仓库 ↗',
       'qs.archBtn': '架构说明 ↗',
       'qs.skillBtn': 'AGENT 技能 ↗',
-      'foot.copy': 'WORDX V0.1.9 · MIT OR APACHE-2.0 · 纯 RUST 外科手术级 OOXML',
+      'foot.copy': 'WORDX V0.2.0 · MIT OR APACHE-2.0 · 纯 RUST 外科手术级 OOXML',
       'foot.docs': '在线文档',
       'foot.arch': '架构说明',
       'foot.skill': 'SKILL',
@@ -228,32 +228,32 @@
 
   var MARQUEE_ITEMS = {
     en: [
-      'UTF-8 Byte-Span PatchSet',
-      'wordx read --para Slicing',
+      'wordx read --part all',
+      'search --part all Multi-Story',
+      'Split --allow-read-dir / --allow-write-dir',
+      'MCP Session --author',
+      'ZIP Case-Collision & Media Magic',
+      'OLE2 EncryptedPackage Probe',
+      'C0/C1 & Unicode Bidi Escaping',
+      'Global --no-backup Flag',
+      'format toc-styles --levels',
+      '7-Crate Pure-Rust Hardening',
       'Native Cambria Math OMML',
-      'Offline Zotero + sync-itemdata',
-      'cite audit --check-db-uri-drift',
-      'GB/T 7714 --author-case title',
-      'Mojibake CJK Font Repair',
-      'format fonts --clean-unused',
-      'Clean --word-sync Guard',
-      '50 Sandboxed MCP Tools',
-      'SHA-256 --if-match Lock',
-      'Zero Runtime Dependencies'
+      'SHA-256 --if-match Lock'
     ],
     zh: [
-      'UTF-8 字节跨度 PatchSet',
-      'wordx read --para 段落精读',
+      'wordx read --part all 全故事精读',
+      'search --part all 跨部件检索',
+      '读写分离 --allow-read-dir / --allow-write-dir',
+      'MCP 会话级 --author',
+      'ZIP 大小写冲突与媒体魔数校验',
+      'OLE2 EncryptedPackage 加密探测',
+      'C0/C1 与 Unicode Bidi 终端转义',
+      '全局 --no-backup 参数',
+      'format toc-styles --levels 目录加固',
+      '7-Crate 纯 Rust 内核全面加固',
       '原生 Cambria Math OMML',
-      '离线 Zotero + sync-itemdata',
-      'cite audit --check-db-uri-drift',
-      'GB/T 7714 --author-case title',
-      '中文字体乱码自动修复',
-      'format fonts --clean-unused',
-      '干净 --word-sync 无损同步',
-      '50 个沙箱化 MCP 工具',
-      'SHA-256 --if-match 并发锁',
-      '纯 Rust 零运行时依赖'
+      'SHA-256 --if-match 并发锁'
     ]
   };
 
@@ -309,18 +309,18 @@
     },
     mcp: {
       en: {
-        cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
-        out: '→ 22/50 tools exposed · wordx_read supports para selector\n→ Output wrapped in <untrusted_docx_content> · SHA-256 locked',
-        previewTitle: 'MCP JSON-RPC 2.0 · Sandboxed Tool Call',
-        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
-        previewNote: 'sha256: 9f4c...e18a · path confined to ./manuscripts'
+        cmd: '$ wordx mcp --allow-read-dir ./refs --allow-write-dir ./out \\\n  --author "Dr. Chen" --toolset core,cite --untrusted-fence',
+        out: '→ 22/50 tools exposed · read/write roots isolated · session author set\n→ wordx_read supports part: "all" · C0/C1 & Bidi escaped',
+        previewTitle: 'MCP JSON-RPC 2.0 · Split-Root Sandbox',
+        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[body:p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
+        previewNote: 'sha256: 9f4c...e18a · read-only ./refs · writable ./out'
       },
       zh: {
-        cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
-        out: '→ 按需开放 22/50 个工具 · wordx_read 原生支持 para 段落切片\n→ 读取结果自动封装于 <untrusted_docx_content> 围栏中',
-        previewTitle: 'MCP JSON-RPC 2.0 · 沙箱安全返回',
-        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
-        previewNote: 'sha256: 9f4c...e18a · 文件访问严格限制在 ./manuscripts'
+        cmd: '$ wordx mcp --allow-read-dir ./refs --allow-write-dir ./out \\\n  --author "Dr. Chen" --toolset core,cite --untrusted-fence',
+        out: '→ 按需开放 22/50 个工具 · 读写根目录隔离 · 已锁定会话作者\n→ wordx_read 支持 part: "all" · 输出经 C0/C1 与 Bidi 安全转义',
+        previewTitle: 'MCP JSON-RPC 2.0 · 双根沙箱安全返回',
+        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[body:p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
+        previewNote: 'sha256: 9f4c...e18a · 只读 ./refs · 可写 ./out'
       }
     }
   };
@@ -329,22 +329,23 @@
     cli: {
       lang: 'cli',
       code: [
-        '# Inspect SHA-256 & read exact paragraphs with --para (p10, ranges, id:HEX, bm:NAME)',
+        '# Unified multi-story read & search across body, headers, footers, notes & comments',
         'wordx inspect paper.docx --json',
-        'wordx read paper.docx --para p10,p14..p18 --format md',
+        'wordx read paper.docx --part all --para p10,p14..p18 --format md',
+        'wordx search paper.docx "alpha" --part all',
         '',
-        '# Surgical Track Changes edit + body insert (auto-strips heading keepNext/outlineLvl)',
-        'wordx edit replace-text paper.docx --para id:1A2B3C4D \\',
+        '# Surgical Track Changes edit with global --no-backup & TOC level hardening',
+        'wordx --no-backup edit replace-text paper.docx --para id:1A2B3C4D \\',
         '  --old "weak trend" --new "rate $\\alpha_k$ (*p* < 0.01)" --if-match <SHA256> --track',
-        'wordx edit insert-after paper.docx --para p12 --text "New body paragraph." --track',
+        'wordx format toc-styles paper.docx --levels 1-3',
         '',
         '# Three-line table styling, landscape section & vector SVG figure insertion',
         'wordx table style paper.docx --table 0 --preset three-line',
         'wordx format landscape paper.docx --range p20..p24',
         'wordx figure insert paper.docx --image fig2.svg --para p45 --width-cm 14'
       ].join('\n'),
-      footEn: 'wordx read --para slices specific paragraphs in document order; edit insert-after strips heading keepNext/outlineLvl by default (opt in via --preserve-heading-props).',
-      footZh: 'wordx read --para 支持按 p10、区间、id:HEX 或 bm:NAME 精准切片读取；edit insert-after 默认剥离标题段落的 keepNext 与 outlineLvl（需要保留时可加 --preserve-heading-props）。'
+      footEn: 'wordx read --part all and search --part all span body, headers, footers, notes, and comments with [part:pN] tags; global --no-backup suppresses session backups and format toc-styles --levels targets TOC1–TOCN.',
+      footZh: 'wordx read --part all 与 search --part all 统一遍历正文、页眉页脚、脚注尾注与批注；全局 --no-backup 可跳过备份落盘，format toc-styles --levels 精准加固指定级别目录样式。'
     },
     mcp: {
       lang: 'json',
@@ -355,7 +356,9 @@
         '      "command": "wordx",',
         '      "args": [',
         '        "mcp",',
-        '        "--allow-dir", "/path/to/manuscripts",',
+        '        "--allow-read-dir", "/path/to/refs",',
+        '        "--allow-write-dir", "/path/to/manuscripts",',
+        '        "--author", "Editor",',
         '        "--toolset", "core,cite,xref,review,layout",',
         '        "--untrusted-fence"',
         '      ]',
@@ -363,8 +366,8 @@
         '  }',
         '}'
       ].join('\n'),
-      footEn: 'Exposes 50 stdio JSON-RPC 2.0 tools including wordx_read (para), wordx_cite_audit (check_db_uri_drift), wordx_cite_sync_preview (action: "sync_itemdata"), and wordx_format_apply (replace_font, clean_unused_fonts, harden_bib_style). Add --read-only for audit-only sessions.',
-      footZh: '通过 stdio JSON-RPC 2.0 暴露全部 50 个工具，涵盖 wordx_read（para 参数）、wordx_cite_audit（check_db_uri_drift）、wordx_cite_sync_preview（sync_itemdata）与 wordx_format_apply（replace_font / clean_unused_fonts / harden_bib_style）；可加 --read-only 启用只读审计模式。'
+      footEn: 'Exposes 50 stdio JSON-RPC 2.0 tools with split --allow-read-dir / --allow-write-dir roots, session --author, wordx_read (part: "all"), wordx_cite_audit (check_db_uri_drift), and wordx_format_apply (toc_styles levels). Add --read-only for audit-only sessions.',
+      footZh: '通过 stdio JSON-RPC 2.0 暴露全部 50 个工具，支持 --allow-read-dir / --allow-write-dir 读写双根隔离、会话级 --author、wordx_read（part: "all"）、wordx_cite_audit 与 wordx_format_apply；可加 --read-only 启用只读审计模式。'
     },
     zotero: {
       lang: 'cli',
@@ -382,12 +385,15 @@
         'wordx format bib-style paper.docx --size 7.5pt --keep-next-bilingual',
         'wordx cite unlink paper.docx -o paper_submit.docx'
       ].join('\n'),
-      footEn: 'Opens zotero.sqlite strictly read-only (mode=ro), ignores CJK year-range parentheticals in prose scans, syncs bilingual bibliography sizing (--size 7.5pt / 六号), and keeps ZOTERO_ITEM JSON schema-valid.',
-      footZh: '以只读模式读取 zotero.sqlite，自动忽略中文括号年份区间误报，支持 --author-case title、bib-style --size 7.5pt/六号 与 --keep-next-bilingual，并通过 cite sync-itemdata 离线同步 CSL-JSON。'
+      footEn: 'Opens zotero.sqlite strictly read-only (mode=ro) with hardened BibTeX/RIS & CSL parsers, ignores CJK year-range parentheticals, syncs bilingual bibliography sizing (--size 7.5pt / 六号), and keeps ZOTERO_ITEM JSON schema-valid.',
+      footZh: '以只读模式读取 zotero.sqlite 并加固 BibTeX/RIS 与 CSL 解析器，自动忽略中文括号年份区间误报，支持 --author-case title、bib-style --size 7.5pt/六号 与 --keep-next-bilingual。'
     },
     redline: {
       lang: 'cli',
       code: [
+        '# Structural OOXML invariants, ZIP case-collision, media magic & OLE2 EncryptedPackage check',
+        'wordx validate paper.docx --profile nature --json',
+        '',
         '# Word-level redline diff & clean --word-sync (skips Save() on unmodified docs)',
         'wordx diff v1.docx v2.docx -o redline.docx --author "Editor"',
         'wordx review accept redline.docx --id 3 --word-sync',
@@ -397,12 +403,11 @@
         'wordx format text paper.docx --replace-font "瀹嬩綋=宋体"',
         'wordx format fonts paper.docx --clean-unused',
         '',
-        '# Anonymize authors, strip w:rsid* & run Nature pre-submission validation',
-        'wordx sanitize redline.docx -o blind_submit.docx --anonymize-authors "Author" --strip-rsids',
-        'wordx validate blind_submit.docx --profile nature --json'
+        '# Anonymize authors, strip w:rsid* & emit terminal-safe output (C0/C1 & Bidi escaped)',
+        'wordx sanitize redline.docx -o blind_submit.docx --anonymize-authors "Author" --strip-rsids'
       ].join('\n'),
-      footEn: 'Detects UTF-8-as-GBK mojibake fonts (FONT_MOJIBAKE), repairs them across XML + fontTable.xml via --replace-font, prunes unused fontTable entries/rels, and avoids false OMML002 warnings on Word native Cambria Math.',
-      footZh: '自动检出 UTF-8 误解码为 GBK 的乱码中文字体（FONT_MOJIBAKE），通过 --replace-font 全部件与 fontTable.xml 同步修复、--clean-unused 清理冗余字体关系，并消除 Cambria Math 的 OMML002 误报。'
+      footEn: 'wordx validate enforces structural invariants ([STRUCT-DELTEXT], [STRUCT-TC-NO-P]), ZIP case-collision, media magic bytes, and OLE2 EncryptedPackage detection; human terminal output escapes C0/C1 controls and Unicode Bidi overrides.',
+      footZh: 'wordx validate 严格检查 OOXML 结构不变量（[STRUCT-DELTEXT]、[STRUCT-TC-NO-P]）、ZIP 大小写冲突、媒体魔数与 OLE2 EncryptedPackage 加密包；终端文本输出自动转义 C0/C1 控制符与 Unicode Bidi 双向控制字符。'
     }
   };
 
@@ -587,7 +592,7 @@
 
     split.innerHTML =
       '<div class="stage-pane stage-pane--term stage-animate">' +
-        '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.1.9</span></div>' +
+        '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.2.0</span></div>' +
         '<pre class="stage-cmd"><code>' + highlightCli(data.cmd) + '</code></pre>' +
         '<pre class="stage-out"><code>' + escapeHtml(data.out) + '</code></pre>' +
       '</div>' +
