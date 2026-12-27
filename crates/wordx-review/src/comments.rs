@@ -161,7 +161,8 @@ pub struct CommentExportReport {
     pub rendered: String,
 }
 
-/// Parses `word/comments.xml` into structured comments.
+/// Parses `word/comments.xml` into structured comments, decoding XML entities and
+/// ignoring deleted (`<w:del>`, `<w:moveFrom>`) and `<mc:Fallback>` content.
 pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewError> {
     let mut reader = Reader::from_str(comments_xml);
     reader.config_mut().trim_text(false);
@@ -169,38 +170,59 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
     let mut out = Vec::new();
     let mut current: Option<CommentItem> = None;
     let mut in_text = false;
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+
+    let parse_comment_attrs = |e: &quick_xml::events::BytesStart<'_>| -> CommentItem {
+        let mut item = CommentItem {
+            id: String::new(),
+            author: String::new(),
+            date: String::new(),
+            initials: String::new(),
+            text: String::new(),
+            para_idx: None,
+            anchored_text: None,
+            para_id: None,
+            resolved: false,
+            parent_id: None,
+        };
+        for attr in e.attributes().flatten() {
+            let k = attr.key.as_ref();
+            let v = crate::sanitize::attr_str(&attr);
+            match k {
+                "w:id" => item.id = v,
+                "w:author" => item.author = v,
+                "w:date" => item.date = v,
+                "w:initials" => item.initials = v,
+                _ => {}
+            }
+        }
+        item
+    };
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
                 let qname = e.name();
-                match qname.as_ref() {
+                let qn = qname.as_ref();
+                if qn == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if matches!(qn, "w:del" | "w:moveFrom") {
+                    del_depth += 1;
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                match qn {
                     "w:comment" => {
-                        let mut item = CommentItem {
-                            id: String::new(),
-                            author: String::new(),
-                            date: String::new(),
-                            initials: String::new(),
-                            text: String::new(),
-                            para_idx: None,
-                            anchored_text: None,
-                            para_id: None,
-                            resolved: false,
-                            parent_id: None,
-                        };
-                        for attr in e.attributes().flatten() {
-                            let k = attr.key.as_ref();
-                            let v = attr.value.to_string();
-                            match k {
-                                "w:id" => item.id = v,
-                                "w:author" => item.author = v,
-                                "w:date" => item.date = v,
-                                "w:initials" => item.initials = v,
-                                _ => {}
-                            }
-                        }
-                        current = Some(item);
+                        current = Some(parse_comment_attrs(e));
                     }
                     "w:t" => in_text = true,
                     "w:p" => {
@@ -210,7 +232,7 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                                     || attr.key.local_name().as_ref() == "paraId"
                                 {
                                     if c.para_id.is_none() {
-                                        c.para_id = Some(attr.value.to_string());
+                                        c.para_id = Some(crate::sanitize::attr_str(&attr));
                                     }
                                 }
                             }
@@ -223,34 +245,71 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if matches!(e.name().as_ref(), "w:br" | "w:cr") {
+                if fallback_depth > 0 || del_depth > 0 {
+                    continue;
+                }
+                let qname = e.name();
+                let qn = qname.as_ref();
+                if qn == "w:comment" && current.is_none() {
+                    out.push(parse_comment_attrs(e));
+                } else if matches!(qn, "w:br" | "w:cr") {
                     if let Some(c) = current.as_mut() {
                         c.text.push('\n');
                     }
+                } else if qn == "w:p" {
+                    if let Some(c) = current.as_mut() {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == "w14:paraId"
+                                || attr.key.local_name().as_ref() == "paraId"
+                            {
+                                if c.para_id.is_none() {
+                                    c.para_id = Some(crate::sanitize::attr_str(&attr));
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            Ok(Event::Text(ref e)) if in_text => {
+            Ok(Event::Text(ref e)) if in_text && fallback_depth == 0 && del_depth == 0 => {
                 if let Some(c) = current.as_mut() {
                     c.text.push_str(&e.xml10_content());
                 }
             }
-            Ok(Event::GeneralRef(ref e)) if in_text => {
+            Ok(Event::GeneralRef(ref e)) if in_text && fallback_depth == 0 && del_depth == 0 => {
                 if let Some(c) = current.as_mut() {
                     if let Ok(t) = wordx_span::decode_general_ref(e) {
                         c.text.push_str(&t);
                     }
                 }
             }
-            Ok(Event::End(ref e)) => match e.name().as_ref() {
-                "w:t" => in_text = false,
-                "w:comment" => {
-                    if let Some(mut item) = current.take() {
-                        item.text = item.text.trim().to_string();
-                        out.push(item);
-                    }
+            Ok(Event::End(ref e)) => {
+                let qname = e.name();
+                let qn = qname.as_ref();
+                if qn == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
                 }
-                _ => {}
-            },
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if matches!(qn, "w:del" | "w:moveFrom") {
+                    del_depth = del_depth.saturating_sub(1);
+                    continue;
+                }
+                if del_depth > 0 {
+                    continue;
+                }
+                match qn {
+                    "w:t" => in_text = false,
+                    "w:comment" => {
+                        if let Some(mut item) = current.take() {
+                            item.text = item.text.trim().to_string();
+                            out.push(item);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Err(e) => return Err(ReviewError::Xml(e.to_string())),
             _ => {}
         }
@@ -711,15 +770,6 @@ struct CommentAnchorsScan {
     unclosed_range_paras: HashMap<String, usize>,
 }
 
-fn read_wid_attr(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == "w:id" {
-            return Some(attr.value.to_string());
-        }
-    }
-    None
-}
-
 fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError> {
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
@@ -752,24 +802,24 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    "w:del" => del_depth += 1,
-                    "w:t" => in_text = true,
-                    "w:commentRangeStart" => {
-                        if let Some(id) = read_wid_attr(e) {
+                    "w:del" | "w:moveFrom" => del_depth += 1,
+                    "w:t" if del_depth == 0 => in_text = true,
+                    "w:commentRangeStart" if del_depth == 0 => {
+                        if let Some(id) = attr_decoded(e, "w:id") {
                             let p_idx = para_stack.last().copied().unwrap_or(0);
                             active_ranges.push((id, p_idx, String::new()));
                         }
                     }
-                    "w:commentRangeEnd" => {
-                        if let Some(id) = read_wid_attr(e) {
+                    "w:commentRangeEnd" if del_depth == 0 => {
+                        if let Some(id) = attr_decoded(e, "w:id") {
                             if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
                                 let (_, p_idx, txt) = active_ranges.remove(pos);
                                 ranges.insert(id, (p_idx, txt));
                             }
                         }
                     }
-                    "w:commentReference" => {
-                        if let Some(id) = read_wid_attr(e)
+                    "w:commentReference" if del_depth == 0 => {
+                        if let Some(id) = attr_decoded(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
                             ref_paras.entry(id).or_insert(p_idx);
@@ -784,22 +834,22 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                 }
                 match e.name().as_ref() {
                     "w:p" => next_para_idx += 1,
-                    "w:commentRangeStart" => {
-                        if let Some(id) = read_wid_attr(e) {
+                    "w:commentRangeStart" if del_depth == 0 => {
+                        if let Some(id) = attr_decoded(e, "w:id") {
                             let p_idx = para_stack.last().copied().unwrap_or(0);
                             active_ranges.push((id, p_idx, String::new()));
                         }
                     }
-                    "w:commentRangeEnd" => {
-                        if let Some(id) = read_wid_attr(e) {
+                    "w:commentRangeEnd" if del_depth == 0 => {
+                        if let Some(id) = attr_decoded(e, "w:id") {
                             if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
                                 let (_, p_idx, txt) = active_ranges.remove(pos);
                                 ranges.insert(id, (p_idx, txt));
                             }
                         }
                     }
-                    "w:commentReference" => {
-                        if let Some(id) = read_wid_attr(e)
+                    "w:commentReference" if del_depth == 0 => {
+                        if let Some(id) = attr_decoded(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
                             ref_paras.entry(id).or_insert(p_idx);
@@ -839,7 +889,7 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                     "w:p" => {
                         para_stack.pop();
                     }
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
                     "w:t" => in_text = false,
                     _ => {}
                 }
@@ -1060,7 +1110,7 @@ pub fn add_comment_with_range_and_extensible(
         );
         patches.replace(patch_span, rebuilt);
         if let Some(ep) = multi_end {
-            insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches);
+            insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches)?;
             let tail_paras: Vec<&str> = index.paragraphs[(para.index + 1)..=ep.index]
                 .iter()
                 .map(|p| p.final_text.as_str())
@@ -1071,21 +1121,23 @@ pub fn add_comment_with_range_and_extensible(
         }
     } else if let Some(ep) = multi_end {
         let p_xml = para.span.slice(doc_xml);
-        if p_xml.contains("</w:p>") {
-            let range_start_offset = para
-                .p_pr_end
-                .unwrap_or_else(|| para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0));
+        if p_xml.trim_end().ends_with("</w:p>") {
+            let range_start_offset = para.p_pr_end.unwrap_or_else(|| {
+                para.span.start + find_open_tag_end(p_xml).map(|i| i + 1).unwrap_or(0)
+            });
             patches.insert_at(
                 range_start_offset,
                 format!(r#"<w:commentRangeStart w:id="{comment_id}"/>"#),
             );
-        } else {
+        } else if let Some(open_prefix) = p_xml.trim_end().strip_suffix("/>") {
             patches.replace(
                 para.span,
-                format!(r#"<w:p><w:commentRangeStart w:id="{comment_id}"/></w:p>"#),
+                format!(r#"{open_prefix}><w:commentRangeStart w:id="{comment_id}"/></w:p>"#),
             );
+        } else {
+            return Err(ReviewError::Xml("malformed <w:p> element".into()));
         }
-        insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches);
+        insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches)?;
         anchored_text = index.paragraphs[para.index..=ep.index]
             .iter()
             .map(|p| p.final_text.as_str())
@@ -1095,9 +1147,9 @@ pub fn add_comment_with_range_and_extensible(
         anchored_text = para.final_text.clone();
         let p_xml = para.span.slice(doc_xml);
         if let Some(rel_close) = p_xml.rfind("</w:p>") {
-            let range_start_offset = para
-                .p_pr_end
-                .unwrap_or_else(|| para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0));
+            let range_start_offset = para.p_pr_end.unwrap_or_else(|| {
+                para.span.start + find_open_tag_end(p_xml).map(|i| i + 1).unwrap_or(0)
+            });
             let range_end_offset = para.span.start + rel_close;
             if range_start_offset == range_end_offset {
                 patches.insert_at(
@@ -1118,14 +1170,16 @@ pub fn add_comment_with_range_and_extensible(
                     ),
                 );
             }
-        } else {
-            // Self-closing empty <w:p/> -> expand cleanly
+        } else if let Some(open_prefix) = p_xml.trim_end().strip_suffix("/>") {
+            // Self-closing empty <w:p .../> -> expand cleanly while preserving all attrs
             patches.replace(
                 para.span,
                 format!(
-                    r#"<w:p><w:commentRangeStart w:id="{comment_id}"/><w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r></w:p>"#
+                    r#"{open_prefix}><w:commentRangeStart w:id="{comment_id}"/><w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r></w:p>"#
                 ),
             );
+        } else {
+            return Err(ReviewError::Xml("malformed <w:p> element".into()));
         }
     }
 
@@ -1279,7 +1333,7 @@ fn ensure_w16cex_ns_on_extensible(extensible_xml: &str) -> String {
         .or_else(|| extensible_xml.find("<commentsExtensible"));
     if let Some(pos) = root_pos {
         let rest = &extensible_xml[pos..];
-        if let Some(gt) = rest.find('>') {
+        if let Some(gt) = find_open_tag_end(rest) {
             let mut ins = pos + gt;
             if ins > pos && extensible_xml.as_bytes()[ins - 1] == b'/' {
                 ins -= 1;
@@ -1440,7 +1494,7 @@ fn insert_comment_end_in_para(
     ep: &wordx_span::ParagraphSpan,
     comment_id: u64,
     patches: &mut PatchSet,
-) {
+) -> Result<(), ReviewError> {
     let ep_xml = ep.span.slice(doc_xml);
     if let Some(rel_close) = ep_xml.rfind("</w:p>") {
         patches.insert_at(
@@ -1449,13 +1503,17 @@ fn insert_comment_end_in_para(
                 r#"<w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
             ),
         );
-    } else {
+        Ok(())
+    } else if let Some(open_prefix) = ep_xml.trim_end().strip_suffix("/>") {
         patches.replace(
             ep.span,
             format!(
-                r#"<w:p><w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r></w:p>"#
+                r#"{open_prefix}><w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r></w:p>"#
             ),
         );
+        Ok(())
+    } else {
+        Err(ReviewError::Xml("malformed <w:p> element".into()))
     }
 }
 
@@ -1616,20 +1674,33 @@ pub fn delete_comment_with_extensible(
     ))
 }
 
-fn delete_comment_markers_in_doc_xml(
+pub(crate) fn strip_comment_markers_in_doc_xml(
     doc_xml: &str,
-    deleted_ids: &HashSet<String>,
+    filter_ids: Option<&HashSet<String>>,
 ) -> Result<(String, usize), ReviewError> {
+    struct CommentRunState {
+        depth: usize,
+        start: usize,
+        has_other_content: bool,
+        has_kept_comment_ref: bool,
+        matched_ref_spans: Vec<ByteSpan>,
+    }
+
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
     let mut removed = 0usize;
 
-    let mut in_run = false;
-    let mut run_start = 0usize;
-    let mut run_has_other_content = false;
-    let mut run_has_kept_comment_ref = false;
-    let mut run_matched_ref_spans: Vec<ByteSpan> = Vec::new();
+    let mut depth = 0usize;
+    let mut run_stack: Vec<CommentRunState> = Vec::new();
+    let mut pending_marker: Option<(usize, usize, bool, bool)> = None;
+
+    let id_matches = |e: &quick_xml::events::BytesStart<'_>| -> bool {
+        match filter_ids {
+            None => true,
+            Some(ids) => attr_decoded(e, "w:id").is_some_and(|id| ids.contains(&id)),
+        }
+    };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1640,71 +1711,144 @@ fn delete_comment_markers_in_doc_xml(
 
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) => match e.name().as_ref() {
-                "w:r" => {
-                    in_run = true;
-                    run_start = ev_start;
-                    run_has_other_content = false;
-                    run_has_kept_comment_ref = false;
-                    run_matched_ref_spans.clear();
-                }
-                "w:t" | "w:delText" | "w:instrText" | "w:fldChar" | "w:drawing" | "w:sym"
-                | "w:tab" | "w:br" | "m:oMath"
-                    if in_run =>
+            Event::Start(ref e) => {
+                depth += 1;
+                let qn = e.name();
+                let tag = qn.as_ref();
+                if tag == "w:r" {
+                    if let Some(outer) = run_stack.last_mut()
+                        && depth == outer.depth + 1
+                    {
+                        outer.has_other_content = true;
+                    }
+                    run_stack.push(CommentRunState {
+                        depth,
+                        start: ev_start,
+                        has_other_content: false,
+                        has_kept_comment_ref: false,
+                        matched_ref_spans: Vec::new(),
+                    });
+                } else if matches!(tag, "w:commentRangeStart" | "w:commentRangeEnd") {
+                    let matched = id_matches(e);
+                    pending_marker = Some((ev_start, depth, false, matched));
+                    if !matched
+                        && let Some(top) = run_stack.last_mut()
+                        && depth == top.depth + 1
+                    {
+                        top.has_other_content = true;
+                    }
+                } else if tag == "w:commentReference" {
+                    let matched = id_matches(e);
+                    pending_marker = Some((ev_start, depth, true, matched));
+                } else if let Some(top) = run_stack.last_mut()
+                    && depth == top.depth + 1
+                    && tag != "w:rPr"
                 {
-                    run_has_other_content = true;
+                    top.has_other_content = true;
                 }
-                _ => {}
-            },
-            Event::Empty(ref e) => match e.name().as_ref() {
-                "w:commentRangeStart" | "w:commentRangeEnd" => {
-                    if let Some(id) = attr_val_by_name(e, "w:id") {
-                        if deleted_ids.contains(&id) {
+            }
+            Event::Empty(ref e) => {
+                let child_depth = depth + 1;
+                let qn = e.name();
+                let tag = qn.as_ref();
+                match tag {
+                    "w:commentRangeStart" | "w:commentRangeEnd" => {
+                        if id_matches(e) {
                             patches.delete(ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             });
                             removed += 1;
+                        } else if let Some(top) = run_stack.last_mut()
+                            && child_depth == top.depth + 1
+                        {
+                            top.has_other_content = true;
                         }
                     }
-                }
-                "w:commentReference" => {
-                    let is_deleted =
-                        attr_val_by_name(e, "w:id").is_some_and(|id| deleted_ids.contains(&id));
-                    if is_deleted {
+                    "w:commentReference" => {
+                        let matched = id_matches(e);
                         let sp = ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         };
-                        if in_run {
-                            run_matched_ref_spans.push(sp);
-                        } else {
+                        if let Some(top) = run_stack.last_mut()
+                            && child_depth == top.depth + 1
+                        {
+                            if matched {
+                                top.matched_ref_spans.push(sp);
+                                removed += 1;
+                            } else {
+                                top.has_kept_comment_ref = true;
+                            }
+                        } else if matched {
                             patches.delete(sp);
+                            removed += 1;
                         }
-                        removed += 1;
-                    } else if in_run {
-                        run_has_kept_comment_ref = true;
+                    }
+                    _ => {
+                        if let Some(top) = run_stack.last_mut()
+                            && child_depth == top.depth + 1
+                            && tag != "w:rPr"
+                        {
+                            top.has_other_content = true;
+                        }
                     }
                 }
-                "w:t" | "w:fldChar" | "w:drawing" | "w:sym" | "w:tab" | "w:br" if in_run => {
-                    run_has_other_content = true;
+            }
+            Event::End(ref e) => {
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                let qn = e.name();
+                let tag = qn.as_ref();
+
+                if let Some((start, m_depth, is_ref, matched)) = pending_marker
+                    && closing_depth == m_depth
+                    && matches!(
+                        tag,
+                        "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
+                    )
+                {
+                    pending_marker = None;
+                    let sp = ByteSpan { start, end: ev_end };
+                    if is_ref {
+                        if let Some(top) = run_stack.last_mut()
+                            && closing_depth == top.depth + 1
+                        {
+                            if matched {
+                                top.matched_ref_spans.push(sp);
+                                removed += 1;
+                            } else {
+                                top.has_kept_comment_ref = true;
+                            }
+                        } else if matched {
+                            patches.delete(sp);
+                            removed += 1;
+                        }
+                    } else if matched {
+                        patches.delete(sp);
+                        removed += 1;
+                    }
+                    continue;
                 }
-                _ => {}
-            },
-            Event::End(ref e) if e.name().as_ref() == "w:r" => {
-                if in_run && !run_matched_ref_spans.is_empty() {
-                    if !run_has_other_content && !run_has_kept_comment_ref {
+
+                if tag == "w:r"
+                    && run_stack
+                        .last()
+                        .is_some_and(|top| top.depth == closing_depth)
+                    && let Some(done) = run_stack.pop()
+                    && !done.matched_ref_spans.is_empty()
+                {
+                    if !done.has_other_content && !done.has_kept_comment_ref {
                         patches.delete(ByteSpan {
-                            start: run_start,
+                            start: done.start,
                             end: ev_end,
                         });
                     } else {
-                        for sp in &run_matched_ref_spans {
-                            patches.delete(*sp);
+                        for sp in done.matched_ref_spans {
+                            patches.delete(sp);
                         }
                     }
                 }
-                in_run = false;
             }
             _ => {}
         }
@@ -1712,6 +1856,13 @@ fn delete_comment_markers_in_doc_xml(
 
     let updated = patches.apply(doc_xml)?;
     Ok((updated, removed))
+}
+
+fn delete_comment_markers_in_doc_xml(
+    doc_xml: &str,
+    deleted_ids: &HashSet<String>,
+) -> Result<(String, usize), ReviewError> {
+    strip_comment_markers_in_doc_xml(doc_xml, Some(deleted_ids))
 }
 
 fn delete_comments_in_comments_xml(
@@ -1887,8 +2038,14 @@ fn collect_durable_ids_for_para_ids(
                 let mut durable_id: Option<String> = None;
                 for attr in e.attributes().flatten() {
                     match attr.key.local_name().as_ref() {
-                        "paraId" => para_id = Some(attr.value.trim().to_ascii_uppercase()),
-                        "durableId" => durable_id = Some(attr.value.trim().to_ascii_uppercase()),
+                        "paraId" => {
+                            para_id =
+                                Some(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase())
+                        }
+                        "durableId" => {
+                            durable_id =
+                                Some(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase())
+                        }
                         _ => {}
                     }
                 }
@@ -1936,7 +2093,8 @@ fn delete_elements_by_attr(
                 let mut attr_val: Option<String> = None;
                 for attr in e.attributes().flatten() {
                     if attr.key.local_name().as_ref() == attr_local {
-                        attr_val = Some(attr.value.trim().to_ascii_uppercase());
+                        attr_val =
+                            Some(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase());
                     }
                 }
                 if attr_val.is_some_and(|v| deleted_values.contains(&v)) {
@@ -1981,17 +2139,17 @@ fn delete_entries_in_comments_extensible_xml(
     )
 }
 
-fn attr_val_by_name(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+pub(crate) fn attr_decoded(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            return Some(
-                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| attr.value.to_string()),
-            );
+            return Some(crate::sanitize::attr_str(&attr));
         }
     }
     None
+}
+
+fn attr_val_by_name(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+    attr_decoded(e, key)
 }
 
 /// Ensures `[Content_Types].xml` idempotently declares `/word/comments.xml`,
@@ -2008,7 +2166,7 @@ pub fn ensure_comments_in_content_types(ct_xml: &str) -> Result<(String, bool), 
                 if e.local_name().as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "PartName" {
-                            existing_parts.insert(attr.value.to_string());
+                            existing_parts.insert(crate::sanitize::attr_str(&attr));
                         }
                     }
                 }
@@ -2061,7 +2219,7 @@ pub fn ensure_comments_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewE
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        let val = attr.value.to_string();
+                        let val = crate::sanitize::attr_str(&attr);
                         match attr.key.as_ref() {
                             "Id" => {
                                 if let Some(num) =
@@ -2153,6 +2311,156 @@ pub(crate) fn insert_before_closing_or_expand(
     )))
 }
 
+pub(crate) fn find_open_tag_end(xml: &str) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+pub(crate) fn sync_root_xmlns_and_ignorable(
+    target_xml: &str,
+    source_xml: &str,
+) -> Result<String, ReviewError> {
+    let find_root = |xml: &str| -> Option<(usize, usize)> {
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(false);
+        loop {
+            let start = reader.buffer_position() as usize;
+            match reader.read_event() {
+                Ok(Event::Start(_)) | Ok(Event::Empty(_)) => {
+                    let end = reader.buffer_position() as usize;
+                    return Some((start, end));
+                }
+                Ok(Event::Eof) | Err(_) => return None,
+                _ => {}
+            }
+        }
+    };
+
+    let Some((t_start, t_end)) = find_root(target_xml) else {
+        return Ok(target_xml.to_string());
+    };
+    let Some((s_start, s_end)) = find_root(source_xml) else {
+        return Ok(target_xml.to_string());
+    };
+    let target_tag = &target_xml[t_start..t_end];
+    let source_tag = &source_xml[s_start..s_end];
+
+    let parse_root_ns = |tag: &str| -> (Vec<(String, String)>, Vec<String>, bool) {
+        let mut reader = Reader::from_str(tag);
+        let mut xmlns = Vec::new();
+        let mut ignorable = Vec::new();
+        let mut has_ignorable = false;
+        if let Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) = reader.read_event() {
+            for attr in e.attributes().flatten() {
+                let k = attr.key.as_ref();
+                let v = crate::sanitize::attr_str(&attr);
+                if k == "xmlns" || k.starts_with("xmlns:") {
+                    xmlns.push((k.to_string(), v));
+                } else if k == "mc:Ignorable" {
+                    has_ignorable = true;
+                    for p in v.split_whitespace() {
+                        if !ignorable.iter().any(|x| x == p) {
+                            ignorable.push(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        (xmlns, ignorable, has_ignorable)
+    };
+
+    let (target_xmlns, target_ign, has_ign_attr) = parse_root_ns(target_tag);
+    let (source_xmlns, source_ign, _) = parse_root_ns(source_tag);
+
+    let mut target_ns_keys: HashSet<String> = target_xmlns.iter().map(|(k, _)| k.clone()).collect();
+    let mut declared_prefixes: HashSet<String> = target_xmlns
+        .iter()
+        .filter_map(|(k, v)| {
+            (!v.trim().is_empty())
+                .then(|| k.strip_prefix("xmlns:").map(str::to_string))
+                .flatten()
+        })
+        .collect();
+
+    let mut missing = String::new();
+    for (k, v) in source_xmlns {
+        if target_ns_keys.insert(k.clone()) {
+            if let Some(pref) = k.strip_prefix("xmlns:")
+                && !v.trim().is_empty()
+            {
+                declared_prefixes.insert(pref.to_string());
+            }
+            missing.push(' ');
+            missing.push_str(&k);
+            missing.push_str(r#"=""#);
+            missing.push_str(&escape_xml_attr(&v));
+            missing.push('"');
+        }
+    }
+
+    let mut merged_ign = target_ign.clone();
+    for pref in source_ign {
+        if declared_prefixes.contains(&pref) && !merged_ign.iter().any(|x| x == &pref) {
+            merged_ign.push(pref);
+        }
+    }
+    let ign_changed = merged_ign != target_ign;
+    if missing.is_empty() && !ign_changed {
+        return Ok(target_xml.to_string());
+    }
+
+    let ign_val = merged_ign.join(" ");
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    if ign_changed {
+        if has_ign_attr {
+            for attr in crate::sanitize::scan_tag_attributes(target_tag) {
+                if attr.name == "mc:Ignorable" {
+                    edits.push((
+                        t_start + attr.val_start,
+                        t_start + attr.val_end,
+                        escape_xml_attr(&ign_val),
+                    ));
+                    break;
+                }
+            }
+        } else if !ign_val.is_empty() && declared_prefixes.contains("mc") {
+            missing.push_str(&format!(r#" mc:Ignorable="{}""#, escape_xml_attr(&ign_val)));
+        }
+    }
+
+    if !missing.is_empty() {
+        let insert_at = if target_tag.ends_with("/>") {
+            t_end - 2
+        } else {
+            t_end - 1
+        };
+        edits.push((insert_at, insert_at, missing));
+    }
+
+    if edits.is_empty() {
+        return Ok(target_xml.to_string());
+    }
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = target_xml.to_string();
+    for (s, e, repl) in edits {
+        out.replace_range(s..e, &repl);
+    }
+    verify_well_formed_xml(&out)?;
+    Ok(out)
+}
+
 pub(crate) fn collect_hex_ids(xml: &str, used_hex: &mut HashSet<String>) {
     let mut reader = Reader::from_str(xml);
     loop {
@@ -2161,7 +2469,8 @@ pub(crate) fn collect_hex_ids(xml: &str, used_hex: &mut HashSet<String>) {
                 for attr in e.attributes().flatten() {
                     let lname = attr.key.local_name();
                     if matches!(lname.as_ref(), "paraId" | "paraIdParent" | "durableId") {
-                        used_hex.insert(attr.value.to_ascii_uppercase());
+                        used_hex
+                            .insert(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase());
                     }
                 }
             }
@@ -2177,7 +2486,7 @@ pub(crate) fn ensure_w14_ns_on_comments(comments_xml: &str) -> String {
     }
     if let Some(pos) = comments_xml.find("<w:comments") {
         let rest = &comments_xml[pos..];
-        if let Some(gt) = rest.find('>') {
+        if let Some(gt) = find_open_tag_end(rest) {
             let mut ins = pos + gt;
             if ins > pos && comments_xml.as_bytes()[ins - 1] == b'/' {
                 ins -= 1;
