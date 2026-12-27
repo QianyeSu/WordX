@@ -18,11 +18,16 @@ use wordx_review::{
 };
 use wordx_span::DocumentIndex;
 
-use crate::commands::{CommitOptions, PkgStore, commit_package};
-use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
+use crate::commands::{CommitOptions, PkgStore, commit_package, natural_part_sort_key};
+use crate::output::{
+    WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
+};
 
 fn normalize_review_part_arg(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.eq_ignore_ascii_case("body") || trimmed.eq_ignore_ascii_case("document") {
+        return "word/document.xml".to_string();
+    }
     if trimmed.starts_with("word/") {
         return trimmed.to_string();
     }
@@ -57,7 +62,7 @@ pub fn collect_review_part_names(
             (p.starts_with("word/header") || p.starts_with("word/footer")) && p.ends_with(".xml")
         })
         .collect();
-    hf_parts.sort();
+    hf_parts.sort_by(|a, b| natural_part_sort_key(a).cmp(&natural_part_sort_key(b)));
     parts.extend(hf_parts);
 
     if let Some(raw) = part_filter.map(str::trim).filter(|s| !s.is_empty()) {
@@ -124,33 +129,70 @@ pub fn apply_review_list_with_scope(
         .collect();
     let mut items = list_revisions_in_parts(&refs).map_err(|e| e.to_string())?;
     if !scope.is_empty() {
-        let single_part = owned.len() == 1;
-        let (target_part, target_xml): (&str, &str) = if single_part {
-            (owned[0].0.as_str(), owned[0].1.as_str())
-        } else if let Some((_, doc_xml)) = owned.iter().find(|(n, _)| n == "word/document.xml") {
-            ("word/document.xml", doc_xml.as_str())
-        } else {
-            return Err("missing required OOXML part: word/document.xml".to_string());
-        };
         let styles_xml = if pkg.has_part("word/styles.xml") {
             pkg.read_part_string("word/styles.xml").ok()
         } else {
             None
         };
-        let idx = DocumentIndex::parse(target_xml).map_err(|e| e.to_string())?;
-        let allowed: BTreeSet<usize> = scope
-            .resolve(target_xml, styles_xml.as_deref(), &idx)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .collect();
-        items.retain(|item| {
-            let part_matches = if single_part {
-                true
-            } else {
+        let explicit_all = part
+            .map(str::trim)
+            .is_some_and(|p| p.eq_ignore_ascii_case("all") || p == "*");
+        if owned.len() == 1 {
+            let target_xml = owned[0].1.as_str();
+            let idx = DocumentIndex::parse(target_xml).map_err(|e| e.to_string())?;
+            let allowed: BTreeSet<usize> = scope
+                .resolve(target_xml, styles_xml.as_deref(), &idx)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect();
+            items.retain(|item| item.para_idx.is_some_and(|p| allowed.contains(&p)));
+        } else if explicit_all {
+            let mut allowed_by_part: std::collections::HashMap<String, BTreeSet<usize>> =
+                std::collections::HashMap::new();
+            let mut any_resolved = false;
+            let mut first_err: Option<String> = None;
+            for (part_name, part_xml) in &owned {
+                let idx = DocumentIndex::parse(part_xml).map_err(|e| e.to_string())?;
+                match scope.resolve(part_xml, styles_xml.as_deref(), &idx) {
+                    Ok(indices) => {
+                        any_resolved = true;
+                        allowed_by_part.insert(part_name.clone(), indices.into_iter().collect());
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            if !any_resolved {
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+            }
+            items.retain(|item| {
+                let part_key = item.part.as_deref().unwrap_or("word/document.xml");
+                allowed_by_part
+                    .get(part_key)
+                    .is_some_and(|set| item.para_idx.is_some_and(|p| set.contains(&p)))
+            });
+        } else {
+            let (target_part, target_xml) = owned
+                .iter()
+                .find(|(n, _)| n == "word/document.xml")
+                .map(|(n, x)| (n.as_str(), x.as_str()))
+                .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+            let idx = DocumentIndex::parse(target_xml).map_err(|e| e.to_string())?;
+            let allowed: BTreeSet<usize> = scope
+                .resolve(target_xml, styles_xml.as_deref(), &idx)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect();
+            items.retain(|item| {
                 item.part.as_deref().is_none_or(|p| p == target_part)
-            };
-            part_matches && item.para_idx.is_some_and(|p| allowed.contains(&p))
-        });
+                    && item.para_idx.is_some_and(|p| allowed.contains(&p))
+            });
+        }
     }
     Ok(items)
 }
@@ -189,7 +231,13 @@ pub fn cmd_review_list_with_scope(
                 .unwrap_or_default();
             println!(
                 "  [#{} | {} | {} | {} | {}{}] {}",
-                item.id, item.kind, loc, item.author, item.date, parent, item.text
+                escape_terminal_text(&item.id),
+                item.kind,
+                escape_terminal_text(&loc),
+                escape_terminal_text(&item.author),
+                escape_terminal_text(&item.date),
+                escape_terminal_text(&parent),
+                escape_terminal_text(&item.text)
             );
         }
     }
@@ -283,10 +331,18 @@ pub fn cmd_review_accept_with_part(
                 .para_idx
                 .map(|i| format!("p{i}"))
                 .unwrap_or_else(|| "doc".to_string());
-            println!("  [{}] ({p}): {} | {}", h.code, h.message, h.snippet);
+            println!(
+                "  [{}] ({p}): {} | {}",
+                h.code,
+                escape_terminal_text(&h.message),
+                escape_terminal_text(&h.snippet)
+            );
         }
         if let Some(sr) = save_rep {
-            println!("  -> Written to {}", sr.destination.display());
+            println!(
+                "  -> Written to {}",
+                escape_terminal_text(&sr.destination.display().to_string())
+            );
         }
     }
     Ok(())
@@ -391,10 +447,18 @@ pub fn cmd_review_reject_with_part(
                 .para_idx
                 .map(|i| format!("p{i}"))
                 .unwrap_or_else(|| "doc".to_string());
-            println!("  [{}] ({p}): {} | {}", h.code, h.message, h.snippet);
+            println!(
+                "  [{}] ({p}): {} | {}",
+                h.code,
+                escape_terminal_text(&h.message),
+                escape_terminal_text(&h.snippet)
+            );
         }
         if let Some(sr) = save_rep {
-            println!("  -> Written to {}", sr.destination.display());
+            println!(
+                "  -> Written to {}",
+                escape_terminal_text(&sr.destination.display().to_string())
+            );
         }
     }
     Ok(())
@@ -908,20 +972,35 @@ fn canonicalize_maybe_new(path: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
         return Ok(normalize_canonical_path(canon));
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+    let abs_like = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot determine current directory: {e}"))?
+            .join(path)
+    };
+    let mut existing = abs_like.as_path();
+    let mut tail_segments: Vec<&std::ffi::OsStr> = Vec::new();
+    while !existing.exists() {
+        let comp = existing
+            .file_name()
+            .ok_or_else(|| format!("cannot resolve output path '{}'", path.display()))?;
+        tail_segments.push(comp);
+        existing = existing
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("cannot resolve output directory for '{}'", path.display()))?;
+    }
+    let mut resolved = std::fs::canonicalize(existing).map_err(|e| {
         format!(
-            "cannot resolve output directory '{}': {e}",
-            parent.display()
+            "cannot resolve existing ancestor directory '{}': {e}",
+            existing.display()
         )
     })?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| format!("invalid path '{}'", path.display()))?;
-    Ok(normalize_canonical_path(canon_parent.join(file_name)))
+    for seg in tail_segments.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(normalize_canonical_path(resolved))
 }
 
 /// Produces a clean submission-ready `.docx` at `out_path` from a tracked/reviewed
@@ -931,13 +1010,26 @@ pub fn apply_review_export_clean(
     out_path: &Path,
     opts: &ExportCleanOptions,
 ) -> Result<ExportCleanReport, String> {
-    apply_review_export_clean_with_hashes(src_path, out_path, opts).map(|(rep, _)| rep)
+    apply_review_export_clean_with_commit(
+        src_path,
+        out_path,
+        opts,
+        CommitOptions {
+            dry_run: opts.dry_run,
+            word_sync: false,
+            session_backup: false,
+            expected_sha256: None,
+            diff: false,
+        },
+    )
+    .map(|(rep, _)| rep)
 }
 
-fn apply_review_export_clean_with_hashes(
+fn apply_review_export_clean_with_commit(
     src_path: &Path,
     out_path: &Path,
     opts: &ExportCleanOptions,
+    commit: CommitOptions,
 ) -> Result<(ExportCleanReport, WriteHashes), String> {
     let canon_src = normalize_canonical_path(
         std::fs::canonicalize(src_path)
@@ -978,7 +1070,7 @@ fn apply_review_export_clean_with_hashes(
             (p.starts_with("word/header") || p.starts_with("word/footer")) && p.ends_with(".xml")
         })
         .collect();
-    hf_parts.sort();
+    hf_parts.sort_by(|a, b| natural_part_sort_key(a).cmp(&natural_part_sort_key(b)));
     parts.extend(hf_parts);
 
     let mut report = ExportCleanReport {
@@ -1086,10 +1178,10 @@ fn apply_review_export_clean_with_hashes(
         false,
         CommitOptions {
             dry_run: opts.dry_run,
-            word_sync: false,
-            session_backup: false,
+            word_sync: commit.word_sync,
+            session_backup: commit.session_backup,
             expected_sha256: None,
-            diff: false,
+            diff: commit.diff,
         },
     )?;
     let hashes = WriteHashes::from_commit(out_path, opts.dry_run, save_rep.as_ref());
@@ -1115,9 +1207,9 @@ pub fn cmd_review_export_clean(
         strip_comments,
         normalize_review_colors,
         dry_run: commit.dry_run,
-        expected_sha256: commit.expected_sha256,
+        expected_sha256: commit.expected_sha256.clone(),
     };
-    let (rep, hashes) = apply_review_export_clean_with_hashes(src_path, out_path, &opts)?;
+    let (rep, hashes) = apply_review_export_clean_with_commit(src_path, out_path, &opts, commit)?;
 
     if json_out {
         emit_write_json_with_hashes(&rep, &hashes)?;
@@ -1130,10 +1222,10 @@ pub fn cmd_review_export_clean(
             rep.hidden_runs_stripped,
             rep.review_color_runs_cleaned,
             rep.remaining_review_color_runs,
-            rep.output
+            escape_terminal_text(&rep.output)
         );
         for w in &rep.warnings {
-            eprintln!("[wordx WARNING] {w}");
+            eprintln!("[wordx WARNING] {}", escape_terminal_text(w));
         }
     }
     Ok(())

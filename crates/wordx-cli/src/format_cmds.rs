@@ -38,7 +38,9 @@ use wordx_span::settings::{
 use crate::commands::{CommitOptions, commit_package, parse_range};
 use crate::doc_cmds::ensure_settings_part_registered;
 use crate::figure_cmds::enable_update_fields_in_settings;
-use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
+use crate::output::{
+    WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
+};
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_format_scope(
@@ -246,14 +248,20 @@ pub fn cmd_format_inspect_with_scope(
             println!(
                 "  [p{}] style={:?} align={:?} line={:?}({:?}) ind={:?} fonts={:?} sizes={:?} colors={:?}",
                 p.index,
-                p.style,
-                p.align,
+                p.style.as_deref().map(escape_terminal_text),
+                p.align.as_deref().map(escape_terminal_text),
                 p.line,
-                p.line_rule,
+                p.line_rule.as_deref().map(escape_terminal_text),
                 p.first_line,
-                p.fonts,
+                p.fonts
+                    .iter()
+                    .map(|f| escape_terminal_text(f))
+                    .collect::<Vec<_>>(),
                 p.sizes_pt,
                 p.colors
+                    .iter()
+                    .map(|c| escape_terminal_text(c))
+                    .collect::<Vec<_>>()
             );
         }
         if rep.paragraphs.len() > 30 {
@@ -509,7 +517,8 @@ pub fn cmd_format_text_with_scope(
         let (from, to) = parse_replace_font_spec(rf_spec)?;
         let has_if_match = commit.expected_sha256.is_some();
         let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-        let mut rep = apply_replace_font(&mut pkg, &from, &to, dry_run)?;
+        let mut rep = apply_replace_font(&mut pkg, &from, &to, dry_run && !commit.diff)?;
+        rep.dry_run = dry_run;
         let save_rep = if rep.parts_updated > 0 || output.is_some() || has_if_match {
             commit_package(&mut pkg, input, dest, false, commit)?
         } else {
@@ -522,18 +531,18 @@ pub fn cmd_format_text_with_scope(
         } else if let Some(ref d) = rep.destination {
             println!(
                 "[OK] Replaced font '{}' -> '{}' ({} element(s), {} attr(s) across {} part(s)) -> {}",
-                rep.from,
-                rep.to,
+                escape_terminal_text(&rep.from),
+                escape_terminal_text(&rep.to),
                 rep.total_replacements,
                 rep.total_attrs_updated,
                 rep.parts_updated,
-                d
+                escape_terminal_text(d)
             );
         } else if dry_run {
             println!(
                 "[DRY-RUN] Would replace font '{}' -> '{}' ({} element(s), {} attr(s) across {} part(s)).",
-                rep.from,
-                rep.to,
+                escape_terminal_text(&rep.from),
+                escape_terminal_text(&rep.to),
                 rep.total_replacements,
                 rep.total_attrs_updated,
                 rep.parts_updated
@@ -541,7 +550,7 @@ pub fn cmd_format_text_with_scope(
         } else {
             println!(
                 "[OK] Font '{}' not found (0 replacement(s), document unchanged).",
-                rep.from
+                escape_terminal_text(&rep.from)
             );
         }
         return Ok(());
@@ -1571,7 +1580,11 @@ pub fn cmd_format_styles(path: &Path, json_out: bool) -> Result<(), String> {
         for s in styles {
             println!(
                 "  [{}] type={} name={:?} basedOn={:?} default={}",
-                s.style_id, s.style_type, s.name, s.based_on, s.is_default
+                escape_terminal_text(&s.style_id),
+                escape_terminal_text(&s.style_type),
+                s.name.as_deref().map(escape_terminal_text),
+                s.based_on.as_deref().map(escape_terminal_text),
+                s.is_default
             );
         }
     }
@@ -1695,10 +1708,16 @@ pub fn cmd_format_fonts_clean(
     let dry_run = commit.dry_run;
     let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut staged_pkg = (dry_run && commit.diff).then(|| pkg.clone());
     let rep = apply_clean_unused_fonts(&mut pkg, dry_run)?;
     let changed = !rep.removed_fonts.is_empty() || rep.removed_rels > 0;
     let save_rep = if changed || output.is_some() || has_if_match {
-        commit_package(&mut pkg, input, dest, false, commit)?
+        if let Some(ref mut sp) = staged_pkg {
+            let _ = apply_clean_unused_fonts(sp, false)?;
+            commit_package(sp, input, dest, false, commit)?
+        } else {
+            commit_package(&mut pkg, input, dest, false, commit)?
+        }
     } else {
         None
     };
@@ -1759,7 +1778,7 @@ pub fn cmd_format_fonts(path: &Path, json_out: bool) -> Result<(), String> {
         for f in &rep.declared_fonts {
             println!(
                 "  - {} (embedded={}, doc={}, styles={}, embeds={})",
-                f.name,
+                escape_terminal_text(&f.name),
                 f.is_embedded,
                 f.used_in_document,
                 f.used_in_styles,
@@ -1769,11 +1788,14 @@ pub fn cmd_format_fonts(path: &Path, json_out: bool) -> Result<(), String> {
         if !rep.unembedded_non_standard_fonts.is_empty() {
             println!(
                 "Unembedded non-standard fonts: {}",
-                rep.unembedded_non_standard_fonts.join(", ")
+                escape_terminal_text(&rep.unembedded_non_standard_fonts.join(", "))
             );
         }
         if !rep.broken_embeds.is_empty() {
-            println!("Broken embeds: {}", rep.broken_embeds.join("; "));
+            println!(
+                "Broken embeds: {}",
+                escape_terminal_text(&rep.broken_embeds.join("; "))
+            );
         }
     }
     Ok(())
@@ -2511,10 +2533,20 @@ pub fn cmd_format_bib_style(
     let dry_run = commit.dry_run;
     let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut staged_pkg = (dry_run && commit.diff).then(|| pkg.clone());
     let full = apply_format_bib_style_full(&mut pkg, opts)?;
     let total_changed = full.total_changes();
     let save_rep = if total_changed > 0 || output.is_some() || has_if_match {
-        commit_package(&mut pkg, input, dest, false, commit)?
+        if let Some(ref mut sp) = staged_pkg {
+            let staged_opts = FormatBibStyleOptions {
+                dry_run: false,
+                ..opts.clone()
+            };
+            let _ = apply_format_bib_style_full(sp, &staged_opts)?;
+            commit_package(sp, input, dest, false, commit)?
+        } else {
+            commit_package(&mut pkg, input, dest, false, commit)?
+        }
     } else {
         None
     };
@@ -2585,10 +2617,21 @@ pub fn cmd_format_toc_styles(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut staged_pkg = (dry_run && commit.diff).then(|| pkg.clone());
     let rep = apply_format_toc_styles(&mut pkg, latin_font, cjk_font, levels, dry_run)?;
     let styles_updated = rep.updated_styles.len() + rep.created_styles.len();
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let save_rep = if styles_updated > 0 || output.is_some() || has_if_match {
+        if let Some(ref mut sp) = staged_pkg {
+            let _ = apply_format_toc_styles(sp, latin_font, cjk_font, levels, false)?;
+            commit_package(sp, input, dest, false, commit)?
+        } else {
+            commit_package(&mut pkg, input, dest, false, commit)?
+        }
+    } else {
+        None
+    };
 
     #[derive(Serialize)]
     struct TocStylesCliReport {
@@ -2658,9 +2701,20 @@ pub fn cmd_format_clean_outline(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut staged_pkg = (dry_run && commit.diff).then(|| pkg.clone());
     let rep = apply_format_clean_outline(&mut pkg, dry_run)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let save_rep = if rep.cleaned_count > 0 || output.is_some() || has_if_match {
+        if let Some(ref mut sp) = staged_pkg {
+            let _ = apply_format_clean_outline(sp, false)?;
+            commit_package(sp, input, dest, false, commit)?
+        } else {
+            commit_package(&mut pkg, input, dest, false, commit)?
+        }
+    } else {
+        None
+    };
 
     #[derive(Serialize)]
     struct CleanOutlineCliReport {
@@ -3236,7 +3290,7 @@ pub fn cmd_format_compat(
     let (updated_settings, mode_before, changed) =
         upgrade_compatibility_mode_in_settings(settings_xml.as_deref(), target_mode)
             .map_err(|e| e.to_string())?;
-    if !dry_run && changed {
+    if (!dry_run || commit.diff) && changed {
         pkg.set_part_string("word/settings.xml", &updated_settings);
         if !settings_existed {
             ensure_settings_part_registered(&mut pkg)?;

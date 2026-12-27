@@ -8,10 +8,9 @@ use wordx_review::edit::{ReplaceTextOptions, VertAlignWarning, edit_replace_text
 use wordx_review::{
     AlignKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
     LineSpacingSpec, MetaSetSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
-    ParaSelector, RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph,
-    edit_insert_paragraph, format_page, format_para, format_preset, format_text, normalize_color,
-    parse_font_size_pt, parse_length_twips, parse_pt_value, table_append_row, table_set_cell,
-    toggle_checkbox,
+    ParaSelector, RichMode, TextFormatSpec, edit_delete_paragraph, edit_insert_paragraph,
+    format_page, format_para, format_preset, format_text, normalize_color, parse_font_size_pt,
+    parse_length_twips, parse_pt_value, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::DocumentIndex;
 
@@ -26,8 +25,7 @@ use crate::commands::{
 };
 use crate::doc_cmds::{
     PreparedSplit, apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add,
-    apply_list_add, apply_meta_set_pkg, apply_sanitize, parse_custom_json_value,
-    parse_list_items_input, prepare_split,
+    apply_list_add, apply_meta_set_pkg, apply_sanitize, parse_custom_json_value, prepare_split,
 };
 use crate::edit_cmds::{apply_comments_add, apply_edit_append_md};
 use crate::figure_cmds::{
@@ -40,10 +38,9 @@ use crate::format_cmds::{
 };
 use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
 use crate::table_cmds::{
-    apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_insert_row,
-    apply_table_link, apply_table_merge, apply_table_props, apply_table_reorder, apply_table_split,
-    apply_table_style, apply_table_sync, apply_table_widths, build_table_props_spec,
-    parse_usize_list,
+    apply_eq_link, apply_eq_sync, apply_table_insert_row, apply_table_link, apply_table_merge,
+    apply_table_props, apply_table_reorder, apply_table_split, apply_table_style, apply_table_sync,
+    apply_table_widths, build_table_props_spec, parse_usize_list,
 };
 
 fn deserialize_opt_pt_value<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
@@ -194,6 +191,8 @@ pub enum BatchOp {
     AcceptAll {
         #[serde(default)]
         strip_comments: bool,
+        #[serde(default)]
+        part: Option<String>,
     },
     StripComments,
     UnlinkCitations {
@@ -446,6 +445,8 @@ pub enum BatchOp {
         row: usize,
         #[serde(default)]
         allow_citation_delete: bool,
+        #[serde(default)]
+        track: Option<bool>,
     },
     EqSync {
         #[serde(default)]
@@ -1110,19 +1111,20 @@ pub fn execute_batch_script(
                 cached_doc = None;
                 details.push(format!("checkbox '{label}'={checked} (p{})", rep.para_idx));
             }
-            BatchOp::AcceptAll { strip_comments } => {
-                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
-                let (updated, rep) = accept_all_revisions(doc_xml, idx)
-                    .map_err(|e| format!("op[{step_idx}] accept_all: {e}"))?;
-                pkg.set_part_string("word/document.xml", &updated);
+            BatchOp::AcceptAll {
+                strip_comments,
+                part,
+            } => {
+                let rep = crate::review_cmds::apply_review_accept_all_with_part(
+                    &mut pkg,
+                    strip_comments,
+                    part.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] accept_all: {e}"))?;
                 cached_doc = None;
-                let mut c_cnt = 0usize;
-                if strip_comments {
-                    c_cnt = strip_comments_from_package(&mut pkg)?;
-                }
                 details.push(format!(
                     "accept_all (ins={}, del={}, comments={})",
-                    rep.ins_unwrapped, rep.del_removed, c_cnt
+                    rep.ins_unwrapped, rep.del_removed, rep.comments_stripped
                 ));
             }
             BatchOp::StripComments => {
@@ -1629,9 +1631,19 @@ pub fn execute_batch_script(
                 table,
                 row,
                 allow_citation_delete,
+                track,
             } => {
-                apply_table_delete_row_with_opts(&mut pkg, table, row, allow_citation_delete)
-                    .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                crate::table_cmds::apply_table_delete_row_tracked(
+                    &mut pkg,
+                    table,
+                    row,
+                    allow_citation_delete,
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
                 cached_doc = None;
                 details.push(format!("table_delete_row t{table} row={row}"));
             }
@@ -1935,7 +1947,7 @@ pub fn execute_batch_script(
                 ));
             }
             BatchOp::ListAdd { kind, after, items } => {
-                let parsed = parse_list_items_input(&items, "|")
+                let parsed = crate::doc_cmds::parse_list_items_vec(&items)
                     .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
                 let (rep, _) = apply_list_add(&mut pkg, &kind, after.as_deref(), &parsed)
                     .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;

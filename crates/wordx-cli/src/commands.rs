@@ -43,6 +43,34 @@ use wordx_span::{
     scan_paragraphs_streaming, verify_well_formed_part_xml,
 };
 
+pub(crate) fn decode_attr_owned(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    wordx_span::decode_attr_value(attr)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
+pub(crate) fn natural_part_sort_key(path: &str) -> (u8, usize, &str) {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let kind = if base.starts_with("header") {
+        0
+    } else if base.starts_with("footer") {
+        1
+    } else {
+        2
+    };
+    let digits_start = base.find(|c: char| c.is_ascii_digit());
+    let num = digits_start
+        .and_then(|i| {
+            let digits: String = base[i..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<usize>().ok()
+        })
+        .unwrap_or(usize::MAX);
+    (kind, num, path)
+}
+
 pub fn resolve_part_path(part: Option<&str>) -> String {
     match part.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("body") | Some("document") => "word/document.xml".to_string(),
@@ -159,8 +187,8 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
-        if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc_rest}"));
+        if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", &raw[8..]));
         }
         if let Some(rest) = raw.strip_prefix(r"\\?\") {
             return PathBuf::from(rest);
@@ -252,14 +280,15 @@ pub(crate) fn detect_legacy_compatibility_mode(settings_xml: &str) -> Option<u32
                     let mut val_num: Option<u32> = None;
                     for attr in e.attributes().flatten() {
                         let local = attr.key.local_name();
+                        let val = decode_attr_owned(&attr);
                         match local.as_ref() {
                             "name" => {
-                                if attr.value.trim() == "compatibilityMode" {
+                                if val.trim() == "compatibilityMode" {
                                     is_compat_mode = true;
                                 }
                             }
                             "val" => {
-                                val_num = attr.value.trim().parse::<u32>().ok();
+                                val_num = val.trim().parse::<u32>().ok();
                             }
                             _ => {}
                         }
@@ -450,11 +479,12 @@ fn commit_package_with_bridge(
     if opts.diff {
         let diff_preview = build_package_diff_preview(input, pkg)?;
         if !diff_preview.is_empty() {
+            let escaped = crate::output::escape_terminal_multiline(&diff_preview);
             let json_active = std::env::args_os().any(|a| a == "--json");
             if json_active {
-                eprintln!("{diff_preview}");
+                eprintln!("{escaped}");
             } else {
-                println!("{diff_preview}");
+                println!("{escaped}");
             }
         }
     }
@@ -740,15 +770,18 @@ pub struct InspectReport {
 fn package_part_summary(pkg: &DocxPackage) -> (String, usize, usize, usize) {
     let sha256 = pkg.sha256_hex();
     let parts = pkg.part_names();
+    let parts_count = parts.iter().filter(|p| !p.ends_with('/')).count();
     let media_count = parts
         .iter()
-        .filter(|p| p.starts_with("word/media/"))
+        .filter(|p| p.starts_with("word/media/") && !p.ends_with('/'))
         .count();
     let headers_footers_count = parts
         .iter()
-        .filter(|p| p.starts_with("word/header") || p.starts_with("word/footer"))
+        .filter(|p| {
+            (p.starts_with("word/header") || p.starts_with("word/footer")) && !p.ends_with('/')
+        })
         .count();
-    (sha256, parts.len(), media_count, headers_footers_count)
+    (sha256, parts_count, media_count, headers_footers_count)
 }
 
 pub fn build_inspect_report_from_cached(
@@ -877,7 +910,10 @@ pub fn cmd_inspect(path: &Path, fast: bool, json_out: bool) -> Result<(), String
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
-        println!("File: {}", report.path);
+        println!(
+            "File: {}",
+            crate::output::escape_terminal_text(&report.path)
+        );
         println!("SHA-256: {}", report.sha256);
         println!(
             "Package: {} parts ({} media, {} headers/footers) | Namespaces: {} (mc:Ignorable {} prefixes, ok={})",
@@ -1166,7 +1202,7 @@ pub fn collect_searchable_parts(pkg: &DocxPackage) -> Vec<String> {
         .filter(|p| p.starts_with("word/header") && p.ends_with(".xml"))
         .cloned()
         .collect();
-    headers.sort();
+    headers.sort_by(|a, b| natural_part_sort_key(a).cmp(&natural_part_sort_key(b)));
     parts.extend(headers);
 
     let mut footers: Vec<String> = part_names
@@ -1174,7 +1210,7 @@ pub fn collect_searchable_parts(pkg: &DocxPackage) -> Vec<String> {
         .filter(|p| p.starts_with("word/footer") && p.ends_with(".xml"))
         .cloned()
         .collect();
-    footers.sort();
+    footers.sort_by(|a, b| natural_part_sort_key(a).cmp(&natural_part_sort_key(b)));
     parts.extend(footers);
 
     for tail in [
@@ -1665,14 +1701,19 @@ pub fn cmd_stats_with_opts(
             let sec_str = rep
                 .active_section
                 .as_deref()
-                .map(|s| format!("section={s}"))
+                .map(|s| format!("section={}", crate::output::escape_terminal_text(s)))
                 .unwrap_or_else(|| "section=(all)".to_string());
             let ex_p = rep.excluded_paragraphs.unwrap_or(0);
             let ex_w = rep.excluded_words.unwrap_or(0);
             let ex_secs = if rep.excluded_sections_matched.is_empty() {
                 String::new()
             } else {
-                format!(" [{}]", rep.excluded_sections_matched.join(", "))
+                let escaped_secs: Vec<String> = rep
+                    .excluded_sections_matched
+                    .iter()
+                    .map(|s| crate::output::escape_terminal_text(s).into_owned())
+                    .collect();
+                format!(" [{}]", escaped_secs.join(", "))
             };
             println!("Filter: {sec_str} | Excluded: {ex_p} paragraph(s), {ex_w} word(s){ex_secs}");
         }
@@ -1682,7 +1723,7 @@ pub fn cmd_stats_with_opts(
                 sec.level,
                 sec.start_p_idx,
                 sec.end_p_idx,
-                sec.heading,
+                crate::output::escape_terminal_text(&sec.heading),
                 sec.total_words_equivalent,
                 sec.en_words,
                 sec.cjk_chars,
@@ -1700,7 +1741,7 @@ pub fn cmd_stats_with_opts(
                 "{prefix} Synced docProps/app.xml stats{}",
                 rep.destination
                     .as_deref()
-                    .map(|d| format!(" -> {d}"))
+                    .map(|d| format!(" -> {}", crate::output::escape_terminal_text(d)))
                     .unwrap_or_default()
             );
         }
@@ -1719,19 +1760,33 @@ pub fn cmd_outline(path: &Path, part: Option<&str>, json_out: bool) -> Result<()
     } else {
         println!(
             "Outline ({}) — {} section(s), {} paragraph(s), {} table(s), {} figure(s):",
-            rep.part, rep.section_count, rep.total_paragraphs, rep.total_tables, rep.total_figures
+            crate::output::escape_terminal_text(&rep.part),
+            rep.section_count,
+            rep.total_paragraphs,
+            rep.total_tables,
+            rep.total_figures
         );
         for h in &rep.headings {
             let indent = "  ".repeat(usize::from(h.level.saturating_sub(1)));
-            let style = h.style.as_deref().unwrap_or("-");
+            let style = h
+                .style
+                .as_deref()
+                .map(|s| crate::output::escape_terminal_text(s).into_owned())
+                .unwrap_or_else(|| "-".to_string());
             let pid = h
                 .para_id
                 .as_deref()
-                .map(|id| format!(" paraId={id}"))
+                .map(|id| format!(" paraId={}", crate::output::escape_terminal_text(id)))
                 .unwrap_or_default();
             println!(
                 "{indent}[H{} p{}..p{} ({style}{pid})] {} (paras={}, tbl={}, fig={})",
-                h.level, h.p_idx, h.end_p_idx, h.text, h.para_count, h.table_count, h.figure_count
+                h.level,
+                h.p_idx,
+                h.end_p_idx,
+                crate::output::escape_terminal_text(&h.text),
+                h.para_count,
+                h.table_count,
+                h.figure_count
             );
         }
     }
@@ -1920,140 +1975,69 @@ fn collect_read_annotations(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_selected_read_paras_with_scope(
-    pkg: &DocxPackage,
-    doc_xml: &str,
-    idx: &DocumentIndex,
-    view: ReadView,
-    slice_opts: &ReadSliceOptions<'_>,
-    scope: &ScopeQuery,
-) -> Result<(Vec<ParaView>, usize, usize, bool), String> {
-    let mut eff_scope = scope.clone();
-    if let Some(p) = slice_opts.para {
-        eff_scope.paras.push(p.to_string());
-    }
-    if let Some(sec) = slice_opts.section.map(str::trim).filter(|s| !s.is_empty())
-        && eff_scope.section.is_none()
-    {
-        eff_scope.section = Some(sec.to_string());
-    }
-
-    if eff_scope.paras.is_empty()
-        && eff_scope.style.is_none()
-        && eff_scope.contains.is_none()
-        && !eff_scope.body_only
-        && !eff_scope.headings_only
-        && !eff_scope.tables_only
-    {
-        let merged_opts = ReadSliceOptions {
-            para: None,
-            range: slice_opts.range,
-            section: eff_scope.section.as_deref(),
-            inline_tables: slice_opts.inline_tables,
-            include_notes: slice_opts.include_notes,
-            include_comments: slice_opts.include_comments,
-        };
-        return resolve_unscoped_read_items(pkg, doc_xml, idx, view, &merged_opts);
-    }
-
-    let styles_xml = if pkg.has_part("word/styles.xml") {
-        Some(
-            pkg.read_part_string("word/styles.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let mut selected_indices = eff_scope
-        .resolve(doc_xml, styles_xml.as_deref(), idx)
-        .map_err(|e| e.to_string())?;
-    if let Some(r) = slice_opts.range {
-        let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
-        selected_indices.retain(|&i| i >= rs && i < re_excl);
-    }
-    let sp = selected_indices.first().copied().unwrap_or(0);
-    let ep = selected_indices
-        .last()
-        .map(|last| last.saturating_add(1))
-        .unwrap_or(0);
-    let paras: Vec<&ParagraphSpan> = selected_indices
-        .into_iter()
-        .map(|i| &idx.paragraphs[i])
-        .collect();
-    let items = collect_read_items_for_selected(pkg, doc_xml, view, slice_opts, paras)?;
-    Ok((items, sp, ep, true))
+enum ReadSlotKind<'a> {
+    Single(&'a ParagraphSpan),
+    TableRow(Vec<&'a ParagraphSpan>),
 }
 
-fn resolve_unscoped_read_items(
-    pkg: &DocxPackage,
-    doc_xml: &str,
-    idx: &DocumentIndex,
-    view: ReadView,
-    slice_opts: &ReadSliceOptions<'_>,
-) -> Result<(Vec<ParaView>, usize, usize, bool), String> {
-    let (selected_paras, start_p, end_p, is_discrete): (Vec<&ParagraphSpan>, usize, usize, bool) =
-        if let Some(para_spec) = slice_opts.para {
-            if slice_opts.range.is_some() || slice_opts.section.is_some() {
-                return Err("cannot combine --para with --range or --section".to_string());
-            }
-            let selected_indices = parse_para_scope(para_spec, idx)?;
-            let sp = selected_indices.first().copied().unwrap_or(0);
-            let ep = selected_indices
-                .last()
-                .map(|last| last.saturating_add(1))
-                .unwrap_or(0);
-            let paras = selected_indices
-                .into_iter()
-                .map(|i| &idx.paragraphs[i])
-                .collect();
-            (paras, sp, ep, true)
-        } else {
-            let (sp, ep) =
-                resolve_read_para_bounds(pkg, doc_xml, idx, slice_opts.range, slice_opts.section)?;
-            let paras = if sp < ep {
-                idx.paragraphs[sp..ep].iter().collect()
-            } else {
-                Vec::new()
-            };
-            (paras, sp, ep, false)
-        };
-    let items = collect_read_items_for_selected(pkg, doc_xml, view, slice_opts, selected_paras)?;
-    Ok((items, start_p, end_p, is_discrete))
+struct ReadSlot<'a> {
+    part_idx: usize,
+    para_index: usize,
+    kind: ReadSlotKind<'a>,
 }
 
-fn collect_read_items_for_selected(
-    pkg: &DocxPackage,
-    doc_xml: &str,
-    view: ReadView,
-    slice_opts: &ReadSliceOptions<'_>,
-    selected_paras: Vec<&ParagraphSpan>,
-) -> Result<Vec<ParaView>, String> {
-    let (notes_by_para, comments_by_para) = collect_read_annotations(
-        pkg,
-        doc_xml,
-        slice_opts.include_notes,
-        slice_opts.include_comments,
-    )?;
-    let mut logical_items: Vec<ParaView> = Vec::new();
-    let slice = selected_paras.as_slice();
+fn build_read_slots<'a>(
+    part_idx: usize,
+    selected_paras: &[&'a ParagraphSpan],
+    inline_tables: bool,
+) -> Vec<ReadSlot<'a>> {
+    let mut slots = Vec::new();
     let mut i = 0usize;
-    while i < slice.len() {
-        let p = slice[i];
-        if slice_opts.inline_tables
+    while i < selected_paras.len() {
+        let p = selected_paras[i];
+        if inline_tables
             && p.in_table
             && let (Some(t_idx), Some(r_idx)) = (p.table_idx, p.row_idx)
         {
             let group_start = i;
             let mut j = i + 1;
-            while j < slice.len() {
-                let q = slice[j];
+            while j < selected_paras.len() {
+                let q = selected_paras[j];
                 if q.in_table && q.table_idx == Some(t_idx) && q.row_idx == Some(r_idx) {
                     j += 1;
                 } else {
                     break;
                 }
             }
-            let row_paras = &slice[group_start..j];
+            slots.push(ReadSlot {
+                part_idx,
+                para_index: p.index,
+                kind: ReadSlotKind::TableRow(selected_paras[group_start..j].to_vec()),
+            });
+            i = j;
+        } else {
+            slots.push(ReadSlot {
+                part_idx,
+                para_index: p.index,
+                kind: ReadSlotKind::Single(p),
+            });
+            i += 1;
+        }
+    }
+    slots
+}
+
+fn render_read_slot(
+    slot: &ReadSlot<'_>,
+    part_name: Option<String>,
+    doc_xml: &str,
+    view: ReadView,
+    notes_by_para: &HashMap<usize, Vec<String>>,
+    comments_by_para: &HashMap<usize, Vec<String>>,
+) -> ParaView {
+    match &slot.kind {
+        ReadSlotKind::TableRow(row_paras) => {
+            let p = row_paras[0];
             let mut cells: Vec<(Option<usize>, Vec<String>)> = Vec::new();
             let mut row_notes = Vec::new();
             let mut row_comments = Vec::new();
@@ -2086,46 +2070,52 @@ fn collect_read_items_for_selected(
                 .into_iter()
                 .map(|(_, parts)| parts.join(" / "))
                 .collect();
-            logical_items.push(ParaView {
-                part: None,
+            ParaView {
+                part: part_name,
                 index: p.index,
                 para_id: p.para_id.clone(),
                 style: None,
                 in_table: true,
-                table_idx: Some(t_idx),
-                row_idx: Some(r_idx),
+                table_idx: p.table_idx,
+                row_idx: p.row_idx,
                 col_idx: None,
                 has_comments: row_has_comments,
                 text: format!("| {} |", cell_strs.join(" | ")),
                 notes: row_notes,
                 comments: row_comments,
-            });
-            i = j;
-        } else {
-            let rendered = render_paragraph_compact(p.span.slice(doc_xml), view);
-            logical_items.push(ParaView {
-                part: None,
-                index: p.index,
-                para_id: p.para_id.clone(),
-                style: p.style.clone(),
-                in_table: p.in_table,
-                table_idx: p.table_idx,
-                row_idx: p.row_idx,
-                col_idx: p.col_idx,
-                has_comments: p.has_comments,
-                text: rendered,
-                notes: notes_by_para.get(&p.index).cloned().unwrap_or_default(),
-                comments: comments_by_para.get(&p.index).cloned().unwrap_or_default(),
-            });
-            i += 1;
+            }
         }
+        ReadSlotKind::Single(p) => ParaView {
+            part: part_name,
+            index: p.index,
+            para_id: p.para_id.clone(),
+            style: p.style.clone(),
+            in_table: p.in_table,
+            table_idx: p.table_idx,
+            row_idx: p.row_idx,
+            col_idx: p.col_idx,
+            has_comments: p.has_comments,
+            text: render_paragraph_compact(p.span.slice(doc_xml), view),
+            notes: notes_by_para.get(&p.index).cloned().unwrap_or_default(),
+            comments: comments_by_para.get(&p.index).cloned().unwrap_or_default(),
+        },
     }
-    Ok(logical_items)
+}
+
+struct PartReadContext<'a> {
+    part_name: Option<String>,
+    xml: &'a str,
+    include_notes: bool,
+    include_comments: bool,
+    annotations: Option<(HashMap<usize, Vec<String>>, HashMap<usize, Vec<String>>)>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paginate_read_items(
-    logical_items: Vec<ParaView>,
+fn paginate_read_slots(
+    pkg: &DocxPackage,
+    parts: &mut [PartReadContext<'_>],
+    slots: &[ReadSlot<'_>],
+    view: ReadView,
     start_p: usize,
     end_p: usize,
     is_discrete: bool,
@@ -2133,7 +2123,7 @@ fn paginate_read_items(
     offset: Option<usize>,
     max_chars: Option<usize>,
     max_json_bytes: Option<usize>,
-) -> PaginatedResult<ParaView> {
+) -> Result<PaginatedResult<ParaView>, String> {
     let paginated =
         limit.is_some() || offset.is_some() || max_chars.is_some() || max_json_bytes.is_some();
     let eff_offset = offset.unwrap_or(0);
@@ -2142,33 +2132,59 @@ fn paginate_read_items(
     let eff_max_json_bytes = max_json_bytes.unwrap_or(usize::MAX);
     let reported_max_bytes = max_json_bytes.or(max_chars).unwrap_or(0);
 
-    let logical_total = logical_items.len();
-    let next_para_at_offset: Vec<usize> = logical_items.iter().map(|it| it.index).collect();
+    let logical_total = slots.len();
     let mut out_items = Vec::new();
     let mut chars_used = 0usize;
     let mut bytes_used = 0usize;
     let mut has_more = false;
-    for item in logical_items.into_iter().skip(eff_offset) {
-        let item_chars = item.text.chars().count();
-        let item_bytes = if max_json_bytes.is_some() {
-            serde_json::to_string(&item)
-                .map(|s| s.len() + 1)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        if paginated
-            && !out_items.is_empty()
-            && (out_items.len() >= eff_limit
-                || chars_used + item_chars > eff_max_chars
-                || bytes_used + item_bytes > eff_max_json_bytes)
-        {
-            has_more = true;
-            break;
+
+    if !paginated || eff_limit > 0 {
+        for slot in slots.iter().skip(eff_offset) {
+            if paginated && out_items.len() >= eff_limit {
+                has_more = true;
+                break;
+            }
+            let pctx = &mut parts[slot.part_idx];
+            if pctx.annotations.is_none() {
+                pctx.annotations = Some(collect_read_annotations(
+                    pkg,
+                    pctx.xml,
+                    pctx.include_notes,
+                    pctx.include_comments,
+                )?);
+            }
+            let (notes_by_para, comments_by_para) = pctx
+                .annotations
+                .as_ref()
+                .ok_or_else(|| "missing annotations cache".to_string())?;
+            let item = render_read_slot(
+                slot,
+                pctx.part_name.clone(),
+                pctx.xml,
+                view,
+                notes_by_para,
+                comments_by_para,
+            );
+            let item_chars = item.text.chars().count();
+            let item_bytes = if max_json_bytes.is_some() {
+                serde_json::to_string(&item)
+                    .map(|s| s.len() + 1)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if paginated
+                && !out_items.is_empty()
+                && (chars_used + item_chars > eff_max_chars
+                    || bytes_used + item_bytes > eff_max_json_bytes)
+            {
+                has_more = true;
+                break;
+            }
+            chars_used += item_chars;
+            bytes_used += item_bytes;
+            out_items.push(item);
         }
-        chars_used += item_chars;
-        bytes_used += item_bytes;
-        out_items.push(item);
     }
     if paginated && !has_more && eff_offset + out_items.len() < logical_total {
         has_more = true;
@@ -2182,7 +2198,7 @@ fn paginate_read_items(
         None
     } else {
         next_offset.and_then(|no| {
-            let next_p = next_para_at_offset.get(no).copied()?;
+            let next_p = slots.get(no).map(|s| s.para_index)?;
             let abs_last = end_p.saturating_sub(1);
             if next_p <= abs_last && next_p >= start_p {
                 Some(format!("p{next_p}..p{abs_last}"))
@@ -2191,7 +2207,7 @@ fn paginate_read_items(
             }
         })
     };
-    PaginatedResult {
+    Ok(PaginatedResult {
         total: logical_total,
         returned: out_items.len(),
         offset: eff_offset,
@@ -2202,7 +2218,82 @@ fn paginate_read_items(
         next_offset,
         next_range,
         items: out_items,
+    })
+}
+
+fn select_para_spans_single_part<'a>(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    idx: &'a DocumentIndex,
+    slice_opts: &ReadSliceOptions<'_>,
+    scope: &ScopeQuery,
+) -> Result<(Vec<&'a ParagraphSpan>, usize, usize, bool), String> {
+    let mut eff_scope = scope.clone();
+    if let Some(p) = slice_opts.para {
+        eff_scope.paras.push(p.to_string());
     }
+    if let Some(sec) = slice_opts.section.map(str::trim).filter(|s| !s.is_empty())
+        && eff_scope.section.is_none()
+    {
+        eff_scope.section = Some(sec.to_string());
+    }
+
+    if eff_scope.paras.is_empty()
+        && eff_scope.style.is_none()
+        && eff_scope.contains.is_none()
+        && !eff_scope.body_only
+        && !eff_scope.headings_only
+        && !eff_scope.tables_only
+    {
+        if let Some(para_spec) = slice_opts.para {
+            if slice_opts.range.is_some() || slice_opts.section.is_some() {
+                return Err("cannot combine --para with --range or --section".to_string());
+            }
+            let selected_indices = parse_para_scope(para_spec, idx)?;
+            let sp = selected_indices.first().copied().unwrap_or(0);
+            let ep = selected_indices
+                .last()
+                .map(|last| last.saturating_add(1))
+                .unwrap_or(0);
+            let paras = selected_indices
+                .into_iter()
+                .map(|i| &idx.paragraphs[i])
+                .collect();
+            return Ok((paras, sp, ep, true));
+        }
+        let (sp, ep) = resolve_read_para_bounds(
+            pkg,
+            doc_xml,
+            idx,
+            slice_opts.range,
+            eff_scope.section.as_deref(),
+        )?;
+        let paras = if sp < ep {
+            idx.paragraphs[sp..ep].iter().collect()
+        } else {
+            Vec::new()
+        };
+        return Ok((paras, sp, ep, false));
+    }
+
+    let mut selected_indices = eff_scope
+        .resolve(doc_xml, styles_xml, idx)
+        .map_err(|e| e.to_string())?;
+    if let Some(r) = slice_opts.range {
+        let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
+        selected_indices.retain(|&i| i >= rs && i < re_excl);
+    }
+    let sp = selected_indices.first().copied().unwrap_or(0);
+    let ep = selected_indices
+        .last()
+        .map(|last| last.saturating_add(1))
+        .unwrap_or(0);
+    let paras: Vec<&ParagraphSpan> = selected_indices
+        .into_iter()
+        .map(|i| &idx.paragraphs[i])
+        .collect();
+    Ok((paras, sp, ep, true))
 }
 
 #[cfg(test)]
@@ -2218,19 +2309,18 @@ pub fn build_read_page(
     max_chars: Option<usize>,
     max_json_bytes: Option<usize>,
 ) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
-    let (logical_items, start_p, end_p, is_discrete) =
-        resolve_unscoped_read_items(pkg, doc_xml, idx, view, slice_opts)?;
-    let page = paginate_read_items(
-        logical_items,
-        start_p,
-        end_p,
-        is_discrete,
+    build_read_page_with_scope(
+        pkg,
+        doc_xml,
+        idx,
+        view,
+        slice_opts,
+        &ScopeQuery::default(),
         limit,
         offset,
         max_chars,
         max_json_bytes,
-    );
-    Ok((page, start_p, end_p))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2246,10 +2336,29 @@ pub fn build_read_page_with_scope(
     max_chars: Option<usize>,
     max_json_bytes: Option<usize>,
 ) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
-    let (logical_items, start_p, end_p, is_discrete) =
-        resolve_selected_read_paras_with_scope(pkg, doc_xml, idx, view, slice_opts, scope)?;
-    let page = paginate_read_items(
-        logical_items,
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (selected_paras, start_p, end_p, is_discrete) =
+        select_para_spans_single_part(pkg, doc_xml, styles_xml.as_deref(), idx, slice_opts, scope)?;
+    let slots = build_read_slots(0, &selected_paras, slice_opts.inline_tables);
+    let mut parts = [PartReadContext {
+        part_name: None,
+        xml: doc_xml,
+        include_notes: slice_opts.include_notes,
+        include_comments: slice_opts.include_comments,
+        annotations: None,
+    }];
+    let page = paginate_read_slots(
+        pkg,
+        &mut parts,
+        &slots,
+        view,
         start_p,
         end_p,
         is_discrete,
@@ -2257,8 +2366,87 @@ pub fn build_read_page_with_scope(
         offset,
         max_chars,
         max_json_bytes,
-    );
+    )?;
     Ok((page, start_p, end_p))
+}
+
+fn is_selector_miss_error(err: &str) -> bool {
+    err.contains("not found")
+        || err.contains("no paragraph found")
+        || err.contains("no bookmark found")
+        || err.contains("no heading matching")
+        || err.contains("out of range")
+}
+
+fn split_para_selector_tokens(
+    slice_para: Option<&str>,
+    scope_paras: &[String],
+) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    for raw in scope_paras.iter().map(String::as_str).chain(slice_para) {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            return Err(
+                "invalid --para '' (expected pN, pA,pB, pA-pB, pA..pB, id:HEX, or bm:NAME)"
+                    .to_string(),
+            );
+        }
+        for part in clean.split(',') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                return Err(format!("invalid empty selector in --para '{raw}'"));
+            }
+            tokens.push(tok.to_string());
+        }
+    }
+    Ok(tokens)
+}
+
+fn resolve_all_parts_para_indices(
+    part_xml: &str,
+    styles_xml: Option<&str>,
+    p_idx: &DocumentIndex,
+    para_tokens: &[String],
+    base_scope: &ScopeQuery,
+) -> Result<(Vec<usize>, Option<String>), String> {
+    if para_tokens.is_empty() {
+        let mut s = base_scope.clone();
+        s.paras.clear();
+        return match s.resolve(part_xml, styles_xml, p_idx) {
+            Ok(indices) => Ok((indices, None)),
+            Err(e) => {
+                let msg = e.to_string();
+                if is_selector_miss_error(&msg) {
+                    Ok((Vec::new(), Some(msg)))
+                } else {
+                    Err(msg)
+                }
+            }
+        };
+    }
+
+    let mut matched = BTreeSet::new();
+    let mut first_miss: Option<String> = None;
+    for tok in para_tokens {
+        let mut tok_scope = base_scope.clone();
+        tok_scope.paras = vec![tok.clone()];
+        match tok_scope.resolve(part_xml, styles_xml, p_idx) {
+            Ok(indices) => {
+                matched.extend(indices);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if is_selector_miss_error(&msg) {
+                    if first_miss.is_none() {
+                        first_miss = Some(msg);
+                    }
+                } else {
+                    return Err(msg);
+                }
+            }
+        }
+    }
+    Ok((matched.into_iter().collect(), first_miss))
 }
 
 /// Reads and paginates all OOXML story parts (`body`, `header*`, `footer*`,
@@ -2274,69 +2462,98 @@ pub fn build_read_all_parts_page(
     max_chars: Option<usize>,
     max_json_bytes: Option<usize>,
 ) -> Result<PaginatedResult<ParaView>, String> {
-    let parts = collect_searchable_parts(pkg);
-    let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-    let loaded = pkg
-        .read_parts_batch_strings(&part_refs)
-        .map_err(|e| e.to_string())?;
-    let has_section = slice_opts
-        .section
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-        || scope
+    if slice_opts.range.is_some() {
+        let _ = parse_range(slice_opts.range, usize::MAX)?;
+    }
+    let para_tokens = split_para_selector_tokens(slice_opts.para, &scope.paras)?;
+    let mut base_scope = scope.clone();
+    if let Some(sec) = slice_opts.section.map(str::trim).filter(|s| !s.is_empty())
+        && base_scope.section.is_none()
+    {
+        base_scope.section = Some(sec.to_string());
+    }
+    let has_explicit_selector = !para_tokens.is_empty()
+        || base_scope
             .section
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
 
-    let mut combined: Vec<ParaView> = Vec::new();
-    let mut matched_any_section = false;
-    let mut first_section_err: Option<String> = None;
+    let parts = collect_searchable_parts(pkg);
+    let mut batch_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    if pkg.has_part("word/styles.xml") {
+        batch_refs.push("word/styles.xml");
+    }
+    let loaded = pkg
+        .read_parts_batch_strings(&batch_refs)
+        .map_err(|e| e.to_string())?;
+    let styles_xml = loaded.get("word/styles.xml").map(String::as_str);
 
+    let mut part_indices: Vec<(String, DocumentIndex)> = Vec::new();
     for part_name in &parts {
         let Some(part_xml) = loaded.get(part_name) else {
             continue;
         };
         let p_idx = DocumentIndex::parse(part_xml).map_err(|e| e.to_string())?;
-        let is_body = part_name == "word/document.xml";
-        let part_opts = ReadSliceOptions {
-            para: slice_opts.para,
-            range: slice_opts.range,
-            section: slice_opts.section,
-            inline_tables: slice_opts.inline_tables,
-            include_notes: slice_opts.include_notes && is_body,
-            include_comments: slice_opts.include_comments && is_body,
-        };
-        match resolve_selected_read_paras_with_scope(pkg, part_xml, &p_idx, view, &part_opts, scope)
-        {
-            Ok((mut items, _, _, _)) => {
-                matched_any_section = true;
-                for it in &mut items {
-                    it.part = Some(part_name.clone());
-                }
-                combined.extend(items);
-            }
-            Err(err)
-                if has_section
-                    && (err.contains("not found") || err.contains("no heading matching")) =>
-            {
-                if first_section_err.is_none() {
-                    first_section_err = Some(err);
-                }
-            }
-            Err(err) => return Err(err),
-        }
+        part_indices.push((part_name.clone(), p_idx));
     }
 
-    if has_section
-        && !matched_any_section
-        && let Some(err) = first_section_err
+    let mut part_contexts: Vec<PartReadContext<'_>> = Vec::with_capacity(part_indices.len());
+    let mut all_slots: Vec<ReadSlot<'_>> = Vec::new();
+    let mut matched_any_selector = false;
+    let mut first_selector_err: Option<String> = None;
+
+    for (part_name, p_idx) in &part_indices {
+        let Some(part_xml) = loaded.get(part_name) else {
+            continue;
+        };
+        let is_body = part_name == "word/document.xml";
+        let (indices, miss_err) =
+            resolve_all_parts_para_indices(part_xml, styles_xml, p_idx, &para_tokens, &base_scope)?;
+        if let Some(err) = miss_err
+            && first_selector_err.is_none()
+        {
+            first_selector_err = Some(err);
+        }
+        if !indices.is_empty() {
+            matched_any_selector = true;
+        }
+        let part_slot_idx = part_contexts.len();
+        part_contexts.push(PartReadContext {
+            part_name: Some(part_name.clone()),
+            xml: part_xml.as_str(),
+            include_notes: slice_opts.include_notes && is_body,
+            include_comments: slice_opts.include_comments && is_body,
+            annotations: None,
+        });
+        let selected_paras: Vec<&ParagraphSpan> =
+            indices.into_iter().map(|i| &p_idx.paragraphs[i]).collect();
+        all_slots.extend(build_read_slots(
+            part_slot_idx,
+            &selected_paras,
+            slice_opts.inline_tables,
+        ));
+    }
+
+    if has_explicit_selector
+        && !matched_any_selector
+        && let Some(err) = first_selector_err
     {
         return Err(err);
     }
 
-    Ok(paginate_read_items(
-        combined,
+    let ranged_slots = if let Some(r) = slice_opts.range {
+        let (rs, re_excl) = parse_range(Some(r), all_slots.len())?;
+        &all_slots[rs..re_excl]
+    } else {
+        all_slots.as_slice()
+    };
+
+    paginate_read_slots(
+        pkg,
+        &mut part_contexts,
+        ranged_slots,
+        view,
         0,
         0,
         true,
@@ -2344,7 +2561,7 @@ pub fn build_read_all_parts_page(
         offset,
         max_chars,
         max_json_bytes,
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -2439,25 +2656,29 @@ pub fn cmd_read_with_scope(
                     {
                         return Ok(());
                     }
-                    if !crate::output::write_stdout_line(&format!("## [{p_name}]"))
-                        .map_err(|e| format!("stdout write error: {e}"))?
+                    if !crate::output::write_stdout_line(&format!(
+                        "## [{}]",
+                        crate::output::escape_terminal_text(p_name)
+                    ))
+                    .map_err(|e| format!("stdout write error: {e}"))?
                     {
                         return Ok(());
                     }
                     current_part = Some(p_name);
                 }
+                let safe_text = crate::output::escape_terminal_multiline(&item.text);
                 let line = if slice_opts.inline_tables && item.in_table && item.col_idx.is_none() {
                     let t_idx = item.table_idx.unwrap_or(0);
                     let r_idx = item.row_idx.unwrap_or(0);
-                    format!("[p{} [tbl{}:r{}]] {}", item.index, t_idx, r_idx, item.text)
+                    format!("[p{} [tbl{}:r{}]] {}", item.index, t_idx, r_idx, safe_text)
                 } else {
                     let style_tag = item
                         .style
                         .as_deref()
-                        .map(|s| format!(" ({s})"))
+                        .map(|s| format!(" ({})", crate::output::escape_terminal_text(s)))
                         .unwrap_or_default();
                     let tbl_tag = if item.in_table { " [tbl]" } else { "" };
-                    format!("[p{}{}{}] {}", item.index, style_tag, tbl_tag, item.text)
+                    format!("[p{}{}{}] {}", item.index, style_tag, tbl_tag, safe_text)
                 };
                 if !crate::output::write_stdout_line(&line)
                     .map_err(|e| format!("stdout write error: {e}"))?
@@ -2465,15 +2686,21 @@ pub fn cmd_read_with_scope(
                     return Ok(());
                 }
                 for n in &item.notes {
-                    if !crate::output::write_stdout_line(&format!("  {n}"))
-                        .map_err(|e| format!("stdout write error: {e}"))?
+                    if !crate::output::write_stdout_line(&format!(
+                        "  {}",
+                        crate::output::escape_terminal_multiline(n)
+                    ))
+                    .map_err(|e| format!("stdout write error: {e}"))?
                     {
                         return Ok(());
                     }
                 }
                 for c in &item.comments {
-                    if !crate::output::write_stdout_line(&format!("  {c}"))
-                        .map_err(|e| format!("stdout write error: {e}"))?
+                    if !crate::output::write_stdout_line(&format!(
+                        "  {}",
+                        crate::output::escape_terminal_multiline(c)
+                    ))
+                    .map_err(|e| format!("stdout write error: {e}"))?
                     {
                         return Ok(());
                     }
@@ -2555,10 +2782,20 @@ pub fn parse_range(range: Option<&str>, total: usize) -> Result<(usize, usize), 
     }
 }
 
+#[derive(Clone, Copy)]
+enum MarkupTarget {
+    Out,
+    FieldDisp,
+    SimpleField(usize),
+    Suppressed,
+}
+
 struct CompactParaCursor {
     view: ReadView,
     ins_depth: usize,
     del_depth: usize,
+    move_from_depth: usize,
+    move_to_depth: usize,
     ppr_depth: usize,
     run_depth: usize,
     rpr_depth: usize,
@@ -2569,14 +2806,60 @@ struct CompactParaCursor {
     run_fld_end: bool,
     out: String,
     field_disp: String,
+    simple_fields: Vec<(String, String, bool)>,
+    markup_stack: Vec<MarkupTarget>,
+}
+
+fn format_compact_field_marker(field_instr: &str, field_disp: &str) -> String {
+    match classify_instr(field_instr) {
+        CitationKind::ZoteroItem => {
+            let (_, keys) = extract_zotero_metadata(field_instr);
+            if keys.is_empty() {
+                format!("[@zot|{}]", field_disp.trim())
+            } else {
+                format!("[@zot:{}|{}]", keys.join(","), field_disp.trim())
+            }
+        }
+        CitationKind::ZoteroBibl => "[@zot:BIBLIOGRAPHY]".to_string(),
+        CitationKind::EndNoteCite => format!("[@en|{}]", field_disp.trim()),
+        CitationKind::EndNoteReflist => "[@en:BIBLIOGRAPHY]".to_string(),
+        CitationKind::MendeleyLegacy | CitationKind::MendeleySdt => {
+            format!("[@mendeley|{}]", field_disp.trim())
+        }
+        CitationKind::NoteExpressRef => format!("[@ne|{}]", field_disp.trim()),
+        CitationKind::NoteExpressBib => "[@ne:BIBLIOGRAPHY]".to_string(),
+        CitationKind::WordBuiltIn => format!("[@cite|{}]", field_disp.trim()),
+        CitationKind::OtherField => field_disp.to_string(),
+    }
 }
 
 impl CompactParaCursor {
     fn is_visible(&self) -> bool {
         match self.view {
-            ReadView::Final => self.del_depth == 0,
-            ReadView::Original => self.ins_depth == 0,
+            ReadView::Final => self.del_depth == 0 && self.move_from_depth == 0,
+            ReadView::Original => self.ins_depth == 0 && self.move_to_depth == 0,
             ReadView::Markup => true,
+        }
+    }
+
+    #[inline]
+    fn push_visible_str(&mut self, s: &str) {
+        if !self.is_visible() {
+            return;
+        }
+        self.push_field_or_out(s);
+    }
+
+    #[inline]
+    fn push_field_or_out(&mut self, s: &str) {
+        if self.field_depth > 0 && self.field_after_sep {
+            self.field_disp.push_str(s);
+        } else if self.field_depth == 0 {
+            if let Some((_, disp, _)) = self.simple_fields.last_mut() {
+                disp.push_str(s);
+            } else {
+                self.out.push_str(s);
+            }
         }
     }
 
@@ -2588,7 +2871,54 @@ impl CompactParaCursor {
         if self.field_depth > 0 && self.field_after_sep {
             self.field_disp.push(ch);
         } else if self.field_depth == 0 {
-            self.out.push(ch);
+            if let Some((_, disp, _)) = self.simple_fields.last_mut() {
+                disp.push(ch);
+            } else {
+                self.out.push(ch);
+            }
+        }
+    }
+
+    fn push_markup_open(&mut self, tok: &str) {
+        if self.view != ReadView::Markup {
+            self.markup_stack.push(MarkupTarget::Suppressed);
+            return;
+        }
+        if self.field_depth > 0 {
+            if self.field_after_sep {
+                self.field_disp.push_str(tok);
+                self.markup_stack.push(MarkupTarget::FieldDisp);
+            } else {
+                self.markup_stack.push(MarkupTarget::Suppressed);
+            }
+        } else if !self.simple_fields.is_empty() {
+            let idx = self.simple_fields.len() - 1;
+            self.simple_fields[idx].1.push_str(tok);
+            self.markup_stack.push(MarkupTarget::SimpleField(idx));
+        } else {
+            self.out.push_str(tok);
+            self.markup_stack.push(MarkupTarget::Out);
+        }
+    }
+
+    fn push_markup_close(&mut self, tok: &str) {
+        let Some(target) = self.markup_stack.pop() else {
+            return;
+        };
+        if self.view != ReadView::Markup {
+            return;
+        }
+        match target {
+            MarkupTarget::Out => self.out.push_str(tok),
+            MarkupTarget::FieldDisp => self.field_disp.push_str(tok),
+            MarkupTarget::SimpleField(idx) => {
+                if let Some((_, disp, _)) = self.simple_fields.get_mut(idx) {
+                    disp.push_str(tok);
+                } else {
+                    self.out.push_str(tok);
+                }
+            }
+            MarkupTarget::Suppressed => {}
         }
     }
 
@@ -2610,7 +2940,8 @@ impl CompactParaCursor {
             "w:fldChar" => {
                 for a in e.attributes().flatten() {
                     if a.key.as_ref() == "w:fldCharType" {
-                        match a.value.as_ref() {
+                        let val = decode_attr_owned(&a);
+                        match val.as_str() {
                             "begin" => self.run_fld_begin = true,
                             "separate" => self.run_fld_sep = true,
                             "end" => self.run_fld_end = true,
@@ -2632,6 +2963,8 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
         view,
         ins_depth: 0,
         del_depth: 0,
+        move_from_depth: 0,
+        move_to_depth: 0,
         ppr_depth: 0,
         run_depth: 0,
         rpr_depth: 0,
@@ -2642,18 +2975,22 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
         run_fld_end: false,
         out: String::new(),
         field_disp: String::new(),
+        simple_fields: Vec::new(),
+        markup_stack: Vec::new(),
     };
     let mut fallback_depth = 0usize;
     let mut txbx_depth = 0usize;
+    let mut drawing_depth = 0usize;
     let mut in_wt = false;
     let mut in_del_text = false;
     let mut in_instr = false;
-    let mut in_drawing = false;
+    let mut in_del_instr = false;
 
     let mut math_depth = 0usize;
     let mut math_start = 0usize;
     let mut math_is_display = false;
     let mut field_instr = String::new();
+    let mut field_begin_del_depth = 0usize;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -2671,6 +3008,13 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     continue;
                 }
                 if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:drawing" {
+                    drawing_depth += 1;
+                    continue;
+                }
+                if drawing_depth > 0 {
                     continue;
                 }
                 if qn.as_ref() == "w:txbxContent" {
@@ -2697,20 +3041,33 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         math_start = ev_start;
                         math_is_display = false;
                     }
-                    "w:drawing" => in_drawing = true,
                     "w:pPr" => cur.ppr_depth += 1,
                     "w:rPr" => cur.rpr_depth += 1,
-                    "w:ins" => {
+                    "w:ins" if cur.ppr_depth == 0 => {
                         cur.ins_depth += 1;
-                        if cur.view == ReadView::Markup {
-                            cur.out.push_str("{+");
-                        }
+                        cur.push_markup_open("{+");
                     }
-                    "w:del" => {
+                    "w:moveTo" if cur.ppr_depth == 0 => {
+                        cur.move_to_depth += 1;
+                        cur.push_markup_open("{+");
+                    }
+                    "w:del" if cur.ppr_depth == 0 => {
                         cur.del_depth += 1;
-                        if cur.view == ReadView::Markup {
-                            cur.out.push_str("{-");
-                        }
+                        cur.push_markup_open("{-");
+                    }
+                    "w:moveFrom" if cur.ppr_depth == 0 => {
+                        cur.move_from_depth += 1;
+                        cur.push_markup_open("{-");
+                    }
+                    "w:fldSimple" if cur.ppr_depth == 0 => {
+                        let instr = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "w:instr")
+                            .map(|a| decode_attr_owned(&a))
+                            .unwrap_or_default();
+                        let vis = cur.is_visible();
+                        cur.simple_fields.push((instr, String::new(), vis));
                     }
                     "w:r" => {
                         cur.run_depth += 1;
@@ -2721,17 +3078,35 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     "w:t" => in_wt = true,
                     "w:delText" => in_del_text = true,
                     "w:instrText" => in_instr = true,
+                    "w:delInstrText" => in_del_instr = true,
                     _ => cur.handle_inline_elem(e),
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0 || txbx_depth > 0 || math_depth > 0 || in_drawing {
+                if fallback_depth > 0 || drawing_depth > 0 || txbx_depth > 0 || math_depth > 0 {
                     continue;
                 }
-                cur.handle_inline_elem(e);
+                match e.name().as_ref() {
+                    "w:drawing" => cur.push_visible_str("[Figure]"),
+                    "w:fldSimple" if cur.ppr_depth == 0 => {
+                        if cur.is_visible() {
+                            let instr = e
+                                .attributes()
+                                .flatten()
+                                .find(|a| a.key.as_ref() == "w:instr")
+                                .map(|a| decode_attr_owned(&a))
+                                .unwrap_or_default();
+                            let marker = format_compact_field_marker(&instr, "");
+                            if !marker.is_empty() {
+                                cur.push_field_or_out(&marker);
+                            }
+                        }
+                    }
+                    _ => cur.handle_inline_elem(e),
+                }
             }
             Event::Text(_) | Event::GeneralRef(_) => {
-                if fallback_depth > 0 || txbx_depth > 0 || math_depth > 0 || in_drawing {
+                if fallback_depth > 0 || drawing_depth > 0 || txbx_depth > 0 || math_depth > 0 {
                     continue;
                 }
                 let t = match event {
@@ -2743,18 +3118,29 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     _ => unreachable!(),
                 };
                 if in_instr && cur.field_depth > 0 {
-                    field_instr.push_str(&t);
-                    continue;
-                }
-                if !cur.is_visible() {
-                    continue;
-                }
-                if (in_wt && cur.del_depth == 0) || (in_del_text && cur.del_depth > 0) {
-                    if cur.field_depth > 0 && cur.field_after_sep {
-                        cur.field_disp.push_str(&t);
-                    } else if cur.field_depth == 0 {
-                        cur.out.push_str(&t);
+                    if !cur.field_after_sep && cur.is_visible() {
+                        field_instr.push_str(&t);
                     }
+                    continue;
+                }
+                if in_del_instr && cur.field_depth > 0 {
+                    if !cur.field_after_sep
+                        && cur.view != ReadView::Final
+                        && ((cur.view == ReadView::Original
+                            && cur.ins_depth == 0
+                            && cur.move_to_depth == 0)
+                            || (cur.view == ReadView::Markup && field_begin_del_depth > 0))
+                    {
+                        field_instr.push_str(&t);
+                    }
+                    continue;
+                }
+                if in_del_text && cur.del_depth > 0 {
+                    if cur.view != ReadView::Final {
+                        cur.push_field_or_out(&t);
+                    }
+                } else if in_wt && cur.del_depth == 0 && cur.is_visible() {
+                    cur.push_field_or_out(&t);
                 }
             }
             Event::End(ref e) => {
@@ -2764,6 +3150,16 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     continue;
                 }
                 if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:drawing" {
+                    drawing_depth = drawing_depth.saturating_sub(1);
+                    if drawing_depth == 0 {
+                        cur.push_visible_str("[Figure]");
+                    }
+                    continue;
+                }
+                if drawing_depth > 0 {
                     continue;
                 }
                 if qn.as_ref() == "w:txbxContent" {
@@ -2780,22 +3176,19 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                             let frag = &para_xml[math_start..ev_end];
                             let latex = extract_readable_math(frag);
                             if math_is_display {
-                                cur.out.push_str(&format!("$${latex}$$"));
+                                cur.push_field_or_out(&format!("$${latex}$$"));
                             } else {
-                                cur.out.push_str(&format!("${latex}$"));
+                                cur.push_field_or_out(&format!("${latex}$"));
                             }
                         }
                     }
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:drawing" => {
-                        in_drawing = false;
-                        cur.out.push_str("[Figure]");
-                    }
                     "w:t" => in_wt = false,
                     "w:delText" => in_del_text = false,
                     "w:instrText" => in_instr = false,
+                    "w:delInstrText" => in_del_instr = false,
                     "w:pPr" => cur.ppr_depth = cur.ppr_depth.saturating_sub(1),
                     "w:rPr" => cur.rpr_depth = cur.rpr_depth.saturating_sub(1),
                     "w:r" => {
@@ -2805,6 +3198,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                                 field_instr.clear();
                                 cur.field_disp.clear();
                                 cur.field_after_sep = false;
+                                field_begin_del_depth = cur.del_depth;
                             }
                             cur.field_depth += 1;
                         } else if cur.run_fld_sep && cur.field_depth == 1 {
@@ -2812,56 +3206,47 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         } else if cur.run_fld_end && cur.field_depth > 0 {
                             cur.field_depth -= 1;
                             if cur.field_depth == 0 {
-                                let kind = classify_instr(&field_instr);
-                                let marker = match kind {
-                                    CitationKind::ZoteroItem => {
-                                        let (_, keys) = extract_zotero_metadata(&field_instr);
-                                        if keys.is_empty() {
-                                            format!("[@zot|{}]", cur.field_disp.trim())
-                                        } else {
-                                            format!(
-                                                "[@zot:{}|{}]",
-                                                keys.join(","),
-                                                cur.field_disp.trim()
-                                            )
-                                        }
+                                let show_field = cur.is_visible()
+                                    || (cur.view == ReadView::Original
+                                        && field_begin_del_depth > 0
+                                        && cur.ins_depth == 0
+                                        && cur.move_to_depth == 0);
+                                if show_field {
+                                    let marker =
+                                        format_compact_field_marker(&field_instr, &cur.field_disp);
+                                    if let Some((_, disp, _)) = cur.simple_fields.last_mut() {
+                                        disp.push_str(&marker);
+                                    } else {
+                                        cur.out.push_str(&marker);
                                     }
-                                    CitationKind::ZoteroBibl => "[@zot:BIBLIOGRAPHY]".to_string(),
-                                    CitationKind::EndNoteCite => {
-                                        format!("[@en|{}]", cur.field_disp.trim())
-                                    }
-                                    CitationKind::EndNoteReflist => {
-                                        "[@en:BIBLIOGRAPHY]".to_string()
-                                    }
-                                    CitationKind::MendeleyLegacy | CitationKind::MendeleySdt => {
-                                        format!("[@mendeley|{}]", cur.field_disp.trim())
-                                    }
-                                    CitationKind::NoteExpressRef => {
-                                        format!("[@ne|{}]", cur.field_disp.trim())
-                                    }
-                                    CitationKind::NoteExpressBib => {
-                                        "[@ne:BIBLIOGRAPHY]".to_string()
-                                    }
-                                    CitationKind::WordBuiltIn => {
-                                        format!("[@cite|{}]", cur.field_disp.trim())
-                                    }
-                                    CitationKind::OtherField => cur.field_disp.clone(),
-                                };
-                                cur.out.push_str(&marker);
+                                }
+                                field_begin_del_depth = 0;
                             }
                         }
                     }
-                    "w:ins" => {
-                        if cur.view == ReadView::Markup {
-                            cur.out.push_str("+}");
+                    "w:fldSimple" if cur.ppr_depth == 0 => {
+                        if let Some((instr, disp, vis)) = cur.simple_fields.pop()
+                            && (vis || cur.is_visible())
+                        {
+                            let marker = format_compact_field_marker(&instr, &disp);
+                            cur.push_field_or_out(&marker);
                         }
+                    }
+                    "w:ins" if cur.ppr_depth == 0 => {
+                        cur.push_markup_close("+}");
                         cur.ins_depth = cur.ins_depth.saturating_sub(1);
                     }
-                    "w:del" => {
-                        if cur.view == ReadView::Markup {
-                            cur.out.push_str("-}");
-                        }
+                    "w:moveTo" if cur.ppr_depth == 0 => {
+                        cur.push_markup_close("+}");
+                        cur.move_to_depth = cur.move_to_depth.saturating_sub(1);
+                    }
+                    "w:del" if cur.ppr_depth == 0 => {
+                        cur.push_markup_close("-}");
                         cur.del_depth = cur.del_depth.saturating_sub(1);
+                    }
+                    "w:moveFrom" if cur.ppr_depth == 0 => {
+                        cur.push_markup_close("-}");
+                        cur.move_from_depth = cur.move_from_depth.saturating_sub(1);
                     }
                     _ => {}
                 }
@@ -3037,6 +3422,11 @@ fn validate_core_properties_xml(xml: &str, part_errors: &mut Vec<String>) {
                     buf.push_str(&e.xml10_content());
                 }
             }
+            Ok(Event::CData(ref e)) => {
+                if let Some((_, _, ref mut buf)) = capture {
+                    buf.push_str(e.as_ref());
+                }
+            }
             Ok(Event::GeneralRef(ref e)) => {
                 if let Some((_, _, ref mut buf)) = capture
                     && let Ok(decoded) = wordx_span::decode_general_ref(e)
@@ -3130,6 +3520,11 @@ fn validate_app_properties_xml(xml: &str, part_errors: &mut Vec<String>) {
                     buf.push_str(&e.xml10_content());
                 }
             }
+            Ok(Event::CData(ref e)) => {
+                if let Some((_, _, ref mut buf)) = capture {
+                    buf.push_str(e.as_ref());
+                }
+            }
             Ok(Event::GeneralRef(ref e)) => {
                 if let Some((_, _, ref mut buf)) = capture
                     && let Ok(decoded) = wordx_span::decode_general_ref(e)
@@ -3179,7 +3574,10 @@ fn check_root_mc_ignorable(xml: &str) -> Result<(), String> {
                     if let Some(prefix) = k.strip_prefix("xmlns:") {
                         namespaces.push(prefix.to_string());
                     } else if k == "mc:Ignorable" {
-                        mc_ignorable = attr.value.split_whitespace().map(str::to_string).collect();
+                        mc_ignorable = decode_attr_owned(&attr)
+                            .split_whitespace()
+                            .map(str::to_string)
+                            .collect();
                     }
                 }
                 let missing: Vec<&str> = mc_ignorable
@@ -3214,12 +3612,13 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
                     let mut ext = None;
                     let mut ctype = None;
                     for attr in e.attributes().flatten() {
+                        let val = decode_attr_owned(&attr);
                         match attr.key.as_ref() {
                             "Extension" => {
-                                ext = Some(attr.value.to_ascii_lowercase());
+                                ext = Some(val.to_ascii_lowercase());
                             }
                             "ContentType" => {
-                                ctype = Some(attr.value.to_string());
+                                ctype = Some(val);
                             }
                             _ => {}
                         }
@@ -3230,7 +3629,7 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
                 } else if lname.as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "PartName" {
-                            override_parts.insert(attr.value.to_string());
+                            override_parts.insert(decode_attr_owned(&attr));
                         }
                     }
                 }
@@ -3261,6 +3660,9 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
     }
 
     for part in pkg.part_names() {
+        if part.ends_with('/') {
+            continue;
+        }
         if let Some(file_name) = part.strip_prefix("word/media/") {
             if let Some((_, ext)) = file_name.rsplit_once('.') {
                 let ext_lower = ext.to_ascii_lowercase();
@@ -3365,7 +3767,8 @@ fn check_fld_char(
 ) {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == "w:fldCharType" || attr.key.local_name().as_ref() == "fldCharType" {
-            match attr.value.as_ref() {
+            let val = decode_attr_owned(&attr);
+            match val.as_str() {
                 "begin" => scope.fld_depth += 1,
                 "separate" if scope.fld_depth == 0 => errors.push(format!(
                     "[FLD-UNBALANCED] {part_name}: <w:fldChar w:fldCharType=\"separate\"/> without matching begin"
@@ -3416,7 +3819,10 @@ fn validate_para_ids_and_doc_invariants(
                     &mut seen_rev_ids,
                     errors,
                 );
-                if qn.as_ref() == "w:txbxContent" {
+                if matches!(
+                    qn.as_ref(),
+                    "w:txbxContent" | "w:footnote" | "w:endnote" | "w:comment"
+                ) {
                     scopes.push(InvariantScope::default());
                     continue;
                 }
@@ -3447,12 +3853,12 @@ fn validate_para_ids_and_doc_invariants(
                         "w:ins" | "w:moveFrom" | "w:moveTo" => {
                             scope.rev_stack.push(RevTextScope::Ins)
                         }
-                        "w:t" if scope.rev_stack.last() == Some(&RevTextScope::Del) => {
+                        "w:t" if scope.rev_stack.contains(&RevTextScope::Del) => {
                             errors.push(format!(
                                 "[STRUCT-DELTEXT] {part_name}: <w:t> inside <w:del> (must use <w:delText>)"
                             ));
                         }
-                        "w:delText" if scope.rev_stack.last() != Some(&RevTextScope::Del) => {
+                        "w:delText" if !scope.rev_stack.contains(&RevTextScope::Del) => {
                             errors.push(format!(
                                 "[STRUCT-DELTEXT] {part_name}: <w:delText> outside <w:del>"
                             ));
@@ -3494,12 +3900,12 @@ fn validate_para_ids_and_doc_invariants(
                                 }
                             }
                         }
-                        "w:t" if scope.rev_stack.last() == Some(&RevTextScope::Del) => {
+                        "w:t" if scope.rev_stack.contains(&RevTextScope::Del) => {
                             errors.push(format!(
                                 "[STRUCT-DELTEXT] {part_name}: <w:t/> inside <w:del> (must use <w:delText>)"
                             ));
                         }
-                        "w:delText" if scope.rev_stack.last() != Some(&RevTextScope::Del) => {
+                        "w:delText" if !scope.rev_stack.contains(&RevTextScope::Del) => {
                             errors.push(format!(
                                 "[STRUCT-DELTEXT] {part_name}: <w:delText/> outside <w:del>"
                             ));
@@ -3518,12 +3924,22 @@ fn validate_para_ids_and_doc_invariants(
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == "w:txbxContent" {
+                if matches!(
+                    qn.as_ref(),
+                    "w:txbxContent" | "w:footnote" | "w:endnote" | "w:comment"
+                ) {
                     if scopes.len() > 1 {
                         if let Some(finished) = scopes.pop() {
                             if finished.fld_depth > 0 {
+                                let label = match qn.as_ref() {
+                                    "w:txbxContent" => " in text box",
+                                    "w:footnote" => " in footnote",
+                                    "w:endnote" => " in endnote",
+                                    "w:comment" => " in comment",
+                                    _ => "",
+                                };
                                 errors.push(format!(
-                                    "[FLD-UNBALANCED] {part_name}: {} unclosed <w:fldChar w:fldCharType=\"begin\"/> in text box",
+                                    "[FLD-UNBALANCED] {part_name}: {} unclosed <w:fldChar w:fldCharType=\"begin\"/>{label}",
                                     finished.fld_depth
                                 ));
                             }
@@ -3581,7 +3997,7 @@ fn check_element_attrs(
 
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let val = attr.value.as_ref();
+        let val = decode_attr_owned(&attr);
 
         if key == "w14:paraId" || attr.key.local_name().as_ref() == "paraId" {
             match u32::from_str_radix(val.trim(), 16) {
@@ -3593,14 +4009,15 @@ fn check_element_attrs(
             }
         }
 
+        if is_rev && key == "w:id" && !seen_rev_ids.insert(val.clone()) {
+            errors.push(format!("{part_name}: duplicate revision w:id='{val}'"));
+        }
+
         if let Some((rels_part, rels)) = rel_ids {
-            if matches!(key, "r:id" | "r:embed" | "r:link") && !rels.contains(val) {
+            if matches!(key, "r:id" | "r:embed" | "r:link") && !rels.contains(val.as_str()) {
                 errors.push(format!(
                     "{part_name}: missing relationship Id '{val}' in {rels_part}"
                 ));
-            }
-            if is_rev && key == "w:id" && !seen_rev_ids.insert(val.to_string()) {
-                errors.push(format!("{part_name}: duplicate revision w:id='{val}'"));
             }
         }
     }
@@ -3616,7 +4033,7 @@ fn parse_declared_rel_ids(rels_xml: &str) -> Result<std::collections::HashSet<St
                 if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "Id" {
-                            ids.insert(attr.value.to_string());
+                            ids.insert(decode_attr_owned(&attr));
                         }
                     }
                 }
@@ -3639,11 +4056,12 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
                     let mut target = None;
                     let mut is_external = false;
                     for attr in e.attributes().flatten() {
+                        let val = decode_attr_owned(&attr);
                         match attr.key.as_ref() {
-                            "Id" => id = attr.value.to_string(),
-                            "Target" => target = Some(attr.value.to_string()),
+                            "Id" => id = val,
+                            "Target" => target = Some(val),
                             "TargetMode" => {
-                                is_external = attr.value.trim().eq_ignore_ascii_case("external");
+                                is_external = val.trim().eq_ignore_ascii_case("external");
                             }
                             _ => {}
                         }
@@ -3731,10 +4149,11 @@ fn rels_references_media_or_external(owner_part: &str, rels_xml: &str) -> bool {
                 let mut target: Option<String> = None;
                 let mut is_external = false;
                 for attr in e.attributes().flatten() {
+                    let val = decode_attr_owned(&attr);
                     match attr.key.as_ref() {
-                        "Target" => target = Some(attr.value.trim().to_string()),
+                        "Target" => target = Some(val.trim().to_string()),
                         "TargetMode" => {
-                            is_external = attr.value.trim().eq_ignore_ascii_case("External");
+                            is_external = val.trim().eq_ignore_ascii_case("External");
                         }
                         _ => {}
                     }
@@ -3959,6 +4378,7 @@ fn build_validate_report_core(
             part_name.as_str(),
             "_rels/.rels"
                 | "word/settings.xml"
+                | "word/numbering.xml"
                 | "docProps/core.xml"
                 | "docProps/app.xml"
                 | "docProps/custom.xml"
@@ -3979,26 +4399,19 @@ fn build_validate_report_core(
                                 p_idx.missing_ignorable_prefixes
                             ));
                         }
-                        if part_name == "word/comments.xml" {
-                            validate_para_ids_and_doc_invariants(
-                                part_name,
-                                xml,
-                                None,
-                                &mut part_errors,
-                            );
-                        } else {
+                        let rels_part = rels_part_for_source(part_name);
+                        let part_rels_xml = decoded_parts.get(&rels_part).map(String::as_str);
+                        let part_rels_ids = part_rels_xml
+                            .and_then(|rxml| parse_declared_rel_ids(rxml).ok())
+                            .unwrap_or_default();
+                        validate_para_ids_and_doc_invariants(
+                            part_name,
+                            xml,
+                            Some((rels_part.as_str(), &part_rels_ids)),
+                            &mut part_errors,
+                        );
+                        if part_name != "word/comments.xml" {
                             story_parts_for_refusal_check.push((part_name.as_str(), xml.as_str()));
-                            let rels_part = rels_part_for_source(part_name);
-                            let part_rels_xml = decoded_parts.get(&rels_part).map(String::as_str);
-                            let part_rels_ids = part_rels_xml
-                                .and_then(|rxml| parse_declared_rel_ids(rxml).ok())
-                                .unwrap_or_default();
-                            validate_para_ids_and_doc_invariants(
-                                part_name,
-                                xml,
-                                Some((rels_part.as_str(), &part_rels_ids)),
-                                &mut part_errors,
-                            );
                             for mut h in validate_hyperlinks(xml, part_rels_xml.unwrap_or("")) {
                                 if h.reason.contains("word/_rels/document.xml.rels") {
                                     h.reason = h
@@ -4047,17 +4460,30 @@ fn build_validate_report_core(
                     part_errors.push(format!("{part_name}: XML error: {e}"));
                 } else if is_extra_rels {
                     validate_rels_targets(part_name, xml, &mut part_errors);
-                } else if part_name == "docProps/core.xml" {
-                    validate_core_properties_xml(xml, &mut part_errors);
-                } else if part_name == "docProps/app.xml" {
-                    validate_app_properties_xml(xml, &mut part_errors);
+                } else {
+                    if let Err(e) = check_root_mc_ignorable(xml) {
+                        part_errors.push(format!("{part_name}: {e}"));
+                    }
+                    if part_name == "docProps/core.xml" {
+                        validate_core_properties_xml(xml, &mut part_errors);
+                    } else if part_name == "docProps/app.xml" {
+                        validate_app_properties_xml(xml, &mut part_errors);
+                    }
                 }
             } else if let Some(err) = decode_errors.get(part_name) {
                 part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
             }
         } else if part_name != "[Content_Types].xml" && part_name != "word/_rels/document.xml.rels"
         {
-            if let Some(err) = decode_errors.get(part_name) {
+            if let Some(xml) = decoded_parts.get(part_name) {
+                if part_name.ends_with(".xml") {
+                    if let Err(e) = check_xml_well_formed(xml) {
+                        part_errors.push(format!("{part_name}: XML error: {e}"));
+                    } else if let Err(e) = check_root_mc_ignorable(xml) {
+                        part_errors.push(format!("{part_name}: {e}"));
+                    }
+                }
+            } else if let Some(err) = decode_errors.get(part_name) {
                 part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
             }
         }
@@ -4135,13 +4561,15 @@ fn build_validate_report_core(
     }
 
     let mut warnings = Vec::new();
-    let media_parts: Vec<(String, u64)> = if part_names.iter().any(|p| p.starts_with("word/media/"))
+    let media_parts: Vec<(String, u64)> = if part_names
+        .iter()
+        .any(|p| p.starts_with("word/media/") && !p.ends_with('/'))
     {
         pkg.part_sizes()
             .map(|sizes| {
                 sizes
                     .into_iter()
-                    .filter(|(name, _)| name.starts_with("word/media/"))
+                    .filter(|(name, _)| name.starts_with("word/media/") && !name.ends_with('/'))
                     .collect()
             })
             .unwrap_or_default()
@@ -4647,16 +5075,19 @@ pub fn cmd_template_inspect(path: &Path, include_sdt: bool, json_out: bool) -> R
         for v in &rep.variables {
             println!(
                 "  - {{{{{}}}}} [{:?}, count={}, parts={}]",
-                v.name,
+                crate::output::escape_terminal_text(&v.name),
                 v.kind,
                 v.count,
-                v.parts.join(", ")
+                crate::output::escape_terminal_text(&v.parts.join(", "))
             );
         }
         for w in &rep.warnings {
             println!(
                 "  [WARN] {} (p{}, {}): {}",
-                w.part, w.para_idx, w.kind, w.message
+                crate::output::escape_terminal_text(&w.part),
+                w.para_idx,
+                w.kind,
+                crate::output::escape_terminal_text(&w.message)
             );
         }
     }
@@ -5037,11 +5468,21 @@ fn check_single_docx_bounded(
     };
 
     let val = &artifacts.report;
+    let extra_part_errors = val
+        .part_errors
+        .iter()
+        .filter(|e| {
+            !e.starts_with("duplicate ZIP entry '")
+                && !e.starts_with("duplicate wp:docPr id='")
+                && !e.starts_with("word/footnotes.xml: citation field ")
+                && !e.starts_with("word/endnotes.xml: citation field ")
+        })
+        .count();
     let validate_errors = usize::from(!val.ignorable_ok)
         + val.citation_report.errors.len()
         + val.broken_hyperlinks.len()
         + val.bookmark_errors.len()
-        + val.part_errors.len()
+        + extra_part_errors
         + val.duplicate_zip_entries.len()
         + val.duplicate_docpr_ids.len()
         + val
@@ -5248,17 +5689,22 @@ pub fn cmd_comments_list(path: &Path, unresolved_only: bool, json_out: bool) -> 
             let parent_note = c
                 .parent_id
                 .as_deref()
-                .map(|pid| format!(" -> reply_to:#{pid}"))
+                .map(|pid| format!(" -> reply_to:#{}", crate::output::escape_terminal_text(pid)))
                 .unwrap_or_default();
             let anchor_preview = c
                 .anchored_text
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(|s| format!(" | anchor: \"{s}\""))
+                .map(|s| format!(" | anchor: \"{}\"", crate::output::escape_terminal_text(s)))
                 .unwrap_or_default();
             println!(
                 "[#{} ({status}{parent_note}) | {} | {} | {}{}] {}",
-                c.id, loc, c.author, c.date, anchor_preview, c.text
+                crate::output::escape_terminal_text(&c.id),
+                loc,
+                crate::output::escape_terminal_text(&c.author),
+                crate::output::escape_terminal_text(&c.date),
+                anchor_preview,
+                crate::output::escape_terminal_multiline(&c.text)
             );
         }
     }
@@ -5308,7 +5754,11 @@ pub fn cmd_cite_list(path: &Path, json_out: bool) -> Result<(), String> {
                 Some("word/document.xml") | None => p,
                 Some(part) => format!("{part}:{p}"),
             };
-            println!("  {prefix}: {}", c.compact_marker());
+            println!(
+                "  {}: {}",
+                crate::output::escape_terminal_text(&prefix),
+                crate::output::escape_terminal_text(&c.compact_marker())
+            );
         }
     }
     Ok(())
@@ -5387,7 +5837,7 @@ pub fn cmd_cite_unlink_with_opts(
     let rep = apply_cite_unlink(&mut pkg, scope)?;
     let total_changed =
         rep.fields_unlinked + rep.sdt_unlinked + rep.bookmarks_unlinked + rep.prefs_removed;
-    let zero_touch = total_changed == 0 && output == input && !has_if_match;
+    let zero_touch = total_changed == 0 && is_same_target_path(input, output) && !has_if_match;
 
     let save_rep = if zero_touch {
         None
@@ -5525,7 +5975,9 @@ fn extract_locate_segments(para_xml: &str) -> Vec<String> {
                         flush_segment(&mut current, &mut segments);
                         math_depth += 1;
                     }
-                    "w:del" if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 => {
+                    "w:del" | "w:moveFrom"
+                        if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 =>
+                    {
                         flush_segment(&mut current, &mut segments);
                         del_depth += 1;
                     }
@@ -5550,7 +6002,7 @@ fn extract_locate_segments(para_xml: &str) -> Vec<String> {
                     {
                         for a in e.attributes().flatten() {
                             if a.key.as_ref() == "w:fldCharType" {
-                                match a.value.as_ref() {
+                                match decode_attr_owned(&a).as_str() {
                                     "begin" => {
                                         flush_segment(&mut current, &mut segments);
                                         field_depth += 1;
@@ -5595,7 +6047,7 @@ fn extract_locate_segments(para_xml: &str) -> Vec<String> {
                     "w:fldChar" => {
                         for a in e.attributes().flatten() {
                             if a.key.as_ref() == "w:fldCharType" {
-                                match a.value.as_ref() {
+                                match decode_attr_owned(&a).as_str() {
                                     "begin" => {
                                         flush_segment(&mut current, &mut segments);
                                         field_depth += 1;
@@ -5642,7 +6094,9 @@ fn extract_locate_segments(para_xml: &str) -> Vec<String> {
                     {
                         math_depth = math_depth.saturating_sub(1);
                     }
-                    "w:del" if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 => {
+                    "w:del" | "w:moveFrom"
+                        if fallback_depth == 0 && ppr_depth == 0 && txbx_depth == 0 =>
+                    {
                         del_depth = del_depth.saturating_sub(1);
                     }
                     "w:drawing" | "w:pict" | "w:object"
@@ -6036,11 +6490,17 @@ pub fn cmd_locate_with_scope_and_bridge(
         for r in &reports {
             let ptag = r.para_index.map(|i| format!("[p{i}] ")).unwrap_or_default();
             if let (Some(page), Some(line)) = (r.page, r.line) {
-                println!("{ptag}Page {page}, Line {line} (query: \"{}\")", r.query);
+                println!(
+                    "{ptag}Page {page}, Line {line} (query: \"{}\")",
+                    crate::output::escape_terminal_text(&r.query)
+                );
             } else if r.query.is_empty() {
                 println!("{ptag}Skipped (no non-OMML, non-field literal text)");
             } else {
-                println!("{ptag}Not found (query: \"{}\")", r.query);
+                println!(
+                    "{ptag}Not found (query: \"{}\")",
+                    crate::output::escape_terminal_text(&r.query)
+                );
             }
         }
     }
@@ -6054,11 +6514,16 @@ fn emit_single_locate_report(rep: &LocateReport, json_out: bool) -> Result<(), S
             serde_json::to_string_pretty(rep).map_err(|e| e.to_string())?
         );
     } else if let (Some(page), Some(line)) = (rep.page, rep.line) {
-        println!("Page {}, Line {} (query: \"{}\")", page, line, rep.query);
+        println!(
+            "Page {}, Line {} (query: \"{}\")",
+            page,
+            line,
+            crate::output::escape_terminal_text(&rep.query)
+        );
     } else {
         println!(
             "Phrase not found in Word document (query: \"{}\").",
-            rep.query
+            crate::output::escape_terminal_text(&rep.query)
         );
     }
     Ok(())
@@ -6282,7 +6747,10 @@ pub fn cmd_new_full(
     } else {
         println!(
             "[OK] Created {} (preset={}, paper={}, {} bytes)",
-            rep.path, rep.preset, rep.paper, rep.bytes_written
+            crate::output::escape_terminal_text(&rep.path),
+            crate::output::escape_terminal_text(&rep.preset),
+            crate::output::escape_terminal_text(&rep.paper),
+            rep.bytes_written
         );
     }
     Ok(())
@@ -6307,15 +6775,21 @@ pub fn cmd_textbox_list(path: &Path, part: Option<&str>, json_out: bool) -> Resu
             serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
         );
     } else if items.is_empty() {
-        println!("No textboxes found in {part_path}.");
+        println!(
+            "No textboxes found in {}.",
+            crate::output::escape_terminal_text(&part_path)
+        );
     } else {
         for item in items {
             let mut meta = Vec::new();
             if let Some(id) = item.id.as_deref() {
-                meta.push(format!("id={id}"));
+                meta.push(format!("id={}", crate::output::escape_terminal_text(id)));
             }
             if let Some(name) = item.name.as_deref() {
-                meta.push(format!("name={name:?}"));
+                meta.push(format!(
+                    "name={:?}",
+                    crate::output::escape_terminal_text(name)
+                ));
             }
             meta.push(format!("choice={}", item.has_choice));
             meta.push(format!("fallback={}", item.has_fallback));
@@ -6327,7 +6801,7 @@ pub fn cmd_textbox_list(path: &Path, part: Option<&str>, json_out: bool) -> Resu
                 item.idx,
                 meta.join(", "),
                 item.para_count,
-                item.text_preview
+                crate::output::escape_terminal_text(&item.text_preview)
             );
         }
     }
@@ -6368,7 +6842,7 @@ pub fn cmd_textbox_read(
             detail.has_choice,
             detail.has_fallback,
             detail.choice_fallback_in_sync,
-            detail.text
+            crate::output::escape_terminal_multiline(&detail.text)
         );
     }
     Ok(())
@@ -6479,11 +6953,11 @@ pub fn cmd_textbox_replace_text(
             out.report.choice_updated,
             out.report.fallback_updated,
             out.report.track_changes,
-            out.report.previous_text,
-            out.report.new_text,
+            crate::output::escape_terminal_text(&out.report.previous_text),
+            crate::output::escape_terminal_text(&out.report.new_text),
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", crate::output::escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -6579,10 +7053,25 @@ pub fn cmd_merge(
             output.display()
         ));
     }
-    let dry_run = commit.dry_run;
+    let mut commit_for_save = commit;
+    if !output.exists()
+        && let Some(ref expected) = commit_for_save.expected_sha256
+    {
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        let actual = sha256_file_hex(base).map_err(|e| e.to_string())?;
+        if actual != expected_norm {
+            return Err(wordx_pkg::PkgError::ConcurrentModification {
+                expected: expected_norm,
+                actual,
+            }
+            .to_string());
+        }
+        commit_for_save.expected_sha256 = None;
+    }
+    let dry_run = commit_for_save.dry_run;
     let mut base_pkg = DocxPackage::open(base).map_err(|e| e.to_string())?;
     let rep = apply_merge(&mut base_pkg, parts, break_raw, preserve_styles)?;
-    let save_rep = commit_package(&mut base_pkg, base, output, false, commit)?;
+    let save_rep = commit_package(&mut base_pkg, base, output, false, commit_for_save)?;
     let out = MergeCliReport {
         report: rep,
         dry_run,
@@ -6598,7 +7087,7 @@ pub fn cmd_merge(
         let tail = out
             .destination
             .as_deref()
-            .map(|d| format!(" -> {d}"))
+            .map(|d| format!(" -> {}", crate::output::escape_terminal_text(d)))
             .unwrap_or_default();
         println!(
             "{prefix} Merged {} part(s) (break={}, rels={}, media={}, num={}, bm={}, docPr={}, styles_imported={}, styles_remapped={}, notes={}){tail}",
@@ -11214,15 +11703,24 @@ pub fn build_package_diff_preview(
     let mut parts: BTreeSet<String> = orig.part_names().into_iter().collect();
     parts.extend(modified_pkg.part_names());
     for part in parts {
-        if part == "word/document.xml"
-            || !part.ends_with(".xml")
-            || (!part.starts_with("word/header")
-                && !part.starts_with("word/footer")
-                && part != "word/footnotes.xml"
-                && part != "word/endnotes.xml"
-                && part != "word/styles.xml"
-                && part != "word/settings.xml")
-        {
+        let include = part != "word/document.xml"
+            && (part.starts_with("word/header")
+                || part.starts_with("word/footer")
+                || part == "word/footnotes.xml"
+                || part == "word/endnotes.xml"
+                || part == "word/styles.xml"
+                || part == "word/settings.xml"
+                || part == "word/comments.xml"
+                || part == "word/commentsExtended.xml"
+                || part == "word/commentsIds.xml"
+                || part == "word/numbering.xml"
+                || part == "word/fontTable.xml"
+                || part == "word/people.xml"
+                || (part.starts_with("word/charts/") && part.ends_with(".xml"))
+                || (part.starts_with("docProps/") && part.ends_with(".xml"))
+                || part.ends_with(".rels")
+                || part == "[Content_Types].xml");
+        if !include {
             continue;
         }
         let old_s = orig.read_part_string(&part).unwrap_or_default();
