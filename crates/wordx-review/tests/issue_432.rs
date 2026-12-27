@@ -29,6 +29,39 @@ fn layout_landscape_wrap_no_panic_when_final_sectpr_precedes_end_para() {
     assert_eq!(secs[0].section_type.as_deref(), Some("evenPage"));
     assert_eq!(secs[1].orientation, "landscape");
     assert!(secs[1].is_body_trailing);
+
+    // When end_para itself carries an inline <w:sectPr>, reuse that slot instead of
+    // leaving end_para portrait and inserting an empty landscape section after it.
+    let doc_inline_end = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p><w:r><w:t>Sec 0</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr><w:r><w:t>Target</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>Sec 1</w:t></w:r></w:p>"#,
+        r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let updated_inline = wrap_range_as_landscape_section(
+        doc_inline_end,
+        &ParaSelector::Index(1),
+        &ParaSelector::Index(1),
+    )
+    .unwrap();
+    verify_well_formed_xml(&updated_inline).unwrap();
+    let secs_inline = list_sections(&updated_inline).unwrap();
+    assert_eq!(secs_inline.len(), 3, "{updated_inline}");
+    assert_eq!(secs_inline[0].orientation, "portrait");
+    assert_eq!(secs_inline[1].orientation, "landscape");
+    assert_eq!(secs_inline[2].orientation, "portrait");
+    let idx_inline = DocumentIndex::parse(&updated_inline).unwrap();
+    assert!(
+        idx_inline
+            .paragraphs
+            .iter()
+            .find(|p| p.final_text == "Target")
+            .is_some_and(|p| secs_inline[1].para_idx == Some(p.index)),
+        "Target para must belong to the landscape section: {updated_inline}"
+    );
 }
 
 #[test]

@@ -940,7 +940,13 @@ pub fn wrap_range_as_landscape_section(
     };
 
     let slots = find_body_section_slots(doc_xml)?;
-    let enclosing_slot = slots.iter().find(|s| s.span.start >= end_offset).cloned();
+    let enclosing_slot = slots
+        .iter()
+        .find(|s| {
+            s.span.start >= end_offset
+                || (p_end.table_idx.is_none() && s.para_idx == Some(p_end.index))
+        })
+        .cloned();
 
     let default_sect = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr>"#;
     let base_sect_xml = enclosing_slot
