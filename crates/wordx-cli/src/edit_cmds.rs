@@ -22,7 +22,28 @@ use crate::commands::{
     CommitOptions, PaginatedResult, PkgStore, ReadFormat, ReadView, SearchHitItem, commit_package,
     resolve_part_path, search_docx_parts_with_scope, strip_comments_from_package,
 };
-use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
+use crate::output::{
+    WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
+};
+
+fn count_pr_change_tags(xml: &str) -> usize {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut count = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            Ok(quick_xml::events::Event::Start(ref e))
+            | Ok(quick_xml::events::Event::Empty(ref e)) => {
+                let local = e.local_name();
+                if local.as_ref().ends_with("PrChange") {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -130,6 +151,10 @@ pub fn cmd_search_with_scope(
     let mut chars_used = 0usize;
     let mut has_more = false;
     for h in all_hits.into_iter().skip(eff_offset) {
+        if eff_limit == 0 {
+            has_more = true;
+            break;
+        }
         let item_chars = h.text.chars().count();
         if !hits.is_empty() && (hits.len() >= eff_limit || chars_used + item_chars > eff_max_chars)
         {
@@ -786,7 +811,7 @@ pub fn cmd_table_read(path: &Path, table_idx: usize, format: ReadFormat) -> Resu
         }
         ReadFormat::Md => {
             for line in format_table_read_markdown(&rows) {
-                println!("{line}");
+                println!("{}", escape_terminal_text(&line));
             }
         }
     }
@@ -853,6 +878,9 @@ pub fn cmd_table_append_row(
     author: &str,
     commit: CommitOptions,
 ) -> Result<(), String> {
+    if delimiter.is_empty() {
+        return Err("table cell delimiter must not be empty".to_string());
+    }
     let dest = output.unwrap_or(input);
     let cells: Vec<String> = cells_raw.split(delimiter).map(|s| s.to_string()).collect();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
@@ -940,10 +968,35 @@ pub fn cmd_table_checkbox(
 
 pub fn cmd_review_stats(path: &Path, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
+    let review_parts = crate::review_cmds::collect_review_part_names(&pkg, None)?;
+    let refs: Vec<&str> = review_parts.iter().map(String::as_str).collect();
+    let batch = pkg
+        .read_parts_batch_strings(&refs)
         .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+
+    let mut ins_count = 0usize;
+    let mut del_count = 0usize;
+    let mut moves_from = 0usize;
+    let mut moves_to = 0usize;
+    let mut prop_changes = 0usize;
+    let mut max_id = 0u64;
+    let mut authors = std::collections::BTreeSet::new();
+    for part_name in &review_parts {
+        let xml = batch
+            .get(part_name)
+            .ok_or_else(|| format!("missing OOXML part: {part_name}"))?;
+        let idx = DocumentIndex::parse(xml).map_err(|e| e.to_string())?;
+        ins_count += idx.revision_stats.ins_count;
+        del_count += idx.revision_stats.del_count;
+        moves_from += idx.revision_stats.move_from_count;
+        moves_to += idx.revision_stats.move_to_count;
+        prop_changes += idx.revision_stats.tbl_grid_change_count + count_pr_change_tags(xml);
+        max_id = max_id.max(idx.revision_stats.max_id);
+        for a in idx.revision_stats.authors {
+            authors.insert(a);
+        }
+    }
+
     let comments_count = if pkg.has_part("word/comments.xml") {
         let cxml = pkg
             .read_part_string("word/comments.xml")
@@ -957,17 +1010,25 @@ pub fn cmd_review_stats(path: &Path, json_out: bool) -> Result<(), String> {
     struct ReviewStatsOut {
         ins_count: usize,
         del_count: usize,
+        moves_from: usize,
+        moves_to: usize,
+        prop_changes: usize,
         max_id: u64,
         authors: Vec<String>,
         comments_count: usize,
+        parts_scanned: Vec<String>,
     }
 
     let out = ReviewStatsOut {
-        ins_count: idx.revision_stats.ins_count,
-        del_count: idx.revision_stats.del_count,
-        max_id: idx.revision_stats.max_id,
-        authors: idx.revision_stats.authors,
+        ins_count,
+        del_count,
+        moves_from,
+        moves_to,
+        prop_changes,
+        max_id,
+        authors: authors.into_iter().collect(),
         comments_count,
+        parts_scanned: review_parts,
     };
 
     if json_out {
@@ -976,9 +1037,22 @@ pub fn cmd_review_stats(path: &Path, json_out: bool) -> Result<(), String> {
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
         );
     } else {
+        let safe_authors: Vec<String> = out
+            .authors
+            .iter()
+            .map(|a| escape_terminal_text(a).into_owned())
+            .collect();
         println!(
-            "Track Changes: {} <w:ins>, {} <w:del> (max_id={}) | Authors: {:?} | Comments: {}",
-            out.ins_count, out.del_count, out.max_id, out.authors, out.comments_count
+            "Track Changes: {} <w:ins>, {} <w:del>, {} <w:moveFrom>, {} <w:moveTo>, {} prop_changes (max_id={}) across {} part(s) | Authors: {:?} | Comments: {}",
+            out.ins_count,
+            out.del_count,
+            out.moves_from,
+            out.moves_to,
+            out.prop_changes,
+            out.max_id,
+            out.parts_scanned.len(),
+            safe_authors,
+            out.comments_count
         );
     }
     Ok(())
@@ -1035,10 +1109,18 @@ pub fn cmd_review_accept_all_with_part(
                 .para_idx
                 .map(|i| format!("p{i}"))
                 .unwrap_or_else(|| "doc".to_string());
-            println!("  [{}] ({p}): {} | {}", h.code, h.message, h.snippet);
+            println!(
+                "  [{}] ({p}): {} | {}",
+                h.code,
+                escape_terminal_text(&h.message),
+                escape_terminal_text(&h.snippet)
+            );
         }
         if let Some(sr) = save_rep {
-            println!("  -> Written to {}", sr.destination.display());
+            println!(
+                "  -> Written to {}",
+                escape_terminal_text(&sr.destination.display().to_string())
+            );
         }
     }
     Ok(())

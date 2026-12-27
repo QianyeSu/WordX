@@ -485,7 +485,7 @@ enum Commands {
     Lint {
         /// Path to .docx file
         file: PathBuf,
-        /// Rule profile (`academic`, `chinese-thesis`, or `general`)
+        /// Rule profile (`general`, `academic`, `nature`, or `submission`)
         #[arg(long, value_enum)]
         profile: Option<ProfileArg>,
         /// Exit non-zero on findings at or above this severity

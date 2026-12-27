@@ -28,11 +28,10 @@ use wordx_review::{
     add_note, anonymize_authors_in_xml, apply_meta_set, audit_media_references,
     audit_package_security, convert_note, delete_bookmark, delete_math_span, delete_note_with_opts,
     ensure_notes_in_content_types, ensure_notes_in_rels, ensure_styles_in_content_types,
-    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
-    export_markdown_with_ext_opts, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
-    insert_numbered_equation, inspect_chart, inspect_full_metadata, inspect_metadata,
-    is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks, list_math_spans,
-    list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    ensure_styles_in_rels, export_markdown_with_ext_opts, fix_duplicate_docpr_ids_in_parts,
+    import_styles_xml, insert_numbered_equation, inspect_chart, inspect_full_metadata,
+    inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks,
+    list_math_spans, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
     parse_csv_f64_values, parse_csv_strings, prune_content_type_overrides_for_parts,
     prune_unused_media_rels_in_xml, replace_math_span, resolve_paragraph,
     resolve_section_para_range, restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get,
@@ -46,10 +45,468 @@ use wordx_span::{
 };
 
 use crate::commands::{
-    CommitOptions, PkgStore, commit_package, parse_range, rels_part_for_source, resolve_part_path,
+    CommitOptions, PkgStore, commit_package, decode_attr_owned, natural_part_sort_key, parse_range,
+    rels_part_for_source, resolve_part_path,
 };
 use crate::figure_cmds::enable_update_fields_in_settings;
-use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes, write_stdout_str};
+use crate::output::{
+    WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_multiline,
+    escape_terminal_text, write_stdout_str,
+};
+
+fn expand_self_closing_root_tag(xml: &str, root_tag: &str) -> String {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(ev) => ev,
+            Err(_) => break,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            quick_xml::events::Event::Eof => break,
+            quick_xml::events::Event::Start(_) => depth += 1,
+            quick_xml::events::Event::Empty(ref e)
+                if depth == 0 && e.name().as_ref() == root_tag =>
+            {
+                let raw = &xml[ev_start..ev_end];
+                if let Some(prefix) = raw.strip_suffix("/>") {
+                    let mut out = String::with_capacity(xml.len() + root_tag.len() + 3);
+                    out.push_str(&xml[..ev_start]);
+                    out.push_str(prefix.trim_end());
+                    out.push('>');
+                    out.push_str(&format!("</{root_tag}>"));
+                    out.push_str(&xml[ev_end..]);
+                    return out;
+                }
+                break;
+            }
+            quick_xml::events::Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    xml.to_string()
+}
+
+fn ensure_doc_rels_xml(pkg: &DocxPackage) -> Result<(String, bool), String> {
+    const REL_PATH: &str = "word/_rels/document.xml.rels";
+    if pkg.has_part(REL_PATH) {
+        let raw = pkg.read_part_string(REL_PATH).map_err(|e| e.to_string())?;
+        let expanded = expand_self_closing_root_tag(&raw, "Relationships");
+        let changed = expanded != raw;
+        Ok((expanded, changed))
+    } else {
+        Ok((
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string(),
+            true,
+        ))
+    }
+}
+
+fn ensure_content_types_xml(pkg: &DocxPackage) -> Result<Option<(String, bool)>, String> {
+    if !pkg.has_part("[Content_Types].xml") {
+        return Ok(None);
+    }
+    let raw = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let expanded = expand_self_closing_root_tag(&raw, "Types");
+    let changed = expanded != raw;
+    Ok(Some((expanded, changed)))
+}
+
+fn count_untracked_r_link_refs(xml: &str, tracked_rids: &BTreeSet<String>) -> usize {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut count = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            Ok(quick_xml::events::Event::Start(ref e))
+            | Ok(quick_xml::events::Event::Empty(ref e))
+                if matches!(e.local_name().as_ref(), "blip" | "imagedata") =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == "r:link" {
+                        let val = decode_attr_owned(&attr);
+                        if !tracked_rids.contains(val.trim()) {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn note_rels_part_path(kind: NoteKind) -> &'static str {
+    match kind {
+        NoteKind::Footnote => "word/_rels/footnotes.xml.rels",
+        NoteKind::Endnote => "word/_rels/endnotes.xml.rels",
+    }
+}
+
+fn note_element_tag(kind: NoteKind) -> &'static str {
+    match kind {
+        NoteKind::Footnote => "w:footnote",
+        NoteKind::Endnote => "w:endnote",
+    }
+}
+
+struct ParsedRelRecord {
+    id: String,
+    rel_type: String,
+    target: String,
+    target_mode: Option<String>,
+    span: wordx_span::ByteSpan,
+}
+
+fn parse_rel_records(rels_xml: &str) -> Result<Vec<ParsedRelRecord>, String> {
+    let mut reader = quick_xml::Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(false);
+    let mut out = Vec::new();
+    let mut active: Option<(usize, ParsedRelRecord)> = None;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| e.to_string())?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            quick_xml::events::Event::Eof => break,
+            quick_xml::events::Event::Start(ref e) | quick_xml::events::Event::Empty(ref e)
+                if e.local_name().as_ref() == "Relationship" =>
+            {
+                let is_start = matches!(ev, quick_xml::events::Event::Start(_));
+                let mut id = String::new();
+                let mut rel_type = String::new();
+                let mut target = String::new();
+                let mut target_mode = None;
+                for attr in e.attributes().flatten() {
+                    let val = decode_attr_owned(&attr);
+                    match attr.key.as_ref() {
+                        "Id" => id = val,
+                        "Type" => rel_type = val,
+                        "Target" => target = val,
+                        "TargetMode" => target_mode = Some(val),
+                        _ => {}
+                    }
+                }
+                let rec = ParsedRelRecord {
+                    id,
+                    rel_type,
+                    target,
+                    target_mode,
+                    span: wordx_span::ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    },
+                };
+                if is_start {
+                    active = Some((ev_start, rec));
+                } else {
+                    out.push(rec);
+                }
+            }
+            quick_xml::events::Event::End(ref e) if e.local_name().as_ref() == "Relationship" => {
+                if let Some((start, mut rec)) = active.take() {
+                    rec.span = wordx_span::ByteSpan { start, end: ev_end };
+                    out.push(rec);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn collect_rel_ids_from_notes(
+    notes_xml: &str,
+    note_tag: &str,
+    only_note_ids: Option<&HashSet<u64>>,
+) -> Result<BTreeSet<String>, String> {
+    let mut ids = BTreeSet::new();
+    let mut reader = quick_xml::Reader::from_str(notes_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut active_note: Option<(usize, bool)> = None;
+    loop {
+        match reader.read_event().map_err(|e| e.to_string())? {
+            quick_xml::events::Event::Eof => break,
+            quick_xml::events::Event::Start(ref e) => {
+                depth += 1;
+                if e.name().as_ref() == note_tag && active_note.is_none() {
+                    let include = match only_note_ids {
+                        Some(set) => e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "w:id")
+                            .and_then(|a| decode_attr_owned(&a).trim().parse::<u64>().ok())
+                            .is_some_and(|id| set.contains(&id)),
+                        None => true,
+                    };
+                    active_note = Some((depth, include));
+                } else if active_note.is_some_and(|(_, inc)| inc) {
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.as_ref();
+                        if k.starts_with("r:") || k == "o:relid" {
+                            let val = decode_attr_owned(&attr).trim().to_string();
+                            if !val.is_empty() {
+                                ids.insert(val);
+                            }
+                        }
+                    }
+                }
+            }
+            quick_xml::events::Event::Empty(ref e) => {
+                if active_note.is_some_and(|(_, inc)| inc) {
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.as_ref();
+                        if k.starts_with("r:") || k == "o:relid" {
+                            let val = decode_attr_owned(&attr).trim().to_string();
+                            if !val.is_empty() {
+                                ids.insert(val);
+                            }
+                        }
+                    }
+                }
+            }
+            quick_xml::events::Event::End(ref e) => {
+                if let Some((nd, _)) = active_note {
+                    if depth == nd && e.name().as_ref() == note_tag {
+                        active_note = None;
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(ids)
+}
+
+fn rewrite_note_rel_ids(
+    notes_xml: &str,
+    note_tag: &str,
+    target_note_ids: &HashSet<u64>,
+    rid_map: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    if rid_map.is_empty() {
+        return Ok(notes_xml.to_string());
+    }
+    let mut reader = quick_xml::Reader::from_str(notes_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut depth = 0usize;
+    let mut active_note: Option<(usize, bool)> = None;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| e.to_string())?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            quick_xml::events::Event::Eof => break,
+            quick_xml::events::Event::Start(ref e) => {
+                depth += 1;
+                if e.name().as_ref() == note_tag && active_note.is_none() {
+                    let include = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "w:id")
+                        .and_then(|a| decode_attr_owned(&a).trim().parse::<u64>().ok())
+                        .is_some_and(|id| target_note_ids.contains(&id));
+                    active_note = Some((depth, include));
+                } else if active_note.is_some_and(|(_, inc)| inc) {
+                    patch_tag_rids(
+                        &notes_xml[ev_start..ev_end],
+                        ev_start,
+                        rid_map,
+                        &mut patches,
+                    );
+                }
+            }
+            quick_xml::events::Event::Empty(_) => {
+                if active_note.is_some_and(|(_, inc)| inc) {
+                    patch_tag_rids(
+                        &notes_xml[ev_start..ev_end],
+                        ev_start,
+                        rid_map,
+                        &mut patches,
+                    );
+                }
+            }
+            quick_xml::events::Event::End(ref e) => {
+                if let Some((nd, _)) = active_note {
+                    if depth == nd && e.name().as_ref() == note_tag {
+                        active_note = None;
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    patches.apply(notes_xml).map_err(|e| e.to_string())
+}
+
+fn patch_tag_rids(
+    tag: &str,
+    tag_offset: usize,
+    rid_map: &BTreeMap<String, String>,
+    patches: &mut PatchSet,
+) {
+    let mut reader = quick_xml::Reader::from_str(tag);
+    reader.config_mut().trim_text(false);
+    let mut decoded = BTreeMap::new();
+    if let Ok(quick_xml::events::Event::Start(ref e)) | Ok(quick_xml::events::Event::Empty(ref e)) =
+        reader.read_event()
+    {
+        for attr in e.attributes().flatten() {
+            let k = attr.key.as_ref();
+            if k.starts_with("r:") || k == "o:relid" {
+                decoded.insert(k.to_string(), decode_attr_owned(&attr));
+            }
+        }
+    }
+    if decoded.is_empty() {
+        return;
+    }
+    for (name, val_start, val_end) in crate::commands::collect_open_tag_attr_value_spans(tag) {
+        if let Some(old_val) = decoded.get(name) {
+            if let Some(new_val) = rid_map.get(old_val.trim()) {
+                patches.replace(
+                    wordx_span::ByteSpan {
+                        start: tag_offset + val_start,
+                        end: tag_offset + val_end,
+                    },
+                    wordx_span::escape_xml_attr(new_val),
+                );
+            }
+        }
+    }
+}
+
+fn migrate_note_rels_on_convert(
+    pkg: &mut DocxPackage,
+    from_kind: NoteKind,
+    to_kind: NoteKind,
+    updated_source_notes_xml: &str,
+    updated_dest_notes_xml: &str,
+    converted_new_ids: &[u64],
+) -> Result<Option<String>, String> {
+    let from_rels_path = note_rels_part_path(from_kind);
+    if !pkg.has_part(from_rels_path) {
+        return Ok(None);
+    }
+    let new_id_set: HashSet<u64> = converted_new_ids.iter().copied().collect();
+    let used_by_converted = collect_rel_ids_from_notes(
+        updated_dest_notes_xml,
+        note_element_tag(to_kind),
+        Some(&new_id_set),
+    )?;
+    if used_by_converted.is_empty() {
+        return Ok(None);
+    }
+
+    let from_rels_xml = pkg
+        .read_part_string(from_rels_path)
+        .map_err(|e| e.to_string())?;
+    let from_records = parse_rel_records(&from_rels_xml)?;
+    let still_used_in_source =
+        collect_rel_ids_from_notes(updated_source_notes_xml, note_element_tag(from_kind), None)?;
+
+    let to_rels_path = note_rels_part_path(to_kind);
+    let mut to_rels_xml = if pkg.has_part(to_rels_path) {
+        let raw = pkg
+            .read_part_string(to_rels_path)
+            .map_err(|e| e.to_string())?;
+        expand_self_closing_root_tag(&raw, "Relationships")
+    } else {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+    };
+    let to_records = parse_rel_records(&to_rels_xml)?;
+    let mut used_dest_ids: BTreeSet<String> = to_records.iter().map(|r| r.id.clone()).collect();
+    let mut next_rid_num = to_records
+        .iter()
+        .filter_map(|r| {
+            r.id.strip_prefix("rId")
+                .and_then(|d| d.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    let mut rid_remap = BTreeMap::new();
+    let mut new_rel_tags = String::new();
+    let mut from_patches = PatchSet::new();
+
+    for rec in &from_records {
+        if !used_by_converted.contains(&rec.id) {
+            continue;
+        }
+        if let Some(existing) = to_records.iter().find(|d| {
+            d.rel_type == rec.rel_type && d.target == rec.target && d.target_mode == rec.target_mode
+        }) {
+            if existing.id != rec.id {
+                rid_remap.insert(rec.id.clone(), existing.id.clone());
+            }
+        } else {
+            let dest_id = if !used_dest_ids.contains(&rec.id) {
+                used_dest_ids.insert(rec.id.clone());
+                rec.id.clone()
+            } else {
+                while used_dest_ids.contains(&format!("rId{next_rid_num}")) {
+                    next_rid_num += 1;
+                }
+                let allocated = format!("rId{next_rid_num}");
+                next_rid_num += 1;
+                used_dest_ids.insert(allocated.clone());
+                rid_remap.insert(rec.id.clone(), allocated.clone());
+                allocated
+            };
+            let tm = rec
+                .target_mode
+                .as_deref()
+                .map(|m| format!(r#" TargetMode="{}""#, wordx_span::escape_xml_attr(m)))
+                .unwrap_or_default();
+            new_rel_tags.push_str(&format!(
+                r#"<Relationship Id="{}" Type="{}" Target="{}"{tm}/>"#,
+                wordx_span::escape_xml_attr(&dest_id),
+                wordx_span::escape_xml_attr(&rec.rel_type),
+                wordx_span::escape_xml_attr(&rec.target)
+            ));
+        }
+
+        if !still_used_in_source.contains(&rec.id) {
+            from_patches.delete(rec.span);
+        }
+    }
+
+    if !new_rel_tags.is_empty() {
+        let close_pos = to_rels_xml
+            .rfind("</Relationships>")
+            .ok_or_else(|| format!("invalid {to_rels_path}: missing </Relationships>"))?;
+        to_rels_xml.insert_str(close_pos, &new_rel_tags);
+        pkg.set_part_string(to_rels_path, &to_rels_xml);
+    }
+    if !from_patches.is_empty() {
+        let updated_from = from_patches
+            .apply(&from_rels_xml)
+            .map_err(|e| e.to_string())?;
+        pkg.set_part_string(from_rels_path, &updated_from);
+    }
+    if rid_remap.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rewrite_note_rel_ids(
+            updated_dest_notes_xml,
+            note_element_tag(to_kind),
+            &new_id_set,
+            &rid_remap,
+        )?))
+    }
+}
 
 pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
     let kind = if endnote {
@@ -84,7 +541,7 @@ pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(
                 .para_idx
                 .map(|p| format!("p{p}"))
                 .unwrap_or_else(|| "unreferenced".to_string());
-            println!("[#{} | {}] {}", n.id, loc, n.text);
+            println!("[#{} | {}] {}", n.id, loc, escape_terminal_text(&n.text));
         }
     }
     Ok(())
@@ -129,23 +586,17 @@ pub fn apply_footnote_add(
     pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
     pkg.set_part_string(kind.part_path(), &res.updated_notes_xml);
 
-    if pkg.has_part("[Content_Types].xml") {
-        let ct = pkg
-            .read_part_string("[Content_Types].xml")
-            .map_err(|e| e.to_string())?;
+    if let Some((ct, ct_expanded)) = ensure_content_types_xml(pkg)? {
         let (ct2, changed) = ensure_notes_in_content_types(&ct, kind).map_err(|e| e.to_string())?;
-        if changed {
+        if changed || ct_expanded {
             pkg.set_part_string("[Content_Types].xml", &ct2);
         }
     }
-    if pkg.has_part("word/_rels/document.xml.rels") {
-        let rels = pkg
-            .read_part_string("word/_rels/document.xml.rels")
-            .map_err(|e| e.to_string())?;
-        let (rels2, changed) = ensure_notes_in_rels(&rels, kind).map_err(|e| e.to_string())?;
-        if changed {
-            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
-        }
+    let had_doc_rels = pkg.has_part("word/_rels/document.xml.rels");
+    let (rels, rels_expanded) = ensure_doc_rels_xml(pkg)?;
+    let (rels2, changed) = ensure_notes_in_rels(&rels, kind).map_err(|e| e.to_string())?;
+    if !had_doc_rels || rels_expanded || changed {
+        pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
     }
 
     Ok(res)
@@ -289,11 +740,29 @@ pub fn cmd_footnote_delete(
 }
 
 pub(crate) fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(), String> {
-    if pkg.has_part("[Content_Types].xml") {
-        let ct_xml = pkg
-            .read_part_string("[Content_Types].xml")
-            .map_err(|e| e.to_string())?;
-        if !ct_xml.contains("/word/settings.xml") {
+    if let Some((ct_xml, expanded)) = ensure_content_types_xml(pkg)? {
+        let mut has_settings_override = false;
+        let mut reader = quick_xml::Reader::from_str(&ct_xml);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(quick_xml::events::Event::Start(ref e))
+                | Ok(quick_xml::events::Event::Empty(ref e))
+                    if e.local_name().as_ref() == "Override" =>
+                {
+                    if e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "PartName"
+                            && decode_attr_owned(&a) == "/word/settings.xml"
+                    }) {
+                        has_settings_override = true;
+                        break;
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        if !has_settings_override {
             let close_pos = ct_xml
                 .rfind("</Types>")
                 .ok_or_else(|| "invalid [Content_Types].xml: missing </Types>".to_string())?;
@@ -304,48 +773,63 @@ pub(crate) fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(
             );
             let updated_ct = patches.apply(&ct_xml).map_err(|e| e.to_string())?;
             pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        } else if expanded {
+            pkg.set_part_string("[Content_Types].xml", &ct_xml);
         }
     }
 
     let rels_path = "word/_rels/document.xml.rels";
     let settings_rel_type =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
-    if pkg.has_part(rels_path) {
-        let rels_xml = pkg.read_part_string(rels_path).map_err(|e| e.to_string())?;
-        if !rels_xml.contains(settings_rel_type)
-            && !rels_xml.contains(r#"Target="settings.xml""#)
-            && !rels_xml.contains(r#"Target="/word/settings.xml""#)
-        {
-            let mut n = 1usize;
-            while rels_xml.contains(&format!(r#"Id="rId{n}""#)) {
-                n += 1;
+    let had_rels = pkg.has_part(rels_path);
+    let (rels_xml, expanded) = ensure_doc_rels_xml(pkg)?;
+    let mut existing_ids = BTreeSet::new();
+    let mut has_settings_rel = false;
+    let mut reader = quick_xml::Reader::from_str(&rels_xml);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(quick_xml::events::Event::Start(ref e))
+            | Ok(quick_xml::events::Event::Empty(ref e))
+                if e.local_name().as_ref() == "Relationship" =>
+            {
+                for attr in e.attributes().flatten() {
+                    let val = decode_attr_owned(&attr);
+                    match attr.key.as_ref() {
+                        "Id" => {
+                            existing_ids.insert(val);
+                        }
+                        "Type" if val == settings_rel_type => has_settings_rel = true,
+                        "Target" if val == "settings.xml" || val == "/word/settings.xml" => {
+                            has_settings_rel = true;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            let close_pos = rels_xml.rfind("</Relationships>").ok_or_else(|| {
-                "invalid word/_rels/document.xml.rels: missing </Relationships>".to_string()
-            })?;
-            let mut patches = PatchSet::new();
-            patches.insert_at(
-                close_pos,
-                format!(
-                    r#"<Relationship Id="rId{n}" Type="{settings_rel_type}" Target="settings.xml"/>"#
-                ),
-            );
-            let updated_rels = patches.apply(&rels_xml).map_err(|e| e.to_string())?;
-            pkg.set_part_string(rels_path, &updated_rels);
+            Err(e) => return Err(e.to_string()),
+            _ => {}
         }
-    } else {
-        pkg.set_part_string(
-            rels_path,
-            &format!(
-                concat!(
-                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-                    r#"<Relationship Id="rId1" Type="{}" Target="settings.xml"/>"#,
-                    r#"</Relationships>"#,
-                ),
-                settings_rel_type
+    }
+    if !has_settings_rel {
+        let mut n = 1usize;
+        while existing_ids.contains(&format!("rId{n}")) {
+            n += 1;
+        }
+        let close_pos = rels_xml.rfind("</Relationships>").ok_or_else(|| {
+            "invalid word/_rels/document.xml.rels: missing </Relationships>".to_string()
+        })?;
+        let mut patches = PatchSet::new();
+        patches.insert_at(
+            close_pos,
+            format!(
+                r#"<Relationship Id="rId{n}" Type="{settings_rel_type}" Target="settings.xml"/>"#
             ),
         );
+        let updated_rels = patches.apply(&rels_xml).map_err(|e| e.to_string())?;
+        pkg.set_part_string(rels_path, &updated_rels);
+    } else if !had_rels || expanded {
+        pkg.set_part_string(rels_path, &rels_xml);
     }
     Ok(())
 }
@@ -386,28 +870,33 @@ pub fn apply_footnote_convert(
     )
     .map_err(|e| e.to_string())?;
 
+    let converted_new_ids: Vec<u64> = res.converted.iter().map(|m| m.new_id).collect();
+    let final_dest_notes_xml = migrate_note_rels_on_convert(
+        pkg,
+        from_kind,
+        to_kind,
+        &res.updated_source_notes_xml,
+        &res.updated_dest_notes_xml,
+        &converted_new_ids,
+    )?
+    .unwrap_or_else(|| res.updated_dest_notes_xml.clone());
+
     pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
     pkg.set_part_string(from_kind.part_path(), &res.updated_source_notes_xml);
-    pkg.set_part_string(to_kind.part_path(), &res.updated_dest_notes_xml);
+    pkg.set_part_string(to_kind.part_path(), &final_dest_notes_xml);
 
-    if pkg.has_part("[Content_Types].xml") {
-        let ct = pkg
-            .read_part_string("[Content_Types].xml")
-            .map_err(|e| e.to_string())?;
+    if let Some((ct, ct_expanded)) = ensure_content_types_xml(pkg)? {
         let (ct2, changed) =
             ensure_notes_in_content_types(&ct, to_kind).map_err(|e| e.to_string())?;
-        if changed {
+        if changed || ct_expanded {
             pkg.set_part_string("[Content_Types].xml", &ct2);
         }
     }
-    if pkg.has_part("word/_rels/document.xml.rels") {
-        let rels = pkg
-            .read_part_string("word/_rels/document.xml.rels")
-            .map_err(|e| e.to_string())?;
-        let (rels2, changed) = ensure_notes_in_rels(&rels, to_kind).map_err(|e| e.to_string())?;
-        if changed {
-            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
-        }
+    let had_doc_rels = pkg.has_part("word/_rels/document.xml.rels");
+    let (rels, rels_expanded) = ensure_doc_rels_xml(pkg)?;
+    let (rels2, changed) = ensure_notes_in_rels(&rels, to_kind).map_err(|e| e.to_string())?;
+    if !had_doc_rels || rels_expanded || changed {
+        pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
     }
 
     Ok(res)
@@ -626,10 +1115,10 @@ pub fn cmd_link_list(path: &Path, part: Option<&str>, json_out: bool) -> Result<
                 "[#{} | {} | rid={}{} ] \"{}\" -> {}",
                 h.index,
                 loc,
-                h.r_id.as_deref().unwrap_or("-"),
+                escape_terminal_text(h.r_id.as_deref().unwrap_or("-")),
                 broken_tag,
-                h.text,
-                target
+                escape_terminal_text(&h.text),
+                escape_terminal_text(target)
             );
         }
     }
@@ -840,15 +1329,15 @@ pub fn cmd_link_update(
         println!(
             "{prefix} Updated {} relationship(s) [{}] -> {} in {} ({} hyperlink(s) matched, {} display text(s) updated){}",
             out_rep.rels_updated,
-            out_rep.matched_r_ids.join(", "),
-            out_rep.new_url,
-            out_rep.part,
+            escape_terminal_text(&out_rep.matched_r_ids.join(", ")),
+            escape_terminal_text(&out_rep.new_url),
+            escape_terminal_text(&out_rep.part),
             out_rep.hyperlinks_matched,
             out_rep.text_updated,
             out_rep
                 .destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -863,47 +1352,97 @@ pub struct LinkCheckReport {
     pub broken: Vec<wordx_review::BrokenHyperlink>,
 }
 
+fn link_check_parts_for_arg(pkg: &DocxPackage, part: Option<&str>) -> Vec<String> {
+    if part
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("all") || p == "*")
+    {
+        let mut parts: Vec<String> = pkg
+            .part_names()
+            .into_iter()
+            .filter(|p| {
+                matches!(
+                    p.as_str(),
+                    "word/document.xml"
+                        | "word/footnotes.xml"
+                        | "word/endnotes.xml"
+                        | "word/comments.xml"
+                ) || ((p.starts_with("word/header") || p.starts_with("word/footer"))
+                    && p.ends_with(".xml"))
+            })
+            .collect();
+        parts.sort_by(|a, b| natural_part_sort_key(a).cmp(&natural_part_sort_key(b)));
+        if parts.is_empty() {
+            parts.push("word/document.xml".to_string());
+        }
+        parts
+    } else {
+        vec![resolve_part_path(part)]
+    }
+}
+
 pub fn build_link_check_report_for_part(
     path: &Path,
     part: Option<&str>,
 ) -> Result<LinkCheckReport, String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let part_path = resolve_part_path(part);
-    let rels_path = rels_part_for_source(&part_path);
-    let doc_xml = pkg
-        .read_part_string(&part_path)
-        .map_err(|e| e.to_string())?;
-    let rels_xml = if pkg.has_part(&rels_path) {
-        pkg.read_part_string(&rels_path)
-            .map_err(|e| e.to_string())?
-    } else {
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
-    };
-    let all = list_hyperlinks(&doc_xml, &rels_xml).map_err(|e| e.to_string())?;
-    let broken: Vec<BrokenHyperlink> = all
-        .iter()
-        .filter(|item| item.broken)
-        .filter_map(|item| {
-            let rid = item.r_id.as_ref()?;
-            let reason = if rid.trim().is_empty() {
-                "empty r:id attribute on <w:hyperlink>".to_string()
-            } else if item.url.is_some() {
-                format!("relationship '{rid}' has an empty Target")
-            } else {
-                format!("relationship '{rid}' missing from {rels_path}")
+    let parts = link_check_parts_for_arg(&pkg, part);
+    let mut total = 0usize;
+    let mut broken = Vec::new();
+    for part_path in parts {
+        let rels_path = rels_part_for_source(&part_path);
+        let doc_xml = pkg
+            .read_part_string(&part_path)
+            .map_err(|e| e.to_string())?;
+        let rels_xml = if pkg.has_part(&rels_path) {
+            pkg.read_part_string(&rels_path)
+                .map_err(|e| e.to_string())?
+        } else {
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+        };
+        let all = list_hyperlinks(&doc_xml, &rels_xml).map_err(|e| e.to_string())?;
+        total += all.len();
+        for item in all.into_iter().filter(|item| item.broken) {
+            let (r_id, reason) = match item.r_id {
+                Some(ref rid) if rid.trim().is_empty() => (
+                    rid.clone(),
+                    "empty r:id attribute on <w:hyperlink>".to_string(),
+                ),
+                Some(ref rid) => {
+                    let reason = if let Some(ref url) = item.url {
+                        if url.trim().is_empty() {
+                            format!("relationship '{rid}' has an empty Target")
+                        } else {
+                            format!(
+                                "relationship '{rid}' does not have hyperlink relationship Type"
+                            )
+                        }
+                    } else {
+                        format!("relationship '{rid}' missing from {rels_path}")
+                    };
+                    (rid.clone(), reason)
+                }
+                None => {
+                    let reason = if item.anchor.is_some() {
+                        "empty w:anchor attribute on <w:hyperlink>".to_string()
+                    } else {
+                        "missing both r:id and non-empty w:anchor on <w:hyperlink>".to_string()
+                    };
+                    (String::new(), reason)
+                }
             };
-            Some(BrokenHyperlink {
+            broken.push(BrokenHyperlink {
                 index: item.index,
-                r_id: rid.clone(),
-                text: item.text.clone(),
+                r_id,
+                text: item.text,
                 para_idx: item.para_idx,
                 reason,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     Ok(LinkCheckReport {
         ok: broken.is_empty(),
-        total: all.len(),
+        total,
         broken_count: broken.len(),
         broken,
     })
@@ -930,7 +1469,10 @@ pub fn cmd_link_check(path: &Path, part: Option<&str>, json_out: bool) -> Result
                 .unwrap_or_else(|| "doc".to_string());
             eprintln!(
                 "  - #{} ({loc}, rId='{}', text='{}'): {}",
-                b.index, b.r_id, b.text, b.reason
+                b.index,
+                escape_terminal_text(&b.r_id),
+                escape_terminal_text(&b.text),
+                escape_terminal_text(&b.reason)
             );
         }
     }
@@ -962,6 +1504,7 @@ fn author_xml_parts(pkg: &DocxPackage) -> Vec<String> {
                     | "word/comments.xml"
                     | "word/footnotes.xml"
                     | "word/endnotes.xml"
+                    | "word/people.xml"
             ) || ((p.starts_with("word/header") || p.starts_with("word/footer"))
                 && p.ends_with(".xml"))
         })
@@ -1013,7 +1556,7 @@ pub fn audit_package_media(pkg: &DocxPackage) -> Result<MediaAuditReport, String
         pkg.part_sizes()
             .map_err(|e| e.to_string())?
             .into_iter()
-            .filter(|(name, _)| name.starts_with("word/media/"))
+            .filter(|(name, _)| name.starts_with("word/media/") && !name.ends_with('/'))
             .collect()
     } else {
         Vec::new()
@@ -1093,7 +1636,8 @@ fn count_truthy_dirty_attrs(xml: &str) -> usize {
             {
                 if e.attributes().flatten().any(|a| {
                     a.key.as_ref() == "w:dirty" && {
-                        let v = a.value.trim();
+                        let owned = decode_attr_owned(&a);
+                        let v = owned.trim();
                         v.eq_ignore_ascii_case("true") || v == "1"
                     }
                 }) {
@@ -1323,13 +1867,21 @@ pub fn apply_sanitize_with_options(
     }
 
     if security.strip_macros {
-        let macro_parts: Vec<String> = pkg
-            .part_names()
-            .into_iter()
+        let all_parts = pkg.part_names();
+        let macro_parts: Vec<String> = all_parts
+            .iter()
             .filter(|name| is_macro_or_activex_part(name))
+            .cloned()
             .collect();
         for part in &macro_parts {
             pkg.remove_part(part);
+        }
+        for part in &all_parts {
+            let lower = part.to_ascii_lowercase();
+            if part.ends_with('/') && (lower.starts_with("activex/") || lower.contains("/activex/"))
+            {
+                pkg.remove_part(part);
+            }
         }
         rep.macros_stripped = macro_parts;
 
@@ -1445,6 +1997,11 @@ pub fn apply_sanitize_with_options(
                 || !link_rids.is_empty()
                 || !ctrl_rids.is_empty()
             {
+                let extra_untracked_r_links = if security.strip_tracking_links {
+                    count_untracked_r_link_refs(&xml, &track_rids)
+                } else {
+                    0
+                };
                 let (updated_xml, track_refs, other_refs) = strip_security_refs_in_xml(
                     &xml,
                     &track_rids,
@@ -1455,9 +2012,7 @@ pub fn apply_sanitize_with_options(
                 .map_err(|e| e.to_string())?;
                 if track_refs > 0 || other_refs > 0 {
                     pkg.set_part_string(&part_name, &updated_xml);
-                    if rep.tracking_links_stripped == 0 && track_refs > 0 {
-                        rep.tracking_links_stripped = track_refs;
-                    }
+                    rep.tracking_links_stripped += extra_untracked_r_links;
                 }
             }
         }
@@ -1572,12 +2127,15 @@ pub fn cmd_sanitize_with_options(
             println!(
                 "Metadata (has_identifying_metadata={}): creator={:?}, last_modified_by={:?}, company={:?}, manager={:?}, template={:?}, keywords={:?}",
                 rep.metadata.has_identifying_metadata,
-                rep.metadata.creator,
-                rep.metadata.last_modified_by,
-                rep.metadata.company,
-                rep.metadata.manager,
-                rep.metadata.template,
-                rep.metadata.keywords
+                rep.metadata.creator.as_deref().map(escape_terminal_text),
+                rep.metadata
+                    .last_modified_by
+                    .as_deref()
+                    .map(escape_terminal_text),
+                rep.metadata.company.as_deref().map(escape_terminal_text),
+                rep.metadata.manager.as_deref().map(escape_terminal_text),
+                rep.metadata.template.as_deref().map(escape_terminal_text),
+                rep.metadata.keywords.as_deref().map(escape_terminal_text)
             );
             println!(
                 "Security (clean={}): dangerous_rel_uris={}, external_templates={}, external_tracking_links={}, macro_or_activex_parts={}, ole_embeddings={}",
@@ -1589,7 +2147,12 @@ pub fn cmd_sanitize_with_options(
                 rep.security.ole_embeddings,
             );
             for f in &rep.security.findings {
-                println!("  - [{:?}] {}: {}", f.kind, f.part, f.detail);
+                println!(
+                    "  - [{:?}] {}: {}",
+                    f.kind,
+                    escape_terminal_text(&f.part),
+                    escape_terminal_text(&f.detail)
+                );
             }
         }
         return Ok(());
@@ -1800,22 +2363,101 @@ pub struct ExportMdCliReport {
     pub markdown: Option<String>,
 }
 
-fn compute_media_prefix(output_md: Option<&Path>, extract_dir: &Path) -> String {
-    if let Some(out_parent) = output_md.and_then(|p| p.parent()) {
-        if !out_parent.as_os_str().is_empty() {
-            if let Ok(rel) = extract_dir.strip_prefix(out_parent) {
-                let s = rel.to_string_lossy().replace('\\', "/");
-                if !s.is_empty() {
-                    return s;
+fn normalize_lexical_components(path: &Path) -> Vec<std::path::Component<'_>> {
+    let mut stack: Vec<std::path::Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match stack.last() {
+                Some(std::path::Component::Normal(_)) => {
+                    stack.pop();
                 }
-            }
+                Some(std::path::Component::RootDir) | Some(std::path::Component::Prefix(_)) => {}
+                _ => stack.push(comp),
+            },
+            _ => stack.push(comp),
         }
     }
-    extract_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| extract_dir.to_string_lossy().replace('\\', "/"))
+    stack
+}
+
+fn components_to_slash_string(comps: &[std::path::Component<'_>]) -> String {
+    let mut out = PathBuf::new();
+    for c in comps {
+        out.push(c.as_os_str());
+    }
+    out.to_string_lossy().replace('\\', "/")
+}
+
+fn compute_media_prefix(output_md: Option<&Path>, extract_dir: &Path) -> String {
+    let Some(out_md) = output_md else {
+        let comps = normalize_lexical_components(extract_dir);
+        let s = components_to_slash_string(&comps);
+        return if s.is_empty() { ".".to_string() } else { s };
+    };
+
+    let raw_out_dir = out_md
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let cwd = std::env::current_dir().ok();
+    let (out_buf, ext_buf) = if raw_out_dir.is_absolute() != extract_dir.is_absolute() {
+        if let Some(ref cwd) = cwd {
+            (
+                if raw_out_dir.is_absolute() {
+                    raw_out_dir.to_path_buf()
+                } else {
+                    cwd.join(raw_out_dir)
+                },
+                if extract_dir.is_absolute() {
+                    extract_dir.to_path_buf()
+                } else {
+                    cwd.join(extract_dir)
+                },
+            )
+        } else {
+            return components_to_slash_string(&normalize_lexical_components(extract_dir));
+        }
+    } else {
+        (raw_out_dir.to_path_buf(), extract_dir.to_path_buf())
+    };
+
+    let out_comps = normalize_lexical_components(&out_buf);
+    let ext_comps = normalize_lexical_components(&ext_buf);
+
+    let same_root = match (out_comps.first(), ext_comps.first()) {
+        (Some(std::path::Component::Prefix(a)), Some(std::path::Component::Prefix(b))) => a == b,
+        (Some(std::path::Component::Prefix(_)), _) | (_, Some(std::path::Component::Prefix(_))) => {
+            false
+        }
+        _ => true,
+    };
+    if !same_root {
+        return components_to_slash_string(&ext_comps);
+    }
+
+    let common = out_comps
+        .iter()
+        .zip(ext_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    if out_comps[common..]
+        .iter()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return components_to_slash_string(&ext_comps);
+    }
+
+    let mut rel_parts: Vec<String> = Vec::new();
+    for _ in &out_comps[common..] {
+        rel_parts.push("..".to_string());
+    }
+    for c in &ext_comps[common..] {
+        rel_parts.push(c.as_os_str().to_string_lossy().into_owned());
+    }
+    rel_parts.join("/")
 }
 
 fn is_windows_reserved_device_name(stem: &str) -> bool {
@@ -2014,15 +2656,17 @@ pub fn cmd_export_md_with_opts(
         );
     } else if let Some(ref out_path) = rep.output {
         println!(
-            "[OK] Exported Markdown (headings={}, lists={}, tables={}, math={}, media={}) -> {out_path}",
+            "[OK] Exported Markdown (headings={}, lists={}, tables={}, math={}, media={}) -> {}",
             rep.headings_exported,
             rep.lists_exported,
             rep.tables_exported,
             rep.math_exported,
-            rep.media_files_written
+            rep.media_files_written,
+            escape_terminal_text(out_path)
         );
     } else {
-        crate::output::write_stdout_str(&md_text)
+        let safe_md = escape_terminal_multiline(&md_text);
+        crate::output::write_stdout_str(&safe_md)
             .map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
@@ -2057,8 +2701,8 @@ pub fn cmd_list_ls(path: &Path, json_out: bool) -> Result<(), String> {
                 item.para_idx,
                 item.num_id,
                 item.ilvl,
-                item.num_fmt.as_deref().unwrap_or("-"),
-                item.text
+                escape_terminal_text(item.num_fmt.as_deref().unwrap_or("-")),
+                escape_terminal_text(&item.text)
             );
         }
     }
@@ -2076,36 +2720,49 @@ pub struct ListAddCliReport {
     pub destination: Option<String>,
 }
 
-pub fn parse_list_items_input(
-    items_raw: &[String],
-    delimiter: &str,
+fn parse_list_item_pieces<'a>(
+    pieces: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<ListItemInput>, String> {
     let mut out = Vec::new();
-    for chunk in items_raw {
-        for piece in chunk.split(delimiter) {
-            let trimmed = piece.trim();
-            if trimmed.is_empty() {
+    for piece in pieces {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((lvl_str, txt)) = trimmed.split_once(':') {
+            let l = lvl_str.trim();
+            if l.len() == 1 && matches!(l.as_bytes()[0], b'0'..=b'8') {
+                let lvl = l.as_bytes()[0] - b'0';
+                out.push(ListItemInput {
+                    text: txt.trim().to_string(),
+                    level: lvl,
+                });
                 continue;
             }
-            if let Some((lvl_str, txt)) = trimmed.split_once(':') {
-                if let Ok(lvl) = lvl_str.trim().parse::<u8>() {
-                    out.push(ListItemInput {
-                        text: txt.trim().to_string(),
-                        level: lvl,
-                    });
-                    continue;
-                }
-            }
-            out.push(ListItemInput {
-                text: trimmed.to_string(),
-                level: 0,
-            });
         }
+        out.push(ListItemInput {
+            text: trimmed.to_string(),
+            level: 0,
+        });
     }
     if out.is_empty() {
         return Err("must provide at least one non-empty list item".to_string());
     }
     Ok(out)
+}
+
+pub fn parse_list_items_vec(items_raw: &[String]) -> Result<Vec<ListItemInput>, String> {
+    parse_list_item_pieces(items_raw.iter().map(String::as_str))
+}
+
+pub fn parse_list_items_input(
+    items_raw: &[String],
+    delimiter: &str,
+) -> Result<Vec<ListItemInput>, String> {
+    if delimiter.is_empty() {
+        return Err("delimiter must not be empty".to_string());
+    }
+    parse_list_item_pieces(items_raw.iter().flat_map(|chunk| chunk.split(delimiter)))
 }
 
 pub fn apply_list_add(
@@ -2344,16 +3001,19 @@ pub fn cmd_sdt_list(path: &Path, json_out: bool) -> Result<(), String> {
         for item in items {
             let mut meta = Vec::new();
             if let Some(id) = item.id.as_deref() {
-                meta.push(format!("id={id}"));
+                meta.push(format!("id={}", escape_terminal_text(id)));
             }
             if let Some(tag) = item.tag.as_deref() {
-                meta.push(format!("tag={tag}"));
+                meta.push(format!("tag={}", escape_terminal_text(tag)));
             }
             if let Some(alias) = item.alias.as_deref() {
-                meta.push(format!("alias={alias}"));
+                meta.push(format!("alias={}", escape_terminal_text(alias)));
             }
             if item.locked {
-                meta.push(format!("locked={}", item.lock.as_deref().unwrap_or("true")));
+                meta.push(format!(
+                    "locked={}",
+                    escape_terminal_text(item.lock.as_deref().unwrap_or("true"))
+                ));
             }
             if item.has_data_binding {
                 meta.push("dataBinding".to_string());
@@ -2365,7 +3025,10 @@ pub fn cmd_sdt_list(path: &Path, json_out: bool) -> Result<(), String> {
             };
             println!(
                 "#{} [{:?}]{}: {}",
-                item.idx, item.kind, meta_str, item.text_preview
+                item.idx,
+                item.kind,
+                meta_str,
+                escape_terminal_text(&item.text_preview)
             );
         }
     }
@@ -2399,7 +3062,11 @@ pub fn cmd_sdt_get(
             .unwrap_or_else(|| "doc".to_string());
         println!(
             "#{} [{:?}] ({loc}, locked={}, dataBinding={}):\n{}",
-            detail.idx, detail.kind, detail.locked, detail.has_data_binding, detail.text
+            detail.idx,
+            detail.kind,
+            detail.locked,
+            detail.has_data_binding,
+            escape_terminal_multiline(&detail.text)
         );
     }
     Ok(())
@@ -2511,7 +3178,11 @@ pub fn cmd_bookmark_list(
                 .map(|p| format!("p{p}"))
                 .unwrap_or_else(|| "?".to_string());
             let status = if bm.paired { "paired" } else { "unpaired" };
-            println!("id={} name={:?} ({start}..{end}, {status})", bm.id, bm.name);
+            println!(
+                "id={} name={:?} ({start}..{end}, {status})",
+                escape_terminal_text(&bm.id),
+                escape_terminal_text(&bm.name)
+            );
         }
     }
     Ok(())
@@ -2709,6 +3380,115 @@ pub fn apply_meta_set_pkg(
     Ok(res)
 }
 
+fn ensure_custom_override_in_ct(
+    ct_xml: &str,
+    part_name: &str,
+    content_type: &str,
+) -> Result<(String, bool), String> {
+    let expanded = expand_self_closing_root_tag(ct_xml, "Types");
+    let mut reader = quick_xml::Reader::from_str(&expanded);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(quick_xml::events::Event::Start(ref e))
+            | Ok(quick_xml::events::Event::Empty(ref e))
+                if e.local_name().as_ref() == "Override" =>
+            {
+                if e.attributes()
+                    .flatten()
+                    .any(|a| a.key.as_ref() == "PartName" && decode_attr_owned(&a) == part_name)
+                {
+                    return Ok((expanded.clone(), expanded != ct_xml));
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    let close_idx = expanded
+        .rfind("</Types>")
+        .ok_or_else(|| "missing </Types> in [Content_Types].xml".to_string())?;
+    let tag = format!(
+        r#"<Override PartName="{}" ContentType="{}"/>"#,
+        wordx_span::escape_xml_attr(part_name),
+        wordx_span::escape_xml_attr(content_type)
+    );
+    let mut out = String::with_capacity(expanded.len() + tag.len());
+    out.push_str(&expanded[..close_idx]);
+    out.push_str(&tag);
+    out.push_str(&expanded[close_idx..]);
+    Ok((out, true))
+}
+
+fn ensure_custom_rel_in_rels(
+    rels_xml: &str,
+    rel_type: &str,
+    target: &str,
+) -> Result<(String, bool), String> {
+    let expanded = expand_self_closing_root_tag(rels_xml, "Relationships");
+    let records = parse_rel_records(&expanded)?;
+    if records
+        .iter()
+        .any(|r| r.rel_type == rel_type && r.target == target)
+    {
+        return Ok((expanded.clone(), expanded != rels_xml));
+    }
+    let max_id = records
+        .iter()
+        .filter_map(|r| {
+            r.id.strip_prefix("rId")
+                .and_then(|d| d.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    let close_idx = expanded
+        .rfind("</Relationships>")
+        .ok_or_else(|| "missing </Relationships> in word/_rels/document.xml.rels".to_string())?;
+    let tag = format!(
+        r#"<Relationship Id="rId{}" Type="{}" Target="{}"/>"#,
+        max_id + 1,
+        wordx_span::escape_xml_attr(rel_type),
+        wordx_span::escape_xml_attr(target)
+    );
+    let mut out = String::with_capacity(expanded.len() + tag.len());
+    out.push_str(&expanded[..close_idx]);
+    out.push_str(&tag);
+    out.push_str(&expanded[close_idx..]);
+    Ok((out, true))
+}
+
+fn collect_ref_theme_parts(ref_pkg: &DocxPackage) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    if ref_pkg.has_part("word/_rels/document.xml.rels") {
+        let rels_xml = ref_pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?;
+        for rec in parse_rel_records(&rels_xml)? {
+            if rec.rel_type.trim().ends_with("/theme") && rec.target_mode.is_none() {
+                let norm = rec.target.trim().replace('\\', "/");
+                let part = if let Some(s) = norm.strip_prefix('/') {
+                    s.to_string()
+                } else if norm.starts_with("word/") {
+                    norm
+                } else {
+                    format!("word/{norm}")
+                };
+                if ref_pkg.has_part(&part) && !out.contains(&part) {
+                    out.push(part);
+                }
+            }
+        }
+    }
+    let mut extra: Vec<String> = ref_pkg
+        .part_names()
+        .into_iter()
+        .filter(|p| p.starts_with("word/theme/") && p.ends_with(".xml") && !out.contains(p))
+        .collect();
+    extra.sort_by(|a, b| natural_part_sort_key(a).cmp(&natural_part_sort_key(b)));
+    out.extend(extra);
+    Ok(out)
+}
+
 pub fn apply_style_import_pkg(
     pkg: &mut DocxPackage,
     ref_pkg: &DocxPackage,
@@ -2729,10 +3509,11 @@ pub fn apply_style_import_pkg(
             "word/_rels/document.xml.rels",
         ])
         .map_err(|e| e.to_string())?;
-    let had_styles = target_parts.contains_key("word/styles.xml");
+    let orig_styles = target_parts.get("word/styles.xml");
+    let had_styles = orig_styles.is_some();
 
     let (updated_styles, mut rep) = import_styles_xml(
-        target_parts.get("word/styles.xml").map(String::as_str),
+        orig_styles.map(String::as_str),
         &ref_styles,
         &StyleImportOptions {
             style_ids: style_ids.to_vec(),
@@ -2740,63 +3521,122 @@ pub fn apply_style_import_pkg(
         },
     )
     .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/styles.xml", &updated_styles);
+
+    let defaults_added = style_ids.is_empty()
+        && orig_styles.is_some_and(|s| {
+            (!s.contains("<w:docDefaults") && updated_styles.contains("<w:docDefaults"))
+                || (!s.contains("<w:latentStyles") && updated_styles.contains("<w:latentStyles"))
+        });
+    let styles_equivalent = orig_styles.is_some_and(|orig| {
+        orig.as_str() == updated_styles.as_str()
+            || (rep.imported_styles.is_empty()
+                && !defaults_added
+                && !rep.overwritten_styles.is_empty()
+                && import_styles_xml(
+                    Some(orig),
+                    orig,
+                    &StyleImportOptions {
+                        style_ids: rep.overwritten_styles.clone(),
+                        overwrite: true,
+                    },
+                )
+                .is_ok_and(|(self_rebuilt, _)| self_rebuilt == updated_styles))
+    });
+    let styles_modified = (!had_styles
+        || !rep.imported_styles.is_empty()
+        || !rep.overwritten_styles.is_empty()
+        || defaults_added)
+        && !styles_equivalent;
+    if styles_modified {
+        pkg.set_part_string("word/styles.xml", &updated_styles);
+    }
 
     let mut cur_ct = target_parts.get("[Content_Types].xml").cloned();
-    let mut cur_rels = target_parts.get("word/_rels/document.xml.rels").cloned();
     let mut ct_changed = false;
+    let had_doc_rels = target_parts.contains_key("word/_rels/document.xml.rels");
+    let mut cur_rels: Option<String> = target_parts.get("word/_rels/document.xml.rels").cloned();
     let mut rels_changed = false;
 
     if !had_styles {
         if let Some(ref ct) = cur_ct {
+            let expanded = expand_self_closing_root_tag(ct, "Types");
             let (next_ct, changed) =
-                ensure_styles_in_content_types(ct).map_err(|e| e.to_string())?;
+                ensure_styles_in_content_types(&expanded).map_err(|e| e.to_string())?;
             if changed {
                 cur_ct = Some(next_ct);
                 ct_changed = true;
             }
         }
-        if let Some(ref rels) = cur_rels {
-            let (next_rels, changed) = ensure_styles_in_rels(rels).map_err(|e| e.to_string())?;
-            if changed {
-                cur_rels = Some(next_rels);
-                rels_changed = true;
+        let (base_rels, rels_expanded) = match cur_rels {
+            Some(ref r) => {
+                let exp = expand_self_closing_root_tag(r, "Relationships");
+                let ch = exp != *r;
+                (exp, ch)
+            }
+            None => ensure_doc_rels_xml(pkg)?,
+        };
+        let (next_rels, changed) = ensure_styles_in_rels(&base_rels).map_err(|e| e.to_string())?;
+        if changed || rels_expanded || !had_doc_rels {
+            cur_rels = Some(next_rels);
+            rels_changed = true;
+        }
+    }
+
+    let mut theme_written = false;
+    if include_theme {
+        let ref_themes = collect_ref_theme_parts(ref_pkg)?;
+        const THEME_CT: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
+        const THEME_REL: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+        for theme_part in ref_themes {
+            let target_has_theme = pkg.has_part(&theme_part);
+            if !target_has_theme || overwrite {
+                let theme_bytes = ref_pkg
+                    .read_part_bytes(&theme_part)
+                    .map_err(|e| e.to_string())?;
+                let existing_same = target_has_theme
+                    && pkg.read_part_bytes(&theme_part).ok().as_deref()
+                        == Some(theme_bytes.as_slice());
+                if !existing_same {
+                    pkg.set_part_bytes(&theme_part, theme_bytes);
+                    rep.theme_imported = true;
+                    theme_written = true;
+                }
+                if !target_has_theme || !existing_same {
+                    if let Some(ref ct) = cur_ct {
+                        let (next_ct, changed) =
+                            ensure_custom_override_in_ct(ct, &format!("/{theme_part}"), THEME_CT)?;
+                        if changed {
+                            cur_ct = Some(next_ct);
+                            ct_changed = true;
+                        }
+                    }
+                    let rel_target = theme_part.strip_prefix("word/").unwrap_or(&theme_part);
+                    let (base_rels, rels_expanded) = match cur_rels {
+                        Some(ref r) => {
+                            let exp = expand_self_closing_root_tag(r, "Relationships");
+                            let ch = exp != *r;
+                            (exp, ch)
+                        }
+                        None => ensure_doc_rels_xml(pkg)?,
+                    };
+                    let (next_rels, changed) =
+                        ensure_custom_rel_in_rels(&base_rels, THEME_REL, rel_target)?;
+                    if changed || rels_expanded || !had_doc_rels {
+                        cur_rels = Some(next_rels);
+                        rels_changed = true;
+                    }
+                }
             }
         }
     }
 
-    if include_theme && ref_pkg.has_part("word/theme/theme1.xml") {
-        let target_has_theme = pkg.has_part("word/theme/theme1.xml");
-        if !target_has_theme || overwrite {
-            let theme_bytes = ref_pkg
-                .read_part_bytes("word/theme/theme1.xml")
-                .map_err(|e| e.to_string())?;
-            pkg.set_part_bytes("word/theme/theme1.xml", theme_bytes);
-            rep.theme_imported = true;
-            if let Some(ref ct) = cur_ct {
-                let (next_ct, changed) =
-                    ensure_theme_in_content_types(ct).map_err(|e| e.to_string())?;
-                if changed {
-                    cur_ct = Some(next_ct);
-                    ct_changed = true;
-                }
-            }
-            if let Some(ref rels) = cur_rels {
-                let (next_rels, changed) = ensure_theme_in_rels(rels).map_err(|e| e.to_string())?;
-                if changed {
-                    cur_rels = Some(next_rels);
-                    rels_changed = true;
-                }
-            }
-        }
-    }
-
-    if ct_changed {
+    if ct_changed && (styles_modified || theme_written) {
         if let Some(ct) = cur_ct {
             pkg.set_part_string("[Content_Types].xml", &ct);
         }
     }
-    if rels_changed {
+    if rels_changed && (styles_modified || theme_written) {
         if let Some(rels) = cur_rels {
             pkg.set_part_string("word/_rels/document.xml.rels", &rels);
         }
@@ -2863,17 +3703,30 @@ pub fn cmd_meta_get(path: &Path, json_out: bool) -> Result<(), String> {
     } else {
         println!(
             "title={:?}, creator={:?}, subject={:?}, keywords={:?}, category={:?}, last_modified_by={:?}, company={:?}, manager={:?}",
-            rep.core_app.title,
-            rep.core_app.creator,
-            rep.core_app.subject,
-            rep.core_app.keywords,
-            rep.core_app.category,
-            rep.core_app.last_modified_by,
-            rep.core_app.company,
-            rep.core_app.manager,
+            rep.core_app.title.as_deref().map(escape_terminal_text),
+            rep.core_app.creator.as_deref().map(escape_terminal_text),
+            rep.core_app.subject.as_deref().map(escape_terminal_text),
+            rep.core_app.keywords.as_deref().map(escape_terminal_text),
+            rep.core_app.category.as_deref().map(escape_terminal_text),
+            rep.core_app
+                .last_modified_by
+                .as_deref()
+                .map(escape_terminal_text),
+            rep.core_app.company.as_deref().map(escape_terminal_text),
+            rep.core_app.manager.as_deref().map(escape_terminal_text),
         );
         if !rep.custom.is_empty() {
-            println!("custom={:?}", rep.custom);
+            let safe_custom: Vec<(String, String)> = rep
+                .custom
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        escape_terminal_text(k).into_owned(),
+                        escape_terminal_text(v).into_owned(),
+                    )
+                })
+                .collect();
+            println!("custom={safe_custom:?}");
         }
         if rep.zotero_pref_count > 0 {
             println!("zotero_pref_chunks={}", rep.zotero_pref_count);
@@ -2954,13 +3807,18 @@ pub fn cmd_style_import(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let ref_pkg = DocxPackage::open(from_path).map_err(|e| e.to_string())?;
     let rep = apply_style_import_pkg(&mut pkg, &ref_pkg, style_ids, include_theme, overwrite)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let save_rep = if !pkg.modified_part_names().is_empty() || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
     let out = StyleImportCliReport {
         report: rep,
-        dry_run: save_rep.is_none(),
+        dry_run,
         destination: save_rep
             .as_ref()
             .map(|s| s.destination.display().to_string()),
@@ -2978,7 +3836,7 @@ pub fn cmd_style_import(
             out.report.theme_imported,
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -3461,7 +4319,8 @@ pub fn cmd_math_list(
             };
             println!(
                 "[m{} | {loc} | {kind}{rev}] {}",
-                entry.index, entry.readable
+                entry.index,
+                escape_terminal_text(&entry.readable)
             );
         }
     }
@@ -3654,7 +4513,10 @@ pub fn cmd_chart_list(path: &Path, json_out: bool) -> Result<(), String> {
             serde_json::to_string_pretty(&charts).map_err(|e| e.to_string())?
         );
     } else if charts.is_empty() {
-        println!("No DrawingML charts found in {}.", path.display());
+        println!(
+            "No DrawingML charts found in {}.",
+            escape_terminal_text(&path.display().to_string())
+        );
     } else {
         for c in charts {
             let loc = c
@@ -3668,8 +4530,14 @@ pub fn cmd_chart_list(path: &Path, json_out: bool) -> Result<(), String> {
                 .map(|x| format!(" | xlsx={x}"))
                 .unwrap_or_default();
             println!(
-                "[chart {}] {} | type={} | {} | series={} | title=\"{}\"{xlsx}",
-                c.chart_index, c.part_path, c.chart_type, loc, c.series_count, title
+                "[chart {}] {} | type={} | {} | series={} | title=\"{}\"{}",
+                c.chart_index,
+                escape_terminal_text(&c.part_path),
+                escape_terminal_text(&c.chart_type),
+                loc,
+                c.series_count,
+                escape_terminal_text(title),
+                escape_terminal_text(&xlsx)
             );
         }
     }
@@ -3687,18 +4555,31 @@ pub fn cmd_chart_inspect(path: &Path, index_or_part: &str, json_out: bool) -> Re
     } else {
         println!(
             "Chart {}: {} (type={}, title={:?}, xlsx={:?})",
-            info.chart_index, info.part_path, info.chart_type, info.title, info.embedded_xlsx
+            info.chart_index,
+            escape_terminal_text(&info.part_path),
+            escape_terminal_text(&info.chart_type),
+            info.title.as_deref().map(escape_terminal_text),
+            info.embedded_xlsx.as_deref().map(escape_terminal_text)
         );
         for ax in &info.axes {
             println!(
                 "  Axis {} (pos={:?}, title={:?})",
-                ax.axis_type, ax.position, ax.title
+                escape_terminal_text(&ax.axis_type),
+                ax.position.as_deref().map(escape_terminal_text),
+                ax.title.as_deref().map(escape_terminal_text)
             );
         }
         for ser in &info.series {
+            let safe_cats: Vec<String> = ser
+                .categories
+                .iter()
+                .map(|c| escape_terminal_text(c).into_owned())
+                .collect();
             println!(
-                "  Series {} (name={:?}): cats={:?} vals={:?}",
-                ser.series_index, ser.name, ser.categories, ser.values
+                "  Series {} (name={:?}): cats={safe_cats:?} vals={:?}",
+                ser.series_index,
+                ser.name.as_deref().map(escape_terminal_text),
+                ser.values
             );
         }
     }
@@ -4064,7 +4945,7 @@ fn run_sync_fields_inner(
                                     CommitOptions {
                                         dry_run: false,
                                         word_sync: false,
-                                        session_backup: commit.session_backup,
+                                        session_backup: false,
                                         expected_sha256: None,
                                         diff: false,
                                     },
@@ -4175,13 +5056,13 @@ pub fn cmd_sync_fields(
             rep.toc.entries_populated,
             rep.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
         if let Some(ref cp) = rep.cite_preview {
             println!(
                 "  Offline cite preview ({}): {}/{} fields, bib={}",
-                rep.cite_style_used.as_deref().unwrap_or("NatureNumeric"),
+                escape_terminal_text(rep.cite_style_used.as_deref().unwrap_or("NatureNumeric")),
                 cp.fields_updated,
                 cp.fields_scanned,
                 cp.bib_entries_updated
@@ -4197,13 +5078,15 @@ pub fn cmd_sync_fields(
         if let Some(ref wr) = rep.word_refresh {
             println!(
                 "  Live Word refresh ({}): stories={}, fields={}",
-                wr.updated_via, wr.stories_updated, wr.fields_updated
+                escape_terminal_text(&wr.updated_via),
+                wr.stories_updated,
+                wr.fields_updated
             );
         } else if let Some(ref st) = rep.word_refresh_status {
-            println!("  Live Word refresh status: {st}");
+            println!("  Live Word refresh status: {}", escape_terminal_text(st));
         }
         for w in &rep.warnings {
-            println!("  [WARNING] {w}");
+            println!("  [WARNING] {}", escape_terminal_text(w));
         }
     }
     Ok(())
@@ -4368,7 +5251,12 @@ pub fn cmd_sync_frontmatter(
                     .unwrap_or_default()
             );
             for d in &t.report.diffs {
-                println!("    - {:?} [{}]: {}", d.role, d.action, d.source_text);
+                println!(
+                    "    - {:?} [{}]: {}",
+                    d.role,
+                    escape_terminal_text(&d.action),
+                    escape_terminal_text(&d.source_text)
+                );
             }
         }
     }

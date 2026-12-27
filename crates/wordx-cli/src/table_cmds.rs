@@ -20,7 +20,7 @@ use crate::figure_cmds::{
     apply_cross_docs_renumber, build_xref_opts, emit_cross_doc_write_json, parse_label_list,
     print_dangling_and_cross_docs, print_sync_details,
 };
-use crate::output::emit_write_json;
+use crate::output::{emit_write_json, escape_terminal_multiline, escape_terminal_text};
 
 pub fn apply_table_sync(
     pkg: &mut DocxPackage,
@@ -411,6 +411,9 @@ pub fn cmd_table_insert_row(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    if delimiter.is_empty() {
+        return Err("table cell delimiter must not be empty".to_string());
+    }
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let cells: Vec<String> = cells_raw.split(delimiter).map(str::to_string).collect();
@@ -461,22 +464,6 @@ pub fn apply_table_delete_row_tracked(
         table_delete_row_tracked(&doc_xml, table_idx, row_idx, &opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
-}
-
-pub fn apply_table_delete_row_with_opts(
-    pkg: &mut DocxPackage,
-    table_idx: usize,
-    row_idx: usize,
-    allow_citation_delete: bool,
-) -> Result<EditReport, String> {
-    apply_table_delete_row_tracked(
-        pkg,
-        table_idx,
-        row_idx,
-        allow_citation_delete,
-        false,
-        "WordX",
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1167,12 +1154,12 @@ pub fn cmd_table_set_formula(
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
             "{prefix} Set formula {} = {} (from {} cell(s), quiet-open) at t{table_idx} r{row_idx} c{col_idx}{}",
-            out.report.expr,
-            out.report.cached_value,
+            escape_terminal_text(&out.report.expr),
+            escape_terminal_text(&out.report.cached_value),
             out.report.cells_evaluated,
             out.destination
                 .as_deref()
-                .map(|d| format!(" -> {d}"))
+                .map(|d| format!(" -> {}", escape_terminal_text(d)))
                 .unwrap_or_default()
         );
     }
@@ -1252,7 +1239,7 @@ pub fn cmd_table_export(
             out_path.display()
         );
     } else if !rep.content.is_empty() {
-        println!("{}", rep.content);
+        println!("{}", escape_terminal_multiline(&rep.content));
     }
     Ok(())
 }

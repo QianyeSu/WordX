@@ -23,8 +23,96 @@ use wordx_review::{
 };
 use wordx_span::{DocumentIndex, ensure_update_fields};
 
-use crate::commands::{CommitOptions, commit_package};
-use crate::output::{WriteHashes, emit_write_json, emit_write_json_with_hashes};
+use crate::commands::{CommitOptions, commit_package, decode_attr_owned};
+use crate::output::{
+    WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
+};
+
+fn rid_referenced_outside_drawing(
+    doc_xml: &str,
+    rid: &str,
+    drawing_span: wordx_span::ByteSpan,
+) -> bool {
+    let mut reader = quick_xml::Reader::from_str(doc_xml);
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        if ev_start >= drawing_span.start && ev_end <= drawing_span.end {
+            continue;
+        }
+        if let quick_xml::events::Event::Start(ref e) | quick_xml::events::Event::Empty(ref e) = ev
+        {
+            if e.attributes().flatten().any(|a| {
+                let k = a.key.as_ref();
+                (k.starts_with("r:") || k == "o:relid") && decode_attr_owned(&a).trim() == rid
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_rels_target_part(owner_part: &str, raw_target: &str) -> String {
+    let clean = raw_target.trim().replace('\\', "/");
+    if let Some(abs) = clean.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut stack: Vec<&str> = owner_part
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    stack.join("/")
+}
+
+fn rels_target_reference_count_in_pkg(pkg: &DocxPackage, media_part: &str) -> usize {
+    let norm_part = media_part.trim().trim_start_matches('/');
+    let rels_parts: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|p| p.ends_with(".rels"))
+        .collect();
+    let rels_refs: Vec<&str> = rels_parts.iter().map(String::as_str).collect();
+    let Ok(batch) = pkg.read_parts_batch_strings(&rels_refs) else {
+        return usize::MAX;
+    };
+    let mut count = 0usize;
+    for (rels_part, rels_xml) in batch {
+        let owner = wordx_review::source_part_for_rels(&rels_part).unwrap_or_default();
+        let mut reader = quick_xml::Reader::from_str(&rels_xml);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                Ok(quick_xml::events::Event::Start(ref e))
+                | Ok(quick_xml::events::Event::Empty(ref e))
+                    if e.local_name().as_ref() == "Relationship" =>
+                {
+                    if e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "Target"
+                            && resolve_rels_target_part(&owner, &decode_attr_owned(&a)) == norm_part
+                    }) {
+                        count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    count
+}
 
 #[derive(Debug, Serialize)]
 pub struct FigureListItem {
@@ -104,13 +192,13 @@ pub fn cmd_figure_list(path: &Path, json_out: bool) -> Result<(), String> {
                 "  [fig {} | p{}] rid={} media={} size={:.2}x{:.2} cm{}",
                 it.index,
                 it.para_index,
-                it.blip_rid.as_deref().unwrap_or("-"),
-                it.media_target.as_deref().unwrap_or("-"),
+                escape_terminal_text(it.blip_rid.as_deref().unwrap_or("-")),
+                escape_terminal_text(it.media_target.as_deref().unwrap_or("-")),
                 it.width_cm.unwrap_or(0.0),
                 it.height_cm.unwrap_or(0.0),
                 it.name
                     .as_deref()
-                    .map(|n| format!(" ({n})"))
+                    .map(|n| format!(" ({})", escape_terminal_text(n)))
                     .unwrap_or_default()
             );
         }
@@ -195,12 +283,25 @@ pub fn apply_figure_replace(
         .and_then(|t| Path::new(t).extension().and_then(|e| e.to_str()))
         .is_some_and(|e| e.eq_ignore_ascii_case(info.format.ext()));
 
-    let (media_path, used_rid, updated_doc_after_rid, rels_latest) = if rid_use_count == 1
+    let can_reuse_in_place = rid_use_count == 1
         && same_ext
+        && fig
+            .blip_rid
+            .as_deref()
+            .is_some_and(|rid| !rid_referenced_outside_drawing(&doc_xml, rid, fig.drawing_span))
+        && fig
+            .media_target
+            .as_deref()
+            .is_some_and(|mpath| rels_target_reference_count_in_pkg(pkg, mpath) <= 1);
+
+    let (media_path, used_rid, updated_doc_after_rid, rels_latest) = if can_reuse_in_place
         && let (Some(mpath), Some(rid)) = (fig.media_target.clone(), fig.blip_rid.clone())
     {
         pkg.set_part_bytes(&mpath, image_bytes);
-        (mpath, rid, doc_xml, rels_xml)
+        let updated_doc =
+            replace_figure_media_in_drawing(&doc_xml, fig, &rid, info.format == ImageFormat::Svg)
+                .map_err(|e| e.to_string())?;
+        (mpath, rid, updated_doc, rels_xml)
     } else {
         let names = pkg.part_names();
         let (mpath, rel_target) = next_media_paths(&names, info.format.ext());
@@ -377,8 +478,12 @@ pub fn apply_figure_insert_extended(
         batch_targets.push("word/styles.xml");
     }
     for part_name in &names {
-        if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
-            && part_name.ends_with(".xml")
+        if ((part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
+            && part_name.ends_with(".xml"))
+            || matches!(
+                part_name.as_str(),
+                "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+            )
         {
             batch_targets.push(part_name.as_str());
         }
@@ -430,7 +535,11 @@ pub fn apply_figure_insert_extended(
     let extra_parts: Vec<String> = batch
         .into_iter()
         .filter(|(k, _)| {
-            (k.starts_with("word/header") || k.starts_with("word/footer")) && k.ends_with(".xml")
+            ((k.starts_with("word/header") || k.starts_with("word/footer")) && k.ends_with(".xml"))
+                || matches!(
+                    k.as_str(),
+                    "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+                )
         })
         .map(|(_, v)| v)
         .collect();
@@ -923,7 +1032,12 @@ pub fn cmd_figure_renumber(
             rep.replacements, rep.paragraphs_modified
         );
         for c in &rep.changes {
-            println!("  p{}: '{}' -> '{}'", c.para_index, c.before, c.after);
+            println!(
+                "  p{}: '{}' -> '{}'",
+                c.para_index,
+                escape_terminal_text(&c.before),
+                escape_terminal_text(&c.after)
+            );
         }
         print_dangling_and_cross_docs(&[], &cross_reports);
     }
@@ -1294,7 +1408,10 @@ pub fn cmd_xref_list(path: &Path, json_out: bool) -> Result<(), String> {
             let broken_tag = if e.broken { " [BROKEN]" } else { "" };
             println!(
                 "  [{p_str} | {} | target={}{} ] display='{}'",
-                e.kind, e.target, broken_tag, e.display_text
+                e.kind,
+                escape_terminal_text(&e.target),
+                broken_tag,
+                escape_terminal_text(&e.display_text)
             );
         }
     }
@@ -1375,7 +1492,12 @@ pub fn cmd_xref_sync(
             rep.broken_refs.len()
         );
         for d in &rep.broken_refs {
-            println!("  [BROKEN] p{}: '{}' ({})", d.para_index, d.text, d.reason);
+            println!(
+                "  [BROKEN] p{}: '{}' ({})",
+                d.para_index,
+                escape_terminal_text(&d.text),
+                escape_terminal_text(&d.reason)
+            );
         }
     }
     Ok(())
@@ -1761,7 +1883,7 @@ pub fn cmd_figure_audit_with_opts(
                 "  [fig {} | p{}] {} | {}{} | alpha={} | status={:?} | issues={}",
                 f.index,
                 f.para_index,
-                f.media_target.as_deref().unwrap_or("-"),
+                escape_terminal_text(f.media_target.as_deref().unwrap_or("-")),
                 dpi_str,
                 width_str,
                 f.has_alpha,
@@ -1769,7 +1891,11 @@ pub fn cmd_figure_audit_with_opts(
                 f.issues.len()
             );
             for iss in &f.issues {
-                println!("    [{}] {}", iss.code, iss.message);
+                println!(
+                    "    [{}] {}",
+                    escape_terminal_text(&iss.code),
+                    escape_terminal_text(&iss.message)
+                );
             }
         }
     }
