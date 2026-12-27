@@ -387,6 +387,24 @@ pub fn compile_inline_xml(
     Ok(out)
 }
 
+fn unescape_inline_text(chars: &[char]) -> String {
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\'
+            && i + 1 < chars.len()
+            && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '\\')
+        {
+            out.push(chars[i + 1]);
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
     let mut pieces = Vec::new();
     let mut plain = String::new();
@@ -413,19 +431,20 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             i += 2;
             continue;
         }
-        if c == '$'
-            && i + 1 < chars.len()
-            && chars[i + 1] == '$'
-            && let Some(end_rel) = find_closing_double(&chars[i + 2..], '$')
-        {
-            flush_plain(&mut plain, &mut pieces);
-            let latex: String = chars[i + 2..i + 2 + end_rel].iter().collect();
-            pieces.push(InlinePiece::DisplayMath(latex));
-            i = i + 2 + end_rel + 2;
+        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
+            if let Some(end_rel) = find_closing_double(&chars[i + 2..], '$').filter(|&n| n > 0) {
+                flush_plain(&mut plain, &mut pieces);
+                let latex: String = chars[i + 2..i + 2 + end_rel].iter().collect();
+                pieces.push(InlinePiece::DisplayMath(latex));
+                i = i + 2 + end_rel + 2;
+                continue;
+            }
+            plain.push_str("$$");
+            i += 2;
             continue;
         }
         if c == '$'
-            && let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '$')
+            && let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '$').filter(|&n| n > 0)
         {
             flush_plain(&mut plain, &mut pieces);
             let latex: String = chars[i + 1..i + 1 + end_rel].iter().collect();
@@ -433,28 +452,29 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             i = i + 1 + end_rel + 1;
             continue;
         }
-        if c == '*'
-            && i + 1 < chars.len()
-            && chars[i + 1] == '*'
-            && let Some(end_rel) = find_closing_double(&chars[i + 2..], '*')
-        {
-            flush_plain(&mut plain, &mut pieces);
-            let inner: String = chars[i + 2..i + 2 + end_rel].iter().collect();
-            pieces.push(InlinePiece::Run {
-                text: inner,
-                bold: true,
-                italic: false,
-                sup: false,
-                sub: false,
-            });
-            i = i + 2 + end_rel + 2;
+        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            if let Some(end_rel) = find_closing_double(&chars[i + 2..], '*').filter(|&n| n > 0) {
+                flush_plain(&mut plain, &mut pieces);
+                let inner = unescape_inline_text(&chars[i + 2..i + 2 + end_rel]);
+                pieces.push(InlinePiece::Run {
+                    text: inner,
+                    bold: true,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                });
+                i = i + 2 + end_rel + 2;
+                continue;
+            }
+            plain.push_str("**");
+            i += 2;
             continue;
         }
         if c == '*'
-            && let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '*')
+            && let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '*').filter(|&n| n > 0)
         {
             flush_plain(&mut plain, &mut pieces);
-            let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
+            let inner = unescape_inline_text(&chars[i + 1..i + 1 + end_rel]);
             pieces.push(InlinePiece::Run {
                 text: inner,
                 bold: false,
@@ -465,20 +485,25 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             i = i + 1 + end_rel + 1;
             continue;
         }
-        if c == '^'
-            && let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '^')
-        {
-            flush_plain(&mut plain, &mut pieces);
-            let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-            pieces.push(InlinePiece::Run {
-                text: inner,
-                bold: false,
-                italic: false,
-                sup: true,
-                sub: false,
-            });
-            i = i + 1 + end_rel + 1;
-            continue;
+        if c == '^' {
+            if i + 1 < chars.len() && chars[i + 1] == '^' {
+                plain.push_str("^^");
+                i += 2;
+                continue;
+            }
+            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '^').filter(|&n| n > 0) {
+                flush_plain(&mut plain, &mut pieces);
+                let inner = unescape_inline_text(&chars[i + 1..i + 1 + end_rel]);
+                pieces.push(InlinePiece::Run {
+                    text: inner,
+                    bold: false,
+                    italic: false,
+                    sup: true,
+                    sub: false,
+                });
+                i = i + 1 + end_rel + 1;
+                continue;
+            }
         }
         if c == '~' {
             if i + 1 < chars.len() && chars[i + 1] == '~' {
@@ -486,9 +511,9 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
                 i += 2;
                 continue;
             }
-            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '~') {
+            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '~').filter(|&n| n > 0) {
                 flush_plain(&mut plain, &mut pieces);
-                let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
+                let inner = unescape_inline_text(&chars[i + 1..i + 1 + end_rel]);
                 pieces.push(InlinePiece::Run {
                     text: inner,
                     bold: false,

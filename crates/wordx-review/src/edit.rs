@@ -4242,7 +4242,7 @@ fn ensure_sole_cell_para_not_deleted(
     index: &DocumentIndex,
     para: &ParagraphSpan,
 ) -> Result<(), ReviewError> {
-    if !para.in_table || para.in_textbox {
+    if !para.in_table {
         return Ok(());
     }
     let Some(table_idx) = para.table_idx else {
@@ -4262,13 +4262,277 @@ fn ensure_sole_cell_para_not_deleted(
                 .flat_map(|r| r.cells.iter())
                 .find(|c| c.paragraph_spans.contains(&para.span))
         });
-    if let Some(c) = cell
-        && c.paragraph_spans.len() <= 1
+    if let Some(c) = cell {
+        if c.paragraph_spans.len() <= 1 {
+            return Err(ReviewError::Edit(format!(
+                "refusing to delete p{} because it is the sole paragraph inside its table cell (use table set-cell to clear cell content, or --track to mark deletion)",
+                para.index
+            )));
+        }
+        if let Some(last_nested) = c.nested_table_spans.last()
+            && para.span.start >= last_nested.end
+        {
+            let trailing_count = c
+                .paragraph_spans
+                .iter()
+                .filter(|ps| ps.start >= last_nested.end)
+                .count();
+            if trailing_count <= 1 {
+                return Err(ReviewError::Edit(format!(
+                    "refusing to delete p{} because it is the sole trailing paragraph after a nested table inside its table cell (use --track to mark deletion)",
+                    para.index
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_top_level_ins_spans_in_para(
+    doc_xml: &str,
+    para_span: ByteSpan,
+) -> Result<Vec<(ByteSpan, String)>, ReviewError> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let slice = para_span.slice(doc_xml);
+    if !slice.contains("<w:ins") {
+        return Ok(Vec::new());
+    }
+
+    let mut reader = Reader::from_str(slice);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut barrier_depth = 0usize;
+    let mut ins_stack: Vec<(usize, String)> = Vec::new();
+    let mut out = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:p" {
+                    p_depth += 1;
+                    continue;
+                }
+                if p_depth != 1 {
+                    continue;
+                }
+                if qname == "w:pPr" && barrier_depth == 0 {
+                    ppr_depth += 1;
+                    continue;
+                }
+                if ppr_depth > 0 {
+                    continue;
+                }
+                if matches!(
+                    qname,
+                    "w:sdt"
+                        | "w:hyperlink"
+                        | "w:del"
+                        | "w:moveFrom"
+                        | "w:moveTo"
+                        | "w:smartTag"
+                        | "w:customXml"
+                        | "w:fldSimple"
+                ) {
+                    barrier_depth += 1;
+                    continue;
+                }
+                if barrier_depth == 0 && qname == "w:ins" {
+                    ins_stack.push((
+                        para_span.start + ev_start,
+                        slice[ev_start..ev_end].to_string(),
+                    ));
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || p_depth != 1 || ppr_depth > 0 || barrier_depth > 0 {
+                    continue;
+                }
+                if e.name().as_ref() == "w:ins" {
+                    out.push((
+                        ByteSpan {
+                            start: para_span.start + ev_start,
+                            end: para_span.start + ev_end,
+                        },
+                        slice[ev_start..ev_end].to_string(),
+                    ));
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qname == "w:p" {
+                    p_depth = p_depth.saturating_sub(1);
+                    if p_depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if p_depth != 1 {
+                    continue;
+                }
+                if qname == "w:pPr" && ppr_depth > 0 {
+                    ppr_depth -= 1;
+                    continue;
+                }
+                if ppr_depth > 0 {
+                    continue;
+                }
+                if matches!(
+                    qname,
+                    "w:sdt"
+                        | "w:hyperlink"
+                        | "w:del"
+                        | "w:moveFrom"
+                        | "w:moveTo"
+                        | "w:smartTag"
+                        | "w:customXml"
+                        | "w:fldSimple"
+                ) {
+                    barrier_depth = barrier_depth.saturating_sub(1);
+                    continue;
+                }
+                if barrier_depth == 0
+                    && qname == "w:ins"
+                    && let Some((ins_start, open_tag)) = ins_stack.pop()
+                    && ins_stack.is_empty()
+                {
+                    out.push((
+                        ByteSpan {
+                            start: ins_start,
+                            end: para_span.start + ev_end,
+                        },
+                        open_tag,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+fn patch_deleted_para_ins_wrapper(
+    doc_xml: &str,
+    ins_span: ByteSpan,
+    ins_open_tag: &str,
+    ins_clusters: &[&EditableCluster],
+    ins_maths: &[&wordx_span::MathSpan],
+    patches: &mut PatchSet,
+    tb: &mut TrackChangeBuilder,
+) -> Result<(), ReviewError> {
+    if ins_open_tag.trim_end().ends_with("/>")
+        || ins_span.len() < ins_open_tag.len() + "</w:ins>".len()
     {
-        return Err(ReviewError::Edit(format!(
-            "refusing to delete p{} because it is the sole paragraph inside its table cell (use table set-cell to clear cell content, or --track to mark deletion)",
-            para.index
-        )));
+        patches.delete(ins_span);
+        return Ok(());
+    }
+    let ins_inner_start = ins_span.start + ins_open_tag.len();
+    let ins_inner_end = ins_span.end - "</w:ins>".len();
+
+    let mut actions: Vec<(usize, usize, String)> =
+        Vec::with_capacity(ins_clusters.len() + ins_maths.len());
+    for cluster in ins_clusters {
+        let (Some(first), Some(last)) = (cluster.runs.first(), cluster.runs.last()) else {
+            continue;
+        };
+        let mut del_runs = String::new();
+        for r in &cluster.runs {
+            del_runs.push_str(&build_run_with_rpr(r.rpr_xml.as_deref(), &r.text, true));
+        }
+        let del_xml = tb.wrap_deletion(&del_runs)?;
+        actions.push((first.run_span.start, last.run_span.end, del_xml));
+    }
+    for m in ins_maths {
+        actions.push((m.span.start, m.span.end, String::new()));
+    }
+    actions.sort_by_key(|(s, e, _)| (*s, *e));
+
+    let mut rebuilt = String::new();
+    let mut cursor = ins_inner_start;
+    let mut ins_open = false;
+    let mut used_orig_id = false;
+
+    for (act_s, act_e, repl) in actions {
+        if act_s < cursor {
+            continue;
+        }
+        let kept = &doc_xml[cursor..act_s];
+        if !kept.trim().is_empty() {
+            if !ins_open {
+                if !used_orig_id {
+                    rebuilt.push_str(ins_open_tag);
+                    used_orig_id = true;
+                } else {
+                    rebuilt.push_str(&crate::track::reopen_ins_tag_with_id(
+                        ins_open_tag,
+                        tb.alloc_id(),
+                    ));
+                }
+                ins_open = true;
+            }
+            rebuilt.push_str(kept);
+        }
+        if !repl.is_empty() {
+            if ins_open {
+                rebuilt.push_str("</w:ins>");
+                ins_open = false;
+            }
+            rebuilt.push_str(&repl);
+        }
+        cursor = act_e;
+    }
+
+    let tail = &doc_xml[cursor..ins_inner_end];
+    if !tail.trim().is_empty() {
+        if !ins_open {
+            if !used_orig_id {
+                rebuilt.push_str(ins_open_tag);
+            } else {
+                rebuilt.push_str(&crate::track::reopen_ins_tag_with_id(
+                    ins_open_tag,
+                    tb.alloc_id(),
+                ));
+            }
+            ins_open = true;
+        }
+        rebuilt.push_str(tail);
+    }
+    if ins_open {
+        rebuilt.push_str("</w:ins>");
+    }
+
+    if rebuilt.is_empty() {
+        patches.delete(ins_span);
+    } else {
+        patches.replace(ins_span, rebuilt);
     }
     Ok(())
 }
@@ -4303,7 +4567,7 @@ pub fn edit_delete_paragraph(
 
     let mut patches = PatchSet::new();
     if !opts.track_changes {
-        ensure_sole_cell_para_not_deleted(doc_xml, index, &para)?;
+        ensure_sole_cell_para_not_deleted(doc_xml, index, para)?;
         if let Some(ppr_end) = para.p_pr_end
             && inspect_ppr_structure(&doc_xml[p_open_end..ppr_end]).has_live_sect_pr
         {
@@ -4378,16 +4642,53 @@ pub fn edit_delete_paragraph(
         patches.insert_at(p_open_end, new_ppr);
     }
 
-    // Remove math inside the deleted paragraph so no orphan <m:oMath> remains.
+    let ins_spans = find_top_level_ins_spans_in_para(doc_xml, para.span)?;
+    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+
+    // Remove bare math outside revision wrappers so no orphan <m:oMath> remains.
     for m in &index.math_spans {
         if m.para_idx == Some(para.index) && !m.wrapped_in_revision {
             patches.delete(m.span);
         }
     }
 
-    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+    for (ins_span, ins_open_tag) in &ins_spans {
+        let ins_clusters: Vec<&EditableCluster> = clusters
+            .iter()
+            .filter(|c| {
+                c.ins_wrapper
+                    .as_ref()
+                    .is_some_and(|w| w.ins_span == *ins_span)
+            })
+            .collect();
+        let ins_maths: Vec<&wordx_span::MathSpan> = index
+            .math_spans
+            .iter()
+            .filter(|m| {
+                m.para_idx == Some(para.index)
+                    && m.span.start >= ins_span.start
+                    && m.span.end <= ins_span.end
+            })
+            .collect();
+        patch_deleted_para_ins_wrapper(
+            doc_xml,
+            *ins_span,
+            ins_open_tag,
+            &ins_clusters,
+            &ins_maths,
+            &mut patches,
+            &mut tb,
+        )?;
+    }
+
     for cluster in &clusters {
-        crate::track::patch_cluster_deletion(cluster, &mut patches, &mut tb)?;
+        let handled_by_ins = cluster
+            .ins_wrapper
+            .as_ref()
+            .is_some_and(|w| ins_spans.iter().any(|(sp, _)| *sp == w.ins_span));
+        if !handled_by_ins {
+            crate::track::patch_cluster_deletion(cluster, &mut patches, &mut tb)?;
+        }
     }
 
     let updated = patches.apply(doc_xml)?;
