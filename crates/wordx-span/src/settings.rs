@@ -1417,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_307_parses_and_upgrades_compatibility_mode_in_all_layouts() {
+    fn parses_and_upgrades_compatibility_mode_in_all_layouts() {
         let legacy_11 = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="11"/></w:compat></w:settings>"#;
         assert_eq!(parse_compatibility_mode(legacy_11), Some(11));
 
@@ -1656,7 +1656,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_424_settings_namespaces_self_closing_choice_dirty_duplicates_and_order() {
+    fn settings_namespaces_self_closing_choice_dirty_duplicates_and_order() {
         use crate::verify_well_formed_part_xml;
 
         // 1. Self-closing <settings/> and <compat/> with default-ns and custom prefix never inject unbound w:

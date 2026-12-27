@@ -4342,7 +4342,7 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust TOC / TOF / LOT cached population & SDT TOC refresh (#242, #244)
+// Pure-Rust TOC / TOF / LOT cached population & SDT TOC refresh
 // ---------------------------------------------------------------------------
 
 /// Options controlling [`sync_toc_fields_with_opts`].
@@ -8396,7 +8396,7 @@ pub fn insert_numbered_equation(
 }
 
 // ---------------------------------------------------------------------------
-// Cross-document figure/table mention renumbering (#147)
+// Cross-document figure/table mention renumbering
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -8840,7 +8840,7 @@ pub fn renumber_cross_doc_mentions(
 }
 
 // ---------------------------------------------------------------------------
-// Front-matter extraction, audit & synchronization (#147)
+// Front-matter extraction, audit & synchronization
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

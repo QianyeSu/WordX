@@ -549,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_415_terminal_escape_neutralizes_ansi_bidi_and_preserves_unicode_prose() {
+    fn terminal_escape_neutralizes_ansi_bidi_and_preserves_unicode_prose() {
         let dirty = "ok\x1b[31mRED\x1b[0m\rspoof\nline\tcol\u{202E}rlo\u{2066}lri\u{2069}\u{009B}c1\u{E0001}tag";
         let single = escape_terminal_text(dirty);
         assert!(!single.contains('\x1b'));

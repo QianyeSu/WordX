@@ -66,8 +66,8 @@ fn write_tiny_png(path: &Path) {
 }
 
 #[test]
-fn issue_438_read_all_parts_para_range_limit_zero_and_rendering() {
-    let dir = TempDirGuard::create_unique("issue_438_read");
+fn cli_read_all_parts_para_range_limit_zero_and_rendering() {
+    let dir = TempDirGuard::create_unique("cli_read_all_parts");
     let doc = dir.join("read_all.docx");
     create_new_docx(&doc, &NewDocOptions::default()).unwrap();
 
@@ -143,8 +143,8 @@ fn issue_438_read_all_parts_para_range_limit_zero_and_rendering() {
 }
 
 #[test]
-fn issue_438_validate_and_doc_cmds() {
-    let dir = TempDirGuard::create_unique("issue_438_doc");
+fn cli_validate_and_doc_cmds() {
+    let dir = TempDirGuard::create_unique("cli_validate_doc_cmds");
     let doc = dir.join("doc_bugs.docx");
     create_new_docx(&doc, &NewDocOptions::default()).unwrap();
 
@@ -266,8 +266,8 @@ fn issue_438_validate_and_doc_cmds() {
 }
 
 #[test]
-fn issue_438_sanitize_links_footnotes_style_import_and_export_md() {
-    let dir = TempDirGuard::create_unique("issue_438_doc2");
+fn cli_sanitize_links_footnotes_style_import_and_export_md() {
+    let dir = TempDirGuard::create_unique("cli_sanitize_links_export");
 
     // 1. sanitize: people.xml anonymization, empty word/activeX/ dir, multi-part r:link sum
     let san_doc = dir.join("sanitize.docx");
@@ -462,8 +462,8 @@ fn issue_438_sanitize_links_footnotes_style_import_and_export_md() {
 }
 
 #[test]
-fn issue_438_cite_cmds_and_lint_help() {
-    let dir = TempDirGuard::create_unique("issue_438_cite");
+fn cli_cite_cmds_and_lint_help() {
+    let dir = TempDirGuard::create_unique("cli_cite_lint_help");
     let bib = dir.join("refs.bib");
     fs::write(
         &bib,
@@ -714,8 +714,8 @@ fn issue_438_cite_cmds_and_lint_help() {
 }
 
 #[test]
-fn issue_438_review_figure_table_format_and_batch() {
-    let dir = TempDirGuard::create_unique("issue_438_rev_fig_batch");
+fn cli_review_figure_table_format_and_batch() {
+    let dir = TempDirGuard::create_unique("cli_rev_fig_batch");
 
     // 1. review list --part body, --part all --para p0, and review stats multi-part/move/pr_change
     let rev_doc = dir.join("rev.docx");
@@ -986,8 +986,8 @@ fn issue_438_review_figure_table_format_and_batch() {
 }
 
 #[test]
-fn issue_438_additional_edge_cases_and_noops() {
-    let dir = TempDirGuard::create_unique("issue_438_extra");
+fn cli_additional_edge_cases_and_noops() {
+    let dir = TempDirGuard::create_unique("cli_edge_cases_noops");
 
     // 1. export md --extract-media with bare output filename and stdout (no -o)
     let md_doc = dir.join("pic_bare.docx");

@@ -8683,7 +8683,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_v14_ranges_lists_pt_spacing_fit_text_clear_char_spacing_and_batch_help() {
+    fn cli_parses_ranges_lists_pt_spacing_fit_text_clear_char_spacing_and_batch_help() {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
@@ -8803,11 +8803,11 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_issues_271_272_275_276_flags_and_conflicts() {
+    fn cli_parses_indent_heading_scope_font_and_cite_flags_and_conflicts() {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
-                // Issue #271: format para --first-line conflicts with --hanging
+                // format para --first-line conflicts with --hanging
                 assert!(
                     Cli::try_parse_from([
                         "wordx",
@@ -8848,7 +8848,7 @@ mod tests {
                     .is_ok()
                 );
 
-                // Issue #272: edit insert-after / insert-before --preserve-heading-props
+                // edit insert-after / insert-before --preserve-heading-props
                 let ins_after = Cli::try_parse_from([
                     "wordx",
                     "edit",
@@ -8885,7 +8885,7 @@ mod tests {
                     _ => panic!("expected EditCmd::InsertBefore"),
                 }
 
-                // Issue #275 / #310: read --para parses and composes cleanly with --range and --section
+                // read --para parses and composes cleanly with --range and --section
                 let read_para = Cli::try_parse_from([
                     "wordx",
                     "read",
@@ -8909,7 +8909,7 @@ mod tests {
                     _ => panic!("expected Commands::Read"),
                 }
 
-                // Issue #276: format text --replace-font, format fonts --clean-unused,
+                // format text --replace-font, format fonts --clean-unused,
                 // format bib-style --size/--keep-next-bilingual, cite sync-preview --author-case,
                 // cite audit --check-db-uri-drift, cite sync-itemdata
                 let rf_cli = Cli::try_parse_from([
@@ -9086,7 +9086,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_v17_issues_306_to_320_and_validates_command_tree() {
+    fn cli_parses_extended_flags_scopes_math_cite_figure_and_validates_command_tree() {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
@@ -9095,7 +9095,7 @@ mod tests {
                 // Validate entire clap Command tree (no duplicate flags or invalid conflicts).
                 Cli::command().debug_assert();
 
-                // #306: sanitize --strip-metadata / --keep-metadata mutual exclusion
+                // sanitize --strip-metadata / --keep-metadata mutual exclusion
                 assert!(
                     Cli::try_parse_from([
                         "wordx",
@@ -9128,7 +9128,7 @@ mod tests {
                     _ => panic!("expected Commands::Sanitize"),
                 }
 
-                // #307: format compat
+                // format compat
                 let compat_cli = Cli::try_parse_from([
                     "wordx",
                     "format",
@@ -9157,7 +9157,7 @@ mod tests {
                     _ => panic!("expected FormatCmd::Compat"),
                 }
 
-                // #316: format para --clear-tabs + --help mentions atleast:<N>pt & tw
+                // format para --clear-tabs + --help mentions atleast:<N>pt & tw
                 let fp_cli = Cli::try_parse_from([
                     "wordx",
                     "format",
@@ -9197,7 +9197,7 @@ mod tests {
                 assert!(para_help.contains("atleast:"), "{para_help}");
                 assert!(para_help.contains("tw"), "{para_help}");
 
-                // #310 / #320: format math, search, lint, locate, review list ScopeFilterArgs
+                // format math, search, lint, locate, review list ScopeFilterArgs
                 assert!(
                     Cli::try_parse_from([
                         "wordx",
@@ -9264,7 +9264,7 @@ mod tests {
                     .is_ok()
                 );
 
-                // #315 & #317: math render/list/replace/delete, cite remove/edit --allow-delete, edit split-para
+                // math render/list/replace/delete, cite remove/edit --allow-delete, edit split-para
                 assert!(
                     Cli::try_parse_from([
                         "wordx",
@@ -9370,7 +9370,7 @@ mod tests {
                     .is_ok()
                 );
 
-                // #318: figure insert extended caption/align/name flags
+                // figure insert extended caption/align/name flags
                 let fig_cli = Cli::try_parse_from([
                     "wordx",
                     "figure",
@@ -9430,7 +9430,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_issue_346_preserve_vert_align_flag() {
+    fn cli_parses_preserve_vert_align_and_no_backup_flags() {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
@@ -9494,7 +9494,7 @@ mod tests {
                     _ => panic!("expected EditCmd::ReplaceText"),
                 }
 
-                // #352: --no-backup on edit replace-text & format bib-style, and tw units on format para
+                // --no-backup on edit replace-text & format bib-style, and tw units on format para
                 let rep_nobak = Cli::try_parse_from([
                     "wordx",
                     "edit",
@@ -9566,7 +9566,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_353_cli_parses_even_odd_gutter_and_mirror_margins_flags() {
+    fn cli_parses_even_odd_gutter_and_mirror_margins_flags() {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {

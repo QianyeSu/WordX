@@ -88,7 +88,7 @@ fn build_minimal_cfb_v3(stream_names: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn issue_420_directory_entries_excluded_and_preserved_on_save() {
+fn directory_entries_excluded_and_preserved_on_save() {
     // Directory entries (word/media/) must be excluded from part_names(), part_sizes(),
     // has_part(), and consistent with part_size() / read_part_prefixes_batch().
     let mut w = new_test_zip_writer();
@@ -146,7 +146,7 @@ fn issue_420_directory_entries_excluded_and_preserved_on_save() {
 }
 
 #[test]
-fn issue_420_leading_slash_normalization_shadowing_and_backslash_dir_mode() {
+fn leading_slash_normalization_shadowing_and_backslash_dir_mode() {
     // 1. Single leading-slash entry (/word/styles.xml) must be normalized on save.
     let leading_only = build_sample_docx_bytes(&[(
         "/word/styles.xml",
@@ -219,7 +219,7 @@ fn issue_420_leading_slash_normalization_shadowing_and_backslash_dir_mode() {
 }
 
 #[test]
-fn issue_420_sfx_zip64_offset_and_unicode_path_0x7075() {
+fn sfx_zip64_offset_and_unicode_path_0x7075() {
     // 1. SFX stub + duplicate ZIP32 entries must still detect duplicates.
     let mut raw_dup = build_sample_docx_bytes(&[
         ("word/media/dup.png", b"first", CompressionMethod::Stored),
@@ -381,7 +381,7 @@ fn issue_420_sfx_zip64_offset_and_unicode_path_0x7075() {
 }
 
 #[test]
-fn issue_420_encrypted_auxiliary_entry_allows_part_size_and_part_sizes() {
+fn encrypted_auxiliary_entry_allows_part_size_and_part_sizes() {
     let mut raw = build_sample_docx_bytes(&[
         (
             "word/media/img.png",
@@ -425,7 +425,7 @@ fn issue_420_encrypted_auxiliary_entry_allows_part_size_and_part_sizes() {
 }
 
 #[test]
-fn issue_420_ole2_check_distinguishes_encrypted_package_from_legacy_doc() {
+fn ole2_check_distinguishes_encrypted_package_from_legacy_doc() {
     let legacy_doc = build_minimal_cfb_v3(&["WordDocument", "1Table"]);
     assert!(
         !matches!(
@@ -447,7 +447,7 @@ fn issue_420_ole2_check_distinguishes_encrypted_package_from_legacy_doc() {
 }
 
 #[test]
-fn issue_420_resolve_rel_target_checked_accepts_valid_dot_segments() {
+fn resolve_rel_target_checked_accepts_valid_dot_segments() {
     assert_eq!(
         resolve_rel_target_checked("word/_rels/document.xml.rels", "./media/image1.png").unwrap(),
         "word/media/image1.png"
@@ -484,7 +484,7 @@ fn issue_420_resolve_rel_target_checked_accepts_valid_dot_segments() {
 }
 
 #[test]
-fn issue_420_slashless_dir_entry_does_not_shadow_modified_part() {
+fn slashless_dir_entry_does_not_shadow_modified_part() {
     let mut w = new_test_zip_writer();
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     w.start_file("word/document.xml", deflated).unwrap();

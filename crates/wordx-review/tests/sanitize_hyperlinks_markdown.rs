@@ -647,7 +647,7 @@ fn markdown_export_fixes_outline_lvl_9_heading_shift_and_view_filtering() {
 }
 
 #[test]
-fn issue_430_edge_cases_percent23_inline_outline9_override_and_hyperlink_inlines() {
+fn edge_cases_percent23_inline_outline9_override_and_hyperlink_inlines() {
     assert_eq!(
         wordx_review::resolve_rel_target("word/document.xml", "media/fig%231.png#frag"),
         "word/media/fig#1.png"

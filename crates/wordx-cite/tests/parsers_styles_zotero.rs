@@ -53,7 +53,7 @@ mod tempfile_guard {
 }
 
 #[test]
-fn issue_429_bibtex_parens_braces_nested_quotes_and_ris_5byte_er() {
+fn bibtex_parens_braces_nested_quotes_and_ris_5byte_er() {
     // 1. @entry(...) with braces containing ')' and nested {"} quotes
     let bib = r#"
 @article(k1, title={a)b}, year={2024})
@@ -79,7 +79,7 @@ fn issue_429_bibtex_parens_braces_nested_quotes_and_ris_5byte_er() {
 }
 
 #[test]
-fn issue_429_brace_csl_literal_corporate_authors_only_in_bibtex() {
+fn brace_csl_literal_corporate_authors_only_in_bibtex() {
     let corp_entry = BibEntry {
         key: "FAO2024".to_string(),
         uri: "http://zotero.org/users/1/items/FAO2024".to_string(),
@@ -178,7 +178,7 @@ fn issue_429_brace_csl_literal_corporate_authors_only_in_bibtex() {
 }
 
 #[test]
-fn issue_429_custom_props_has_bib_prefixed_properties_empty_and_single_quotes() {
+fn custom_props_has_bib_prefixed_properties_empty_and_single_quotes() {
     // 1. Replace existing hasBibliography ("false", "no", '0') without appending duplicates
     for val in [
         r#"hasBibliography="false""#,
@@ -283,7 +283,7 @@ fn issue_429_custom_props_has_bib_prefixed_properties_empty_and_single_quotes() 
 }
 
 #[test]
-fn issue_429_word_sources_corporate_entities_and_editor_translator_separation() {
+fn word_sources_corporate_entities_and_editor_translator_separation() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography">
   <b:Source>
@@ -343,7 +343,7 @@ fn issue_429_word_sources_corporate_entities_and_editor_translator_separation() 
 }
 
 #[test]
-fn issue_429_csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
+fn csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
     let style_xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
   <info><title>SubAuth &amp; Nocase Test</title><id>http://www.zotero.org/styles/subauth-nocase</id></info>
@@ -534,7 +534,7 @@ fn issue_429_csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
 }
 
 #[test]
-fn issue_429_csl_styles_unicode_case_search_and_resolve() {
+fn csl_styles_unicode_case_search_and_resolve() {
     let dir = temp_dir("csl_unicode");
     let styles_dir = dir.path().join("styles");
     fs::create_dir_all(&styles_dir).unwrap();
@@ -564,7 +564,7 @@ fn issue_429_csl_styles_unicode_case_search_and_resolve() {
     let _ = CslRemoteSearchOptions::default();
 }
 
-fn create_issue_429_zotero_db(path: &Path) {
+fn create_test_zotero_db(path: &Path) {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
@@ -659,10 +659,10 @@ fn create_issue_429_zotero_db(path: &Path) {
 }
 
 #[test]
-fn issue_429_zotero_db_and_connector_regressions() {
-    let dir = temp_dir("zdb_429");
+fn zotero_db_and_connector_regressions() {
+    let dir = temp_dir("zotero_db_connector");
     let db_path = dir.path().join("zotero.sqlite");
-    create_issue_429_zotero_db(&db_path);
+    create_test_zotero_db(&db_path);
 
     let backend = ZoteroSqliteBackend::open(&db_path, "test").unwrap();
 

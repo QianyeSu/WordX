@@ -7252,8 +7252,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_315_math_insert_numbered_strips_outer_delimiters() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue315_num");
+    fn math_insert_numbered_strips_outer_delimiters() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_math_num_delim");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("eq_strip.docx");
         crate::commands::apply_new(&path, "nature", "a4", Some("Eq"), Some("Author"), false)
@@ -7277,8 +7277,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_317_math_list_replace_and_delete_roundtrip() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue317_math_crud");
+    fn math_list_replace_and_delete_roundtrip() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_math_crud");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("math_crud.docx");
         crate::commands::apply_new(&path, "blank", "a4", None, None, true).unwrap();
@@ -7358,10 +7358,10 @@ mod tests {
     }
 
     #[test]
-    fn issue_349_cli_math_replace_track_flows_end_to_end() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue349_e2e");
+    fn cli_math_replace_track_flows_end_to_end() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_math_replace_track_e2e");
         let dir = _dir_guard.path().to_path_buf();
-        let path = dir.join("issue349.docx");
+        let path = dir.join("math_replace_track.docx");
         crate::commands::apply_new(&path, "nature", "a4", Some("Eq"), Some("Author"), false)
             .unwrap();
 

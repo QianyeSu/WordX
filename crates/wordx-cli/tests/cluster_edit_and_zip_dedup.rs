@@ -8,7 +8,7 @@ use common::TempDirGuard;
 
 #[test]
 fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
-    let dir = TempDirGuard::create_unique("issue_192");
+    let dir = TempDirGuard::create_unique("cluster_edit_zip_dedup");
     let doc = dir.join("cluster_guard.docx");
     let dup_doc = dir.join("dup_zip.docx");
     let bin = env!("CARGO_BIN_EXE_wordx");

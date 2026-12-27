@@ -237,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_424_escape_xml_attr_and_vert_align_mutual_exclusion() {
+    fn escape_xml_attr_and_vert_align_mutual_exclusion() {
         let escaped = escape_xml_attr("O'Brien & <tag>\r\n\t\"q\"");
         assert_eq!(
             escaped,

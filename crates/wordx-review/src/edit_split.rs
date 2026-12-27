@@ -1507,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_317_mid_run_split_preserves_rpr_space_and_strips_para_id() {
+    fn mid_run_split_preserves_rpr_space_and_strips_para_id() {
         let doc = wrap_doc(
             r#"<w:p w14:paraId="1A2B3C4D" w14:textId="77777777" w:rsidR="00AA11BB"><w:pPr><w:pStyle w:val="BodyText"/></w:pPr><w:r><w:rPr><w:i/><w:sz w:val="22"/></w:rPr><w:t>First half and second half</w:t></w:r></w:p>"#,
         );
@@ -1550,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_317_anchor_before_occurrence_and_char_offset_split() {
+    fn anchor_before_occurrence_and_char_offset_split() {
         let doc = wrap_doc(r#"<w:p><w:r><w:t>alpha beta alpha gamma</w:t></w:r></w:p>"#);
         let idx = DocumentIndex::parse(&doc).unwrap();
 
@@ -1598,7 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_317_track_changes_splits_inside_ins_and_strips_heading_props() {
+    fn track_changes_splits_inside_ins_and_strips_heading_props() {
         let doc = wrap_doc(
             r#"<w:p w14:paraId="AAAA0001"><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:outlineLvl w:val="0"/><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:ins w:id="9" w:author="Alice" w:date="2026-10-01T00:00:00Z"><w:r><w:t>Title Part </w:t></w:r><w:r><w:t>Body Part</w:t></w:r></w:ins></w:p>"#,
         );
@@ -1641,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_317_refuses_splits_inside_protected_elements_and_balances_bookmarks() {
+    fn refuses_splits_inside_protected_elements_and_balances_bookmarks() {
         let doc = wrap_doc(concat!(
             r#"<w:p><w:r><w:t>Cite </w:t></w:r>"#,
             r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":1}]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2020)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,

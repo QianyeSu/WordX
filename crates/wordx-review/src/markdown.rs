@@ -67,7 +67,7 @@ pub struct ExportMarkdownOptions {
     pub extract_media_prefix: Option<String>,
 }
 
-/// Extended options controlling `.docx` -> Markdown export (`#254` & `#250`).
+/// Extended options controlling `.docx` -> Markdown export.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExportMarkdownExtOptions {
     pub base: ExportMarkdownOptions,
@@ -118,7 +118,7 @@ impl Default for AppendMarkdownOptions {
     }
 }
 
-/// Structured YAML frontmatter parsed from a leading `--- ... ---` block (`#252`).
+/// Structured YAML frontmatter parsed from a leading `--- ... ---` block.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedFrontmatter {
     pub title: Option<String>,
@@ -129,7 +129,7 @@ pub struct ParsedFrontmatter {
     pub extra: BTreeMap<String, String>,
 }
 
-/// Extended options controlling Markdown -> OOXML conversion and package insertion (`#252`).
+/// Extended options controlling Markdown -> OOXML conversion and package insertion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppendMarkdownExtOptions {
     pub base: AppendMarkdownOptions,
@@ -161,7 +161,7 @@ pub struct AppendMarkdownExtReport {
     pub frontmatter: Option<ParsedFrontmatter>,
 }
 
-/// Pure OOXML fragments compiled from Markdown without mutating a package (`#252`).
+/// Pure OOXML fragments compiled from Markdown without mutating a package.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarkdownDocxParts {
     pub body_xml: String,
@@ -4342,7 +4342,7 @@ fn append_markdown_core_ext(
 
 /// Compiles `markdown` into standalone OOXML body fragments, optional `word/footnotes.xml`,
 /// optional `word/numbering.xml`, external hyperlink relationship entries, and parsed YAML
-/// frontmatter without mutating a package (`#252`).
+/// frontmatter without mutating a package.
 pub fn markdown_to_docx_parts(
     markdown: &str,
     styles_xml: Option<&str>,
@@ -4418,7 +4418,7 @@ pub fn append_markdown_to_pkg<B: MergePackageWrite>(
     Ok(rep_ext.base)
 }
 
-/// Extended Markdown -> `.docx` package insertion (`#252`): supports YAML frontmatter propagation
+/// Extended Markdown -> `.docx` package insertion: supports YAML frontmatter propagation
 /// to `docProps/core.xml`, footnotes (`word/footnotes.xml`), GFM task lists, callout blocks,
 /// table column alignments, Headings 1–6, fenced code blocks (`Code` style), and
 /// `no_trailing_empty_para` for clean `--from-md` scaffolding.
@@ -4914,7 +4914,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_252_yaml_frontmatter_footnotes_tasks_callouts_alignments_styles_and_roundtrip() {
+    fn yaml_frontmatter_footnotes_tasks_callouts_alignments_styles_and_roundtrip() {
         let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p/><w:sectPr/></w:body></w:document>"#;
         let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
         let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
@@ -5094,7 +5094,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_254_rich_export_comments_blockquotes_code_rich_table_and_para_range() {
+    fn rich_export_comments_blockquotes_code_rich_table_and_para_range() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
@@ -5262,7 +5262,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_300_math_roundtrip_preserves_linear_slash_and_unicode_symbols() {
+    fn math_roundtrip_preserves_linear_slash_and_unicode_symbols() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
@@ -5353,7 +5353,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_300_invalid_latex_math_still_errors_cleanly() {
+    fn invalid_latex_math_still_errors_cleanly() {
         let blank_doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/><w:sectPr/></w:body></w:document>"#;
 
         for bad_inline in [r"$\frac{a}{$", r"$\unknowncmd$", "$ $"] {
@@ -5378,7 +5378,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_392_append_markdown_strips_sectpr_ppr_change_and_heading_props_from_template() {
+    fn append_markdown_strips_sectpr_ppr_change_and_heading_props_from_template() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -5429,7 +5429,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_398_export_md_ignores_ppr_change_and_rpr_change_snapshots() {
+    fn export_md_ignores_ppr_change_and_rpr_change_snapshots() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -5484,7 +5484,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_430_empty_placeholder_para_and_upsert_core_prop_handle_xml_edges() {
+    fn empty_placeholder_para_and_upsert_core_prop_handle_xml_edges() {
         assert!(is_empty_placeholder_para(
             r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr></w:p>"#
         ));

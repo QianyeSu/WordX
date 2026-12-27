@@ -984,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_424_patch_protects_self_closing_settings_styles_numbering_ignorable_and_part_xml() {
+    fn patch_protects_self_closing_settings_styles_numbering_ignorable_and_part_xml() {
         // 1. Self-closing roots protect mc:Ignorable and allow clean expansion without false RootTagMutated.
         let empty_settings = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
         let close_pos = empty_settings.rfind("/>").unwrap();

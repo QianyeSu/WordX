@@ -5529,8 +5529,8 @@ mod tests {
     }
 
     #[test]
-    fn wave3_auto_language_import_and_audit_findings_work_offline() {
-        let dir = temp_dir("w3_lang_audit");
+    fn cite_auto_language_import_and_audit_findings_work_offline() {
+        let dir = temp_dir("lang_audit");
         let bib_path = dir.join("refs.bib");
         fs::write(
             &bib_path,
@@ -5577,7 +5577,7 @@ mod tests {
         assert_eq!(import_rep.total_parsed, 2);
         assert!(import_rep.dry_run);
 
-        // Audit findings (#245 language, #246 modified lock, #247 ZOTERO_BIBL cross-check)
+        // Audit findings (language, modified lock, ZOTERO_BIBL cross-check)
         // without external .bib or zotero.sqlite.
         let e_non_bcp = BibEntry {
             key: "KEYLANG1".to_string(),
@@ -5668,7 +5668,7 @@ mod tests {
     }
 
     #[test]
-    fn wave3_repair_unwraps_track_hazards_across_parts_and_stays_zero_touch() {
+    fn cite_repair_unwraps_track_hazards_across_parts_and_stays_zero_touch() {
         let e1 = sample_bib_entry("TRACK1", "Lee", "Bob", "2021");
         let f_body =
             ZoteroLiveBuilder::build_field_xml("cidTrk1", &[e1.clone()], "1", true).unwrap();
@@ -5725,8 +5725,8 @@ mod tests {
     }
 
     #[test]
-    fn wave3_group_library_search_inject_edit_and_relink_preserve_group_uris() {
-        let dir = temp_dir("w3_group_relink");
+    fn cite_group_library_search_inject_edit_and_relink_preserve_group_uris() {
+        let dir = temp_dir("group_relink");
         let db_path = dir.join("zotero.sqlite");
         let sql = concat!(
             "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
@@ -6010,8 +6010,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_author_case_db_uri_drift_and_sync_itemdata_cli() {
-        let dir_guard = temp_dir("issue276_cite_cli");
+    fn cite_author_case_db_uri_drift_and_sync_itemdata_cli() {
+        let dir_guard = temp_dir("author_case_sync_cli");
         let dir = dir_guard.path();
 
         // 1. parse_author_case & parse_csl_json_items_str (BOM array + {items:[]} + errors)
@@ -6059,13 +6059,13 @@ mod tests {
             &docx_path,
             "blank",
             "a4",
-            Some("Cite276"),
+            Some("CiteSync"),
             Some("Tester"),
             false,
         )
         .unwrap();
         let cite_json = serde_json::json!({
-            "citationID": "c276test1",
+            "citationID": "c_sync_test1",
             "properties": { "formattedCitation": "[1]", "plainCitation": "[1]", "noteIndex": 0 },
             "citationItems": [{
                 "id": "DRFT0001",
@@ -6230,8 +6230,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_317_cite_remove_and_edit_allow_delete() {
-        let dir_guard = crate::config::TempDirGuard::create_unique("wordx_cite_remove_317");
+    fn cite_remove_and_edit_allow_delete() {
+        let dir_guard = crate::config::TempDirGuard::create_unique("wordx_cite_remove_edit");
         let dir = dir_guard.path();
         let docx_path = dir.join("cites.docx");
         crate::commands::apply_new(
@@ -6550,7 +6550,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_392_cite_bib_init_after_strips_sectpr_and_ppr_change() {
+    fn cite_bib_init_after_strips_sectpr_and_ppr_change() {
         let mut pkg = build_switch_style_fixture(false);
         let doc = pkg.read_part_string("word/document.xml").unwrap();
         let patched_doc = doc.replace(
@@ -6583,7 +6583,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_394_cite_bib_init_append_ignores_sectpr_change_and_inline_sectpr() {
+    fn cite_bib_init_append_ignores_sectpr_change_and_inline_sectpr() {
         // 1. Trailing <w:sectPr> with <w:sectPrChange><w:sectPr> inserts before outer <w:sectPr>
         let mut pkg1 = build_switch_style_fixture(false);
         let doc1 = pkg1.read_part_string("word/document.xml").unwrap().replace(

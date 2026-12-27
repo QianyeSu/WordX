@@ -1820,7 +1820,7 @@ mod tests {
 
         let md = concat!(
             "---\n",
-            "title: Wave Four Study\n",
+            "title: Draft Four Study\n",
             "author: Ada Lovelace\n",
             "---\n\n",
             "# Methods\n\n",
@@ -1843,7 +1843,7 @@ mod tests {
         assert!(rep.task_items_inserted >= 2);
         assert_eq!(
             rep.frontmatter.as_ref().and_then(|f| f.title.as_deref()),
-            Some("Wave Four Study")
+            Some("Draft Four Study")
         );
         commit_package(
             &mut pkg,
@@ -1857,15 +1857,16 @@ mod tests {
         let reopened = DocxPackage::open(&doc_path).unwrap();
         assert!(reopened.has_part("word/footnotes.xml"));
         let core_xml = reopened.read_part_string("docProps/core.xml").unwrap();
-        assert!(core_xml.contains("Wave Four Study"));
+        assert!(core_xml.contains("Draft Four Study"));
         assert!(core_xml.contains("Ada Lovelace"));
         let val = crate::commands::build_validate_report(&doc_path).unwrap();
         assert!(val.ok, "expected valid docx: {val:?}");
     }
 
     #[test]
-    fn issue_272_cmd_edit_insert_strips_heading_props_by_default_and_preserves_when_opted_in() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_272_test");
+    fn cmd_edit_insert_strips_heading_props_by_default_and_preserves_when_opted_in() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_edit_heading_props_test");
         let dir = _dir_guard.path();
         let src = dir.join("heading.docx");
         let out_default = dir.join("default.docx");
@@ -1930,8 +1931,9 @@ mod tests {
     }
 
     #[test]
-    fn issue_317_edit_split_para_and_310_scoped_search() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_317_310");
+    fn edit_split_para_and_scoped_search() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_edit_split_scoped_search");
         let dir = _dir_guard.path();
         let src = dir.join("split.docx");
         apply_new(&src, "blank", "a4", Some("Split"), Some("Tester"), false).unwrap();
@@ -2000,7 +2002,7 @@ mod tests {
         );
         assert!(protected_err.is_err());
 
-        // Scoped search (#310)
+        // Scoped search
         let sq = ScopeQuery {
             section: Some("Results".to_string()),
             body_only: true,
@@ -2022,8 +2024,9 @@ mod tests {
     }
 
     #[test]
-    fn issue_346_cli_replace_text_dry_run_warning_json_stderr_and_preserve() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_346_cli");
+    fn cli_replace_text_dry_run_warning_json_stderr_and_preserve() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_edit_replace_vert_align_cli");
         let dir = _dir_guard.path();
         let src = dir.join("units.docx");
         let out_pres = dir.join("units_preserved.docx");
@@ -2108,12 +2111,19 @@ mod tests {
     }
 
     #[test]
-    fn issue_352_edit_replace_respects_session_backup_toggle() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_352_nobackup");
+    fn edit_replace_respects_session_backup_toggle() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_replace_nobackup");
         let dir = _dir_guard.path();
-        let src = dir.join("replace352.docx");
-        crate::commands::apply_new(&src, "blank", "a4", Some("Edit352"), Some("Tester"), false)
-            .unwrap();
+        let src = dir.join("replace_nobackup.docx");
+        crate::commands::apply_new(
+            &src,
+            "blank",
+            "a4",
+            Some("EditNoBackup"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&src).unwrap();
         pkg.set_part_string(

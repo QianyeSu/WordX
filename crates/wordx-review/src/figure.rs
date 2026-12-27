@@ -4255,7 +4255,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_398_section_textwidth_emu_subtracts_gutter_for_audit_insert_and_autofix() {
+    fn section_textwidth_emu_subtracts_gutter_for_audit_insert_and_autofix() {
         let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
         png_bytes.extend_from_slice(&2400u32.to_be_bytes());
         png_bytes.extend_from_slice(&1200u32.to_be_bytes());
@@ -4929,7 +4929,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_318_caption_typography_keep_next_inline_align_name_dedup_and_cnvpr_id() {
+    fn caption_typography_keep_next_inline_align_name_dedup_and_cnvpr_id() {
         let styles = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
@@ -5052,7 +5052,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_394_figure_append_ignores_sectpr_change_and_inline_sectpr() {
+    fn figure_append_ignores_sectpr_change_and_inline_sectpr() {
         let drawing = "<w:drawing><wp:inline/></w:drawing>";
 
         // 1. Trailing <w:sectPr> with <w:sectPrChange><w:sectPr> inserts before outer <w:sectPr>

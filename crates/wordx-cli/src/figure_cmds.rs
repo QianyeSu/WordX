@@ -2217,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_318_figure_insert_extended_wires_caption_style_align_and_dedup_name() {
+    fn figure_insert_extended_wires_caption_style_align_and_dedup_name() {
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_figure_insert_ext_test");
         let dir = _dir_guard.path();
         let doc_path = dir.join("fig_ext.docx");

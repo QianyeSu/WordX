@@ -2619,7 +2619,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_429_resolve_collection_target_unicode_case_insensitive() {
+    fn resolve_collection_target_unicode_case_insensitive() {
         let col = ZoteroConnectorCollection {
             id: Some(9),
             key: Some("ELEC9".to_string()),

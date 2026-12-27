@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn issue_323_rejects_corrupted_truncated_empty_endnote_and_separates_endnote_bibs() {
+    fn rejects_corrupted_truncated_empty_endnote_and_separates_endnote_bibs() {
         let valid_b64 = "PEVuZE5vdGU+PENpdGU+PEF1dGhvcj5TbWl0aDwvQXV0aG9yPjxZZWFyPjIwMjQ8L1llYXI+PC9DaXRlPjwvRW5kTm90ZT4=";
         let doc = format!(
             concat!(

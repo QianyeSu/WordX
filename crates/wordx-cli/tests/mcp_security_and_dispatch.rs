@@ -57,8 +57,8 @@ fn save_pkg(path: &Path, pkg: &mut DocxPackage) {
 }
 
 #[test]
-fn issue_437_split_sandbox_compat_dry_run_and_style_bypasses() {
-    let guard = TempDirGuard::create_unique("issue437_split_sandbox");
+fn mcp_split_sandbox_compat_dry_run_and_style_bypasses() {
+    let guard = TempDirGuard::create_unique("mcp_split_sandbox");
     let read_dir = guard.join("read_only_root");
     let write_dir = guard.join("write_root");
     let outside_dir = guard.join("outside_root");
@@ -210,8 +210,8 @@ fn issue_437_split_sandbox_compat_dry_run_and_style_bypasses() {
 }
 
 #[test]
-fn issue_437_untrusted_fence_completeness_and_breakout_escaping() {
-    let guard = TempDirGuard::create_unique("issue437_fence");
+fn mcp_untrusted_fence_completeness_and_breakout_escaping() {
+    let guard = TempDirGuard::create_unique("mcp_untrusted_fence");
     let doc = guard.join("tricky.docx");
     let doc2 = guard.join("tricky_sibling.docx");
     create_new_docx(&doc, &NewDocOptions::default()).unwrap();
@@ -304,8 +304,8 @@ fn issue_437_untrusted_fence_completeness_and_breakout_escaping() {
 }
 
 #[test]
-fn issue_437_review_ids_scope_widening_and_merge_dispatch_and_split_sanitize() {
-    let guard = TempDirGuard::create_unique("issue437_review_merge");
+fn mcp_review_ids_scope_widening_and_merge_dispatch_and_split_sanitize() {
+    let guard = TempDirGuard::create_unique("mcp_review_merge_dispatch");
     let doc = guard.join("rev.docx");
     create_new_docx(&doc, &NewDocOptions::default()).unwrap();
     {
@@ -418,8 +418,8 @@ fn issue_437_review_ids_scope_widening_and_merge_dispatch_and_split_sanitize() {
 }
 
 #[test]
-fn issue_437_dry_run_write_hashes_if_match_and_protocol_fixes() {
-    let guard = TempDirGuard::create_unique("issue437_hashes_proto");
+fn mcp_dry_run_write_hashes_if_match_and_protocol_checks() {
+    let guard = TempDirGuard::create_unique("mcp_hashes_proto");
     let new_doc = guard.join("brand_new.docx");
     let dry_new_doc = guard.join("dry_new.docx");
     let existing_doc = guard.join("existing.docx");
