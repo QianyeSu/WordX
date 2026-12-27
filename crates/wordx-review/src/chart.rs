@@ -1551,15 +1551,19 @@ fn parse_excel_formula(formula: &str) -> Option<ExcelRange> {
         } else {
             raw_pfx.to_string()
         };
-        let cleaned_sheet = if let Some(after_wb) = unquoted.strip_prefix('[') {
-            if let Some(close) = after_wb.find(']') {
-                after_wb[close + 1..].to_string()
-            } else {
-                unquoted
-            }
+        let after_wb = if let Some(after_bracket) = unquoted.strip_prefix('[')
+            && let Some(close) = after_bracket.find(']')
+        {
+            &after_bracket[close + 1..]
         } else {
-            unquoted
+            &unquoted
         };
+        let cleaned_sheet =
+            if after_wb.starts_with('\'') && after_wb.ends_with('\'') && after_wb.len() >= 2 {
+                after_wb[1..after_wb.len() - 1].replace("''", "'")
+            } else {
+                after_wb.to_string()
+            };
         (
             Some(cleaned_sheet),
             format!("{raw_pfx}!"),

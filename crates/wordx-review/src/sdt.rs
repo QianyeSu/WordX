@@ -292,6 +292,14 @@ pub fn sdt_set(
                 patches.delete(*extra_p);
             }
         } else if !target.inside_para {
+            if !collect_direct_child_spans(content_inner, c_open_end, "w:tr").is_empty()
+                || !collect_direct_child_spans(content_inner, c_open_end, "w:tc").is_empty()
+            {
+                return Err(ReviewError::Edit(format!(
+                    "refusing to overwrite structural row/cell content control #{} with plain paragraphs",
+                    target.idx
+                )));
+            }
             let rebuilt = build_block_paras_xml(effective_text, "", &Default::default());
             if content_inner.contains("<w:tbl") || content_inner.contains("<w:sdt") {
                 patches.insert_at(c_open_end, rebuilt);

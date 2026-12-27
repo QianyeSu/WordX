@@ -241,6 +241,38 @@ fn table_edit_csv_in_tc_and_untracked_delete_row_and_vmerge_and_grid_change_and_
     assert!(cb_out.contains("☐</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t> OptionA"));
     assert!(cb_out.contains("☒</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t> OptionB"));
 
+    // Toggling the already-checked ☒ OptionB back to false must target OptionB (not OptionA)
+    let idx_cb2 = DocumentIndex::parse(&cb_out).unwrap();
+    let (cb_uncheck, rep_cb2) =
+        toggle_checkbox(&cb_out, &idx_cb2, "OptionB", false, &untracked_opts).unwrap();
+    verify_well_formed_xml(&cb_uncheck).unwrap();
+    assert_eq!(rep_cb2.action, "w14_checkbox");
+    assert_eq!(cb_uncheck.matches(r#"w14:val="1""#).count(), 0);
+    assert!(cb_uncheck.contains("☐</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t> OptionA"));
+    assert!(cb_uncheck.contains("☐</w:t></w:r></w:sdtContent></w:sdt><w:r><w:t> OptionB"));
+
+    // Label preceding single w14:checkbox SDT ("OptionA ☐") must also target the SDT
+    let label_before_box = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p>"#,
+        r#"<w:r><w:t>AcceptTerms </w:t></w:r>"#,
+        r#"<w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt>"#,
+        r#"</w:p></w:body></w:document>"#,
+    );
+    let idx_lbb = DocumentIndex::parse(label_before_box).unwrap();
+    let (lbb_out, rep_lbb) = toggle_checkbox(
+        label_before_box,
+        &idx_lbb,
+        "AcceptTerms",
+        true,
+        &untracked_opts,
+    )
+    .unwrap();
+    verify_well_formed_xml(&lbb_out).unwrap();
+    assert_eq!(rep_lbb.action, "w14_checkbox");
+    assert!(lbb_out.contains(r#"<w14:checked w14:val="1"/>"#));
+    assert!(lbb_out.contains("☒"));
+
     // Mixed w14:checkbox SDT + plain Unicode □OptionB on same paragraph must target Unicode □OptionB!
     let mixed_unicode_doc = concat!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
@@ -345,6 +377,23 @@ fn sdt_block_table_empty_content_plchdr_citation_nested_newlines_checkbox_and_rp
     verify_well_formed_xml(&e2).unwrap();
     assert!(e2.contains("HeaderNote"));
     assert!(e2.contains("OnlyTblCell"));
+
+    // Structural cell-level and row-level <w:sdt> must refuse plain-text overwrite instead of destroying <w:tc>/<w:tr>
+    let cell_sdt_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr>"#,
+        r#"<w:sdt><w:sdtPr><w:id w:val="30"/></w:sdtPr><w:sdtContent><w:tc><w:p><w:r><w:t>CellSDT</w:t></w:r></w:p></w:tc></w:sdtContent></w:sdt>"#,
+        r#"</w:tr></w:tbl></w:body></w:document>"#,
+    );
+    assert!(sdt_set(cell_sdt_doc, &SdtSelector::Id("30".to_string()), "X", false).is_err());
+
+    let row_sdt_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+        r#"<w:sdt><w:sdtPr><w:id w:val="31"/></w:sdtPr><w:sdtContent><w:tr><w:tc><w:p><w:r><w:t>RowSDT</w:t></w:r></w:p></w:tc></w:tr></w:sdtContent></w:sdt>"#,
+        r#"</w:tbl></w:body></w:document>"#,
+    );
+    assert!(sdt_set(row_sdt_doc, &SdtSelector::Id("31".to_string()), "X", false).is_err());
 }
 
 #[test]
@@ -654,6 +703,52 @@ fn chart_multilvl_scatter_x_single_cell_quoted_workbook_amp_zero_series_autotitl
     assert_eq!(
         inspect_chart(&pkg_sc, "0").unwrap().series[1].values,
         vec![35.0]
+    );
+
+    // Part D: combo chart mixing barChart + scatterChart preserves <c:cat>/<c:val> vs <c:xVal>/<c:yVal>
+    let mut pkg_combo = MemPkg::new();
+    pkg_combo.insert_str(
+        "word/charts/chart1.xml",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+            r#"<c:chart><c:plotArea>"#,
+            r#"<c:barChart><c:ser><c:idx val="0"/><c:order val="0"/></c:ser></c:barChart>"#,
+            r#"<c:scatterChart><c:ser><c:idx val="1"/><c:order val="1"/></c:ser></c:scatterChart>"#,
+            r#"</c:plotArea></c:chart></c:chartSpace>"#,
+        ),
+    );
+    update_chart_data(
+        &mut pkg_combo,
+        "0",
+        &ChartUpdateSpec {
+            series: Some(0),
+            categories: Some(vec!["A".to_string()]),
+            values: Some(vec![10.0]),
+            ..Default::default()
+        },
+        |_| unreachable!(),
+    )
+    .unwrap();
+    update_chart_data(
+        &mut pkg_combo,
+        "0",
+        &ChartUpdateSpec {
+            series: Some(1),
+            categories: Some(vec!["2.0".to_string()]),
+            values: Some(vec![20.0]),
+            ..Default::default()
+        },
+        |_| unreachable!(),
+    )
+    .unwrap();
+    let combo_xml = pkg_combo
+        .read_part_string("word/charts/chart1.xml")
+        .unwrap();
+    verify_well_formed_xml(&combo_xml).unwrap();
+    assert!(combo_xml.contains("<c:barChart><c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:cat>"));
+    assert!(
+        combo_xml.contains("<c:scatterChart><c:ser><c:idx val=\"1\"/><c:order val=\"1\"/><c:xVal>")
     );
 }
 

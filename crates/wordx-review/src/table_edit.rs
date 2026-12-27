@@ -4587,7 +4587,13 @@ fn try_toggle_w14_checkbox(
             continue;
         };
         let before = &visible_text[..label_pos];
-        let box_chars = ['\u{2610}', '\u{2611}', '□', '☑'];
+        let box_chars = ['\u{2610}', '\u{2611}', '\u{2612}', '\u{25A1}'];
+        let has_outside_box = visible_text.char_indices().any(|(idx, ch)| {
+            box_chars.contains(&ch)
+                && !para_sdts
+                    .iter()
+                    .any(|s| idx >= s.text_start && idx < s.text_end)
+        });
         if let Some(box_pos) = before.rfind(box_chars) {
             if let Some(hit) = para_sdts
                 .iter()
@@ -4604,9 +4610,7 @@ fn try_toggle_w14_checkbox(
         } else if let Some(hit) = para_sdts
             .iter()
             .find(|s| label_pos >= s.text_start && label_pos < s.text_end)
-            .or_else(|| {
-                (para_sdts.len() == 1 && !visible_text.contains(box_chars)).then(|| &para_sdts[0])
-            })
+            .or_else(|| (para_sdts.len() == 1 && !has_outside_box).then(|| &para_sdts[0]))
         {
             matches.push(SdtCheckboxMatch {
                 para_idx: p_idx,
