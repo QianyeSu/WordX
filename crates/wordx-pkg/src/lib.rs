@@ -3454,7 +3454,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_420_validate_archive_entry_name_rejects_double_slashes() {
+    fn validate_archive_entry_name_rejects_double_slashes() {
         assert!(matches!(
             validate_archive_entry_name("word/media//", true),
             Err(PkgError::InvalidPartName(_))
@@ -3470,9 +3470,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_420_remove_part_nonexistent_is_zero_touch_and_save_atomic_preserves_backup_on_failure()
-    {
-        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_420_atomic");
+    fn remove_part_nonexistent_is_zero_touch_and_save_atomic_preserves_backup_on_failure() {
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_atomic_backup");
         let dir = _dir_guard.path().to_path_buf();
 
         // 1. remove_part on nonexistent part is a zero-touch no-op.
@@ -3519,7 +3518,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_420_large_sfx_zip64_without_sentinels_and_embedded_cdfh_decoy() {
+    fn large_sfx_zip64_without_sentinels_and_embedded_cdfh_decoy() {
         let mut decoy_payload = vec![b'A'; 64];
         decoy_payload.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
         decoy_payload.extend_from_slice(&[0xBB; 64]);
@@ -3606,7 +3605,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_420_cfb_external_difat_chain_detects_encrypted_vs_legacy_doc() {
+    fn cfb_external_difat_chain_detects_encrypted_vs_legacy_doc() {
         struct SparseSectorReader {
             sectors: BTreeMap<u64, [u8; 512]>,
             len: u64,

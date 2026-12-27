@@ -35,6 +35,15 @@ ALLOW_SAFETY_CLIPPY_RE = re.compile(
     r")\b"
 )
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit|round)(?:[_\d]|\b)")
+TRACKER_FILENAME_RE = re.compile(r"(?:issue_\d+|wave\d+|v\d{3}_)", re.IGNORECASE)
+TRACKER_DECL_RE = re.compile(
+    r"\b(?:fn|mod)\s+\w*(?:issue_\d+|wave\d+|v\d{3}_)",
+    re.IGNORECASE,
+)
+TRACKER_COMMENT_RE = re.compile(
+    r"\b(?:issue\s*#\d+|issue_\d+|wave\s*\d+|pr\s*#\d+)\b",
+    re.IGNORECASE,
+)
 OVERSIZED_FILE_LINE_THRESHOLD = 3000
 
 CPD_SKIP_DIRS = {"tests", "target"}
@@ -99,6 +108,57 @@ def scan_local_paths(root: pathlib.Path) -> list[str]:
             err = check_local_path_line(rel, lineno, line)
             if err is not None:
                 errors.append(err)
+    return errors
+
+
+def check_domain_naming_source(rel_path: str, text: str) -> list[str]:
+    """Reject tracker/process artifacts in filenames, fn/mod declarations, and comments."""
+    if not (rel_path.startswith("crates/") and rel_path.endswith(".rs")):
+        return []
+    errors: list[str] = []
+    filename = pathlib.PurePosixPath(rel_path).name
+    if TRACKER_FILENAME_RE.search(filename):
+        errors.append(
+            f"tracker artifact in Rust filename (use domain-descriptive name): {rel_path}"
+        )
+
+    newlines = [idx for idx, ch in enumerate(text) if ch == "\n"]
+    code_chars = list(text)
+    for match in RUST_TOKEN_RE.finditer(text):
+        lexeme = match.group(0)
+        if not lexeme.startswith(("//", "/*")):
+            continue
+        start, end = match.span()
+        for pos in range(start, end):
+            if code_chars[pos] != "\n":
+                code_chars[pos] = " "
+        base_line = bisect_right(newlines, start) + 1
+        for offset, cmt_line in enumerate(lexeme.splitlines()):
+            if TRACKER_COMMENT_RE.search(cmt_line):
+                errors.append(
+                    f"tracker artifact in comment (describe domain behavior instead): "
+                    f"{rel_path}:{base_line + offset}: {cmt_line.strip()}"
+                )
+
+    code_only = "".join(code_chars)
+    for lineno, line in enumerate(code_only.splitlines(), 1):
+        if TRACKER_DECL_RE.search(line):
+            errors.append(
+                f"tracker artifact in fn/mod name (use domain-descriptive name): "
+                f"{rel_path}:{lineno}: {line.strip()}"
+            )
+    return errors
+
+
+def scan_domain_naming(root: pathlib.Path) -> list[str]:
+    """Scan all tracked .rs files under crates/ for tracker/process naming artifacts."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("crates",)):
+        if path.suffix != ".rs":
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        errors.extend(check_domain_naming_source(rel, text))
     return errors
 
 
@@ -744,9 +804,10 @@ def run_cpd(
 
 
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
-    """Run privacy path scan and optional PR-diff hygiene checks."""
+    """Run privacy path scan, domain-naming hygiene checks, and optional PR-diff checks."""
     errors: list[str] = []
     errors.extend(scan_local_paths(root))
+    errors.extend(scan_domain_naming(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors
@@ -911,6 +972,36 @@ def run_self_test() -> None:
     raw_str_src = 'const X: &str = r#"hello "world" #[cfg(test)]"#;\n' + shared_body
     tf_raw = _tokenize_rust_source(raw_str_src, "crates/wordx-raw/src/lib.rs", min_tokens=120)
     assert len(_find_language_clones([tf_a, tf_raw], min_lines=30, min_tokens=120)) == 1
+
+    # 6. Domain-naming hygiene guardrail (filenames, fn/mod declarations, comments)
+    for bad_file in (
+        "crates/wordx-pkg/tests/issue_420.rs",
+        "crates/wordx-cli/tests/wave2_smoke.rs",
+        "crates/wordx-cli/tests/v016_cli_wiring.rs",
+    ):
+        assert check_domain_naming_source(bad_file, "fn ok_test() {}\n"), bad_file
+    for bad_decl in (
+        "fn issue_420_test() {}\n",
+        "mod wave2_helpers {}\n",
+        "pub fn v016_compat_check() {}\n",
+    ):
+        assert check_domain_naming_source("crates/wordx-pkg/src/lib.rs", bad_decl), bad_decl
+    for bad_cmt in (
+        "// Regression for Issue #420\n",
+        "/// Added in Wave 2\n",
+        "/* See PR #123 */\n",
+        "//! Covers issue_429 edge case\n",
+    ):
+        assert check_domain_naming_source("crates/wordx-pkg/src/lib.rs", bad_cmt), bad_cmt
+    clean_domain_src = (
+        "pub struct BookmarkIssue;\n"
+        "pub struct CitationIssue;\n"
+        "pub struct LintIssue;\n"
+        "pub fn integrity_issue_count() -> usize { 0 }\n"
+        "/// Handles BibTeX `issue` fields, `include_doc_issues`, and `CitationIssue`.\n"
+        "fn valid_domain_behavior() {}\n"
+    )
+    assert check_domain_naming_source("crates/wordx-cite/src/audit.rs", clean_domain_src) == []
 
     print("SELF_TEST_OK")
 

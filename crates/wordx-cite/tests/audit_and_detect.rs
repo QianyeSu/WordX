@@ -8,7 +8,7 @@ use wordx_cite::{
 use wordx_span::DocumentIndex;
 
 #[test]
-fn issue_428_scan_superscript_ignores_mendeley_sdt_rpr_change_and_move_from_and_decodes_entities_and_nested_runs()
+fn scan_superscript_ignores_mendeley_sdt_rpr_change_and_move_from_and_decodes_entities_and_nested_runs()
  {
     let doc = concat!(
         r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
@@ -56,7 +56,7 @@ fn issue_428_scan_superscript_ignores_mendeley_sdt_rpr_change_and_move_from_and_
 }
 
 #[test]
-fn issue_428_detect_zotero_multispace_tab_sdt_exclusions_and_innermost_textbox_para() {
+fn detect_zotero_multispace_tab_sdt_exclusions_and_innermost_textbox_para() {
     let doc = concat!(
         r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
         r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
@@ -112,7 +112,7 @@ fn issue_428_detect_zotero_multispace_tab_sdt_exclusions_and_innermost_textbox_p
 }
 
 #[test]
-fn issue_428_classify_instr_multispace_addin_zotero_item_and_rejects_unknown_suffix() {
+fn classify_instr_multispace_addin_zotero_item_and_rejects_unknown_suffix() {
     assert_eq!(
         extract_zotero_json_slice(r#"ADDIN ZOTERO_ITEM_FOO {"a":1}"#),
         None
@@ -151,7 +151,7 @@ fn issue_428_classify_instr_multispace_addin_zotero_item_and_rejects_unknown_suf
 }
 
 #[test]
-fn issue_428_scan_superscript_isolates_fld_simple_across_txbx_content() {
+fn scan_superscript_isolates_fld_simple_across_txbx_content() {
     let doc = concat!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
         r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
@@ -181,7 +181,7 @@ fn issue_428_scan_superscript_isolates_fld_simple_across_txbx_content() {
 }
 
 #[test]
-fn issue_428_audit_preserves_footnote_plain_numeric_location_and_detects_move_sdt_hazards() {
+fn audit_preserves_footnote_plain_numeric_location_and_detects_move_sdt_hazards() {
     let entry = BibEntry {
         key: "K1".to_string(),
         uri: "http://zotero.org/users/1/items/K1".to_string(),

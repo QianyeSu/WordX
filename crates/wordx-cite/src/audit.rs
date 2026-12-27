@@ -183,8 +183,8 @@ pub struct PlaceholderPdfTitleWarning {
 }
 
 /// Structured diagnostic finding emitted by `audit_citations_in_parts` for
-/// language tag checks (#245), modified-citation lock state detection (#246),
-/// and in-text ↔ bibliography cross-checks (#247).
+/// language tag checks, modified-citation lock state detection,
+/// and in-text ↔ bibliography cross-checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditFinding {
     pub code: String,
@@ -3163,7 +3163,7 @@ fn is_truthy_lock_flag(v: &Value) -> bool {
 }
 
 /// Detects manually-modified or desynced Zotero citation lock state in `ADDIN ZOTERO_ITEM`
-/// fields (#246): explicit `manual`/`dontUpdate`/`custom` flags, `noteIndex` mismatch in
+/// fields: explicit `manual`/`dontUpdate`/`custom` flags, `noteIndex` mismatch in
 /// body text, or display text diverging from `plainCitation` / `formattedCitation` cache.
 pub(crate) fn detect_zotero_modified_lock(
     field: &wordx_span::FieldSpan,
@@ -3309,7 +3309,7 @@ pub(crate) fn detect_zotero_modified_lock(
 }
 
 // ---------------------------------------------------------------------------
-// #245: BCP-47 language tag validation on cited Zotero itemData.language
+// BCP-47 language tag validation on cited Zotero itemData.language
 // ---------------------------------------------------------------------------
 
 fn contains_cjk_ideograph(s: &str) -> bool {
@@ -3746,7 +3746,7 @@ fn extract_csl_author_names(item_data: &Value) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// #247: In-text ↔ ZOTERO_BIBL / rendered References cross-check
+// In-text ↔ ZOTERO_BIBL / rendered References cross-check
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -6804,7 +6804,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_273_plain_prose_author_year_ignores_cjk_year_ranges_and_keeps_valid_citations() {
+    fn plain_prose_author_year_ignores_cjk_year_ranges_and_keeps_valid_citations() {
         let prose_ranges = concat!(
             "历史阶段（例如1965–1989年为冷期）与现代观测（自1980–2020年）对比显示变化显著，",
             "基准期（1980-2020）和扩展期（约1990~2010年；截至2022年；从1970至2000年；",
@@ -6849,8 +6849,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_1_bilingual_two_para_zotero_bibl_merges_parallel_english_lines_without_uncited_fp()
-    {
+    fn bilingual_two_para_zotero_bibl_merges_parallel_english_lines_without_uncited_fp() {
         let mut e1 = make_entry("BIKEY01", "区域水文变化分析", "2024", 1);
         e1.csl_json["author"] =
             json!([{ "family": "张", "given": "三" }, { "family": "李", "given": "四" }]);
@@ -6910,7 +6909,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_2_ignores_post_bibliography_english_back_matter_for_zotero_bibl_and_plain_refs() {
+    fn ignores_post_bibliography_english_back_matter_for_zotero_bibl_and_plain_refs() {
         // Case A: ADDIN ZOTERO_BIBL inside 参考文献： followed by English Title/Authors/Affiliations/Abstract/Key words
         let mut e1 = make_entry("BMKEY01", "气候变化合成模型", "2024", 1);
         e1.csl_json["author"] = json!([{ "family": "张", "given": "三" }]);
@@ -6997,7 +6996,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_3_excludes_cjk_and_backmatter_author_bylines_while_flagging_real_naked_cites() {
+    fn excludes_cjk_and_backmatter_author_bylines_while_flagging_real_naked_cites() {
         let doc = wrap_doc(concat!(
             r#"<w:body>"#,
             // Front matter title + Chinese author byline (comma-separated, no *) + affiliation
@@ -7030,7 +7029,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_7_check_db_uri_drift_flags_metadata_and_author_divergence_only_on_live_uris() {
+    fn check_db_uri_drift_flags_metadata_and_author_divergence_only_on_live_uris() {
         // 1. Live user URI with language + original-* missing from DB
         let mut emb_lang_orig = make_entry("DRFT1", "区域气候评估", "2024", 1);
         emb_lang_orig.uri = "http://zotero.org/users/99999/items/DRFT1".to_string();
@@ -7139,8 +7138,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_297_bilingual_crosscheck_handles_pangu_spaces_site_suffixes_prefixes_and_cjk_variants()
-    {
+    fn bilingual_crosscheck_handles_pangu_spaces_site_suffixes_prefixes_and_cjk_variants() {
         // 1. CJK-Latin pangu space difference: "冬季Model环流研究" vs "冬季 Model 环流研究"
         let mut e_pangu = make_entry("PANGU01", "冬季Model环流研究", "2024", 1);
         e_pangu.csl_json["author"] = json!([{ "family": "张", "given": "三" }]);
@@ -7269,7 +7267,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_297_script_agnostic_matching_and_structural_caption_credits() {
+    fn script_agnostic_matching_and_structural_caption_credits() {
         // 1. Arbitrary Traditional<->Simplified CJK article via Year + Pages + LCS (>=0.40) without any lookup table
         let mut e_trad_journal = make_entry("TRAD01", "臺灣海峽氣象變遷模擬研究", "2020", 1);
         e_trad_journal.csl_json["author"] = json!([{ "family": "張", "given": "三" }]);
@@ -7424,7 +7422,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_311_flags_long_signed_superscripts_and_post_math_leaks_after_units() {
+    fn flags_long_signed_superscripts_and_post_math_leaks_after_units() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
             // p0: superscript prose starting with '−' must NOT be exempted
@@ -7519,7 +7517,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_324_endnote_flags_unsplit_cjk_creators_and_strips_html_in_missing_cited() {
+    fn endnote_flags_unsplit_cjk_creators_and_strips_html_in_missing_cited() {
         let en1 = concat!(
             r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
             r#"<w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;张三&lt;/Author&gt;&lt;Year&gt;2024&lt;/Year&gt;&lt;RecNum&gt;12&lt;/RecNum&gt;&lt;record&gt;&lt;rec-number&gt;12&lt;/rec-number&gt;&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;张三&lt;/author&gt;&lt;author&gt;李 四&lt;/author&gt;&lt;author&gt;World Health Organization,&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;&lt;titles&gt;&lt;title&gt;Second &amp;lt;sup&amp;gt;2&amp;lt;/sup&amp;gt; paper (p &amp;lt; 0.01)&lt;/title&gt;&lt;/titles&gt;&lt;dates&gt;&lt;year&gt;2024&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
@@ -7554,7 +7552,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_325_unclosed_begin_field_does_not_suppress_downstream_superscript_findings() {
+    fn unclosed_begin_field_does_not_suppress_downstream_superscript_findings() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             // p0: balanced field (suppressed) + unclosed begin field (W002)
@@ -7586,7 +7584,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_328_nature_style_no_abstract_and_non_wordlist_affiliations() {
+    fn nature_style_no_abstract_and_non_wordlist_affiliations() {
         let doc = wrap_doc(concat!(
             r#"<w:body>"#,
             r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Tropical overturning response to radiative forcing</w:t></w:r></w:p>"#,
@@ -7617,7 +7615,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_328_numbered_body_line_with_trailing_naked_citation_is_flagged() {
+    fn numbered_body_line_with_trailing_naked_citation_is_flagged() {
         let doc = wrap_doc(concat!(
             r#"<w:body>"#,
             r#"<w:p><w:r><w:t>Alice Chen</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>, Bob Lee</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>"#,
@@ -7638,7 +7636,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_428_structured_heading_byline_bibl_and_sdt_revision_helpers() {
+    fn structured_heading_byline_bibl_and_sdt_revision_helpers() {
         // 1. is_body_heading_para must ignore pPrChange, rPrChange, mc:Fallback, del, txbxContent, and outlineLvl=9.
         assert!(!is_body_heading_para(
             None,

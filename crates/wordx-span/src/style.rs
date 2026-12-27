@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_424_style_extracts_top_level_active_non_vertalign_and_preserves_ppr_change() {
+    fn style_extracts_top_level_active_non_vertalign_and_preserves_ppr_change() {
         // 1. Restricts to p_depth == 1 and fallback_depth == 0, skips <w:del>, <w:moveFrom>,
         //    and <w:vertAlign w:val="subscript"/>, and decodes entities via decode_attr_value.
         let para_xml = concat!(

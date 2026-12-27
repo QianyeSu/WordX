@@ -807,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_424_table_handles_grid_before_empty_cells_rows_cdata_txbx_vmerge_and_boundaries() {
+    fn table_handles_grid_before_empty_cells_rows_cdata_txbx_vmerge_and_boundaries() {
         // 1. w:gridBefore (ignoring w:trPrChange), self-closing <w:tr/> and <w:tc/>,
         //    paired <w:br></w:br>, trimmed <w:vMerge w:val=" restart "/>, CDATA,
         //    preserved blank middle <w:p/>, and floating <w:txbxContent> isolation.

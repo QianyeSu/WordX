@@ -5463,7 +5463,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_harden_bibliography_styles_font_size_strict_ct_rpr_order_and_idempotency() {
+    fn harden_bibliography_styles_font_size_strict_ct_rpr_order_and_idempotency() {
         let styles_in = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
@@ -5519,7 +5519,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_harden_bibliography_paragraphs_size_and_keep_next_bilingual_zotero_and_plain() {
+    fn harden_bibliography_paragraphs_size_and_keep_next_bilingual_zotero_and_plain() {
         // 1. Multi-paragraph ADDIN ZOTERO_BIBL with bilingual pairs, monolingual entry, hyperlink, and back matter
         let zotero_doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
@@ -5804,7 +5804,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_335_build_bib_ind_xml_strips_char_indents() {
+    fn build_bib_ind_xml_strips_char_indents() {
         let existing = r#"<w:ind w:left="420" w:hanging="420" w:firstLine="240" w:firstLineChars="200" w:leftChars="100" w:hangingChars="100"/>"#;
         let (rebuilt, changed) = build_bib_ind_xml(Some(existing), 420);
         assert!(changed);
@@ -5821,7 +5821,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_335_harden_bib_paragraphs_clears_first_line_normalizes_ppr_rpr_and_is_idempotent() {
+    fn harden_bib_paragraphs_clears_first_line_normalizes_ppr_rpr_and_is_idempotent() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,

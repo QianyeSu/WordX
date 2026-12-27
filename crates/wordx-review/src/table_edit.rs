@@ -5539,7 +5539,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_267_table_props_fit_text_schema_order_and_idempotency() {
+    fn table_props_fit_text_schema_order_and_idempotency() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
             r#"<w:tr>"#,

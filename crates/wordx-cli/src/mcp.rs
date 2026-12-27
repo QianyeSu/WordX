@@ -13470,10 +13470,10 @@ mod tests {
 
     #[test]
     fn mcp_format_math_upright_tokens_split_and_fix_minus_warning() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_math_334");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_math_upright");
         let dir = _dir_guard.path().to_path_buf();
-        let docx_path = dir.join("math_334.docx");
-        apply_new(&docx_path, "blank", "a4", Some("Math 334"), None, true).unwrap();
+        let docx_path = dir.join("math_upright.docx");
+        apply_new(&docx_path, "blank", "a4", Some("Math Upright"), None, true).unwrap();
 
         let mut pkg = DocxPackage::open(&docx_path).unwrap();
         pkg.set_part_string(
@@ -13555,10 +13555,18 @@ mod tests {
 
     #[test]
     fn mcp_format_math_only_minus_and_preserves_variable_products_and_subscripts() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_math_347");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_math_only_minus");
         let dir = _dir_guard.path().to_path_buf();
-        let docx_path = dir.join("math_347.docx");
-        apply_new(&docx_path, "blank", "a4", Some("Math 347"), None, true).unwrap();
+        let docx_path = dir.join("math_only_minus.docx");
+        apply_new(
+            &docx_path,
+            "blank",
+            "a4",
+            Some("Math Only Minus"),
+            None,
+            true,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&docx_path).unwrap();
         pkg.set_part_string(
@@ -18410,7 +18418,8 @@ mod tests {
 
     #[test]
     fn mcp_format_line_number_style_and_review_export_clean() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_issue152");
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_line_num_export_clean");
         let dir = _dir_guard.path().to_path_buf();
 
         let tracked = dir.join("tracked.docx");
@@ -19667,7 +19676,7 @@ mod tests {
 
     #[test]
     fn mcp_inspect_validate_single_open_parse_and_batch_targeted_invalidation() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_236_cache");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_single_open_cache");
         let dir = _dir_guard.path();
         let doc_a = dir.join("doc_a.docx");
         let doc_b = dir.join("doc_b.docx");
@@ -19938,11 +19947,12 @@ mod tests {
     #[test]
     fn mcp_toc_toc_styles_clean_outline_and_sanitize_clear_update_fields_preserve_50_tools() {
         assert_eq!(tool_definitions().len(), 50);
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wave2_toc");
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_toc_outline_sanitize");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("toc.docx");
 
-        apply_new(&path, "blank", "a4", Some("Wave2"), Some("Tester"), false).unwrap();
+        apply_new(&path, "blank", "a4", Some("Draft2"), Some("Tester"), false).unwrap();
         {
             let mut pkg = DocxPackage::open(&path).unwrap();
             pkg.set_part_string(
@@ -20069,9 +20079,9 @@ mod tests {
     }
 
     #[test]
-    fn mcp_wave3_citation_and_bib_style_suite_preserves_50_tools() {
+    fn mcp_citation_and_bib_style_suite_preserves_50_tools() {
         assert_eq!(tool_definitions().len(), 50);
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wave3_cite");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_bib_suite");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("manuscript.docx");
         let bib_path = dir.join("refs.bib");
@@ -20121,7 +20131,7 @@ mod tests {
         conn.execute_batch(sql)
             .expect("seed MCP test group sqlite fixture");
 
-        apply_new(&path, "blank", "a4", Some("Wave3"), Some("Tester"), false).unwrap();
+        apply_new(&path, "blank", "a4", Some("Draft3"), Some("Tester"), false).unwrap();
         {
             let entry = wordx_cite::BibEntry {
                 key: "BADLANG1".to_string(),
@@ -20138,10 +20148,14 @@ mod tests {
                     "language": "chinese"
                 }),
             };
-            let z_field =
-                wordx_cite::ZoteroLiveBuilder::build_field_xml("cidW3", &[entry], "[1]", true)
-                    .unwrap()
-                    .replace("><w:t>[1]</w:t>", "><w:t>[99]</w:t>");
+            let z_field = wordx_cite::ZoteroLiveBuilder::build_field_xml(
+                "cidCiteSuite",
+                &[entry],
+                "[1]",
+                true,
+            )
+            .unwrap()
+            .replace("><w:t>[1]</w:t>", "><w:t>[99]</w:t>");
             let mut pkg = DocxPackage::open(&path).unwrap();
             pkg.set_part_string(
                 "word/document.xml",
@@ -20303,15 +20317,16 @@ mod tests {
     }
 
     #[test]
-    fn mcp_wave4_md_section_figure_table_unlink_roundtrip() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wave4_test");
+    fn mcp_md_section_figure_table_unlink_roundtrip() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_md_section_fig_unlink");
         let dir = _dir_guard.path().to_path_buf();
-        let doc_path = dir.join("wave4.docx");
+        let doc_path = dir.join("draft4.docx");
         let doc_s = doc_path.display().to_string();
 
         let md_src = concat!(
             "---\n",
-            "title: Wave Four MCP Test\n",
+            "title: Draft Four MCP Test\n",
             "author: Tester\n",
             "---\n\n",
             "# Introduction\n\n",
@@ -20586,7 +20601,8 @@ mod tests {
             json!(["number", "string"])
         );
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_v14_wire");
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_table_char_spacing_wire");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("doc.docx");
         crate::commands::apply_new(&path, "blank", "a4", Some("MCP"), Some("Tester"), false)
@@ -20653,7 +20669,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_issues_271_272_275_276_end_to_end_and_tool_count_50() {
+    fn mcp_indent_heading_scope_font_and_cite_e2e_and_tool_count_50() {
         let defs = tool_definitions();
         assert_eq!(defs.len(), 50);
         let fmt_schema = defs
@@ -20673,9 +20689,9 @@ mod tests {
             &json!({ "target": "text", "replace_font": "Old=New", "dry_run": true })
         ));
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_271_276");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_e2e_suite");
         let dir = _dir_guard.path().to_path_buf();
-        let outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_276_outside");
+        let outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_e2e_outside");
         let outside_json = outside_guard.path().join("outside_items.json");
         fs::write(&outside_json, "[]").unwrap();
 
@@ -20684,14 +20700,14 @@ mod tests {
             &doc_path,
             "blank",
             "a4",
-            Some("MCP276"),
+            Some("MCPTest"),
             Some("Tester"),
             false,
         )
         .unwrap();
 
         let cite_json = json!({
-            "citationID": "mcp276c1",
+            "citationID": "mcp_cite_1",
             "properties": { "formattedCitation": "[1]", "plainCitation": "[1]", "noteIndex": 0 },
             "citationItems": [{
                 "id": "MCPKEY01",
@@ -20806,62 +20822,62 @@ mod tests {
 
         let reqs = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-            // 1. Issue #271: mutually exclusive first_line + hanging errors cleanly
+            // 1. mutually exclusive first_line + hanging errors cleanly
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "para", "para": "p0", "first_line": "2ch", "hanging": "2ch" } }
             }),
-            // 2. Issue #275: wordx_read with para (unsorted with duplicates)
+            // 2. wordx_read with para (unsorted with duplicates)
             json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "wordx_read", "arguments": { "file": &p_s, "para": "p3,p0,p0" } }
             }),
-            // 3. Issue #272: insert_paragraph default strips keepNext/outlineLvl
+            // 3. insert_paragraph default strips keepNext/outlineLvl
             json!({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &p_s, "para": "p0", "text": "Inserted Body" } }
             }),
-            // 4. Issue #272: insert_paragraph preserve_heading_props=true keeps keepNext/outlineLvl
+            // 4. insert_paragraph preserve_heading_props=true keeps keepNext/outlineLvl
             json!({
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &p_s, "para": "p0", "text": "Inserted Heading", "preserve_heading_props": true } }
             }),
-            // 5. Issue #276: format_apply text replace_font
+            // 5. format_apply text replace_font
             json!({
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "text", "replace_font": "GarbledOldFont=SimSun" } }
             }),
-            // 6. Issue #276: format_apply clean_unused_fonts
+            // 6. format_apply clean_unused_fonts
             json!({
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
                 "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "clean_unused_fonts" } }
             }),
-            // 7. Issue #276: format_apply harden_bib_style with size + keep_next_bilingual
+            // 7. format_apply harden_bib_style with size + keep_next_bilingual
             json!({
                 "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                 "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "harden_bib_style", "size": "六号", "keep_next_bilingual": true } }
             }),
-            // 8. Issue #276: cite_audit with check_db_uri_drift=true
+            // 8. cite_audit with check_db_uri_drift=true
             json!({
                 "jsonrpc": "2.0", "id": 8, "method": "tools/call",
                 "params": { "name": "wordx_cite_audit", "arguments": { "file": &p_s, "db": &db_s, "check_db_uri_drift": true } }
             }),
-            // 9. Issue #276: cite_sync_preview action=sync with author_case=title
+            // 9. cite_sync_preview action=sync with author_case=title
             json!({
                 "jsonrpc": "2.0", "id": 9, "method": "tools/call",
                 "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p_s, "action": "sync", "style_mode": "gbt7714-numeric", "with_bib": true, "author_case": "title" } }
             }),
-            // 10. Issue #276: cite_sync_preview action=sync_itemdata rejects out-of-sandbox from_json
+            // 10. cite_sync_preview action=sync_itemdata rejects out-of-sandbox from_json
             json!({
                 "jsonrpc": "2.0", "id": 10, "method": "tools/call",
                 "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p_s, "action": "sync_itemdata", "from_json": &outside_s } }
             }),
-            // 11. Issue #276: cite_sync_preview action=sync_itemdata with in-sandbox from_json + detach_stale_uris
+            // 11. cite_sync_preview action=sync_itemdata with in-sandbox from_json + detach_stale_uris
             json!({
                 "jsonrpc": "2.0", "id": 11, "method": "tools/call",
                 "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p_s, "action": "sync_itemdata", "from_json": &items_s, "detach_stale_uris": true } }
             }),
-            // 12. Issue #276: format_apply target=text accepts numeric size (12 -> 24 half-pt)
+            // 12. format_apply target=text accepts numeric size (12 -> 24 half-pt)
             json!({
                 "jsonrpc": "2.0", "id": 12, "method": "tools/call",
                 "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "text", "para": "p0", "size": 12 } }
@@ -20889,7 +20905,7 @@ mod tests {
                 .unwrap()
         };
 
-        // 1. Issue #271 error surfaced cleanly
+        // 1. mutually exclusive indent error surfaced cleanly
         let err1 = resps[0]["result"]["content"][0]["text"]
             .as_str()
             .or_else(|| resps[0]["error"]["message"].as_str())
@@ -20901,7 +20917,7 @@ mod tests {
         );
         assert!(err1.contains("mutually exclusive"), "req 1: {}", resps[0]);
 
-        // 2. Issue #275 wordx_read para returns sorted, deduplicated p0, p3
+        // 2. wordx_read para returns sorted, deduplicated p0, p3
         let read_val = parse_text(1);
         let read_items = read_val["items"].as_array().unwrap();
         assert_eq!(read_items.len(), 2);
@@ -21007,7 +21023,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_issue_280_bbt_url_ssrf_and_crlf_validation() {
+    fn mcp_bbt_url_ssrf_and_crlf_validation() {
         assert_eq!(tool_definitions().len(), 50);
 
         for ok in [
@@ -21063,7 +21079,7 @@ mod tests {
             );
         }
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_280_bbt_guard");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_bbt_guard");
         let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("paper.docx");
         create_doc_with_para(&doc_path, "Paper", "Claim one");
@@ -21149,12 +21165,14 @@ mod tests {
     }
 
     #[test]
-    fn mcp_issue_281_style_ref_symlinks_and_cache_invalidation() {
+    fn mcp_style_ref_symlinks_and_cache_invalidation() {
         assert_eq!(tool_definitions().len(), 50);
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_281_sandbox");
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_style_symlink_sandbox");
         let dir = _dir_guard.path().to_path_buf();
-        let _outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_281_outside");
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_style_symlink_outside");
         let outside_dir = _outside_guard.path().to_path_buf();
 
         let outside_csl = outside_dir.join("outside-style.csl");
@@ -21406,11 +21424,11 @@ mod tests {
     }
 
     #[test]
-    fn mcp_issue_281_no_overwrite_secondary_destinations() {
+    fn mcp_no_overwrite_secondary_destinations() {
         assert_eq!(tool_definitions().len(), 50);
 
         let _dir_guard =
-            crate::config::TempDirGuard::create_unique("wordx_mcp_281_overwrite_secondary");
+            crate::config::TempDirGuard::create_unique("wordx_mcp_no_overwrite_secondary");
         let dir = _dir_guard.path().to_path_buf();
 
         let main_doc = dir.join("main.docx");
@@ -21676,7 +21694,7 @@ mod tests {
     }
 
     #[test]
-    fn v017_mcp_tool_count_and_schemas() {
+    fn mcp_tool_count_and_extended_schemas() {
         let defs = build_tool_definitions();
         assert_eq!(defs.len(), 50, "MCP tool ceiling must stay exactly 50");
 
@@ -21789,8 +21807,9 @@ mod tests {
     }
 
     #[test]
-    fn v017_mcp_hashes_compat_sanitize_lint_and_scopes() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_v017_mcp_ops");
+    fn mcp_hashes_compat_sanitize_lint_and_scopes() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_hashes_compat_scopes");
         let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("doc.docx");
         let doc_s = doc_path.display().to_string();
@@ -21974,8 +21993,9 @@ mod tests {
     }
 
     #[test]
-    fn v017_mcp_math_split_cite_remove_and_figure_insert() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_v017_mcp_edit");
+    fn mcp_math_split_cite_remove_and_figure_insert() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_math_split_cite_fig");
         let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("work.docx");
         let img_path = dir.join("tiny.png");
@@ -22034,42 +22054,42 @@ mod tests {
 
         let reqs = format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-            // 1. #315 render $$a/b$$ -> auto display, strips $$, linear / warning doesn't block
+            // 1. render $$a/b$$ -> auto display, strips $$, linear / warning doesn't block
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": { "name": "wordx_math_render", "arguments": { "latex": "$$a/b$$" } }
             }),
-            // 2. #317 split_para after "First sentence."
+            // 2. split_para after "First sentence."
             json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &doc_s, "action": "split_para", "para": "p0", "after": "First sentence." } }
             }),
-            // 3. #317 math list
+            // 3. math list
             json!({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": { "name": "wordx_math_render", "arguments": { "file": &doc_s, "action": "list" } }
             }),
-            // 4. #317 math replace at index 0
+            // 4. math replace at index 0
             json!({
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": { "name": "wordx_math_render", "arguments": { "file": &doc_s, "action": "replace", "index": 0, "new_latex": "$c+d$" } }
             }),
-            // 5. #317 math delete at index 0
+            // 5. math delete at index 0
             json!({
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": { "name": "wordx_math_render", "arguments": { "file": &doc_s, "action": "delete", "index": 0 } }
             }),
-            // 6. #317 cite remove field 0
+            // 6. cite remove field 0
             json!({
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
                 "params": { "name": "wordx_cite_edit", "arguments": { "file": &doc_s, "action": "remove", "fields": ["0"] } }
             }),
-            // 7. #318 figure insert with caption styling & name "PlotAlpha"
+            // 7. figure insert with caption styling & name "PlotAlpha"
             json!({
                 "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                 "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "insert", "image": &img_s, "para": "p0", "caption": "Figure 1: Alpha.", "caption_style": "Caption", "caption_font": "Arial", "caption_size": "10pt", "caption_bold": true, "caption_align": "left", "align": "center", "name": "PlotAlpha" } }
             }),
-            // 8. #318 second insert with same name -> deduplicated to PlotAlpha_2
+            // 8. second insert with same name -> deduplicated to PlotAlpha_2
             json!({
                 "jsonrpc": "2.0", "id": 8, "method": "tools/call",
                 "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "insert", "image": &img_s, "para": "p0", "name": "PlotAlpha" } }
@@ -22252,8 +22272,7 @@ mod tests {
 
     #[test]
     fn mcp_edit_replace_text_across_omath_and_zotero_field_barriers_passes_lint() {
-        let _dir_guard =
-            crate::config::TempDirGuard::create_unique("wordx_mcp_barrier_replace_333");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_barrier_replace");
         let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("barrier.docx");
 
@@ -22273,7 +22292,7 @@ mod tests {
             r#"<m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>ψ</m:t></m:r></m:oMath>"#;
         let zot_xml = concat!(
             r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
-            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c333","citationItems":[{"id":1}]} </w:instrText></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c_barrier","citationItems":[{"id":1}]} </w:instrText></w:r>"#,
             r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
             r#"<w:r><w:t>(Smith, 2024)</w:t></w:r>"#,
             r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
@@ -22593,13 +22612,13 @@ mod tests {
     }
 
     #[test]
-    fn issue_346_mcp_replace_text_and_batch_vert_align_warnings_and_preserve() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_346");
+    fn mcp_replace_text_and_batch_vert_align_warnings_and_preserve() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_vert_align");
         let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("units.docx");
         let out_pres = dir.join("units_pres.docx");
         let out_batch = dir.join("units_batch.docx");
-        apply_new(&doc_path, "blank", "a4", Some("Units 346"), None, true).unwrap();
+        apply_new(&doc_path, "blank", "a4", Some("Units Test"), None, true).unwrap();
 
         let mut pkg = DocxPackage::open(&doc_path).unwrap();
         pkg.set_part_string(
@@ -22763,11 +22782,19 @@ mod tests {
     }
 
     #[test]
-    fn issue_353_mcp_even_odd_gutter_mirror_margins_and_inspect_roundtrip() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_353_test");
+    fn mcp_even_odd_gutter_mirror_margins_and_inspect_roundtrip() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_gutter_mirror_test");
         let dir = _dir_guard.path().to_path_buf();
-        let docx_path = dir.join("layout353.docx");
-        apply_new(&docx_path, "blank", "a4", Some("Layout353"), None, false).unwrap();
+        let docx_path = dir.join("layout_gutter_mirror.docx");
+        apply_new(
+            &docx_path,
+            "blank",
+            "a4",
+            Some("LayoutGutterMirror"),
+            None,
+            false,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&docx_path).unwrap();
         pkg.set_part_string(
@@ -22887,8 +22914,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_414_split_read_write_roots_and_session_default_author() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_414_mcp");
+    fn mcp_split_read_write_roots_and_session_default_author() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_split_roots");
         let base = _dir_guard.path();
         let read_dir = base.join("refs");
         let write_dir = base.join("drafts");
@@ -23080,8 +23107,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_413_mcp_read_part_all_streams_all_stories_and_rejects_textbox() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_413_mcp_read");
+    fn mcp_read_part_all_streams_all_stories_and_rejects_textbox() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_read_part_all");
         let dir = _dir_guard.path();
         let doc_path = dir.join("multi_story.docx");
         let empty_zip: Vec<u8> =
@@ -23178,8 +23205,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_437_lexical_paths_style_cwd_probe_cache_stats_and_part_all_cache_reuse() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_437_unit");
+    fn mcp_lexical_paths_style_cwd_probe_cache_stats_and_part_all_cache_reuse() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_lexical_cache_unit");
         let dir = _dir_guard.path().to_path_buf();
         let rw = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
 

@@ -15,7 +15,7 @@ use wordx_review::{
 use wordx_span::{DocumentIndex, verify_well_formed_xml};
 
 #[test]
-fn issue_435_format_schema_ranks_revisions_fallback_attrs_and_dry_run() {
+fn format_schema_ranks_revisions_fallback_attrs_and_dry_run() {
     // 1. rpr_rank completes 19 missing CT_RPr children in strict schema order.
     let doc_rpr = concat!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
@@ -148,7 +148,7 @@ fn issue_435_format_schema_ranks_revisions_fallback_attrs_and_dry_run() {
 }
 
 #[test]
-fn issue_435_styles_clear_direct_formatting_catalog_and_self_closing() {
+fn styles_clear_direct_formatting_catalog_and_self_closing() {
     // 1. clear_direct_formatting: nested <w:r> in <w:ruby>, paired <w:vertAlign>, paired <w:fldChar>,
     //    <w:fldSimple>, <w:object>, and multi-paragraph fld_depth starting before range_start.
     let doc_clear = concat!(
@@ -348,7 +348,7 @@ fn issue_435_styles_clear_direct_formatting_catalog_and_self_closing() {
 }
 
 #[test]
-fn issue_435_numbering_ppr_change_mac_cleanup_and_self_closing() {
+fn numbering_ppr_change_mac_cleanup_and_self_closing() {
     let ct_empty = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
     let rels_empty = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
     let (ct_out, ct_changed) = ensure_numbering_in_content_types(ct_empty).unwrap();
@@ -411,7 +411,7 @@ fn issue_435_numbering_ppr_change_mac_cleanup_and_self_closing() {
 }
 
 #[test]
-fn issue_435_lint_change_depths_rpr_nesting_paired_outline_and_mojibake() {
+fn lint_change_depths_rpr_nesting_paired_outline_and_mojibake() {
     let doc = concat!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
         r#"<w:body>"#,
@@ -448,7 +448,7 @@ fn issue_435_lint_change_depths_rpr_nesting_paired_outline_and_mojibake() {
 }
 
 #[test]
-fn issue_435_stats_and_scope_outline_demotion_txbx_ppr_change_and_implicit_normal() {
+fn stats_and_scope_outline_demotion_txbx_ppr_change_and_implicit_normal() {
     let styles = concat!(
         r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
         r#"<w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style>"#,
@@ -541,7 +541,7 @@ fn issue_435_stats_and_scope_outline_demotion_txbx_ppr_change_and_implicit_norma
 }
 
 #[test]
-fn issue_435_meta_pretty_custom_entities_prefixes_minimal_core_and_self_closing() {
+fn meta_pretty_custom_entities_prefixes_minimal_core_and_self_closing() {
     // 1. Pretty-printed custom.xml + entity-encoded property name
     let pretty_custom = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -603,7 +603,7 @@ fn issue_435_meta_pretty_custom_entities_prefixes_minimal_core_and_self_closing(
 }
 
 #[test]
-fn issue_435_harden_toc_styles_levels_and_runtime_catalog() {
+fn harden_toc_styles_levels_and_runtime_catalog() {
     let doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#;
     let empty_styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#;
 
@@ -691,7 +691,7 @@ fn issue_435_harden_toc_styles_levels_and_runtime_catalog() {
 }
 
 #[test]
-fn issue_435_numbering_sync_heading_fonts_ppr_change_and_paired_outline() {
+fn numbering_sync_heading_fonts_ppr_change_and_paired_outline() {
     let numbering_xml = concat!(
         r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
         r#"<w:abstractNum w:abstractNumId="10">"#,

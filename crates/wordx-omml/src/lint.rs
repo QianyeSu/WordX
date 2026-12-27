@@ -2020,7 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_334_roman_identifiers_subscripts_and_upright_tokens() {
+    fn roman_identifiers_subscripts_and_upright_tokens() {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
             r#"<m:r><m:t>TOA</m:t></m:r>"#,
@@ -2097,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_334_splits_merged_operator_identifier_runs_and_preserves_wrpr_children() {
+    fn splits_merged_operator_identifier_runs_and_preserves_wrpr_children() {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
             r#"<m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr><m:t>x+TOA-eff</m:t></m:r>"#,
@@ -2148,7 +2148,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_334_warns_when_fix_minus_false_and_omml003_remains() {
+    fn warns_when_fix_minus_false_and_omml003_remains() {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>"#,
             r#"<m:oMath>"#,
@@ -2184,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_347_preserves_italic_products_and_single_letter_subscripts_and_supports_only_minus() {
+    fn preserves_italic_products_and_single_letter_subscripts_and_supports_only_minus() {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMath>"#,
             r#"<m:r><m:t>LP</m:t></m:r>"#,

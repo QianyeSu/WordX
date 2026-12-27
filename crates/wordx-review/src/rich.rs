@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn list_replace_and_delete_math_spans_with_w007_track_safety_and_xmlns_m() {
-        // Root <w:document> deliberately omits `xmlns:m` to verify #312 injection on replace.
+        // Root <w:document> deliberately omits `xmlns:m` to verify `xmlns:m` injection on replace.
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:p><w:r><w:t xml:space="preserve">Value </w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,

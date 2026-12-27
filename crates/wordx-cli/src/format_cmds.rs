@@ -3762,7 +3762,7 @@ mod tests {
             );
         }
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_v14");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_spacing");
         let dir = _dir_guard.path();
         let path = dir.join("fmt.docx");
         crate::commands::apply_new(&path, "blank", "a4", Some("Fmt"), Some("Tester"), false)
@@ -3849,7 +3849,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_replace_font_clean_unused_fonts_and_bib_style_size_keep_next_idempotent() {
+    fn format_replace_font_clean_unused_fonts_and_bib_style_size_keep_next_idempotent() {
         // 1. parse_replace_font_spec validates FROM=TO
         assert_eq!(
             parse_replace_font_spec("OldFont=SimSun").unwrap(),
@@ -3869,11 +3869,18 @@ mod tests {
             );
         }
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_276_test");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_fonts_bib_test");
         let dir = _dir_guard.path();
         let path = dir.join("doc.docx");
-        crate::commands::apply_new(&path, "blank", "a4", Some("Fmt276"), Some("Tester"), false)
-            .unwrap();
+        crate::commands::apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("FmtFontsBib"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&path).unwrap();
         pkg.set_part_string(
@@ -4039,8 +4046,8 @@ mod tests {
     }
 
     #[test]
-    fn issues_307_316_320_compat_clear_tabs_and_scoped_math() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_307_316_320");
+    fn format_compat_clear_tabs_and_scoped_math() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_compat_tabs_math");
         let dir = _dir_guard.path();
         let path = dir.join("doc.docx");
         crate::commands::apply_new(&path, "blank", "a4", Some("Compat"), Some("Tester"), false)
@@ -4061,7 +4068,7 @@ mod tests {
         );
         commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
 
-        // #316: --clear-tabs + atleast:18pt + 560tw indent
+        // clear-tabs + atleast:18pt + 560tw indent
         let sq_tab = ScopeQuery {
             paras: vec!["p0".to_string()],
             ..Default::default()
@@ -4099,7 +4106,7 @@ mod tests {
         )
         .unwrap();
 
-        // #320: scoped format math on p2 only leaves p1 untouched
+        // scoped format math on p2 only leaves p1 untouched
         let sq_math = ScopeQuery {
             paras: vec!["p2".to_string()],
             ..Default::default()
@@ -4122,7 +4129,7 @@ mod tests {
         )
         .unwrap();
 
-        // #307: compat upgrade -> 15
+        // compat upgrade -> 15
         cmd_format_compat(&path, None, Some(15), CommitOptions::default(), false).unwrap();
 
         let pkg_after = DocxPackage::open(&path).unwrap();
@@ -4144,10 +4151,10 @@ mod tests {
     }
 
     #[test]
-    fn issue_334_cmd_format_math_upright_tokens_and_fix_minus_warning() {
-        let dir = crate::config::TempDirGuard::create_unique("wordx_format_math_334");
-        let path = dir.path().join("math_334.docx");
-        crate::commands::apply_new(&path, "blank", "a4", Some("Math 334"), None, true).unwrap();
+    fn cmd_format_math_upright_tokens_and_fix_minus_warning() {
+        let dir = crate::config::TempDirGuard::create_unique("wordx_format_math_upright");
+        let path = dir.path().join("math_upright.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Math Upright"), None, true).unwrap();
 
         let mut pkg = DocxPackage::open(&path).unwrap();
         pkg.set_part_string(
@@ -4224,10 +4231,11 @@ mod tests {
     }
 
     #[test]
-    fn issue_347_cmd_format_math_only_minus_and_italic_products() {
-        let dir = crate::config::TempDirGuard::create_unique("wordx_format_math_347");
-        let path = dir.path().join("math_347.docx");
-        crate::commands::apply_new(&path, "blank", "a4", Some("Math 347"), None, true).unwrap();
+    fn cmd_format_math_only_minus_and_italic_products() {
+        let dir = crate::config::TempDirGuard::create_unique("wordx_format_math_only_minus");
+        let path = dir.path().join("math_only_minus.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Math Only Minus"), None, true)
+            .unwrap();
 
         let mut pkg = DocxPackage::open(&path).unwrap();
         pkg.set_part_string(
@@ -4315,13 +4323,20 @@ mod tests {
     }
 
     #[test]
-    fn issue_335_format_bib_style_clears_first_line_chars_and_normalizes_ppr_rpr_without_size_or_keep_next()
-     {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_bib_335_test");
+    fn format_bib_style_clears_first_line_chars_and_normalizes_ppr_rpr_without_size_or_keep_next() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_bib_first_line_chars_test");
         let dir = _dir_guard.path();
-        let path = dir.join("bib335.docx");
-        crate::commands::apply_new(&path, "blank", "a4", Some("Bib335"), Some("Tester"), false)
-            .unwrap();
+        let path = dir.join("bib_first_line_chars.docx");
+        crate::commands::apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("BibFirstLine"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&path).unwrap();
         pkg.set_part_string(
@@ -4368,15 +4383,15 @@ mod tests {
     }
 
     #[test]
-    fn issue_352_format_para_tw_spacing_and_bib_style_no_backup() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_352_test");
+    fn format_para_tw_spacing_and_bib_style_no_backup() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_tw_nobackup_test");
         let dir = _dir_guard.path();
-        let para_path = dir.join("para352.docx");
+        let para_path = dir.join("para_tw.docx");
         crate::commands::apply_new(
             &para_path,
             "blank",
             "a4",
-            Some("Para352"),
+            Some("ParaTw"),
             Some("Tester"),
             false,
         )
@@ -4445,12 +4460,12 @@ mod tests {
         assert!(doc_xml.contains(r#"w:before="160""#), "{doc_xml}");
         assert!(doc_xml.contains(r#"w:after="240""#), "{doc_xml}");
 
-        let bib_path = dir.join("bib352.docx");
+        let bib_path = dir.join("bib_nobackup.docx");
         crate::commands::apply_new(
             &bib_path,
             "blank",
             "a4",
-            Some("Bib352"),
+            Some("BibNoBackup"),
             Some("Tester"),
             false,
         )
@@ -4504,14 +4519,14 @@ mod tests {
 
     #[test]
     fn cli_format_page_gutter_mirror_even_odd_and_sections_inspect_roundtrip() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_353_test");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_gutter_mirror_test");
         let dir = _dir_guard.path();
-        let doc_path = dir.join("layout353.docx");
+        let doc_path = dir.join("layout_gutter_mirror.docx");
         crate::commands::apply_new(
             &doc_path,
             "blank",
             "a4",
-            Some("Layout353"),
+            Some("LayoutGutterMirror"),
             Some("Tester"),
             false,
         )

@@ -2485,9 +2485,9 @@ ER  -
 
     #[test]
     fn bib_file_backend_searches_and_gets_by_keys() {
-        let _dir_guard = crate::TempDirGuard::create_unique("wordx_bib_phase3");
+        let _dir_guard = crate::TempDirGuard::create_unique("wordx_bib_search");
         let dir = _dir_guard.path();
-        let path = dir.join("wordx_test_bib_phase3.bib");
+        let path = dir.join("wordx_test_bib_search.bib");
         fs::write(
             &path,
             "@article{Kim2026,\n author={Kim, H.},\n title={Adaptive shift},\n journal={Science},\n year={2026}\n}\n",
@@ -2507,8 +2507,8 @@ ER  -
     fn bib_and_ris_search_parity_unicode_and_multi_token() {
         let _dir_guard = crate::TempDirGuard::create_unique("wordx_bib_ris_parity");
         let dir = _dir_guard.path();
-        let bib_path = dir.join("wordx_test_bib_parity_issue18.bib");
-        let ris_path = dir.join("wordx_test_ris_parity_issue18.ris");
+        let bib_path = dir.join("wordx_test_bib_parity.bib");
+        let ris_path = dir.join("wordx_test_ris_parity.ris");
 
         fs::write(
             &bib_path,
@@ -2603,9 +2603,9 @@ ER  -
         assert_eq!(parsed[1].year, "2023");
         assert_eq!(parsed[1].csl_json["DOI"], "10.1000/test.2023");
 
-        let _dir_guard = crate::TempDirGuard::create_unique("wordx_csl_issue77");
+        let _dir_guard = crate::TempDirGuard::create_unique("wordx_csl_items");
         let dir = _dir_guard.path();
-        let json_path = dir.join("wordx_test_csl_issue77.json");
+        let json_path = dir.join("wordx_test_csl_items.json");
         fs::write(&json_path, format!(r#"{{ "items": {arr_json} }}"#)).unwrap();
         let backend = BibFileBackend::open(&json_path).unwrap();
         assert_eq!(backend.entries().len(), 2);

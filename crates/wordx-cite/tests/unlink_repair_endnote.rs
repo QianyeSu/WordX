@@ -47,7 +47,7 @@ fn build_zotero_field(
 }
 
 #[test]
-fn issue_427_unlink_preserves_colocated_content_in_mixed_fldchar_runs_and_txbx() {
+fn unlink_preserves_colocated_content_in_mixed_fldchar_runs_and_txbx() {
     let doc = wrap_doc(concat!(
         "<w:body><w:p>",
         r#"<w:r><w:t xml:space="preserve">Lead </w:t><w:fldChar w:fldCharType="begin"/></w:r>"#,
@@ -70,7 +70,7 @@ fn issue_427_unlink_preserves_colocated_content_in_mixed_fldchar_runs_and_txbx()
 }
 
 #[test]
-fn issue_427_unlink_single_run_fldchar_and_mendeley_sdt_wrapping_field_no_overlap() {
+fn unlink_single_run_fldchar_and_mendeley_sdt_wrapping_field_no_overlap() {
     let inner_field = build_zotero_field("cidSdt1", "K1", "Smith", "2020", "(Smith, 2020)", false);
     let doc = wrap_doc(&format!(
         concat!(
@@ -110,7 +110,7 @@ fn issue_427_unlink_single_run_fldchar_and_mendeley_sdt_wrapping_field_no_overla
 }
 
 #[test]
-fn issue_427_unlink_excludes_fallback_and_move_from_in_visible_wt_and_bref_scan() {
+fn unlink_excludes_fallback_and_move_from_in_visible_wt_and_bref_scan() {
     let doc = wrap_doc(concat!(
         "<w:body><w:p>",
         // Unseparated EndNote field with fallback and moveFrom noise inside
@@ -139,7 +139,7 @@ fn issue_427_unlink_excludes_fallback_and_move_from_in_visible_wt_and_bref_scan(
 }
 
 #[test]
-fn issue_427_repair_unwrap_guards_container_boundaries_in_cases_2_and_3() {
+fn repair_unwrap_guards_container_boundaries_in_cases_2_and_3() {
     let f1 = build_zotero_field("cidC1", "K1", "Smith", "2020", "(Smith, 2020)", false);
     let f2 = build_zotero_field("cidC2", "K2", "Taylor", "2021", "(Taylor, 2021)", false);
     let f3 = build_zotero_field("cidC3", "K3", "Chen", "2022", "(Chen, 2022)", false);
@@ -170,7 +170,7 @@ fn issue_427_repair_unwrap_guards_container_boundaries_in_cases_2_and_3() {
 }
 
 #[test]
-fn issue_427_repair_endnote_container_boundaries_and_marker_preservation() {
+fn repair_endnote_container_boundaries_and_marker_preservation() {
     let doc = wrap_doc(concat!(
         "<w:body>",
         // Unbalanced EndNote field inside <w:hyperlink> followed by normal run outside hyperlink
@@ -198,7 +198,7 @@ fn issue_427_repair_endnote_container_boundaries_and_marker_preservation() {
 }
 
 #[test]
-fn issue_427_repair_gates_superscript_and_decouples_instr_and_display_report_flags() {
+fn repair_gates_superscript_and_decouples_instr_and_display_report_flags() {
     let e1 = sample_bib_entry("K1", "Smith", "2020");
     let e2 = sample_bib_entry("K2", "Taylor", "2021");
 
@@ -275,7 +275,7 @@ fn issue_427_repair_gates_superscript_and_decouples_instr_and_display_report_fla
 }
 
 #[test]
-fn issue_427_upgrade_and_relink_inside_ins_avoid_duplicate_ids_and_empty_shells() {
+fn upgrade_and_relink_inside_ins_avoid_duplicate_ids_and_empty_shells() {
     let lib = vec![
         sample_bib_entry("Smith2020", "Smith", "2020"),
         sample_bib_entry("Taylor2023", "Taylor", "2023"),
@@ -333,7 +333,7 @@ fn issue_427_upgrade_and_relink_inside_ins_avoid_duplicate_ids_and_empty_shells(
 }
 
 #[test]
-fn issue_427_relink_tracks_ppr_rpr_change_txbx_move_from_self_closing_notes_and_dry_run() {
+fn relink_tracks_ppr_rpr_change_txbx_move_from_self_closing_notes_and_dry_run() {
     let entries = vec![sample_bib_entry("Smith2020", "Smith", "2020")];
 
     let doc = wrap_doc(concat!(
@@ -396,7 +396,7 @@ fn issue_427_relink_tracks_ppr_rpr_change_txbx_move_from_self_closing_notes_and_
 }
 
 #[test]
-fn issue_427_itemdata_sync_depth_tracking_isolates_rpr_change_txbx_nested_fld_and_dry_run() {
+fn itemdata_sync_depth_tracking_isolates_rpr_change_txbx_nested_fld_and_dry_run() {
     let mut e = sample_bib_entry("SYNC1", "Zhang", "2024");
     e.csl_json["id"] = json!(701);
     let base_field =
@@ -474,7 +474,7 @@ fn issue_427_itemdata_sync_depth_tracking_isolates_rpr_change_txbx_nested_fld_an
 }
 
 #[test]
-fn issue_427_endnote_multi_url_and_unformat_guards_reflist_revisions_and_anchors() {
+fn endnote_multi_url_and_unformat_guards_reflist_revisions_and_anchors() {
     let instr = concat!(
         " ADDIN EN.CITE <EndNote><Cite><Author>Smith</Author><Year>2020</Year><RecNum>10</RecNum>",
         "<record><rec-number>10</rec-number><urls><related-urls>",
@@ -538,7 +538,7 @@ fn issue_427_endnote_multi_url_and_unformat_guards_reflist_revisions_and_anchors
 }
 
 #[test]
-fn issue_427_repair_guards_move_from_and_move_to_inside_field_instr_and_disp() {
+fn repair_guards_move_from_and_move_to_inside_field_instr_and_disp() {
     let e1 = sample_bib_entry("M1", "Smith", "2020");
     let e2 = sample_bib_entry("M2", "Taylor", "2021");
 
@@ -620,7 +620,7 @@ fn issue_427_repair_guards_move_from_and_move_to_inside_field_instr_and_disp() {
 }
 
 #[test]
-fn issue_427_endnote_unformat_guards_enclosing_del_and_move_from_revisions() {
+fn endnote_unformat_guards_enclosing_del_and_move_from_revisions() {
     let en_cite = concat!(
         r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
         r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2020&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
@@ -656,7 +656,7 @@ fn issue_427_endnote_unformat_guards_enclosing_del_and_move_from_revisions() {
 }
 
 #[test]
-fn issue_427_unlink_begin_eq_sep_and_endnote_reflist_table_cell_boundaries() {
+fn unlink_begin_eq_sep_and_endnote_reflist_table_cell_boundaries() {
     // 1. Single-run begin == sep followed by separate display and end runs
     let doc_unlink = wrap_doc(concat!(
         "<w:body><w:p>",

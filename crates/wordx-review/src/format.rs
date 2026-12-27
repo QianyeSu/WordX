@@ -4252,7 +4252,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_244_clean_stray_outline_levels_removes_only_non_heading_strays() {
+    fn clean_stray_outline_levels_removes_only_non_heading_strays() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
@@ -4545,7 +4545,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_271_format_para_rejects_mutually_exclusive_first_line_and_hanging() {
+    fn format_para_rejects_mutually_exclusive_first_line_and_hanging() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:r><w:t>Body paragraph.</w:t></w:r></w:p>"#,
@@ -4573,7 +4573,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_replace_font_in_xml_preserves_comments_zotero_and_root_tag() {
+    fn replace_font_in_xml_preserves_comments_zotero_and_root_tag() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
@@ -4613,7 +4613,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_replace_font_in_font_table_renames_or_deduplicates_cleanly() {
+    fn replace_font_in_font_table_renames_or_deduplicates_cleanly() {
         // Case 1: Target font absent -> renames w:name in place preserving children.
         let ft_rename = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
@@ -4656,7 +4656,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_clean_unused_fonts_removes_unreferenced_entries_and_orphaned_rels() {
+    fn clean_unused_fonts_removes_unreferenced_entries_and_orphaned_rels() {
         let ft_xml = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
@@ -4719,7 +4719,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_316_line_spacing_twips_and_clear_tabs() {
+    fn line_spacing_twips_and_clear_tabs() {
         assert_eq!(
             LineSpacingSpec::parse("atleast:20pt").unwrap(),
             LineSpacingSpec::AtLeastPt(20.0)
@@ -4797,7 +4797,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_320_format_math_in_scope_limits_patches_and_populates_patched_paras() {
+    fn format_math_in_scope_limits_patches_and_populates_patched_paras() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
             r#"<w:p><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><m:t>-x</m:t></m:r></m:oMath></w:p>"#,
@@ -4829,7 +4829,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_352_parse_space_pt_accepts_tw_and_applies_to_para() {
+    fn parse_space_pt_accepts_tw_and_applies_to_para() {
         assert!((parse_space_pt("160tw").unwrap() - 8.0).abs() < 1e-6);
         assert!((parse_space_pt("240tw").unwrap() - 12.0).abs() < 1e-6);
         assert!((parse_space_pt("240twips").unwrap() - 12.0).abs() < 1e-6);
@@ -4866,7 +4866,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_353_gutter_and_multi_section_inspect_with_settings() {
+    fn gutter_and_multi_section_inspect_with_settings() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -4903,7 +4903,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_398_format_inspect_reports_east_asia_cs_and_guards_rpr_change_and_fallback() {
+    fn format_inspect_reports_east_asia_cs_and_guards_rpr_change_and_fallback() {
         let base_doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,

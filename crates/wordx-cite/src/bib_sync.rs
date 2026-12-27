@@ -4606,7 +4606,7 @@ fn parse_color(e: &quick_xml::events::BytesStart<'_>, style: &mut RunStyle) {
 }
 
 // ---------------------------------------------------------------------------
-// #313: Spec-compliant CSL 1.0.2 inline-HTML parser & OOXML / RTF renderers
+// Spec-compliant CSL 1.0.2 inline-HTML parser & OOXML / RTF renderers
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5190,7 +5190,7 @@ pub fn csl_html_to_rtf(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// #317: Citation removal across body / footnotes / endnotes
+// Citation removal across body / footnotes / endnotes
 // ---------------------------------------------------------------------------
 
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {

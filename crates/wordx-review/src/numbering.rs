@@ -2160,7 +2160,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_394_list_append_ignores_sectpr_change_and_inline_sectpr() {
+    fn list_append_ignores_sectpr_change_and_inline_sectpr() {
         let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
         let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="styles.xml"/></Relationships>"#;
         let items = vec![ListItemInput {

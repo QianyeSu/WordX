@@ -989,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_323_unlink_recovers_endnote_display_when_separate_missing() {
+    fn unlink_recovers_endnote_display_when_separate_missing() {
         let doc = wrap_doc(concat!(
             "<w:body>",
             // Case 1: missing separate with inline <w:t>(NoSep, 2022)</w:t>

@@ -3241,11 +3241,11 @@ mod tests {
     }
 
     #[test]
-    fn issue_352_remote_large_zotero_index_csl_cn_github_index_and_slug_encoding() {
+    fn remote_large_zotero_index_csl_cn_github_index_and_slug_encoding() {
         assert_eq!(MAX_REMOTE_CSL_BYTES, 2 * 1024 * 1024);
         assert_eq!(MAX_REMOTE_INDEX_BYTES, 16 * 1024 * 1024);
 
-        let dir = temp_test_dir("issue_352_remote");
+        let dir = temp_test_dir("remote_index_slug");
         let styles_dir = dir.join("styles");
         fs::create_dir_all(&styles_dir).unwrap();
 
@@ -3742,7 +3742,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_429_trailing_dot_strips_host_and_normalized_url_for_ssrf_pinning() {
+    fn trailing_dot_strips_host_and_normalized_url_for_ssrf_pinning() {
         let parsed =
             parse_and_validate_remote_url("https://example.com./style.csl", false, false).unwrap();
         assert_eq!(parsed.host_for_dns, "example.com");
@@ -3781,7 +3781,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_429_expands_tilde_in_csl_style_paths() {
+    fn expands_tilde_in_csl_style_paths() {
         let dir = temp_test_dir("tilde_expand");
         let fake_home = dir.path();
         let styles_sub = fake_home.join("my_styles");

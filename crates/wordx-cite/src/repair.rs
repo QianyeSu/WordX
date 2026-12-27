@@ -2719,7 +2719,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_325_unwraps_endnote_track_changes_hazards_and_guards_del_or_corrupt() {
+    fn unwraps_endnote_track_changes_hazards_and_guards_del_or_corrupt() {
         let en_valid = concat!(
             r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
             r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Lee&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,

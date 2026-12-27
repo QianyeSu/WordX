@@ -71,7 +71,7 @@ fn zotero_field_xml(citation_id: &str, items: Vec<Value>, placeholder: &str) -> 
 
 #[test]
 fn validate_treats_benign_ole_embeddings_as_advisory_pass_and_fails_vba_macros() {
-    let dir = TempDirGuard::create_unique("v016_ole_validate");
+    let dir = TempDirGuard::create_unique("cli_ole_validate");
     let ole_doc = dir.join("ole_only.docx");
     let vba_doc = dir.join("with_vba.docx");
 
@@ -226,7 +226,7 @@ fn validate_treats_benign_ole_embeddings_as_advisory_pass_and_fails_vba_macros()
 
 #[test]
 fn format_toc_populate_refreshes_existing_sdt_toc_with_cover_table_at_p0_without_duplicating() {
-    let dir = TempDirGuard::create_unique("v016_toc_refresh");
+    let dir = TempDirGuard::create_unique("cli_toc_refresh");
     let cli_doc = dir.join("cover_sdt_toc.docx");
     let mcp_doc = dir.join("cover_sdt_toc_mcp.docx");
 
@@ -312,7 +312,7 @@ fn format_toc_populate_refreshes_existing_sdt_toc_with_cover_table_at_p0_without
 
 #[test]
 fn cite_unlink_json_and_export_bib_dedup_warnings_and_50_mcp_tools() {
-    let dir = TempDirGuard::create_unique("v016_cite_cli");
+    let dir = TempDirGuard::create_unique("cli_cite_unlink_export");
     let cite_doc = dir.join("cited.docx");
     let unlinked_doc = dir.join("unlinked.docx");
 

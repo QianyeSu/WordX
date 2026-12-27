@@ -5248,7 +5248,7 @@ pub fn cmd_template_fill(
     Ok(())
 }
 
-/// Severity breakdown for `wordx lint --json` (`#317`).
+/// Severity breakdown for `wordx lint --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LintSummary {
     pub error: usize,
@@ -5256,7 +5256,7 @@ pub struct LintSummary {
     pub total: usize,
 }
 
-/// Unified JSON payload emitted by `wordx lint --json` (`#317`).
+/// Unified JSON payload emitted by `wordx lint --json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct LintJsonReport {
     pub profile: LintProfile,
@@ -6005,7 +6005,7 @@ pub struct LocateReport {
 }
 
 /// Extracts the leading sufficiently unique non-OMML, non-field literal prose span from
-/// `<w:p>` XML for live Word Find (`#308`, `#396`), falling back to the earliest longest
+/// `<w:p>` XML for live Word Find, falling back to the earliest longest
 /// segment when no leading segment meets the uniqueness threshold.
 ///
 /// Never emits `$...$` / `$$...$$` OMML representations or `[CITE:...]`/`[fn...]` wrappers.
@@ -7349,7 +7349,8 @@ mod tests {
 
     #[test]
     fn validate_detects_duplicate_zip_entries_duplicate_docpr_and_unused_media_warning() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_validate_issue19");
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_cmd_validate_dup_zip_docpr");
         let dir = _dir_guard.path().to_path_buf();
 
         let empty_zip: Vec<u8> =
@@ -8455,8 +8456,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_398_diff_preview_preserves_equations_and_figure_placeholders() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_398_diff");
+    fn diff_preview_preserves_equations_and_figure_placeholders() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_diff_preview");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("math_fig.docx");
 
@@ -10098,8 +10099,8 @@ mod tests {
     }
 
     #[test]
-    fn wave4_read_section_inline_tables_notes_comments_and_search_section() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_wave4_read_search");
+    fn read_section_inline_tables_notes_comments_and_search_section() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_read_section_search");
         let dir = _dir_guard.path();
         let doc_path = dir.join("read_sec.docx");
         apply_new(&doc_path, "blank", "a4", None, None, true).unwrap();
@@ -10257,8 +10258,8 @@ mod tests {
     }
 
     #[test]
-    fn wave4_stats_body_only_and_new_from_md_roundtrip() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_wave4_new_stats");
+    fn stats_body_only_and_new_from_md_roundtrip() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_new_md_stats");
         let dir = _dir_guard.path();
         let md_path = dir.join("draft.md");
         let docx_path = dir.join("draft.docx");
@@ -10333,8 +10334,8 @@ mod tests {
     }
 
     #[test]
-    fn wave4_cite_unlink_strips_zotero_bref_bookmarks_and_custom_prefs() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_wave4_unlink_full");
+    fn cite_unlink_strips_zotero_bref_bookmarks_and_custom_prefs() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cite_unlink_full");
         let dir = _dir_guard.path();
         let doc_path = dir.join("cited.docx");
         apply_new(
@@ -10457,7 +10458,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_274_legacy_compatibility_mode_warning_is_non_blocking_on_word_sync() {
+    fn legacy_compatibility_mode_warning_is_non_blocking_on_word_sync() {
         use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine, WordBridge};
 
         struct OkBridge;
@@ -10493,7 +10494,7 @@ mod tests {
         assert_eq!(detect_legacy_compatibility_mode(modern_12), None);
         assert_eq!(detect_legacy_compatibility_mode(modern_15), None);
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_274_compat");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_legacy_compat");
         let dir = _dir_guard.path();
         let doc_path = dir.join("legacy.docx");
         apply_new(
@@ -10532,8 +10533,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_275_parse_para_scope_and_read_with_para_part_and_pagination() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_275_para");
+    fn parse_para_scope_and_read_with_para_part_and_pagination() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_para_scope");
         let dir = _dir_guard.path();
         let doc_path = dir.join("para_read.docx");
         apply_new(
@@ -10653,7 +10654,7 @@ mod tests {
 
     #[test]
     fn validate_fails_on_unbound_prefixes_across_document_header_and_docprops() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_312_ns_scope");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_unbound_ns");
         let dir = _dir_guard.path();
         let doc_path = dir.join("unbound_ns.docx");
         apply_new(
@@ -10773,7 +10774,7 @@ mod tests {
 
     #[test]
     fn validate_enforces_typed_docprops_core_and_app_fields() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_306_docprops");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_typed_docprops");
         let dir = _dir_guard.path();
         let bad_empty_path = dir.join("bad_empty_props.docx");
         apply_new(
@@ -10912,8 +10913,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_319_dry_run_validates_if_match_before_skipping_write_and_new_exposes_sha256() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_319_dry_if_match");
+    fn dry_run_validates_if_match_before_skipping_write_and_new_exposes_sha256() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_dry_if_match");
         let dir = _dir_guard.path();
         let doc_path = dir.join("if_match.docx");
         let new_rep = apply_new(&doc_path, "blank", "a4", Some("Hash Test"), None, false).unwrap();
@@ -10955,7 +10956,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_308_extract_locate_needle_skips_omml_and_fields_and_batch_locates_once() {
+    fn extract_locate_needle_skips_omml_and_fields_and_batch_locates_once() {
         use std::cell::Cell;
         use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine, WordBridge};
 
@@ -10982,7 +10983,7 @@ mod tests {
         let p_only_math = r#"<w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p>"#;
         assert!(extract_locate_needle(p_only_math).is_none());
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_308_locate");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_batch_locate");
         let dir = _dir_guard.path();
         let doc_path = dir.join("locate.docx");
         apply_new(&doc_path, "blank", "a4", Some("Locate Test"), None, false).unwrap();
@@ -11115,7 +11116,7 @@ mod tests {
             Some("热带对流层温度梯度变化")
         );
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_396_locate");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_scoped_locate");
         let dir = _dir_guard.path();
         let doc_path = dir.join("scoped_locate.docx");
         apply_new(&doc_path, "blank", "a4", Some("Scoped Locate"), None, false).unwrap();
@@ -11251,12 +11252,12 @@ mod tests {
     }
 
     #[test]
-    fn issue_310_315_317_scope_read_search_lint_and_math_render_strip_delimiters() {
-        // #315 outer $ / $$ stripping
+    fn scope_read_search_lint_and_math_render_strip_delimiters() {
+        // outer $ / $$ stripping
         cmd_math_render_with_mode("$E = mc^2$", None).unwrap();
         cmd_math_render_with_mode("$$W/m^2$$", None).unwrap();
 
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_310_scope");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_scope_filters");
         let dir = _dir_guard.path();
         let doc_path = dir.join("scoped.docx");
         apply_new(&doc_path, "blank", "a4", Some("Scoped"), None, false).unwrap();
@@ -11337,7 +11338,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_351_numbered_eq_tabs_insert_after_read_and_replace_text_regression() {
+    fn numbered_eq_tabs_insert_after_read_and_replace_text_regression() {
         // 1. Unit check: render_paragraph_compact ignores <w:pPr><w:tabs><w:tab .../></w:tabs></w:pPr>
         //    and emits '\t' only for real inline <w:r><w:tab/></w:r> elements.
         let p_with_tabs_only = concat!(
@@ -11364,7 +11365,7 @@ mod tests {
         );
 
         // 2. End-to-end CLI regression: math insert-numbered --layout tabs -> edit insert-after -> read -> replace-text
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_351_tabs");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_eq_tabs_prose");
         let dir = _dir_guard.path();
         let doc_path = dir.join("eq_prose.docx");
         apply_new(&doc_path, "blank", "a4", Some("EqProse"), None, false).unwrap();
@@ -11486,8 +11487,9 @@ mod tests {
     }
 
     #[test]
-    fn issue_412_validate_structural_invariants_case_collision_and_media_magic() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_412_validate");
+    fn validate_structural_invariants_case_collision_and_media_magic() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_cmd_structural_validate");
         let dir = _dir_guard.path();
 
         let make_pkg = |extra_media: &[(&str, &[u8])], doc_body: &str, ct_extra: &str| {
@@ -11519,7 +11521,7 @@ mod tests {
 
         // 1. Failing cases: empty <w:tc/>, <w:t> inside <w:del>, stray <w:delText>, unclosed fldChar,
         // case-colliding media names, and mismatched .png magic bytes.
-        let bad_path = dir.join("bad_412.docx");
+        let bad_path = dir.join("bad_struct.docx");
         let bad_pkg = make_pkg(
             &[
                 ("word/media/Pic.png", b"NOT_A_PNG_HEADER"),
@@ -11557,7 +11559,7 @@ mod tests {
 
         // 2. Clean pass cases: nested table with trailing <w:p>, w:del with delText,
         // moveFrom with <w:t>, balanced field chars, mc:Fallback ignored, and valid PNG/SVG headers.
-        let ok_path = dir.join("ok_412.docx");
+        let ok_path = dir.join("ok_struct.docx");
         let ok_pkg = make_pkg(
             &[
                 ("word/media/ok.png", b"\x89PNG\r\n\x1a\nDATA"),
@@ -11592,8 +11594,8 @@ mod tests {
     }
 
     #[test]
-    fn issue_415_validate_and_lint_neutralize_terminal_controls_in_human_diagnostics() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_issue_415_cli_diag");
+    fn validate_and_lint_neutralize_terminal_controls_in_human_diagnostics() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_terminal_diag");
         let dir = _dir_guard.path();
         let doc_path = dir.join("spoof.docx");
 
@@ -11636,7 +11638,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_413_read_part_all_streams_all_stories_and_preserves_single_part_json() {
+    fn read_part_all_streams_all_stories_and_preserves_single_part_json() {
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
                 .to_vec();

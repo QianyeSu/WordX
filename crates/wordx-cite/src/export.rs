@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_324_endnote_export_handles_suffix_corporate_cjk_and_html_titles() {
+    fn endnote_export_handles_suffix_corporate_cjk_and_html_titles() {
         let endnote_xml = concat!(
             "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
             "<w:r><w:instrText xml:space=\"preserve\"> ADDIN EN.CITE &lt;EndNote&gt;",

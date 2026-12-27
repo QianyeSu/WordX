@@ -1075,7 +1075,7 @@ pub fn lint_document_with_settings(
         }
     }
 
-    // #307: Degraded QUOTE equationxml field fallbacks and legacy compatibilityMode <= 12.
+    // Degraded QUOTE equationxml field fallbacks and legacy compatibilityMode <= 12.
     check_compat_and_degraded_quote(xml, settings_xml, index, &mut issues);
 
     if matches!(
@@ -5883,7 +5883,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_164_fmt_stray_outline_lvl_and_fmt_hidden_all_caps() {
+    fn fmt_stray_outline_lvl_and_fmt_hidden_all_caps() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
@@ -5929,7 +5929,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_166_num_font_desync_and_duplicate_heading_rules() {
+    fn num_font_desync_and_duplicate_heading_rules() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:b/><w:color w:val="000000"/><w:sz w:val="28"/></w:rPr></w:style>"#,
@@ -6003,7 +6003,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_162_and_165_cjk_bib_snap_to_grid_and_linenum_suppressed() {
+    fn cjk_bib_snap_to_grid_and_linenum_suppressed() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/></w:style>"#,
@@ -6202,7 +6202,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_230_acr001_skips_references_headings_and_resets_at_appendix_or_supplementary() {
+    fn acr001_skips_references_headings_and_resets_at_appendix_or_supplementary() {
         for (ref_heading, reset_heading) in [
             ("References", "Appendix"),
             ("Reference", "Appendix A"),
@@ -6275,7 +6275,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_230_acr001_skips_bib_fields_bib_styles_and_standalone_numbered_entries() {
+    fn acr001_skips_bib_fields_bib_styles_and_standalone_numbered_entries() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
@@ -6316,7 +6316,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_230_acr001_skips_standalone_captions_in_normal_style_and_flags_body_after_captions() {
+    fn acr001_skips_standalone_captions_in_normal_style_and_flags_body_after_captions() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Global Circulation (GC) is tracked across experiments.</w:t></w:r></w:p>"#,
@@ -6353,7 +6353,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_230_font_platform_drift_skips_whitespace_only_runs_and_keeps_visible_drift() {
+    fn font_platform_drift_skips_whitespace_only_runs_and_keeps_visible_drift() {
         let ws_only_doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:p>"#,
@@ -6431,7 +6431,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_241_multi_section_page_numbering_continuity_and_link_audit() {
+    fn multi_section_page_numbering_continuity_and_link_audit() {
         // 1. Clean front-matter: Cover (no header/footer) -> Roman front-matter -> Arabic body start=1 -> Landscape continuation.
         let clean_frontmatter = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
@@ -6555,7 +6555,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_244_stray_outline_lvl_captions_and_toc_pseudo_headings() {
+    fn stray_outline_lvl_captions_and_toc_pseudo_headings() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
@@ -6618,7 +6618,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_243_toc_style_drift_audits_tabs_and_os_fonts_only_when_toc_field_present() {
+    fn toc_style_drift_audits_tabs_and_os_fonts_only_when_toc_field_present() {
         let styles_drifted = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"/></w:rPr></w:style>"#,
@@ -6802,7 +6802,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_266_w005_exempts_bib_fields_bib_styles_and_page_ranges() {
+    fn w005_exempts_bib_fields_bib_styles_and_page_ranges() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
@@ -6855,7 +6855,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_267_cjk_table_fit_text_detects_tc_fit_text_and_run_spacing_scaling() {
+    fn cjk_table_fit_text_detects_tc_fit_text_and_run_spacing_scaling() {
         let bad_doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:tbl>"#,
@@ -6923,7 +6923,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_276_font_mojibake_detects_all_gbk_garbled_fonts_across_doc_styles_and_font_table() {
+    fn font_mojibake_detects_all_gbk_garbled_fonts_across_doc_styles_and_font_table() {
         let cases = [
             ("瀹嬩綋", "宋体"),
             ("榛戜綋", "黑体"),
@@ -7065,7 +7065,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_293_w001_ignores_nbsp_and_flags_ascii_xml_whitespace() {
+    fn w001_ignores_nbsp_and_flags_ascii_xml_whitespace() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             "<w:p><w:r><w:t>\u{00A0}</w:t></w:r><w:r><w:t>alpha\u{00A0}</w:t></w:r></w:p>",
@@ -7093,7 +7093,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_295_fmt_stray_outline_lvl_exempts_numbered_normal_headings() {
+    fn fmt_stray_outline_lvl_exempts_numbered_normal_headings() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
@@ -7132,7 +7132,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_295_fmt_stray_outline_lvl_exempts_cjk_numbered_headings() {
+    fn fmt_stray_outline_lvl_exempts_cjk_numbered_headings() {
         let styles = concat!(
             r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
@@ -7165,7 +7165,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_296_acr001_exempts_keywords_paragraphs() {
+    fn acr001_exempts_keywords_paragraphs() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:p><w:r><w:t>Synthetic Hadley circulation (HC) and sea surface temperature (SST) variability.</w:t></w:r></w:p>"#,
@@ -7193,7 +7193,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_307_flags_legacy_compatibility_mode_and_degraded_quote_fields() {
+    fn flags_legacy_compatibility_mode_and_degraded_quote_fields() {
         let doc_with_omml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
             r#"<w:p><w:r><w:t>Eq:</w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,

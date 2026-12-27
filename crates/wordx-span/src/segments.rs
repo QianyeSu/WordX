@@ -2581,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_349_math_inside_ins_vs_del_and_adjacent_del_barriers() {
+    fn math_inside_ins_vs_del_and_adjacent_del_barriers() {
         let doc = concat!(
             r#"<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             // p0: <w:ins> wrapping <m:oMath> alongside runs inside and outside <w:ins>

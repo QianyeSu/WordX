@@ -2243,7 +2243,7 @@ mod tests {
 
     #[test]
     fn batch_supports_append_md_meta_set_and_header_footer_set_atomically() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_239_ops");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_ops");
         let base = _dir_guard.path();
         let src = base.join("in.docx");
         let out = base.join("out.docx");
@@ -2262,7 +2262,7 @@ mod tests {
                     "op": "meta_set",
                     "title": "Batch Title",
                     "creator": "Batch Author",
-                    "custom": { "ManuscriptTag": "Wave1" }
+                    "custom": { "ManuscriptTag": "Draft1" }
                 },
                 {
                     "op": "header_footer_set",
@@ -2313,7 +2313,7 @@ mod tests {
         assert_eq!(meta.core_app.creator.as_deref(), Some("Batch Author"));
         assert_eq!(
             meta.custom.get("ManuscriptTag").map(String::as_str),
-            Some("Wave1")
+            Some("Draft1")
         );
 
         let hf = crate::format_cmds::apply_header_footer_list(&pkg).unwrap();
@@ -2323,7 +2323,7 @@ mod tests {
 
     #[test]
     fn batch_supports_table_props_fit_text_clear_char_spacing_and_pt_strings() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_v14");
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_table_spacing");
         let dir = _dir_guard.path();
         let src = dir.join("in.docx");
         let out = dir.join("out.docx");
@@ -2389,8 +2389,9 @@ mod tests {
     }
 
     #[test]
-    fn batch_issues_271_and_272_mutually_exclusive_indents_and_preserve_heading_props() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_271_272");
+    fn batch_mutually_exclusive_indents_and_preserve_heading_props() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_batch_indents_heading_props");
         let dir = _dir_guard.path();
         let src = dir.join("in.docx");
         let out_default = dir.join("out_default.docx");
@@ -2410,7 +2411,7 @@ mod tests {
         crate::commands::commit_package(&mut pkg, &src, &src, false, CommitOptions::default())
             .unwrap();
 
-        // Issue #271: format_para rejects mutually exclusive first_line + hanging
+        // format_para rejects mutually exclusive first_line + hanging
         let bad_script: BatchScript = serde_json::from_value(serde_json::json!({
             "ops": [
                 {
@@ -2437,7 +2438,7 @@ mod tests {
             "expected mutually exclusive error, got: {err}"
         );
 
-        // Issue #272: default strips <w:keepNext/> and <w:outlineLvl/>
+        // default strips <w:keepNext/> and <w:outlineLvl/>
         let default_script: BatchScript = serde_json::from_value(serde_json::json!({
             "ops": [
                 {
@@ -2468,7 +2469,7 @@ mod tests {
             "{inserted_def_xml}"
         );
 
-        // Issue #272: preserve_heading_props=true keeps both properties
+        // preserve_heading_props=true keeps both properties
         let preserve_script: BatchScript = serde_json::from_value(serde_json::json!({
             "ops": [
                 {
@@ -2661,8 +2662,9 @@ mod tests {
     }
 
     #[test]
-    fn issue_346_batch_replace_text_warns_and_preserves_vert_align() {
-        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_346");
+    fn batch_replace_text_warns_and_preserves_vert_align() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_batch_replace_vert_align");
         let dir = _dir_guard.path();
         let src = dir.join("batch_units.docx");
         let out_warn = dir.join("batch_warn.docx");

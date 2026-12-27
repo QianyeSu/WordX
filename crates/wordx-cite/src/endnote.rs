@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_322_parses_style_wrapped_cite_metadata_cdata_and_en_cite_data() {
+    fn parses_style_wrapped_cite_metadata_cdata_and_en_cite_data() {
         let utf8_b64 = "PEVuZE5vdGU+PENpdGUgRXhjbHVkZUF1dGg9IjEiPjxBdXRob3I+PHN0eWxlIGZhY2U9Im5vcm1hbCI+U21pdGg8L3N0eWxlPjwvQXV0aG9yPjxZZWFyPjxzdHlsZSBmYWNlPSJub3JtYWwiPjIwMjA8L3N0eWxlPjwvWWVhcj48UmVjTnVtPjxzdHlsZSBmYWNlPSJub3JtYWwiPjEwPC9zdHlsZT48L1JlY051bT48UHJlZml4PjxzdHlsZSBmYWNlPSJpdGFsaWMiPnNlZSA8L3N0eWxlPjwvUHJlZml4PjxTdWZmaXg+PHN0eWxlIGZhY2U9Im5vcm1hbCI+LCBwLiA1PC9zdHlsZT48L1N1ZmZpeD48UGFnZXM+PHN0eWxlIGZhY2U9Im5vcm1hbCI+MTItMTU8L3N0eWxlPjwvUGFnZXM+PERpc3BsYXlUZXh0PjxzdHlsZSBmYWNlPSJzdXBlcnNjcmlwdCI+MTwvc3R5bGU+PC9EaXNwbGF5VGV4dD48cmVjb3JkPjxyZWMtbnVtYmVyPjEwPC9yZWMtbnVtYmVyPjx0aXRsZXM+PHRpdGxlPjwhW0NEQVRBW1N0dWR5IG9mIE1ldGhhbmVdXT48L3RpdGxlPjxzZWNvbmRhcnktdGl0bGU+PCFbQ0RBVEFbSm91cm5hbCBvZiBDbGltYXRlICYgV2VhdGhlcl1dPjwvc2Vjb25kYXJ5LXRpdGxlPjwvdGl0bGVzPjxlbGVjdHJvbmljLXJlc291cmNlLW51bT48IVtDREFUQVsxMC4xMDM4L3Rlc3QxXV0+PC9lbGVjdHJvbmljLXJlc291cmNlLW51bT48cHVibGlzaGVyPjwhW0NEQVRBW05hdHVyZSBQb3J0Zm9saW9dXT48L3B1Ymxpc2hlcj48L3JlY29yZD48L0NpdGU+PC9FbmROb3RlPg==";
 
         // 1. ADDIN EN.CITE.DATA falls back cleanly to <w:fldData> Base64 decoding.
@@ -1588,7 +1588,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_324_parses_suffixes_corporate_cjk_names_and_strips_inline_html_titles() {
+    fn parses_suffixes_corporate_cjk_names_and_strips_inline_html_titles() {
         let cite = EndNoteCiteEntry {
             rec_num: Some("55".to_string()),
             record: Some(EndNoteRecord {

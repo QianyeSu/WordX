@@ -5961,7 +5961,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_311_prevents_rpr_bleed_and_matches_style_tagged_word_diff() {
+    fn prevents_rpr_bleed_and_matches_style_tagged_word_diff() {
         let base_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>"#;
         let sup_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:vertAlign w:val="superscript"/></w:rPr>"#;
         let bold_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:b/><w:bCs/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>"#;
@@ -6138,7 +6138,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_312_replace_text_and_insert_paragraph_inject_xmlns_m_when_omml_emitted() {
+    fn replace_text_and_insert_paragraph_inject_xmlns_m_when_omml_emitted() {
         let scaffold = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -6180,7 +6180,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_333_barrier_aware_replace_across_omath_and_zotero_field_plain_tracked_and_word_diff() {
+    fn barrier_aware_replace_across_omath_and_zotero_field_plain_tracked_and_word_diff() {
         let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
         let math_xml =
             r#"<m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>ψ</m:t></m:r></m:oMath>"#;
@@ -6309,7 +6309,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_333_explicit_placeholders_empty_flanks_replace_all_and_safety_guards() {
+    fn explicit_placeholders_empty_flanks_replace_all_and_safety_guards() {
         let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
         let math_a = r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#;
         let math_b = r#"<m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>"#;
@@ -6552,7 +6552,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_349_math_replace_track_then_edit_replace_text_works_in_both_orders_and_modes() {
+    fn math_replace_track_then_edit_replace_text_works_in_both_orders_and_modes() {
         let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
         let doc = format!(
             concat!(
@@ -6828,7 +6828,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_346_plain_and_markup_vert_align_warning_and_preserve_roundtrip() {
+    fn plain_and_markup_vert_align_warning_and_preserve_roundtrip() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -7002,7 +7002,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_346_preserve_vert_align_chemical_subscript_multi_unit_and_math_barrier() {
+    fn preserve_vert_align_chemical_subscript_multi_unit_and_math_barrier() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
@@ -7125,7 +7125,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_351_insert_after_numbered_equation_strips_tabs_and_collapses_empty_ppr() {
+    fn insert_after_numbered_equation_strips_tabs_and_collapses_empty_ppr() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
@@ -7231,7 +7231,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_392_delete_para_self_closing_empty_tc_and_sectpr_guards() {
+    fn delete_para_self_closing_empty_tc_and_sectpr_guards() {
         let opts_untracked = EditOptions::default();
         let opts_tracked = EditOptions {
             track_changes: true,
@@ -7365,8 +7365,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_392_insert_paragraph_strips_sectpr_and_ppr_change_even_when_preserving_heading_props()
-    {
+    fn insert_paragraph_strips_sectpr_and_ppr_change_even_when_preserving_heading_props() {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
