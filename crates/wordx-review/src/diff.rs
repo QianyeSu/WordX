@@ -6,12 +6,14 @@ use std::hash::{Hash, Hasher};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
+use wordx_span::style::extract_cloned_para_style_template;
 use wordx_span::{
-    ByteSpan, DocumentIndex, EditableCluster, EditableRun, ParagraphSpan, PatchSet,
-    escape_xml_text, extract_editable_clusters, extract_para_style_template,
-    inject_ppr_revision_marker, space_preserve_attr,
+    ByteSpan, DocumentIndex, EditableCluster, EditableRun, OMML_NS_URI, ParagraphSpan, PatchSet,
+    ensure_part_xmlns, extract_editable_clusters, extract_para_style_template,
+    inject_ppr_revision_marker,
 };
 
+use crate::track::build_run_with_rpr_xml as build_run_with_rpr;
 use crate::{ReviewError, TrackChangeBuilder};
 
 /// Summary of paragraph and word-level redlines produced by `diff_documents`.
@@ -216,6 +218,11 @@ pub fn diff_documents(
     }
 
     let updated = patches.apply(old_doc_xml)?;
+    let updated = if updated.contains("<m:") {
+        ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?
+    } else {
+        updated
+    };
     Ok((updated, report))
 }
 
@@ -1297,14 +1304,6 @@ fn emit_runs_for_range(
     out
 }
 
-fn build_run_with_rpr(rpr_xml: Option<&str>, text: &str, is_del: bool) -> String {
-    let rpr = rpr_xml.unwrap_or("");
-    let tag = if is_del { "w:delText" } else { "w:t" };
-    let space_attr = space_preserve_attr(text);
-    let escaped = escape_xml_text(text);
-    format!("<w:r>{rpr}<{tag}{space_attr}>{escaped}</{tag}></w:r>")
-}
-
 fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch,
@@ -1948,7 +1947,7 @@ fn build_inserted_paragraph_xml(
     insertions: &mut usize,
 ) -> Result<String, ReviewError> {
     let para_xml = new_p.span.slice(new_doc_xml);
-    let tpl = extract_para_style_template(para_xml);
+    let tpl = extract_cloned_para_style_template(para_xml);
     let p_ins_id = tb.alloc_id();
     let new_ppr = inject_ppr_revision_marker(&tpl.p_pr_xml, "ins", p_ins_id, author, date_iso);
     *insertions += 1;

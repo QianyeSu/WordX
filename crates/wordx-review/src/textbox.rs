@@ -1,4 +1,7 @@
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
+use wordx_span::style::{extract_cloned_para_style_template, strip_ppr_ins_del};
 use wordx_span::{
     ByteSpan, DocumentIndex, OMML_NS_URI, PatchSet, TextboxParagraphSpan, TextboxSpan,
     ensure_part_xmlns, extract_editable_clusters_with_opts, extract_para_style_template,
@@ -293,6 +296,30 @@ pub fn replace_textbox_text(
     ))
 }
 
+fn has_protected_txbx_structure(raw: &str) -> bool {
+    let mut reader = Reader::from_str(raw);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if matches!(
+                    e.name().as_ref(),
+                    "m:oMath"
+                        | "m:oMathPara"
+                        | "w:fldChar"
+                        | "w:fldSimple"
+                        | "w:instrText"
+                        | "w:tbl"
+                ) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replace_textbox_substring(
     doc_xml: &str,
@@ -358,37 +385,37 @@ fn replace_textbox_substring(
         let updated = patches.apply(doc_xml)?;
         if tb.fallback_content_span.is_some() && fb_count == 0 {
             // Choice and Fallback were previously out of sync (or Fallback had no matching run):
-            // re-index the Choice-updated XML and mirror Choice's post-edit text into Fallback.
+            // re-index the Choice-updated XML and mirror Choice's post-edit text into Fallback,
+            // unless Fallback contains protected equations, fields, or tables.
             let mid_idx = DocumentIndex::parse(&updated)?;
-            if let Some(mid_tb) = mid_idx.textboxes.get(tb.index) {
-                if let Some(mid_fb_span) = mid_tb.fallback_content_span {
-                    let mut sync_patches = PatchSet::new();
-                    let lines: Vec<&str> = mid_tb
-                        .text
-                        .split('\n')
-                        .map(|line| line.trim_end_matches('\r'))
-                        .collect();
-                    patch_txbx_content_full(
-                        &updated,
-                        mid_fb_span,
-                        &mid_tb.fallback_para_spans,
-                        &lines,
-                        mode,
-                        rev_builder,
-                        &mut sync_patches,
-                    )?;
-                    let synced = sync_patches.apply(&updated)?;
-                    return Ok((synced, choice_count, true, true));
+            if let Some(mid_tb) = mid_idx.textboxes.get(tb.index)
+                && let Some(mid_fb_span) = mid_tb.fallback_content_span
+            {
+                if has_protected_txbx_structure(mid_fb_span.slice(&updated)) {
+                    return Ok((updated, choice_count, true, false));
                 }
+                let mut sync_patches = PatchSet::new();
+                let lines: Vec<&str> = mid_tb
+                    .text
+                    .split('\n')
+                    .map(|line| line.trim_end_matches('\r'))
+                    .collect();
+                patch_txbx_content_full(
+                    &updated,
+                    mid_fb_span,
+                    &mid_tb.fallback_para_spans,
+                    &lines,
+                    RichMode::Plain,
+                    rev_builder,
+                    &mut sync_patches,
+                )?;
+                let synced = sync_patches.apply(&updated)?;
+                return Ok((synced, choice_count, true, true));
             }
+            return Ok((updated, choice_count, true, false));
         }
 
-        return Ok((
-            updated,
-            choice_count,
-            true,
-            tb.fallback_content_span.is_some(),
-        ));
+        return Ok((updated, choice_count, true, fb_count > 0));
     }
 
     // Standalone Legacy VML <v:textbox> or Fallback-only textbox.
@@ -428,11 +455,13 @@ fn replace_textbox_whole(
     mode: RichMode,
     mut rev_builder: Option<&mut TrackChangeBuilder>,
 ) -> Result<(String, usize, bool, bool), ReviewError> {
-    if let Some(primary_span) = tb.choice_content_span.or(tb.fallback_content_span) {
-        let raw = primary_span.slice(doc_xml);
-        if raw.contains("<m:oMath") || raw.contains("<w:fldChar") || raw.contains("<w:instrText") {
+    for check_span in [tb.choice_content_span, tb.fallback_content_span]
+        .into_iter()
+        .flatten()
+    {
+        if has_protected_txbx_structure(check_span.slice(doc_xml)) {
             return Err(ReviewError::Edit(format!(
-                "refusing to overwrite textbox #{} containing equations or citation fields; use --old surgical replacement instead",
+                "refusing to overwrite textbox #{} containing equations or citation fields or tables; use --old surgical replacement instead",
                 tb.index
             )));
         }
@@ -493,65 +522,98 @@ fn patch_txbx_content_full(
     mut rev_builder: Option<&mut TrackChangeBuilder>,
     patches: &mut PatchSet,
 ) -> Result<(), ReviewError> {
-    let first_tpl = para_spans
+    let cloned_tpl = para_spans
         .first()
-        .map(|s| extract_para_style_template(s.slice(doc_xml)))
+        .map(|s| extract_cloned_para_style_template(s.slice(doc_xml)))
         .unwrap_or_default();
 
     let mut rebuilt = String::new();
     if let Some(tb_ref) = rev_builder.as_deref_mut() {
-        let mut del_runs = String::new();
-        for p_span in para_spans {
-            let clusters = extract_editable_clusters_with_opts(doc_xml, *p_span, true)?;
-            for cluster in &clusters {
-                for r in &cluster.runs {
-                    if !r.text.is_empty() {
-                        let rpr = r.rpr_xml.as_deref().unwrap_or("");
-                        let space_attr = wordx_span::space_preserve_attr(&r.text);
-                        let escaped = wordx_span::escape_xml_text(&r.text);
-                        del_runs.push_str(&format!(
-                            "<w:r>{rpr}<w:delText{space_attr}>{escaped}</w:delText></w:r>"
-                        ));
+        let total_paras = para_spans.len().max(lines.len());
+        for idx in 0..total_paras {
+            if idx < para_spans.len() {
+                let p_span = para_spans[idx];
+                let para_tpl = extract_para_style_template(p_span.slice(doc_xml));
+                let base_ppr = strip_ppr_ins_del(&para_tpl.p_pr_xml);
+                let mark_break_del = para_spans.len() > lines.len()
+                    && idx >= lines.len().saturating_sub(1)
+                    && idx + 1 < para_spans.len();
+                let p_pr = if mark_break_del {
+                    let del_id = tb_ref.alloc_id();
+                    inject_ppr_revision_marker(
+                        &base_ppr,
+                        "del",
+                        del_id,
+                        &tb_ref.author,
+                        &tb_ref.date_iso,
+                    )
+                } else {
+                    base_ppr
+                };
+
+                let mut del_runs = String::new();
+                let clusters = extract_editable_clusters_with_opts(doc_xml, p_span, true)?;
+                for cluster in &clusters {
+                    for r in &cluster.runs {
+                        if !r.text.is_empty() {
+                            del_runs.push_str(&crate::track::build_run_with_rpr_xml(
+                                r.rpr_xml.as_deref(),
+                                &r.text,
+                                true,
+                            ));
+                        }
                     }
                 }
-            }
-        }
 
-        for (idx, line) in lines.iter().enumerate() {
-            let p_pr = if idx == 0 {
-                first_tpl.p_pr_xml.clone()
+                let mut inner = String::new();
+                if !del_runs.is_empty() {
+                    inner.push_str(&tb_ref.wrap_deletion(&del_runs)?);
+                }
+                if let Some(line) = lines.get(idx)
+                    && !line.is_empty()
+                {
+                    inner.push_str(&compile_inline_xml(
+                        line,
+                        &para_tpl.run_style,
+                        mode,
+                        Some(tb_ref),
+                    )?);
+                }
+                rebuilt.push_str(&format!("<w:p>{p_pr}{inner}</w:p>"));
             } else {
-                let marker_id = tb_ref.alloc_id();
-                inject_ppr_revision_marker(
-                    &first_tpl.p_pr_xml,
-                    "ins",
-                    marker_id,
-                    &tb_ref.author,
-                    &tb_ref.date_iso,
-                )
-            };
-            let mut inner = String::new();
-            if idx == 0 && !del_runs.is_empty() {
-                inner.push_str(&tb_ref.wrap_deletion(&del_runs)?);
+                let p_pr = if idx > 0 {
+                    let marker_id = tb_ref.alloc_id();
+                    inject_ppr_revision_marker(
+                        &cloned_tpl.p_pr_xml,
+                        "ins",
+                        marker_id,
+                        &tb_ref.author,
+                        &tb_ref.date_iso,
+                    )
+                } else {
+                    cloned_tpl.p_pr_xml.clone()
+                };
+                let mut inner = String::new();
+                let line = lines[idx];
+                if !line.is_empty() {
+                    inner.push_str(&compile_inline_xml(
+                        line,
+                        &cloned_tpl.run_style,
+                        mode,
+                        Some(tb_ref),
+                    )?);
+                }
+                rebuilt.push_str(&format!("<w:p>{p_pr}{inner}</w:p>"));
             }
-            if !line.is_empty() {
-                inner.push_str(&compile_inline_xml(
-                    line,
-                    &first_tpl.run_style,
-                    mode,
-                    Some(tb_ref),
-                )?);
-            }
-            rebuilt.push_str(&format!("<w:p>{p_pr}{inner}</w:p>"));
         }
     } else {
         for line in lines {
             let inner = if line.is_empty() {
                 String::new()
             } else {
-                compile_inline_xml(line, &first_tpl.run_style, mode, None)?
+                compile_inline_xml(line, &cloned_tpl.run_style, mode, None)?
             };
-            rebuilt.push_str(&format!("<w:p>{}{inner}</w:p>", first_tpl.p_pr_xml));
+            rebuilt.push_str(&format!("<w:p>{}{inner}</w:p>", cloned_tpl.p_pr_xml));
         }
     }
 

@@ -273,6 +273,7 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
     let mut tbl_depth = 0usize;
     let mut p_depth = 0usize;
     let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
     let mut sect_change_depth = 0usize;
     let mut next_para_idx = 0usize;
     let mut cur_top_para_idx: Option<usize> = None;
@@ -311,9 +312,10 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                         next_para_idx += 1;
                         p_depth += 1;
                     }
-                    "w:pPr" if in_body && p_depth > 0 => ppr_depth += 1,
+                    "w:pPr" if in_body && p_depth > 0 && ppr_change_depth == 0 => ppr_depth += 1,
+                    "w:pPrChange" => ppr_change_depth += 1,
                     "w:sectPrChange" => sect_change_depth += 1,
-                    "w:sectPr" if in_body && sect_change_depth == 0 => {
+                    "w:sectPr" if in_body && sect_change_depth == 0 && ppr_change_depth == 0 => {
                         if sect_depth == 0 {
                             sect_start = ev_start;
                             sect_is_trailing = p_depth == 0 && tbl_depth == 0;
@@ -336,7 +338,12 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                     "w:p" if in_body => {
                         next_para_idx += 1;
                     }
-                    "w:sectPr" if in_body && sect_change_depth == 0 && sect_depth == 0 => {
+                    "w:sectPr"
+                        if in_body
+                            && sect_change_depth == 0
+                            && ppr_change_depth == 0
+                            && sect_depth == 0 =>
+                    {
                         slots.push(SectPrSlot {
                             span: ByteSpan {
                                 start: ev_start,
@@ -363,7 +370,12 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:sectPr" if in_body && sect_change_depth == 0 && sect_depth > 0 => {
+                    "w:sectPr"
+                        if in_body
+                            && sect_change_depth == 0
+                            && ppr_change_depth == 0
+                            && sect_depth > 0 =>
+                    {
                         sect_depth -= 1;
                         if sect_depth == 0 {
                             slots.push(SectPrSlot {
@@ -377,7 +389,10 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                         }
                     }
                     "w:sectPrChange" => sect_change_depth = sect_change_depth.saturating_sub(1),
-                    "w:pPr" if in_body => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:pPrChange" => ppr_change_depth = ppr_change_depth.saturating_sub(1),
+                    "w:pPr" if in_body && ppr_change_depth == 0 => {
+                        ppr_depth = ppr_depth.saturating_sub(1);
+                    }
                     "w:p" if in_body => {
                         p_depth = p_depth.saturating_sub(1);
                         if p_depth == 0 {
@@ -713,6 +728,20 @@ pub fn insert_page_break(doc_xml: &str, after_para: &ParaSelector) -> Result<Str
     Ok(patches.apply(doc_xml)?)
 }
 
+fn top_level_table_span(index: &DocumentIndex, mut table_idx: usize) -> Option<ByteSpan> {
+    let mut visited = 0usize;
+    loop {
+        let tbl = index.tables.get(table_idx)?;
+        match tbl.parent_table_idx {
+            Some(parent) if visited < index.tables.len() => {
+                table_idx = parent;
+                visited += 1;
+            }
+            _ => return Some(tbl.span),
+        }
+    }
+}
+
 pub(crate) fn build_typed_sect_pr(
     base_sect_xml: &str,
     sect_type: Option<&str>,
@@ -725,6 +754,13 @@ pub(crate) fn build_typed_sect_pr(
             vec![("w:val".to_string(), ty.to_string())],
         );
     }
+    let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+    Ok(format!("{open_tag}{inner}</w:sectPr>"))
+}
+
+fn build_sect_pr_without_type(base_sect_xml: &str) -> Result<String, ReviewError> {
+    let (open_tag, mut children) = parse_sect_children(base_sect_xml)?;
+    children.retain(|c| c.name != "w:type");
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
     Ok(format!("{open_tag}{inner}</w:sectPr>"))
 }
@@ -768,29 +804,28 @@ pub fn insert_section_break(
         ));
     };
     let after_offset = if let Some(t_idx) = para.table_idx {
-        index
-            .tables
-            .get(t_idx)
-            .map(|t| t.span.end)
+        top_level_table_span(&index, t_idx)
+            .map(|s| s.end)
             .unwrap_or(para.span.end)
     } else {
         para.span.end
     };
 
     let slots = find_body_section_slots(doc_xml)?;
-    let enclosing_slot = slots
-        .iter()
-        .find(|s| s.span.start >= after_offset)
-        .or_else(|| slots.last())
-        .cloned();
+    let enclosing_slot = slots.iter().find(|s| s.span.start >= after_offset).cloned();
 
     let default_sect = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr>"#;
     let base_sect_xml = enclosing_slot
         .as_ref()
+        .or_else(|| slots.last())
         .map(|s| s.span.slice(doc_xml))
         .unwrap_or(default_sect);
 
-    let prev_sect = build_typed_sect_pr(base_sect_xml, None)?;
+    let prev_sect = if enclosing_slot.is_some() {
+        build_typed_sect_pr(base_sect_xml, None)?
+    } else {
+        build_sect_pr_without_type(base_sect_xml)?
+    };
     let next_sect = build_typed_sect_pr(base_sect_xml, Some(sect_type_val))?;
     let break_para = format!("<w:p><w:pPr>{prev_sect}</w:pPr></w:p>");
 
@@ -890,34 +925,27 @@ pub fn wrap_range_as_landscape_section(
     }
 
     let start_offset = if let Some(t_idx) = p_start.table_idx {
-        index
-            .tables
-            .get(t_idx)
-            .map(|t| t.span.start)
+        top_level_table_span(&index, t_idx)
+            .map(|s| s.start)
             .unwrap_or(p_start.span.start)
     } else {
         p_start.span.start
     };
     let end_offset = if let Some(t_idx) = p_end.table_idx {
-        index
-            .tables
-            .get(t_idx)
-            .map(|t| t.span.end)
+        top_level_table_span(&index, t_idx)
+            .map(|s| s.end)
             .unwrap_or(p_end.span.end)
     } else {
         p_end.span.end
     };
 
     let slots = find_body_section_slots(doc_xml)?;
-    let enclosing_slot = slots
-        .iter()
-        .find(|s| s.span.start >= end_offset)
-        .or_else(|| slots.last())
-        .cloned();
+    let enclosing_slot = slots.iter().find(|s| s.span.start >= end_offset).cloned();
 
     let default_sect = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr>"#;
     let base_sect_xml = enclosing_slot
         .as_ref()
+        .or_else(|| slots.last())
         .map(|s| s.span.slice(doc_xml))
         .unwrap_or(default_sect);
 
@@ -928,12 +956,22 @@ pub fn wrap_range_as_landscape_section(
         ReviewError::Edit("missing <w:body> container in document XML".to_string())
     })?;
 
-    let has_content_before = !doc_xml[body_open_end..start_offset].trim().is_empty();
+    let prev_section_end = slots
+        .iter()
+        .rev()
+        .find(|s| s.span.end <= start_offset)
+        .and_then(|s| s.para_idx)
+        .and_then(|pi| index.paragraphs.get(pi))
+        .map(|p| p.span.end)
+        .unwrap_or(body_open_end);
+    let has_content_before = prev_section_end < start_offset
+        && !doc_xml[prev_section_end..start_offset].trim().is_empty();
     let after_end_limit = enclosing_slot
         .as_ref()
         .map(|s| s.span.start)
         .unwrap_or(body_close_start);
-    let has_content_after = !doc_xml[end_offset..after_end_limit].trim().is_empty();
+    let has_content_after =
+        end_offset < after_end_limit && !doc_xml[end_offset..after_end_limit].trim().is_empty();
 
     let mut patches = PatchSet::new();
     if has_content_before {
@@ -2107,12 +2145,13 @@ pub struct SetNotePropsResult {
 }
 
 fn note_pr_child_rank(name: &str) -> u8 {
-    match name {
-        "w:pos" => 1,
-        "w:numFmt" => 2,
-        "w:numStart" => 3,
-        "w:numRestart" => 4,
-        "w:footnote" | "w:endnote" => 5,
+    let local = name.rsplit_once(':').map(|(_, l)| l).unwrap_or(name);
+    match local {
+        "pos" => 1,
+        "numFmt" => 2,
+        "numStart" => 3,
+        "numRestart" => 4,
+        "footnote" | "endnote" => 5,
         _ => 10,
     }
 }
@@ -2165,6 +2204,8 @@ fn parse_direct_xml_children(container_xml: &str) -> Result<Vec<(String, String)
 fn build_note_pr_xml(
     existing_pr_xml: Option<&str>,
     tag_name: &str,
+    elem_prefix: &str,
+    attr_prefix: &str,
     spec: &NotePropsSpec,
 ) -> Result<String, ReviewError> {
     let mut children: Vec<(String, String)> = match existing_pr_xml {
@@ -2172,32 +2213,45 @@ fn build_note_pr_xml(
         None => Vec::new(),
     };
 
-    let mut upsert = |name: &str, raw_xml: String| {
-        if let Some((_, existing)) = children.iter_mut().find(|(n, _)| n == name) {
+    let mut upsert = |local: &str, raw_xml: String| {
+        let full_name = format!("{elem_prefix}{local}");
+        if let Some((_, existing)) = children
+            .iter_mut()
+            .find(|(n, _)| n.rsplit_once(':').map(|(_, l)| l).unwrap_or(n) == local)
+        {
             *existing = raw_xml;
         } else {
-            let rank = note_pr_child_rank(name);
+            let rank = note_pr_child_rank(local);
             let pos = children
                 .iter()
                 .position(|(n, _)| note_pr_child_rank(n) > rank)
                 .unwrap_or(children.len());
-            children.insert(pos, (name.to_string(), raw_xml));
+            children.insert(pos, (full_name, raw_xml));
         }
     };
 
     if let Some(fmt) = spec.num_fmt {
         upsert(
-            "w:numFmt",
-            format!(r#"<w:numFmt w:val="{}"/>"#, fmt.as_w_val()),
+            "numFmt",
+            format!(
+                r#"<{elem_prefix}numFmt {attr_prefix}val="{}"/>"#,
+                fmt.as_w_val()
+            ),
         );
     }
     if let Some(start) = spec.num_start {
-        upsert("w:numStart", format!(r#"<w:numStart w:val="{start}"/>"#));
+        upsert(
+            "numStart",
+            format!(r#"<{elem_prefix}numStart {attr_prefix}val="{start}"/>"#),
+        );
     }
     if let Some(restart) = spec.restart {
         upsert(
-            "w:numRestart",
-            format!(r#"<w:numRestart w:val="{}"/>"#, restart.as_w_val()),
+            "numRestart",
+            format!(
+                r#"<{elem_prefix}numRestart {attr_prefix}val="{}"/>"#,
+                restart.as_w_val()
+            ),
         );
     }
 
@@ -2238,6 +2292,13 @@ const POST_FOOTNOTE_PR_SETTINGS: &[&str] = &[
     "clrSchemeMapping",
     "doNotIncludeSubdocsInStats",
     "doNotAutoCompressPictures",
+    "forceUpgrade",
+    "captions",
+    "readModeInkLockDown",
+    "smartTagType",
+    "schemaLibrary",
+    "shapeDefaults",
+    "doNotEmbedSmartTags",
     "compatSetting",
     "decimalSymbol",
     "listSeparator",
@@ -2245,47 +2306,64 @@ const POST_FOOTNOTE_PR_SETTINGS: &[&str] = &[
     "chartTrackingRefBased",
 ];
 
-const POST_ENDNOTE_PR_SETTINGS: &[&str] = &[
-    "compat",
-    "docVars",
-    "rsids",
-    "mathPr",
-    "uiCompat97To2003",
-    "attachedSchema",
-    "themeFontLang",
-    "clrSchemeMapping",
-    "doNotIncludeSubdocsInStats",
-    "doNotAutoCompressPictures",
-    "compatSetting",
-    "decimalSymbol",
-    "listSeparator",
-    "docId",
-    "chartTrackingRefBased",
-];
+const POST_ENDNOTE_PR_SETTINGS: &[&str] = POST_FOOTNOTE_PR_SETTINGS.split_at(1).1;
+
+const WML_NS_URI: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+struct SettingsRootNs {
+    root_qname: String,
+    elem_prefix: String,
+    attr_prefix: String,
+}
+
+fn detect_settings_root_ns(e: &quick_xml::events::BytesStart<'_>) -> SettingsRootNs {
+    let root_qname = e.name().as_ref().to_string();
+    let elem_prefix = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
+    let attr_prefix = if !elem_prefix.is_empty() {
+        elem_prefix.clone()
+    } else {
+        let mut bound_wml = None;
+        for attr in e.attributes().flatten() {
+            if let Some(p) = attr.key.as_ref().strip_prefix("xmlns:")
+                && let Ok(v) = wordx_span::decode_attr_value(&attr)
+                && v.trim() == WML_NS_URI
+            {
+                bound_wml = Some(format!("{p}:"));
+                break;
+            }
+        }
+        bound_wml.unwrap_or_default()
+    };
+    SettingsRootNs {
+        root_qname,
+        elem_prefix,
+        attr_prefix,
+    }
+}
 
 fn patch_settings_note_pr(
     settings_xml: Option<&str>,
     kind: NoteKind,
     spec: &NotePropsSpec,
 ) -> Result<String, ReviewError> {
-    let tag_name = match kind {
-        NoteKind::Footnote => "w:footnotePr",
-        NoteKind::Endnote => "w:endnotePr",
+    let target_local = match kind {
+        NoteKind::Footnote => "footnotePr",
+        NoteKind::Endnote => "endnotePr",
     };
 
     let Some(xml) = settings_xml else {
-        let pr_xml = build_note_pr_xml(None, tag_name, spec)?;
+        let tag_name = format!("w:{target_local}");
+        let pr_xml = build_note_pr_xml(None, &tag_name, "w:", "w:", spec)?;
         let created = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{pr_xml}</w:settings>"#
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="{WML_NS_URI}">{pr_xml}</w:settings>"#
         );
         verify_well_formed_xml(&created)?;
         return Ok(created);
     };
 
-    let target_local = match kind {
-        NoteKind::Footnote => "footnotePr",
-        NoteKind::Endnote => "endnotePr",
-    };
     let post_elements = match kind {
         NoteKind::Footnote => POST_FOOTNOTE_PR_SETTINGS,
         NoteKind::Endnote => POST_ENDNOTE_PR_SETTINGS,
@@ -2295,10 +2373,14 @@ fn patch_settings_note_pr(
     reader.config_mut().trim_text(false);
     let mut depth = 0usize;
     let mut in_settings = false;
-    let mut existing_start: Option<usize> = None;
+    let mut settings_ns: Option<SettingsRootNs> = None;
+    let mut fallback_depth = 0usize;
+    let mut mc_depth = 0usize;
+    let mut outer_ac_start: Option<usize> = None;
+    let mut existing_start: Option<(usize, usize)> = None;
     let mut existing_span: Option<ByteSpan> = None;
     let mut insert_at: Option<usize> = None;
-    let mut empty_settings_span: Option<(ByteSpan, String)> = None;
+    let mut empty_settings_span: Option<ByteSpan> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -2310,38 +2392,63 @@ fn patch_settings_note_pr(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 0 && e.local_name().as_ref() == "settings" {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
                     in_settings = true;
-                } else if in_settings && depth == 1 {
+                    settings_ns = Some(detect_settings_root_ns(e));
+                    depth = 0;
+                    continue;
+                }
+                if !in_settings {
+                    continue;
+                }
+                if matches!(qname, "mc:AlternateContent" | "mc:Choice") {
+                    if depth == 0 && mc_depth == 0 && qname == "mc:AlternateContent" {
+                        outer_ac_start = Some(ev_start);
+                    }
+                    mc_depth += 1;
+                    continue;
+                }
+                if depth == 0 {
                     let lname = e.local_name();
-                    if lname.as_ref() == target_local {
-                        existing_start = Some(ev_start);
+                    if lname.as_ref() == target_local && existing_start.is_none() {
+                        existing_start = Some((ev_start, depth));
                     } else if insert_at.is_none()
                         && post_elements.iter().any(|p| *p == lname.as_ref())
                     {
-                        insert_at = Some(ev_start);
+                        insert_at = Some(outer_ac_start.unwrap_or(ev_start));
                     }
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 0 && e.local_name().as_ref() == "settings" {
-                    let prefix = xml[ev_start..ev_end]
-                        .strip_suffix("/>")
-                        .map(str::trim_end)
-                        .unwrap_or("<w:settings")
-                        .to_string();
-                    empty_settings_span = Some((
-                        ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        },
-                        prefix,
-                    ));
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    settings_ns = Some(detect_settings_root_ns(e));
+                    empty_settings_span = Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
                     break;
-                } else if in_settings && depth == 1 {
+                }
+                if !in_settings || matches!(qname, "mc:AlternateContent" | "mc:Choice") {
+                    continue;
+                }
+                if depth == 0 {
                     let lname = e.local_name();
-                    if lname.as_ref() == target_local {
+                    if lname.as_ref() == target_local && existing_span.is_none() {
                         existing_span = Some(ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -2350,24 +2457,42 @@ fn patch_settings_note_pr(
                     } else if insert_at.is_none()
                         && post_elements.iter().any(|p| *p == lname.as_ref())
                     {
-                        insert_at = Some(ev_start);
+                        insert_at = Some(outer_ac_start.unwrap_or(ev_start));
                     }
                 }
             }
             Event::End(ref e) => {
-                depth = depth.saturating_sub(1);
-                if in_settings && depth == 1 && e.local_name().as_ref() == target_local {
-                    if let Some(s) = existing_start.take() {
-                        existing_span = Some(ByteSpan {
-                            start: s,
-                            end: ev_end,
-                        });
-                        break;
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 || !in_settings {
+                    continue;
+                }
+                if matches!(qname, "mc:AlternateContent" | "mc:Choice") {
+                    mc_depth = mc_depth.saturating_sub(1);
+                    if mc_depth == 0 {
+                        outer_ac_start = None;
                     }
-                } else if in_settings && depth == 0 && e.local_name().as_ref() == "settings" {
+                    continue;
+                }
+                if depth == 0 && e.local_name().as_ref() == "settings" {
                     if insert_at.is_none() {
                         insert_at = Some(ev_start);
                     }
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+                if let Some((es, ed)) = existing_start
+                    && depth == ed
+                    && e.local_name().as_ref() == target_local
+                {
+                    existing_span = Some(ByteSpan {
+                        start: es,
+                        end: ev_end,
+                    });
                     break;
                 }
             }
@@ -2375,15 +2500,35 @@ fn patch_settings_note_pr(
         }
     }
 
+    let Some(ns) = settings_ns else {
+        return Err(ReviewError::Xml(
+            "missing <w:settings> root element in word/settings.xml".to_string(),
+        ));
+    };
+    let tag_name = format!("{}{target_local}", ns.elem_prefix);
+
     let mut patches = PatchSet::new();
     if let Some(sp) = existing_span {
-        let rebuilt = build_note_pr_xml(Some(sp.slice(xml)), tag_name, spec)?;
+        let rebuilt = build_note_pr_xml(
+            Some(sp.slice(xml)),
+            &tag_name,
+            &ns.elem_prefix,
+            &ns.attr_prefix,
+            spec,
+        )?;
         patches.replace(sp, rebuilt);
-    } else if let Some((sp, prefix)) = empty_settings_span {
-        let rebuilt = build_note_pr_xml(None, tag_name, spec)?;
-        patches.replace(sp, format!("{prefix}>{rebuilt}</w:settings>"));
+    } else if let Some(sp) = empty_settings_span {
+        let prefix = sp
+            .slice(xml)
+            .strip_suffix("/>")
+            .map(str::trim_end)
+            .ok_or_else(|| {
+                ReviewError::Xml("malformed self-closing <settings/> root element".to_string())
+            })?;
+        let rebuilt = build_note_pr_xml(None, &tag_name, &ns.elem_prefix, &ns.attr_prefix, spec)?;
+        patches.replace(sp, format!("{prefix}>{rebuilt}</{}>", ns.root_qname));
     } else if let Some(offset) = insert_at {
-        let rebuilt = build_note_pr_xml(None, tag_name, spec)?;
+        let rebuilt = build_note_pr_xml(None, &tag_name, &ns.elem_prefix, &ns.attr_prefix, spec)?;
         patches.insert_at(offset, rebuilt);
     } else {
         return Err(ReviewError::Xml(
@@ -2434,7 +2579,7 @@ pub fn set_note_props(
             .iter()
             .find(|c| c.name == tag_name)
             .map(|c| c.raw_xml.as_str());
-        let rebuilt_pr = build_note_pr_xml(existing_raw, tag_name, spec)?;
+        let rebuilt_pr = build_note_pr_xml(existing_raw, tag_name, "w:", "w:", spec)?;
         upsert_sect_raw_child(&mut children, tag_name, rebuilt_pr);
         let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
         let rebuilt_sect = format!("{open_tag}{inner}</w:sectPr>");

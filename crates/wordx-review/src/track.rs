@@ -10,18 +10,42 @@ use wordx_span::{
 /// Rewrites `w:id="..."` in an existing `<w:ins ...>` opening tag to `new_id` so
 /// splitting an existing insertion never produces duplicate revision IDs.
 pub fn reopen_ins_tag_with_id(open_tag: &str, new_id: u64) -> String {
-    if let Some(pos) = open_tag.find("w:id=") {
-        let after = &open_tag[pos + "w:id=".len()..];
-        let quote = after.chars().next();
-        if let Some(q) = quote.filter(|c| *c == '"' || *c == '\'') {
-            if let Some(end_rel) = after[1..].find(q) {
-                let id_end = pos + "w:id=".len() + 1 + end_rel + 1;
-                let mut out = String::with_capacity(open_tag.len() + 8);
-                out.push_str(&open_tag[..pos]);
-                out.push_str(&format!(r#"w:id="{new_id}""#));
-                out.push_str(&open_tag[id_end..]);
+    let trimmed = open_tag.trim_end();
+    let wrapped = if trimmed.ends_with("/>") {
+        trimmed.to_string()
+    } else {
+        format!("{open_tag}</w:ins>")
+    };
+    let mut reader = Reader::from_str(&wrapped);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "w:ins" => {
+                let mut out = String::from("<w:ins");
+                let mut wrote_id = false;
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if key == "w:id" {
+                        out.push_str(&format!(r#" w:id="{new_id}""#));
+                        wrote_id = true;
+                        continue;
+                    }
+                    let val = wordx_span::decode_attr_value(&attr)
+                        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(attr.value.as_ref()));
+                    out.push(' ');
+                    out.push_str(key);
+                    out.push_str(r#"=""#);
+                    out.push_str(&escape_xml_attr(&val));
+                    out.push('"');
+                }
+                if !wrote_id {
+                    out.push_str(&format!(r#" w:id="{new_id}""#));
+                }
+                out.push('>');
                 return out;
             }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
     }
     if let Some(gt) = open_tag.rfind('>') {
@@ -114,9 +138,24 @@ impl TrackChangeBuilder {
     }
 }
 
+fn is_rpr_change_elem(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    e.name().as_ref() == "w:rPrChange"
+}
+
+pub(crate) fn strip_rpr_change_xml(rpr_xml: &str) -> Option<String> {
+    if rpr_xml.trim().is_empty() {
+        return None;
+    }
+    if !rpr_xml.contains("rPrChange") {
+        return Some(rpr_xml.to_string());
+    }
+    crate::edit::strip_xml_children_by(rpr_xml, "w:rPr", is_rpr_change_elem, false)
+}
+
 #[inline]
 pub(crate) fn build_run_with_rpr_xml(rpr_xml: Option<&str>, text: &str, is_del: bool) -> String {
-    let rpr = rpr_xml.unwrap_or("");
+    let cleaned_rpr = rpr_xml.and_then(strip_rpr_change_xml);
+    let rpr = cleaned_rpr.as_deref().unwrap_or("");
     let tag = if is_del { "w:delText" } else { "w:t" };
     let space_attr = space_preserve_attr(text);
     let escaped = escape_xml_text(text);
@@ -272,10 +311,11 @@ fn max_rev_id_in_fragment(xml: &str) -> u64 {
                 ) =>
             {
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == "w:id" {
-                        if let Ok(n) = attr.value.parse::<u64>() {
-                            max_id = max_id.max(n);
-                        }
+                    if attr.key.as_ref() == "w:id"
+                        && let Ok(val) = wordx_span::decode_attr_value(&attr)
+                        && let Ok(n) = val.trim().parse::<u64>()
+                    {
+                        max_id = max_id.max(n);
                     }
                 }
             }
@@ -515,7 +555,8 @@ pub(crate) fn cluster_base_rpr(cluster: &EditableCluster, fallback: &RunStyle) -
     cluster
         .runs
         .first()
-        .and_then(|r| r.rpr_xml.clone())
+        .and_then(|r| r.rpr_xml.as_deref())
+        .and_then(strip_rpr_change_xml)
         .unwrap_or_else(|| RunBuilder::from_style("", fallback).build_rpr_xml())
 }
 
@@ -624,56 +665,108 @@ pub(crate) fn build_cluster_edit_replacement(
         return Ok((span, xml));
     }
 
-    let mut last_reopen: Option<String> = None;
+    let (Some(first_run), Some(last_run)) = (cluster.runs.first(), cluster.runs.last()) else {
+        return Ok((span, String::new()));
+    };
+    let (at_ins_start, at_ins_end, patch_start, patch_end) =
+        if let Some(ref ins) = cluster.ins_wrapper {
+            let at_start = first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
+            let at_end = last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+            let ps = if at_start {
+                ins.ins_span.start
+            } else {
+                span.start
+            };
+            let pe = if at_end { ins.ins_span.end } else { span.end };
+            (at_start, at_end, ps, pe)
+        } else {
+            (false, false, span.start, span.end)
+        };
+
+    let mut ins_open = cluster.ins_wrapper.is_some() && !at_ins_start;
+    let mut used_orig_id = !at_ins_start;
+
     for (s, e, before, after) in local_edits {
         if *s > cursor {
-            xml.push_str(&emit_cluster_slice(
-                cluster,
-                &run_offsets,
-                cursor,
-                *s,
-                false,
-            ));
+            let seg = emit_cluster_slice(cluster, &run_offsets, cursor, *s, false);
+            if !seg.is_empty() {
+                if let Some(ref ins) = cluster.ins_wrapper
+                    && !ins_open
+                {
+                    if !used_orig_id {
+                        xml.push_str(&ins.open_tag);
+                        used_orig_id = true;
+                    } else {
+                        xml.push_str(&reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id()));
+                    }
+                    ins_open = true;
+                }
+                xml.push_str(&seg);
+            }
         }
         let edit_rpr = cluster_rpr_at(cluster, &run_offsets, *s);
-        if cluster.ins_wrapper.is_some() {
-            xml.push_str("</w:ins>");
-        }
         let del_runs = if hay.get(*s..*e) == Some(before.as_str()) {
             emit_cluster_slice(cluster, &run_offsets, *s, *e, true)
-        } else {
+        } else if !before.is_empty() {
             build_run_with_rpr_xml(edit_rpr, before, true)
+        } else {
+            String::new()
         };
-        xml.push_str(&tb.wrap_deletion(&del_runs)?);
-        let ins_run = build_run_with_rpr_xml(edit_rpr, after, false);
-        xml.push_str(&tb.wrap_insertion(&ins_run)?);
-        if let Some(ref ins) = cluster.ins_wrapper {
-            let reopen = reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id());
-            xml.push_str(&reopen);
-            last_reopen = Some(reopen);
+        let ins_run = if after.is_empty() {
+            String::new()
+        } else {
+            build_run_with_rpr_xml(edit_rpr, after, false)
+        };
+
+        if !del_runs.is_empty() || !ins_run.is_empty() {
+            if ins_open {
+                xml.push_str("</w:ins>");
+                ins_open = false;
+            }
+            if !del_runs.is_empty() {
+                xml.push_str(&tb.wrap_deletion(&del_runs)?);
+            }
+            if !ins_run.is_empty() {
+                xml.push_str(&tb.wrap_insertion(&ins_run)?);
+            }
         }
         cursor = *e;
     }
 
     if cursor < hay.len() {
-        xml.push_str(&emit_cluster_slice(
-            cluster,
-            &run_offsets,
-            cursor,
-            hay.len(),
-            false,
-        ));
-        last_reopen = None;
+        let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
+        if !tail.is_empty() {
+            if let Some(ref ins) = cluster.ins_wrapper
+                && !ins_open
+            {
+                if !used_orig_id {
+                    xml.push_str(&ins.open_tag);
+                } else {
+                    xml.push_str(&reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id()));
+                }
+                ins_open = true;
+            }
+            xml.push_str(&tail);
+        }
     }
 
-    let patch_span = finalize_split_ins_patch(
-        cluster.ins_wrapper.as_ref(),
-        span.start,
-        span.end,
-        &mut xml,
-        last_reopen.as_deref(),
-    );
-    Ok((patch_span, xml))
+    if let Some(ref ins) = cluster.ins_wrapper {
+        if at_ins_end {
+            if ins_open {
+                xml.push_str("</w:ins>");
+            }
+        } else if !ins_open {
+            xml.push_str(&reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id()));
+        }
+    }
+
+    Ok((
+        ByteSpan {
+            start: patch_start,
+            end: patch_end,
+        },
+        xml,
+    ))
 }
 
 pub(crate) fn patch_cluster_deletion(
@@ -717,32 +810,50 @@ pub(crate) fn patch_cluster_deletion(
 }
 
 #[cfg(test)]
-pub(crate) fn has_empty_ins_wrapper(xml: &str) -> bool {
+pub(crate) fn has_empty_rev_wrapper(xml: &str, tag: &str) -> bool {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut just_opened_ins = false;
+    let mut just_opened = false;
+    let mut ppr_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => return false,
             Ok(Event::Start(ref e)) => {
-                just_opened_ins = e.name().as_ref() == "w:ins";
+                if e.name().as_ref() == "w:pPr" {
+                    ppr_depth += 1;
+                }
+                just_opened = e.name().as_ref() == tag;
             }
-            Ok(Event::End(ref e)) => {
-                if just_opened_ins && e.name().as_ref() == "w:ins" {
+            Ok(Event::Empty(ref e)) => {
+                if ppr_depth == 0 && e.name().as_ref() == tag {
                     return true;
                 }
-                just_opened_ins = false;
+                just_opened = false;
+            }
+            Ok(Event::End(ref e)) => {
+                if e.name().as_ref() == "w:pPr" {
+                    ppr_depth = ppr_depth.saturating_sub(1);
+                }
+                if just_opened && e.name().as_ref() == tag {
+                    return true;
+                }
+                just_opened = false;
             }
             Ok(Event::Text(ref t)) => {
                 if !t.as_ref().bytes().all(|b| b.is_ascii_whitespace()) {
-                    just_opened_ins = false;
+                    just_opened = false;
                 }
             }
             Ok(_) => {
-                just_opened_ins = false;
+                just_opened = false;
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn has_empty_ins_wrapper(xml: &str) -> bool {
+    has_empty_rev_wrapper(xml, "w:ins")
 }
 
 #[cfg(test)]
@@ -904,5 +1015,48 @@ mod tests {
             u_updated
                 .contains("<w:t>Extended Data Fig. 1 | Shows Main Fig. 1 and Figs. 2–3.</w:t>")
         );
+    }
+
+    #[test]
+    fn adjacent_and_pure_insert_delete_edits_emit_no_empty_shells_and_decode_rev_ids() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:ins w:id="5" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>foobar</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p><w:r><w:t>alpha</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let c0 = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        let c1 = extract_editable_clusters(doc, idx.paragraphs[1].span).unwrap();
+
+        // Adjacent edits inside <w:ins> must not emit <w:ins></w:ins>.
+        let adj_edits = vec![
+            (0usize, 3usize, "foo".to_string(), "FOO".to_string()),
+            (3usize, 6usize, "bar".to_string(), "BAR".to_string()),
+        ];
+        let mut tb = TrackChangeBuilder::new("Bob", "2026-12-02T00:00:00Z", 5);
+        let (sp0, repl0) =
+            build_cluster_edit_replacement(&c0[0], "", &adj_edits, true, &mut tb).unwrap();
+        let mut patches = PatchSet::new();
+        patches.replace(sp0, repl0);
+
+        // Pure deletion + pure insertion on plain cluster must not emit empty <w:ins/> or <w:del/>.
+        let pure_edits = vec![
+            (0usize, 2usize, "al".to_string(), String::new()),
+            (5usize, 5usize, String::new(), "!".to_string()),
+        ];
+        let (sp1, repl1) =
+            build_cluster_edit_replacement(&c1[0], "", &pure_edits, true, &mut tb).unwrap();
+        patches.replace(sp1, repl1);
+
+        let updated = patches.apply(doc).unwrap();
+        assert_clean_ins_xml(&updated, "adjacent_and_pure");
+        assert!(!has_empty_rev_wrapper(&updated, "w:del"), "{updated}");
+        assert!(!updated.contains("<w:t></w:t>"), "{updated}");
+
+        // Entity-encoded / whitespace-padded w:id in max_rev_id_in_fragment.
+        let frag = r#"<w:p><w:ins w:id=" &#x34;&#x32; "><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#;
+        assert_eq!(max_rev_id_in_fragment(frag), 42);
     }
 }

@@ -136,6 +136,9 @@ enum ProtectedTopKind {
     Hyperlink,
     Drawing,
     Deletion,
+    MoveTo,
+    SmartTag,
+    CustomXml,
     AlternateContent,
 }
 
@@ -148,6 +151,9 @@ impl ProtectedTopKind {
             Self::Hyperlink => "hyperlink",
             Self::Drawing => "drawing",
             Self::Deletion => "deletion",
+            Self::MoveTo => "moveTo",
+            Self::SmartTag => "smartTag",
+            Self::CustomXml => "customXml",
             Self::AlternateContent => "alternate_content",
         }
     }
@@ -190,8 +196,9 @@ fn strip_sect_pr_from_ppr(ppr_xml: &str) -> String {
 
 /// Strips `w14:paraId` and `w14:textId` attributes from a `<w:p ...>` open tag.
 fn strip_para_ids_from_open_tag(open_tag: &str) -> String {
-    let wrapped = if open_tag.ends_with("/>") {
-        open_tag.to_string()
+    let trimmed = open_tag.trim_end();
+    let wrapped = if trimmed.ends_with("/>") {
+        trimmed.to_string()
     } else {
         format!("{open_tag}</w:p>")
     };
@@ -211,10 +218,12 @@ fn strip_para_ids_from_open_tag(open_tag: &str) -> String {
                     {
                         continue;
                     }
+                    let val = wordx_span::decode_attr_value(&attr)
+                        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(attr.value.as_ref()));
                     out.push(' ');
                     out.push_str(key);
                     out.push_str(r#"=""#);
-                    out.push_str(attr.value.as_ref());
+                    out.push_str(&wordx_span::escape_xml_attr(&val));
                     out.push('"');
                 }
                 out.push('>');
@@ -355,6 +364,9 @@ fn scan_paragraph_structure(para_xml: &str) -> Result<ParaScan, ReviewError> {
                         "w:object" => Some((ProtectedTopKind::Drawing, "w:object")),
                         "w:del" => Some((ProtectedTopKind::Deletion, "w:del")),
                         "w:moveFrom" => Some((ProtectedTopKind::Deletion, "w:moveFrom")),
+                        "w:moveTo" => Some((ProtectedTopKind::MoveTo, "w:moveTo")),
+                        "w:smartTag" => Some((ProtectedTopKind::SmartTag, "w:smartTag")),
+                        "w:customXml" => Some((ProtectedTopKind::CustomXml, "w:customXml")),
                         "mc:AlternateContent" => {
                             Some((ProtectedTopKind::AlternateContent, "mc:AlternateContent"))
                         }
@@ -492,6 +504,9 @@ fn scan_paragraph_structure(para_xml: &str) -> Result<ParaScan, ReviewError> {
                         | "w:hyperlink"
                         | "w:del"
                         | "w:moveFrom"
+                        | "w:moveTo"
+                        | "w:smartTag"
+                        | "w:customXml"
                         | "mc:AlternateContent" => {
                             let kind = match qname {
                                 "w:fldSimple" => "field",
@@ -499,6 +514,9 @@ fn scan_paragraph_structure(para_xml: &str) -> Result<ParaScan, ReviewError> {
                                 "m:oMath" | "m:oMathPara" => "math",
                                 "w:hyperlink" => "hyperlink",
                                 "w:del" | "w:moveFrom" => "deletion",
+                                "w:moveTo" => "moveTo",
+                                "w:smartTag" => "smartTag",
+                                "w:customXml" => "customXml",
                                 _ => "alternate_content",
                             };
                             protected_regions.push(ProtectedRegion {
@@ -1403,8 +1421,15 @@ pub fn edit_split_paragraph(
             let left_text = &text[..split_byte_in_text];
             let right_text = &text[split_byte_in_text..];
             let rpr = rpr_xml.as_deref().unwrap_or("");
+            let right_rpr_owned = rpr_xml
+                .as_deref()
+                .and_then(crate::track::strip_rpr_change_xml);
+            let right_rpr = right_rpr_owned.as_deref().unwrap_or("");
             let left_run = format!("{run_open_tag}{rpr}{}</w:r>", build_wt_xml(left_text));
-            let right_run = format!("{run_open_tag}{rpr}{}</w:r>", build_wt_xml(right_text));
+            let right_run = format!(
+                "{run_open_tag}{right_rpr}{}</w:r>",
+                build_wt_xml(right_text)
+            );
 
             let prefix = &effective_para_xml[scan.content_start..run_rel_span.start];
             let suffix = &effective_para_xml[run_rel_span.end..scan.close_start];
