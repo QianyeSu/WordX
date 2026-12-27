@@ -1202,6 +1202,7 @@ pub fn resolve_part_image_rels(part_name: &str, rels_xml: &str) -> HashMap<Strin
                 if e.local_name().as_ref() == "Relationship" {
                     let mut id = None;
                     let mut target = None;
+                    let mut is_external = false;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             "Id" => {
@@ -1216,10 +1217,17 @@ pub fn resolve_part_image_rels(part_name: &str, rels_xml: &str) -> HashMap<Strin
                                     .map(|v| v.into_owned())
                                     .or_else(|| Some(attr.value.to_string()));
                             }
+                            "TargetMode" => {
+                                let mode = decode_attr_value(&attr)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                                    .unwrap_or_else(|| attr.value.to_string());
+                                is_external = mode.trim().eq_ignore_ascii_case("External");
+                            }
                             _ => {}
                         }
                     }
-                    if let (Some(rid), Some(t)) = (id, target) {
+                    if !is_external && let (Some(rid), Some(t)) = (id, target) {
                         map.insert(rid, normalize_archive_rel_path(part_name, &t));
                     }
                 }
@@ -1236,14 +1244,13 @@ pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
     resolve_part_image_rels("word/document.xml", rels_xml)
 }
 
-fn collect_fallback_spans(xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
-    if !xml.contains("Fallback") {
+fn collect_skipped_outer_spans(xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
+    if !xml.contains("Fallback") && !xml.contains("<w:del") && !xml.contains("<w:moveFrom") {
         return Ok(Vec::new());
     }
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut depth = 0usize;
-    let mut start = 0usize;
+    let mut skip_stack: Vec<(&'static str, usize)> = Vec::new();
     let mut spans = Vec::new();
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1253,16 +1260,29 @@ fn collect_fallback_spans(xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == "mc:Fallback" => {
-                if depth == 0 {
-                    start = ev_start;
+            Event::Start(ref e) => {
+                let kind = match e.name().as_ref() {
+                    "mc:Fallback" => Some("mc:Fallback"),
+                    "w:del" => Some("w:del"),
+                    "w:moveFrom" => Some("w:moveFrom"),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    skip_stack.push((k, ev_start));
                 }
-                depth += 1;
             }
-            Event::End(ref e) if e.name().as_ref() == "mc:Fallback" && depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    spans.push(ByteSpan { start, end: ev_end });
+            Event::End(ref e) => {
+                let qn = e.name();
+                if let Some(&(k, s)) = skip_stack.last()
+                    && qn.as_ref() == k
+                {
+                    skip_stack.pop();
+                    if skip_stack.is_empty() {
+                        spans.push(ByteSpan {
+                            start: s,
+                            end: ev_end,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -1284,14 +1304,14 @@ pub fn list_figures_for_part(
     rels_xml: Option<&str>,
 ) -> Result<Vec<FigureEntry>, ReviewError> {
     let index = DocumentIndex::parse(part_xml)?;
-    let outer_fallbacks = collect_fallback_spans(part_xml)?;
+    let outer_skips = collect_skipped_outer_spans(part_xml)?;
     let rels_map = rels_xml
         .map(|r| resolve_part_image_rels(part_name, r))
         .unwrap_or_default();
     let mut figures = Vec::new();
 
     for (para_idx, para) in index.paragraphs.iter().enumerate() {
-        if !outer_fallbacks.is_empty() && offset_in_spans(para.span.start, &outer_fallbacks) {
+        if !outer_skips.is_empty() && offset_in_spans(para.span.start, &outer_skips) {
             continue;
         }
         let p_xml = para.span.slice(part_xml);
@@ -1299,6 +1319,8 @@ pub fn list_figures_for_part(
         reader.config_mut().trim_text(false);
 
         let mut fallback_depth = 0usize;
+        let mut del_depth = 0usize;
+        let mut txbx_depth = 0usize;
         let mut drawing_depth = 0usize;
         let mut drawing_start = 0usize;
         let mut blip_rid: Option<String> = None;
@@ -1331,6 +1353,22 @@ pub fn list_figures_for_part(
                     fallback_depth -= 1;
                 }
                 _ if fallback_depth > 0 => {}
+                Event::Start(ref e) if matches!(e.name().as_ref(), "w:del" | "w:moveFrom") => {
+                    del_depth += 1;
+                }
+                Event::End(ref e)
+                    if matches!(e.name().as_ref(), "w:del" | "w:moveFrom") && del_depth > 0 =>
+                {
+                    del_depth -= 1;
+                }
+                _ if del_depth > 0 => {}
+                Event::Start(ref e) if e.name().as_ref() == "w:txbxContent" => {
+                    txbx_depth += 1;
+                }
+                Event::End(ref e) if e.name().as_ref() == "w:txbxContent" && txbx_depth > 0 => {
+                    txbx_depth -= 1;
+                }
+                _ if txbx_depth > 0 => {}
                 Event::Start(ref e) if e.name().as_ref() == "w:drawing" => {
                     if drawing_depth == 0 {
                         drawing_start = ev_start;
@@ -1914,6 +1952,7 @@ fn find_blip_fill_src_rect_spans(drawing_xml: &str) -> Result<Vec<ByteSpan>, Rev
 
     let mut blip_fill_depth = 0usize;
     let mut src_rect_depth = 0usize;
+    let mut txbx_depth = 0usize;
     let mut src_rect_start = 0usize;
     let mut spans = Vec::new();
 
@@ -1926,6 +1965,13 @@ fn find_blip_fill_src_rect_spans(drawing_xml: &str) -> Result<Vec<ByteSpan>, Rev
 
         match ev {
             Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == "w:txbxContent" => {
+                txbx_depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == "w:txbxContent" && txbx_depth > 0 => {
+                txbx_depth -= 1;
+            }
+            _ if txbx_depth > 0 => {}
             Event::Start(ref e) => {
                 let local = e.local_name();
                 if local.as_ref() == "blipFill" {
@@ -2179,6 +2225,7 @@ fn inspect_drawing_layout(drawing_xml: &str) -> Result<DrawingLayoutInfo, Review
     reader.config_mut().trim_text(false);
 
     let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
     let mut container_depth = 0usize;
     let mut container_start = 0usize;
     let mut container_span: Option<ByteSpan> = None;
@@ -2233,6 +2280,13 @@ fn inspect_drawing_layout(drawing_xml: &str) -> Result<DrawingLayoutInfo, Review
                 fallback_depth -= 1;
             }
             _ if fallback_depth > 0 => {}
+            Event::Start(ref e) if e.name().as_ref() == "w:txbxContent" => {
+                txbx_depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == "w:txbxContent" && txbx_depth > 0 => {
+                txbx_depth -= 1;
+            }
+            _ if txbx_depth > 0 => {}
             Event::Start(ref e) => {
                 let local = e.local_name();
                 let local_str = local.as_ref();
@@ -2572,6 +2626,7 @@ fn find_xml_attr_span(tag: &str, target_attr: &str) -> Option<(usize, usize)> {
 fn drawing_contains_svg_rid(drawing_xml: &str, target_rid: &str) -> bool {
     let mut reader = Reader::from_str(drawing_xml);
     let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
@@ -2579,7 +2634,13 @@ fn drawing_contains_svg_rid(drawing_xml: &str, target_rid: &str) -> bool {
             Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" && fallback_depth > 0 => {
                 fallback_depth -= 1
             }
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if fallback_depth == 0 => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "w:txbxContent" => txbx_depth += 1,
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:txbxContent" && txbx_depth > 0 => {
+                txbx_depth -= 1
+            }
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if fallback_depth == 0 && txbx_depth == 0 =>
+            {
                 if e.local_name().as_ref() == "svgBlip" {
                     for attr in e.attributes().flatten() {
                         if (attr.key.as_ref() == "r:embed" || attr.key.as_ref() == "embed")
