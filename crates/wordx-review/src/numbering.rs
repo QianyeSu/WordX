@@ -160,10 +160,16 @@ pub(crate) fn parse_numbering_lookup(numbering_xml: &str) -> Result<NumberingLoo
     Ok(out)
 }
 
+fn decode_num_attr(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    wordx_span::decode_attr_value(attr)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
 fn attr_str_val(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            return Some(attr.value.to_string());
+            return Some(decode_num_attr(&attr));
         }
     }
     None
@@ -188,9 +194,18 @@ pub fn list_numbered_paragraphs(
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
 
+    struct ParaNumScan {
+        idx: usize,
+        num_id: Option<u64>,
+        ilvl: Option<u8>,
+        ppr_depth: usize,
+        ppr_change_depth: usize,
+        in_numpr: bool,
+    }
+
     let mut result = Vec::new();
     let mut fallback_depth = 0usize;
-    let mut p_stack: Vec<(usize, Option<u64>, Option<u8>, bool, bool)> = Vec::new();
+    let mut p_stack: Vec<ParaNumScan> = Vec::new();
     let mut next_para_idx = 0usize;
 
     loop {
@@ -210,32 +225,51 @@ pub fn list_numbered_paragraphs(
                     "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
-                        p_stack.push((idx, None, None, false, false));
+                        p_stack.push(ParaNumScan {
+                            idx,
+                            num_id: None,
+                            ilvl: None,
+                            ppr_depth: 0,
+                            ppr_change_depth: 0,
+                            in_numpr: false,
+                        });
                     }
                     "w:pPr" => {
                         if let Some(p) = p_stack.last_mut() {
-                            p.3 = true;
+                            p.ppr_depth += 1;
+                        }
+                    }
+                    "w:pPrChange" => {
+                        if let Some(p) = p_stack.last_mut()
+                            && p.ppr_depth > 0
+                        {
+                            p.ppr_change_depth += 1;
                         }
                     }
                     "w:numPr" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            if p.3 {
-                                p.4 = true;
-                            }
+                        if let Some(p) = p_stack.last_mut()
+                            && p.ppr_depth == 1
+                            && p.ppr_change_depth == 0
+                        {
+                            p.in_numpr = true;
                         }
                     }
                     "w:ilvl" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            if p.4 {
-                                p.2 = attr_u64(e, "w:val").and_then(|v| u8::try_from(v).ok());
-                            }
+                        if let Some(p) = p_stack.last_mut()
+                            && p.ppr_depth == 1
+                            && p.ppr_change_depth == 0
+                            && p.in_numpr
+                        {
+                            p.ilvl = attr_u64(e, "w:val").and_then(|v| u8::try_from(v).ok());
                         }
                     }
                     "w:numId" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            if p.4 {
-                                p.1 = attr_u64(e, "w:val");
-                            }
+                        if let Some(p) = p_stack.last_mut()
+                            && p.ppr_depth == 1
+                            && p.ppr_change_depth == 0
+                            && p.in_numpr
+                        {
+                            p.num_id = attr_u64(e, "w:val");
                         }
                     }
                     _ => {}
@@ -251,17 +285,21 @@ pub fn list_numbered_paragraphs(
                         next_para_idx += 1;
                     }
                     "w:ilvl" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            if p.4 {
-                                p.2 = attr_u64(e, "w:val").and_then(|v| u8::try_from(v).ok());
-                            }
+                        if let Some(p) = p_stack.last_mut()
+                            && p.ppr_depth == 1
+                            && p.ppr_change_depth == 0
+                            && p.in_numpr
+                        {
+                            p.ilvl = attr_u64(e, "w:val").and_then(|v| u8::try_from(v).ok());
                         }
                     }
                     "w:numId" => {
-                        if let Some(p) = p_stack.last_mut() {
-                            if p.4 {
-                                p.1 = attr_u64(e, "w:val");
-                            }
+                        if let Some(p) = p_stack.last_mut()
+                            && p.ppr_depth == 1
+                            && p.ppr_change_depth == 0
+                            && p.in_numpr
+                        {
+                            p.num_id = attr_u64(e, "w:val");
                         }
                     }
                     _ => {}
@@ -278,31 +316,42 @@ pub fn list_numbered_paragraphs(
                 }
                 match qn.as_ref() {
                     "w:numPr" => {
+                        if let Some(p) = p_stack.last_mut()
+                            && p.ppr_depth == 1
+                            && p.ppr_change_depth == 0
+                        {
+                            p.in_numpr = false;
+                        }
+                    }
+                    "w:pPrChange" => {
                         if let Some(p) = p_stack.last_mut() {
-                            p.4 = false;
+                            p.ppr_change_depth = p.ppr_change_depth.saturating_sub(1);
                         }
                     }
                     "w:pPr" => {
                         if let Some(p) = p_stack.last_mut() {
-                            p.3 = false;
-                            p.4 = false;
+                            p.ppr_depth = p.ppr_depth.saturating_sub(1);
+                            if p.ppr_depth == 0 {
+                                p.in_numpr = false;
+                                p.ppr_change_depth = 0;
+                            }
                         }
                     }
                     "w:p" => {
-                        if let Some((idx, num_id_opt, ilvl_opt, _, _)) = p_stack.pop() {
-                            if let Some(num_id) = num_id_opt.filter(|&id| id > 0) {
-                                let ilvl = ilvl_opt.unwrap_or(0);
+                        if let Some(p) = p_stack.pop() {
+                            if let Some(num_id) = p.num_id.filter(|&id| id > 0) {
+                                let ilvl = p.ilvl.unwrap_or(0);
                                 let abs_id = lookup.num_to_abstract.get(&num_id).copied();
                                 let num_fmt = abs_id.and_then(|aid| {
                                     lookup.abstract_lvl_fmt.get(&(aid, ilvl)).cloned()
                                 });
                                 let text = index
                                     .paragraphs
-                                    .get(idx)
-                                    .map(|p| p.final_text.clone())
+                                    .get(p.idx)
+                                    .map(|para| para.final_text.clone())
                                     .unwrap_or_default();
                                 result.push(NumberedParaInfo {
-                                    para_idx: idx,
+                                    para_idx: p.idx,
                                     num_id,
                                     ilvl,
                                     num_fmt,
@@ -326,35 +375,71 @@ pub fn list_numbered_paragraphs(
 /// Ensures `[Content_Types].xml` registers `/word/numbering.xml` via `PatchSet`.
 pub fn ensure_numbering_in_content_types(ct_xml: &str) -> Result<(String, bool), ReviewError> {
     let mut reader = Reader::from_str(ct_xml);
+    let mut depth = 0usize;
+    let mut root_qname = String::from("Types");
     let mut close_offset = None;
+    let mut empty_root_span: Option<ByteSpan> = None;
     loop {
         let ev_start = reader.buffer_position() as usize;
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "Override" {
-                    if attr_str_val(e, "PartName")
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) => {
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    root_qname = e.name().as_ref().to_string();
+                } else if e.local_name().as_ref() == "Override"
+                    && attr_str_val(e, "PartName")
                         .is_some_and(|p| p.eq_ignore_ascii_case("/word/numbering.xml"))
-                    {
-                        return Ok((ct_xml.to_string(), false));
-                    }
+                {
+                    return Ok((ct_xml.to_string(), false));
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    root_qname = e.name().as_ref().to_string();
+                    empty_root_span = Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                } else if e.local_name().as_ref() == "Override"
+                    && attr_str_val(e, "PartName")
+                        .is_some_and(|p| p.eq_ignore_ascii_case("/word/numbering.xml"))
+                {
+                    return Ok((ct_xml.to_string(), false));
                 }
             }
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == "Types" => {
-                close_offset = Some(ev_start);
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    close_offset = Some(ev_start);
+                }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            Event::Eof => break,
             _ => {}
         }
     }
 
-    let insert_at = close_offset
-        .ok_or_else(|| ReviewError::Xml("missing </Types> in [Content_Types].xml".into()))?;
+    let child_prefix = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
     let override_tag = format!(
-        r#"<Override PartName="/word/numbering.xml" ContentType="{NUMBERING_CONTENT_TYPE}"/>"#
+        r#"<{child_prefix}Override PartName="/word/numbering.xml" ContentType="{NUMBERING_CONTENT_TYPE}"/>"#
     );
     let mut patches = PatchSet::new();
-    patches.insert_at(insert_at, override_tag);
+    if let Some(empty_sp) = empty_root_span {
+        let open = empty_sp.slice(ct_xml).trim_end_matches("/>").trim_end();
+        patches.replace(empty_sp, format!("{open}>{override_tag}</{root_qname}>"));
+    } else if let Some(insert_at) = close_offset {
+        patches.insert_at(insert_at, override_tag);
+    } else {
+        return Err(ReviewError::Xml(
+            "missing </Types> in [Content_Types].xml".into(),
+        ));
+    }
     let updated = patches.apply(ct_xml)?;
     Ok((updated, true))
 }
@@ -363,15 +448,31 @@ pub fn ensure_numbering_in_content_types(ct_xml: &str) -> Result<(String, bool),
 pub fn ensure_numbering_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewError> {
     let mut reader = Reader::from_str(rels_xml);
     let mut max_id = 0usize;
+    let mut depth = 0usize;
+    let mut root_qname = String::from("Relationships");
     let mut close_offset = None;
+    let mut empty_root_span: Option<ByteSpan> = None;
     loop {
         let ev_start = reader.buffer_position() as usize;
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "Relationship" {
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(ev, Event::Empty(_));
+                if depth == 0 && e.local_name().as_ref() == "Relationships" {
+                    root_qname = e.name().as_ref().to_string();
+                    if is_empty {
+                        empty_root_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                } else if e.local_name().as_ref() == "Relationship" {
                     let mut is_numbering = false;
                     for attr in e.attributes().flatten() {
-                        let v = attr.value.as_ref();
+                        let v = decode_num_attr(&attr);
                         match attr.key.as_ref() {
                             "Id" => {
                                 if let Some(n) = v.strip_prefix("rId").and_then(|s| s.parse().ok())
@@ -393,25 +494,41 @@ pub fn ensure_numbering_in_rels(rels_xml: &str) -> Result<(String, bool), Review
                         return Ok((rels_xml.to_string(), false));
                     }
                 }
+                if !is_empty {
+                    depth += 1;
+                }
             }
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == "Relationships" => {
-                close_offset = Some(ev_start);
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && e.local_name().as_ref() == "Relationships" {
+                    close_offset = Some(ev_start);
+                }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            Event::Eof => break,
             _ => {}
         }
     }
 
-    let insert_at = close_offset
-        .ok_or_else(|| ReviewError::Xml("missing </Relationships> in document.xml.rels".into()))?;
+    let child_prefix = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
     let rid = format!("rId{}", max_id + 1);
     let rel_tag = format!(
-        r#"<Relationship Id="{}" Type="{NUMBERING_REL_TYPE}" Target="numbering.xml"/>"#,
+        r#"<{child_prefix}Relationship Id="{}" Type="{NUMBERING_REL_TYPE}" Target="numbering.xml"/>"#,
         escape_xml_attr(&rid)
     );
     let mut patches = PatchSet::new();
-    patches.insert_at(insert_at, rel_tag);
+    if let Some(empty_sp) = empty_root_span {
+        let open = empty_sp.slice(rels_xml).trim_end_matches("/>").trim_end();
+        patches.replace(empty_sp, format!("{open}>{rel_tag}</{root_qname}>"));
+    } else if let Some(insert_at) = close_offset {
+        patches.insert_at(insert_at, rel_tag);
+    } else {
+        return Err(ReviewError::Xml(
+            "missing </Relationships> in document.xml.rels".into(),
+        ));
+    }
     let updated = patches.apply(rels_xml)?;
     Ok((updated, true))
 }
@@ -490,6 +607,7 @@ pub(crate) fn upsert_numbering_definition(
     let mut max_abs_id: Option<u64> = None;
     let mut max_num_id: u64 = 0;
     let mut first_num_start: Option<usize> = None;
+    let mut mac_cleanup_start: Option<usize> = None;
     let mut close_offset: Option<usize> = None;
     let mut empty_root: Option<(ByteSpan, String)> = None;
 
@@ -513,6 +631,11 @@ pub(crate) fn upsert_numbering_definition(
                     }
                     if let Some(id) = attr_u64(e, "w:numId") {
                         max_num_id = max_num_id.max(id);
+                    }
+                }
+                "w:numIdMacAtCleanup" => {
+                    if mac_cleanup_start.is_none() {
+                        mac_cleanup_start = Some(ev_start);
                     }
                 }
                 _ => {}
@@ -542,6 +665,11 @@ pub(crate) fn upsert_numbering_definition(
                         max_num_id = max_num_id.max(id);
                     }
                 }
+                "w:numIdMacAtCleanup" => {
+                    if mac_cleanup_start.is_none() {
+                        mac_cleanup_start = Some(ev_start);
+                    }
+                }
                 _ => {}
             },
             Event::End(ref e) if e.name().as_ref() == "w:numbering" => {
@@ -568,12 +696,14 @@ pub(crate) fn upsert_numbering_definition(
         let close_pos = close_offset.ok_or_else(|| {
             ReviewError::Xml("missing </w:numbering> in word/numbering.xml".into())
         })?;
+        let tail_pos = mac_cleanup_start.unwrap_or(close_pos);
         if let Some(num_pos) = first_num_start {
-            // Preserve CT_Numbering schema order: all <w:abstractNum> precede all <w:num>.
+            // Preserve CT_Numbering schema order: all <w:abstractNum> precede all <w:num>,
+            // and all <w:num> precede <w:numIdMacAtCleanup/>.
             patches.insert_at(num_pos, abs_xml);
-            patches.insert_at(close_pos, num_xml);
+            patches.insert_at(tail_pos, num_xml);
         } else {
-            patches.insert_at(close_pos, format!("{abs_xml}{num_xml}"));
+            patches.insert_at(tail_pos, format!("{abs_xml}{num_xml}"));
         }
     }
 
@@ -590,6 +720,7 @@ fn append_num_override_in_numbering(
     reader.config_mut().trim_text(false);
 
     let mut max_num_id: u64 = 0;
+    let mut mac_cleanup_start: Option<usize> = None;
     let mut close_offset: Option<usize> = None;
     let mut empty_root: Option<(ByteSpan, String)> = None;
 
@@ -601,11 +732,19 @@ fn append_num_override_in_numbering(
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == "w:num" => {
-                if let Some(id) = attr_u64(e, "w:numId") {
-                    max_num_id = max_num_id.max(id);
+            Event::Start(ref e) => match e.name().as_ref() {
+                "w:num" => {
+                    if let Some(id) = attr_u64(e, "w:numId") {
+                        max_num_id = max_num_id.max(id);
+                    }
                 }
-            }
+                "w:numIdMacAtCleanup" => {
+                    if mac_cleanup_start.is_none() {
+                        mac_cleanup_start = Some(ev_start);
+                    }
+                }
+                _ => {}
+            },
             Event::Empty(ref e) => match e.name().as_ref() {
                 "w:numbering" => {
                     let tag = &numbering_xml[ev_start..ev_end];
@@ -621,6 +760,11 @@ fn append_num_override_in_numbering(
                 "w:num" => {
                     if let Some(id) = attr_u64(e, "w:numId") {
                         max_num_id = max_num_id.max(id);
+                    }
+                }
+                "w:numIdMacAtCleanup" => {
+                    if mac_cleanup_start.is_none() {
+                        mac_cleanup_start = Some(ev_start);
                     }
                 }
                 _ => {}
@@ -644,7 +788,7 @@ fn append_num_override_in_numbering(
         let close_pos = close_offset.ok_or_else(|| {
             ReviewError::Xml("missing </w:numbering> in word/numbering.xml".into())
         })?;
-        patches.insert_at(close_pos, num_xml);
+        patches.insert_at(mac_cleanup_start.unwrap_or(close_pos), num_xml);
     }
 
     let updated = patches.apply(numbering_xml)?;
@@ -653,28 +797,75 @@ fn append_num_override_in_numbering(
 
 fn find_para_num_id(para_xml: &str) -> Option<u64> {
     let mut reader = Reader::from_str(para_xml);
-    let mut in_ppr = false;
+    let mut fallback_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
     let mut in_numpr = false;
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "w:pPr" => in_ppr = true,
-                "w:numPr" if in_ppr => in_numpr = true,
-                "w:numId" if in_numpr => return attr_u64(e, "w:val").filter(|&v| v > 0),
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) if in_numpr && e.name().as_ref() == "w:numId" => {
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    "w:pPrChange" if p_depth == 1 && ppr_depth > 0 => ppr_change_depth += 1,
+                    "w:numPr" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        in_numpr = true;
+                    }
+                    "w:numId"
+                        if in_numpr && p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 =>
+                    {
+                        return attr_u64(e, "w:val").filter(|&v| v > 0);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0
+                    && in_numpr
+                    && p_depth == 1
+                    && ppr_depth == 1
+                    && ppr_change_depth == 0
+                    && e.name().as_ref() == "w:numId" =>
+            {
                 return attr_u64(e, "w:val").filter(|&v| v > 0);
             }
-            Ok(Event::End(ref e)) => match e.name().as_ref() {
-                "w:numPr" => in_numpr = false,
-                "w:pPr" => {
-                    in_ppr = false;
-                    in_numpr = false;
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
                 }
-                _ => {}
-            },
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:numPr" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        in_numpr = false;
+                    }
+                    "w:pPrChange" if p_depth == 1 && ppr_change_depth > 0 => {
+                        ppr_change_depth -= 1;
+                    }
+                    "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
+                        ppr_depth -= 1;
+                        if ppr_depth == 0 {
+                            in_numpr = false;
+                            ppr_change_depth = 0;
+                        }
+                    }
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -844,11 +1035,18 @@ pub fn restart_list_range(
 
     let lookup = parse_numbering_lookup(numbering_xml)?;
 
+    struct RestartParaFrame {
+        idx: usize,
+        ppr_depth: usize,
+        ppr_change_depth: usize,
+        in_numpr: bool,
+    }
+
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
     let mut fallback_depth = 0usize;
     let mut next_para_idx = 0usize;
-    let mut para_stack: Vec<(usize, bool, bool)> = Vec::new();
+    let mut para_stack: Vec<RestartParaFrame> = Vec::new();
     let mut num_id_open_start: Option<usize> = None;
     let mut pending_open_val: Option<u64> = None;
     let mut found_targets: Vec<(ByteSpan, u64)> = Vec::new();
@@ -874,28 +1072,44 @@ pub fn restart_list_range(
                     "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
-                        para_stack.push((idx, false, false));
+                        para_stack.push(RestartParaFrame {
+                            idx,
+                            ppr_depth: 0,
+                            ppr_change_depth: 0,
+                            in_numpr: false,
+                        });
                     }
                     "w:pPr" => {
                         if let Some(top) = para_stack.last_mut() {
-                            top.1 = true;
+                            top.ppr_depth += 1;
+                        }
+                    }
+                    "w:pPrChange" => {
+                        if let Some(top) = para_stack.last_mut()
+                            && top.ppr_depth > 0
+                        {
+                            top.ppr_change_depth += 1;
                         }
                     }
                     "w:numPr" => {
-                        if let Some(top) = para_stack.last_mut() {
-                            if top.1 {
-                                top.2 = true;
-                            }
+                        if let Some(top) = para_stack.last_mut()
+                            && top.ppr_depth == 1
+                            && top.ppr_change_depth == 0
+                        {
+                            top.in_numpr = true;
                         }
                     }
                     "w:numId" => {
-                        if let Some(&(idx, _, true)) = para_stack.last() {
-                            if idx >= start_para && idx <= end_para_inclusive {
-                                if let Some(val) = attr_u64(e, "w:val").filter(|&v| v > 0) {
-                                    num_id_open_start = Some(ev_start);
-                                    pending_open_val = Some(val);
-                                }
-                            }
+                        if let Some(top) = para_stack.last()
+                            && top.ppr_depth == 1
+                            && top.ppr_change_depth == 0
+                            && top.in_numpr
+                            && top.idx >= start_para
+                            && top.idx <= end_para_inclusive
+                            && let Some(val) = attr_u64(e, "w:val").filter(|&v| v > 0)
+                        {
+                            num_id_open_start = Some(ev_start);
+                            pending_open_val = Some(val);
                         }
                     }
                     _ => {}
@@ -908,18 +1122,21 @@ pub fn restart_list_range(
                 match e.name().as_ref() {
                     "w:p" => next_para_idx += 1,
                     "w:numId" => {
-                        if let Some(&(idx, _, true)) = para_stack.last() {
-                            if idx >= start_para && idx <= end_para_inclusive {
-                                if let Some(val) = attr_u64(e, "w:val").filter(|&v| v > 0) {
-                                    found_targets.push((
-                                        ByteSpan {
-                                            start: ev_start,
-                                            end: ev_end,
-                                        },
-                                        val,
-                                    ));
-                                }
-                            }
+                        if let Some(top) = para_stack.last()
+                            && top.ppr_depth == 1
+                            && top.ppr_change_depth == 0
+                            && top.in_numpr
+                            && top.idx >= start_para
+                            && top.idx <= end_para_inclusive
+                            && let Some(val) = attr_u64(e, "w:val").filter(|&v| v > 0)
+                        {
+                            found_targets.push((
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                val,
+                            ));
                         }
                     }
                     _ => {}
@@ -949,14 +1166,25 @@ pub fn restart_list_range(
                         }
                     }
                     "w:numPr" => {
+                        if let Some(top) = para_stack.last_mut()
+                            && top.ppr_depth == 1
+                            && top.ppr_change_depth == 0
+                        {
+                            top.in_numpr = false;
+                        }
+                    }
+                    "w:pPrChange" => {
                         if let Some(top) = para_stack.last_mut() {
-                            top.2 = false;
+                            top.ppr_change_depth = top.ppr_change_depth.saturating_sub(1);
                         }
                     }
                     "w:pPr" => {
                         if let Some(top) = para_stack.last_mut() {
-                            top.1 = false;
-                            top.2 = false;
+                            top.ppr_depth = top.ppr_depth.saturating_sub(1);
+                            if top.ppr_depth == 0 {
+                                top.in_numpr = false;
+                                top.ppr_change_depth = 0;
+                            }
                         }
                     }
                     "w:p" => {
@@ -1272,36 +1500,93 @@ fn extract_inline_para_num_pr(para_xml: &str) -> (Option<u64>, Option<u8>, Optio
         return (None, None, None);
     }
     let mut reader = Reader::from_str(para_xml);
-    let mut in_ppr = false;
+    let mut fallback_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
     let mut in_num_pr = false;
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "w:pPr" => in_ppr = true,
-                "w:numPr" if in_ppr => in_num_pr = true,
-                "w:numId" if in_num_pr => num_id = read_attr_u64_unescaped(e, "w:val"),
-                "w:ilvl" if in_num_pr => {
-                    ilvl = read_attr_u64_unescaped(e, "w:val").and_then(|v| u8::try_from(v).ok());
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
                 }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) if in_ppr => match e.name().as_ref() {
-                "w:numId" if in_num_pr => num_id = read_attr_u64_unescaped(e, "w:val"),
-                "w:ilvl" if in_num_pr => {
-                    ilvl = read_attr_u64_unescaped(e, "w:val").and_then(|v| u8::try_from(v).ok());
+                if fallback_depth > 0 {
+                    continue;
                 }
-                "w:outlineLvl" => {
-                    outline_lvl =
-                        read_attr_u64_unescaped(e, "w:val").and_then(|v| u8::try_from(v).ok());
+                match qn.as_ref() {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    "w:pPrChange" if p_depth == 1 && ppr_depth > 0 => ppr_change_depth += 1,
+                    "w:numPr" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        in_num_pr = true;
+                    }
+                    "w:numId"
+                        if in_num_pr && p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 =>
+                    {
+                        num_id = read_attr_u64_unescaped(e, "w:val");
+                    }
+                    "w:ilvl"
+                        if in_num_pr && p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 =>
+                    {
+                        ilvl =
+                            read_attr_u64_unescaped(e, "w:val").and_then(|v| u8::try_from(v).ok());
+                    }
+                    "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        outline_lvl =
+                            read_attr_u64_unescaped(e, "w:val").and_then(|v| u8::try_from(v).ok());
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            Ok(Event::End(ref e)) => match e.name().as_ref() {
-                "w:numPr" => in_num_pr = false,
-                "w:pPr" => break,
-                _ => {}
-            },
+            }
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 1
+                    && ppr_change_depth == 0 =>
+            {
+                match e.name().as_ref() {
+                    "w:numId" if in_num_pr => num_id = read_attr_u64_unescaped(e, "w:val"),
+                    "w:ilvl" if in_num_pr => {
+                        ilvl =
+                            read_attr_u64_unescaped(e, "w:val").and_then(|v| u8::try_from(v).ok());
+                    }
+                    "w:outlineLvl" => {
+                        outline_lvl =
+                            read_attr_u64_unescaped(e, "w:val").and_then(|v| u8::try_from(v).ok());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:numPr" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        in_num_pr = false;
+                    }
+                    "w:pPrChange" if p_depth == 1 && ppr_change_depth > 0 => {
+                        ppr_change_depth -= 1;
+                    }
+                    "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
+                        ppr_depth -= 1;
+                        if ppr_depth == 0 {
+                            break;
+                        }
+                    }
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }

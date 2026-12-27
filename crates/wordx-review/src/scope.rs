@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use wordx_span::{DocumentIndex, ParagraphSpan};
@@ -6,10 +7,10 @@ use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::format::ParaScope;
 use crate::stats::{
-    extract_inline_outline_lvl, infer_heading_level_from_name, parse_styles_heading_levels,
+    extract_inline_outline_lvl_override, infer_heading_level_from_name, parse_styles_meta,
     resolve_section_para_range,
 };
-use crate::styles::resolve_style_id;
+use crate::styles::{list_styles, resolve_style_id};
 
 /// Composable paragraph scope filter used across CLI and MCP commands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -131,14 +132,37 @@ impl ScopeQuery {
                 ));
             }
             let resolved_id = styles_xml.and_then(|s| resolve_style_id(s, req));
-            candidates.retain(|&i| {
-                let Some(p_style) = index.paragraphs[i].style.as_deref() else {
-                    return false;
-                };
-                if let Some(target_id) = resolved_id.as_deref() {
-                    p_style == target_id
+            let default_para_style = styles_xml
+                .and_then(|s| {
+                    list_styles(s)
+                        .ok()
+                        .and_then(|all| {
+                            all.into_iter()
+                                .find(|st| st.is_default && st.style_type == "paragraph")
+                                .map(|st| st.style_id)
+                        })
+                        .or_else(|| resolve_style_id(s, "Normal"))
+                })
+                .unwrap_or_else(|| "Normal".to_string());
+            let norm_implicit_normal = |s: &str| -> Cow<'_, str> {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("normal") || t == "正文" {
+                    Cow::Borrowed("normal")
                 } else {
-                    p_style.eq_ignore_ascii_case(req)
+                    Cow::Owned(t.to_ascii_lowercase())
+                }
+            };
+            candidates.retain(|&i| {
+                let eff_style = index.paragraphs[i]
+                    .style
+                    .as_deref()
+                    .unwrap_or(default_para_style.as_str());
+                if let Some(target_id) = resolved_id.as_deref() {
+                    eff_style == target_id
+                } else if styles_xml.is_none() {
+                    norm_implicit_normal(eff_style) == norm_implicit_normal(req)
+                } else {
+                    eff_style.eq_ignore_ascii_case(req)
                 }
             });
         }
@@ -153,14 +177,17 @@ impl ScopeQuery {
         }
 
         if self.body_only || self.headings_only || self.tables_only {
-            let style_levels = styles_xml
-                .map(parse_styles_heading_levels)
-                .unwrap_or_default();
+            let styles_meta = styles_xml.map(parse_styles_meta).unwrap_or_default();
             let is_heading = |p: &ParagraphSpan| -> bool {
-                extract_inline_outline_lvl(p.span.slice(doc_xml)).is_some()
-                    || p.style.as_deref().is_some_and(|st| {
-                        style_levels.contains_key(st) || infer_heading_level_from_name(st).is_some()
-                    })
+                match extract_inline_outline_lvl_override(p.span.slice(doc_xml)) {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => p.style.as_deref().is_some_and(|st| {
+                        styles_meta.heading_levels.contains_key(st)
+                            || (!styles_meta.demoted_styles.contains(st)
+                                && infer_heading_level_from_name(st).is_some())
+                    }),
+                }
             };
             candidates.retain(|&i| {
                 let p = &index.paragraphs[i];

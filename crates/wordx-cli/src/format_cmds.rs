@@ -2335,9 +2335,12 @@ pub fn apply_format_toc_styles(
     levels: Option<&str>,
     dry_run: bool,
 ) -> Result<HardenTocStylesReport, String> {
-    if let Some(lvl) = levels.map(str::trim).filter(|s| !s.is_empty()) {
-        parse_toc_level_range(lvl).map_err(|e| e.to_string())?;
-    }
+    let parsed_levels = levels
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_toc_level_range)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -2352,6 +2355,7 @@ pub fn apply_format_toc_styles(
         font: latin_font.map(str::to_string),
         east_asia_font: cjk_font.map(str::to_string),
         include_table_of_figures: true,
+        levels: parsed_levels,
         dry_run,
     };
     let (updated_styles, rep) =

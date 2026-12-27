@@ -210,15 +210,22 @@ pub fn infer_heading_level_from_name(raw: &str) -> Option<u8> {
 #[derive(Default)]
 struct RawStyleEntry {
     name: Option<String>,
-    outline_lvl: Option<u8>,
+    outline_lvl: Option<Option<u8>>,
     based_on: Option<String>,
 }
 
 #[derive(Default)]
-struct StylesMeta {
-    heading_levels: HashMap<String, u8>,
-    caption_styles: HashSet<String>,
-    bib_styles: HashSet<String>,
+pub(crate) struct StylesMeta {
+    pub(crate) heading_levels: HashMap<String, u8>,
+    pub(crate) demoted_styles: HashSet<String>,
+    pub(crate) caption_styles: HashSet<String>,
+    pub(crate) bib_styles: HashSet<String>,
+}
+
+fn decode_stats_attr(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    wordx_span::decode_attr_value(a)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| a.value.to_string())
 }
 
 fn is_caption_style_name(raw: &str) -> bool {
@@ -235,93 +242,172 @@ fn is_caption_style_name(raw: &str) -> bool {
         || trimmed.contains("表注")
 }
 
-fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
+pub(crate) fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
     let mut entries: HashMap<String, RawStyleEntry> = HashMap::new();
     let mut reader = Reader::from_str(styles_xml);
     reader.config_mut().trim_text(false);
 
     let mut cur_id: Option<String> = None;
     let mut cur_entry = RawStyleEntry::default();
+    let mut style_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
+    let mut rpr_depth = 0usize;
+    let mut fallback_depth = 0usize;
+
+    let parse_outline_attr = |e: &quick_xml::events::BytesStart<'_>| -> Option<Option<u8>> {
+        for a in e.attributes().flatten() {
+            if a.key.as_ref() == "w:val"
+                && let Ok(v) = decode_stats_attr(&a).trim().parse::<u8>()
+            {
+                return if v <= 8 {
+                    Some(Some(v + 1))
+                } else {
+                    Some(None)
+                };
+            }
+        }
+        None
+    };
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "w:style" => {
-                    let mut is_para = true;
-                    let mut style_id = None;
-                    for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            "w:type" => is_para = a.value.as_ref() == "paragraph",
-                            "w:styleId" => {
-                                style_id = Some(a.value.to_string());
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:style" if cur_id.is_none() => {
+                        let mut is_para = true;
+                        let mut style_id = None;
+                        for a in e.attributes().flatten() {
+                            match a.key.as_ref() {
+                                "w:type" => is_para = decode_stats_attr(&a) == "paragraph",
+                                "w:styleId" => style_id = Some(decode_stats_attr(&a)),
+                                _ => {}
+                            }
+                        }
+                        if is_para {
+                            cur_id = style_id;
+                            cur_entry = RawStyleEntry::default();
+                            style_depth = 1;
+                            ppr_depth = 0;
+                            ppr_change_depth = 0;
+                            rpr_depth = 0;
+                        } else {
+                            cur_id = None;
+                        }
+                    }
+                    _ if cur_id.is_some() => {
+                        style_depth += 1;
+                        match qn.as_ref() {
+                            "w:pPr" if style_depth == 2 => ppr_depth = 1,
+                            "w:pPr" if ppr_depth > 0 => ppr_depth += 1,
+                            "w:pPrChange" if ppr_depth > 0 => ppr_change_depth += 1,
+                            "w:rPr" if style_depth == 2 => rpr_depth = 1,
+                            "w:rPr" if rpr_depth > 0 => rpr_depth += 1,
+                            "w:name" if style_depth == 2 => {
+                                for a in e.attributes().flatten() {
+                                    if a.key.as_ref() == "w:val" {
+                                        cur_entry.name = Some(decode_stats_attr(&a));
+                                    }
+                                }
+                            }
+                            "w:basedOn" if style_depth == 2 => {
+                                for a in e.attributes().flatten() {
+                                    if a.key.as_ref() == "w:val" {
+                                        cur_entry.based_on = Some(decode_stats_attr(&a));
+                                    }
+                                }
+                            }
+                            "w:outlineLvl"
+                                if ppr_depth == 1 && ppr_change_depth == 0 && rpr_depth == 0 =>
+                            {
+                                if let Some(lvl) = parse_outline_attr(e) {
+                                    cur_entry.outline_lvl = Some(lvl);
+                                }
                             }
                             _ => {}
                         }
                     }
-                    if is_para {
-                        cur_id = style_id;
-                        cur_entry = RawStyleEntry::default();
-                    } else {
-                        cur_id = None;
-                    }
+                    _ => {}
                 }
-                "w:name" if cur_id.is_some() => {
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                if cur_id.is_none() && qn.as_ref() == "w:style" {
+                    let mut is_para = true;
+                    let mut style_id = None;
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            cur_entry.name = Some(a.value.to_string());
+                        match a.key.as_ref() {
+                            "w:type" => is_para = decode_stats_attr(&a) == "paragraph",
+                            "w:styleId" => style_id = Some(decode_stats_attr(&a)),
+                            _ => {}
                         }
                     }
-                }
-                "w:basedOn" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            cur_entry.based_on = Some(a.value.to_string());
-                        }
+                    if is_para && let Some(id) = style_id {
+                        entries.insert(id, RawStyleEntry::default());
                     }
-                }
-                "w:outlineLvl" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val"
-                            && let Ok(v) = a.value.trim().parse::<u8>()
-                            && v <= 8
+                } else if cur_id.is_some() {
+                    match qn.as_ref() {
+                        "w:name" if style_depth == 1 => {
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == "w:val" {
+                                    cur_entry.name = Some(decode_stats_attr(&a));
+                                }
+                            }
+                        }
+                        "w:basedOn" if style_depth == 1 => {
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == "w:val" {
+                                    cur_entry.based_on = Some(decode_stats_attr(&a));
+                                }
+                            }
+                        }
+                        "w:outlineLvl"
+                            if ppr_depth == 1 && ppr_change_depth == 0 && rpr_depth == 0 =>
                         {
-                            cur_entry.outline_lvl = Some(v + 1);
+                            if let Some(lvl) = parse_outline_attr(e) {
+                                cur_entry.outline_lvl = Some(lvl);
+                            }
                         }
+                        _ => {}
                     }
                 }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                "w:name" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            cur_entry.name = Some(a.value.to_string());
-                        }
-                    }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
                 }
-                "w:basedOn" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            cur_entry.based_on = Some(a.value.to_string());
-                        }
-                    }
+                if fallback_depth > 0 {
+                    continue;
                 }
-                "w:outlineLvl" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val"
-                            && let Ok(v) = a.value.trim().parse::<u8>()
-                            && v <= 8
-                        {
-                            cur_entry.outline_lvl = Some(v + 1);
+                if cur_id.is_some() {
+                    match qn.as_ref() {
+                        "w:pPrChange" if ppr_change_depth > 0 => ppr_change_depth -= 1,
+                        "w:pPr" if ppr_depth > 0 => ppr_depth -= 1,
+                        "w:rPr" if rpr_depth > 0 => rpr_depth -= 1,
+                        "w:style" if style_depth == 1 => {
+                            if let Some(id) = cur_id.take() {
+                                entries.insert(id, std::mem::take(&mut cur_entry));
+                            }
+                            style_depth = 0;
+                            continue;
                         }
+                        _ => {}
                     }
-                }
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.name().as_ref() == "w:style" => {
-                if let Some(id) = cur_id.take() {
-                    entries.insert(id, std::mem::take(&mut cur_entry));
+                    style_depth = style_depth.saturating_sub(1);
                 }
             }
             _ => {}
@@ -331,6 +417,8 @@ fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
     let mut meta = StylesMeta::default();
     for id in entries.keys() {
         let mut heading_lvl: Option<u8> = None;
+        let mut heading_done = false;
+        let mut demoted = false;
         let mut is_caption = false;
         let mut is_bib = false;
         let mut cur: &str = id;
@@ -341,7 +429,7 @@ fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
                 break;
             }
             let Some(entry) = entries.get(cur) else {
-                if heading_lvl.is_none() {
+                if !heading_done {
                     heading_lvl = infer_heading_level_from_name(cur);
                 }
                 if is_caption_style_name(cur) {
@@ -353,16 +441,29 @@ fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
                 break;
             };
 
-            if heading_lvl.is_none() {
-                heading_lvl = entry
-                    .outline_lvl
-                    .or_else(|| {
-                        entry
+            if !heading_done {
+                match entry.outline_lvl {
+                    Some(Some(lvl)) => {
+                        heading_lvl = Some(lvl);
+                        heading_done = true;
+                    }
+                    Some(None) => {
+                        heading_lvl = None;
+                        heading_done = true;
+                        demoted = true;
+                    }
+                    None => {
+                        if let Some(lvl) = entry
                             .name
                             .as_deref()
                             .and_then(infer_heading_level_from_name)
-                    })
-                    .or_else(|| infer_heading_level_from_name(cur));
+                            .or_else(|| infer_heading_level_from_name(cur))
+                        {
+                            heading_lvl = Some(lvl);
+                            heading_done = true;
+                        }
+                    }
+                }
             }
             if !is_caption
                 && (is_caption_style_name(cur)
@@ -379,7 +480,7 @@ fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
             {
                 is_bib = true;
             }
-            if heading_lvl.is_some() && is_caption && is_bib {
+            if heading_done && is_caption && is_bib {
                 break;
             }
             match entry.based_on.as_deref() {
@@ -390,6 +491,8 @@ fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
 
         if let Some(lvl) = heading_lvl {
             meta.heading_levels.insert(id.clone(), lvl);
+        } else if demoted {
+            meta.demoted_styles.insert(id.clone());
         }
         if is_caption {
             meta.caption_styles.insert(id.clone());
@@ -407,62 +510,136 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
     parse_styles_meta(styles_xml).heading_levels
 }
 
-/// Extracts an inline `<w:outlineLvl w:val="..."/>` (converted to 1-based level) from `<w:pPr>`.
-pub fn extract_inline_outline_lvl(para_xml: &str) -> Option<u8> {
+pub(crate) fn extract_inline_outline_lvl_override(para_xml: &str) -> Option<Option<u8>> {
     if !para_xml.contains("outlineLvl") {
         return None;
     }
     let mut reader = Reader::from_str(para_xml);
-    let mut in_ppr = false;
+    let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
+
+    let parse_lvl = |e: &quick_xml::events::BytesStart<'_>| -> Option<Option<u8>> {
+        for a in e.attributes().flatten() {
+            if a.key.as_ref() == "w:val"
+                && let Ok(v) = decode_stats_attr(&a).trim().parse::<u8>()
+            {
+                return if v <= 8 {
+                    Some(Some(v + 1))
+                } else {
+                    Some(None)
+                };
+            }
+        }
+        None
+    };
+
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "w:pPr" => in_ppr = true,
-                "w:outlineLvl" if in_ppr => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val"
-                            && let Ok(v) = a.value.trim().parse::<u8>()
-                            && v <= 8
-                        {
-                            return Some(v + 1);
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    "w:pPrChange" if p_depth == 1 && ppr_depth > 0 => ppr_change_depth += 1,
+                    "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                        if let Some(res) = parse_lvl(e) {
+                            return Some(res);
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) if in_ppr && e.name().as_ref() == "w:outlineLvl" => {
-                for a in e.attributes().flatten() {
-                    if a.key.as_ref() == "w:val"
-                        && let Ok(v) = a.value.trim().parse::<u8>()
-                        && v <= 8
-                    {
-                        return Some(v + 1);
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 || txbx_depth > 0 {
+                    continue;
+                }
+                if p_depth == 1
+                    && ppr_depth == 1
+                    && ppr_change_depth == 0
+                    && e.name().as_ref() == "w:outlineLvl"
+                {
+                    if let Some(res) = parse_lvl(e) {
+                        return Some(res);
                     }
                 }
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "w:pPr" => break,
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == "w:txbxContent" {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:pPrChange" if p_depth == 1 && ppr_change_depth > 0 => ppr_change_depth -= 1,
+                    "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
+                        ppr_depth -= 1;
+                        if ppr_depth == 0 {
+                            break;
+                        }
+                    }
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
     None
 }
 
+/// Extracts an inline `<w:outlineLvl w:val="..."/>` (converted to 1-based level) from `<w:pPr>`.
+pub fn extract_inline_outline_lvl(para_xml: &str) -> Option<u8> {
+    extract_inline_outline_lvl_override(para_xml).flatten()
+}
+
 fn extract_raw_headings(
     doc_xml: &str,
-    style_levels: &HashMap<String, u8>,
+    styles_meta: &StylesMeta,
     index: &DocumentIndex,
 ) -> Vec<(usize, u8, String)> {
     let mut raw_headings = Vec::new();
     for p in &index.paragraphs {
-        let lvl = extract_inline_outline_lvl(p.span.slice(doc_xml)).or_else(|| {
-            p.style.as_deref().and_then(|st| {
-                style_levels
-                    .get(st)
-                    .copied()
-                    .or_else(|| infer_heading_level_from_name(st))
-            })
-        });
+        let lvl = match extract_inline_outline_lvl_override(p.span.slice(doc_xml)) {
+            Some(Some(lvl)) => Some(lvl),
+            Some(None) => None,
+            None => p.style.as_deref().and_then(|st| {
+                styles_meta.heading_levels.get(st).copied().or_else(|| {
+                    if styles_meta.demoted_styles.contains(st) {
+                        None
+                    } else {
+                        infer_heading_level_from_name(st)
+                    }
+                })
+            }),
+        };
         let Some(level) = lvl else {
             continue;
         };
@@ -513,10 +690,8 @@ pub fn resolve_document_section_spans(
     styles_xml: Option<&str>,
     index: &DocumentIndex,
 ) -> Vec<ResolvedSectionSpan> {
-    let style_levels = styles_xml
-        .map(parse_styles_heading_levels)
-        .unwrap_or_default();
-    let raw_headings = extract_raw_headings(doc_xml, &style_levels, index);
+    let styles_meta = styles_xml.map(parse_styles_meta).unwrap_or_default();
+    let raw_headings = extract_raw_headings(doc_xml, &styles_meta, index);
     build_resolved_section_spans(&raw_headings, index.paragraphs.len())
 }
 
@@ -941,7 +1116,7 @@ fn compute_stats_internal(
         opts.view
     };
 
-    let raw_headings = extract_raw_headings(doc_xml, &styles_meta.heading_levels, &idx);
+    let raw_headings = extract_raw_headings(doc_xml, &styles_meta, &idx);
     let section_spans = build_resolved_section_spans(&raw_headings, idx.paragraphs.len());
 
     let active_span = match filter.section.as_deref() {
