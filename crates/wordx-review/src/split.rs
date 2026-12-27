@@ -1126,25 +1126,33 @@ fn build_slice_document_xml(
         .iter()
         .position(|s| s.span.start >= end_span.start)
         .or_else(|| sect_slots.len().checked_sub(1));
-    let active_slot = active_idx.map(|i| &sect_slots[i]);
 
     let mut body_buf = String::new();
     for idx in start_child..=end_child {
         let span = children[idx].span;
-        if idx == end_child
-            && let Some(slot) = active_slot
-            && !slot.is_body_trailing
-            && slot.span.start >= span.start
-            && slot.span.end <= span.end
-        {
-            // Strip inline <w:sectPr> from the last child's <w:pPr>; we promote it below.
-            let rel_s = slot.span.start - span.start;
-            let rel_e = slot.span.end - span.start;
-            let raw = &source_doc_xml[span.start..span.end];
-            body_buf.push_str(&raw[..rel_s]);
-            body_buf.push_str(&raw[rel_e..]);
+        let raw = &source_doc_xml[span.start..span.end];
+        let mut child_patches = PatchSet::new();
+        for (slot_idx, slot) in sect_slots.iter().enumerate() {
+            if slot.is_body_trailing || slot.span.start < span.start || slot.span.end > span.end {
+                continue;
+            }
+            let rel_span = ByteSpan {
+                start: slot.span.start - span.start,
+                end: slot.span.end - span.start,
+            };
+            if idx == end_child && Some(slot_idx) == active_idx {
+                child_patches.delete(rel_span);
+            } else if slot_idx > 0 {
+                let effective = build_effective_sect_pr_xml(source_doc_xml, sect_slots, slot_idx);
+                if effective != slot.span.slice(source_doc_xml) {
+                    child_patches.replace(rel_span, effective);
+                }
+            }
+        }
+        if child_patches.is_empty() {
+            body_buf.push_str(raw);
         } else {
-            body_buf.push_str(&source_doc_xml[span.start..span.end]);
+            body_buf.push_str(&child_patches.apply(raw)?);
         }
     }
 
@@ -1608,6 +1616,8 @@ fn repair_cross_boundary_complex_fields(doc_xml: &str) -> Result<String, ReviewE
                             && !p.in_textbox
                     })
                     .or(Some(start_p))
+            } else if start_p.in_textbox {
+                Some(start_p)
             } else {
                 idx.paragraphs
                     .iter()

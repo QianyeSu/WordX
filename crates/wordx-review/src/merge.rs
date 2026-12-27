@@ -1206,7 +1206,7 @@ fn remap_abstract_num_xml(
                     }
                 }
             }
-            "w:pStyle" | "w:styleLink" | "w:numStyleLink" => {
+            "w:pStyle" | "w:rStyle" | "w:styleLink" | "w:numStyleLink" => {
                 for attr in scan_tag_attributes(tag) {
                     if attr.name == "w:val" {
                         let old = unescape_xml_attr_raw(&tag[attr.val_start..attr.val_end]);
@@ -1277,7 +1277,10 @@ fn remap_num_instance_xml(
                     }
                 }
             }
-        } else if matches!(name.as_str(), "w:pStyle" | "w:styleLink" | "w:numStyleLink") {
+        } else if matches!(
+            name.as_str(),
+            "w:pStyle" | "w:rStyle" | "w:styleLink" | "w:numStyleLink"
+        ) {
             for attr in scan_tag_attributes(tag) {
                 if attr.name == "w:val" {
                     let old = unescape_xml_attr_raw(&tag[attr.val_start..attr.val_end]);

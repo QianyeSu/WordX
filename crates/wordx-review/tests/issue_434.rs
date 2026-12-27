@@ -809,3 +809,170 @@ fn merge_switches_relids_revisions_lvloverride_quotes_xmlns_and_self_closing_roo
     let out_fn = base.read_part_string("word/footnotes.xml").unwrap();
     verify_well_formed_xml(&out_fn).unwrap();
 }
+
+#[test]
+fn xref_figure_pairs_drawing_containing_textbox_and_toc_no_duplicate_sectpr() {
+    // 1. Drawing paragraph containing an embedded textbox paragraph must still pair with following caption
+    let fig_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>"#,
+        r#"<w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Axis Label</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>Figure 1: Plot with textbox axis label.</w:t></w:r></w:p>"#,
+        r#"<w:sectPr/></w:body></w:document>"#,
+    );
+    let idx = DocumentIndex::parse(fig_doc).unwrap();
+    let figs = detect_figure_blocks(fig_doc, &idx, FigureScope::Main).unwrap();
+    assert_eq!(figs.len(), 1);
+    assert_eq!(
+        figs[0].drawing_para,
+        Some(0),
+        "caption must pair with drawing paragraph despite nested textbox paragraph"
+    );
+
+    // 2. Multi-paragraph TOC with visible prefix and <w:sectPr> on first para must move sectPr once, not duplicate it
+    let toc_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>Contents: </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p><w:p><w:r><w:t>Old</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Intro</w:t></w:r></w:p>"#,
+        r#"<w:sectPr/></w:body></w:document>"#,
+    );
+    let (toc_out, _) = sync_toc_fields(toc_doc, None).unwrap();
+    verify_well_formed_xml(&toc_out).unwrap();
+    assert_eq!(
+        toc_out
+            .matches(r#"<w:pgSz w:w="11906" w:h="16838"/>"#)
+            .count(),
+        1,
+        "sectPr must not be duplicated across prefix and last TOC para: {toc_out}"
+    );
+}
+
+#[test]
+fn split_repairs_textbox_field_locally_and_inherits_internal_sect_link_to_prev() {
+    // 1. Unbalanced complex field inside a textbox must be closed in its textbox para, not in an unrelated body para
+    let txbx_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Ch 1</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF x </w:instrText></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>Body Tail</w:t></w:r></w:p>"#,
+        r#"<w:sectPr/></w:body></w:document>"#,
+    );
+    let txbx_src = TestPkg::default()
+        .with_str("[Content_Types].xml", MIN_CT)
+        .with_str("word/document.xml", txbx_doc);
+    let (_, txbx_outs) = split_package(
+        &txbx_src,
+        &SplitOptions {
+            by: Some(SplitByKind::Heading1),
+            ranges: None,
+            prefix: "tb".to_string(),
+        },
+        || Ok(txbx_src.clone()),
+    )
+    .unwrap();
+    let d0 = txbx_outs[0]
+        .package
+        .read_part_string("word/document.xml")
+        .unwrap();
+    let d0_idx = DocumentIndex::parse(&d0).unwrap();
+    assert!(
+        d0_idx.orphan_fld_chars.is_empty() && d0_idx.fields.iter().all(|f| f.balanced),
+        "textbox field must be balanced without emitting stray body orphan: orphans={:?}, fields={:?}, xml={d0}",
+        d0_idx.orphan_fld_chars,
+        d0_idx.fields
+    );
+
+    // 2. Multi-section Slice 2 whose internal sectPr uses Link-to-Previous must inherit header1 from Slice 1
+    let ms_doc = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Ch 1</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>"#,
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Ch 2</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>"#,
+        r#"<w:p><w:r><w:t>Sec 3 text</w:t></w:r></w:p>"#,
+        r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdH2"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let ms_rels = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        r#"<Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        r#"<Relationship Id="rIdH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+        r#"</Relationships>"#,
+    );
+    let ms_src = TestPkg::default()
+        .with_str("[Content_Types].xml", MIN_CT)
+        .with_str("word/document.xml", ms_doc)
+        .with_str("word/_rels/document.xml.rels", ms_rels)
+        .with_str("word/header1.xml", r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:hdr>"#)
+        .with_str("word/header2.xml", r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:hdr>"#);
+    let (_, ms_outs) = split_package(
+        &ms_src,
+        &SplitOptions {
+            by: Some(SplitByKind::Heading1),
+            ranges: None,
+            prefix: "ms".to_string(),
+        },
+        || Ok(ms_src.clone()),
+    )
+    .unwrap();
+    assert_eq!(ms_outs.len(), 2);
+    assert!(
+        ms_outs[1].package.has_part("word/header1.xml"),
+        "Slice 2 internal section inherits header1 via Link-to-Previous"
+    );
+    let ms_d1 = ms_outs[1]
+        .package
+        .read_part_string("word/document.xml")
+        .unwrap();
+    assert!(
+        ms_d1.contains(r#"<w:headerReference w:type="default" r:id="rIdH1"/>"#),
+        "internal sectPr must inherit rIdH1: {ms_d1}"
+    );
+}
+
+#[test]
+fn merge_remaps_rstyle_inside_abstract_num_and_lvl_override() {
+    let base_doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Base</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+    let base_styles = r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="character" w:styleId="NumChar"><w:name w:val="NumChar"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"#;
+
+    let part_doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr><w:r><w:t>Item</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+    let part_styles = r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="character" w:styleId="NumChar"><w:name w:val="NumChar"/><w:rPr><w:i/></w:rPr></w:style></w:styles>"#;
+    let part_num = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:rPr><w:rStyle w:val="NumChar"/></w:rPr></w:lvl></w:abstractNum>"#,
+        r#"<w:num w:numId="5"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"><w:rPr><w:rStyle w:val="NumChar"/></w:rPr></w:lvl></w:lvlOverride></w:num>"#,
+        r#"</w:numbering>"#,
+    );
+
+    let mut base = TestPkg::default()
+        .with_str("[Content_Types].xml", MIN_CT)
+        .with_str("word/document.xml", base_doc)
+        .with_str("word/styles.xml", base_styles);
+    let part = TestPkg::default()
+        .with_str("[Content_Types].xml", MIN_CT)
+        .with_str("word/document.xml", part_doc)
+        .with_str("word/styles.xml", part_styles)
+        .with_str("word/numbering.xml", part_num);
+
+    merge_packages(
+        &mut base,
+        &[&part],
+        &MergeOptions {
+            break_kind: MergeBreakKind::None,
+            preserve_styles: true,
+        },
+    )
+    .unwrap();
+
+    let out_num = base.read_part_string("word/numbering.xml").unwrap();
+    assert_eq!(
+        out_num.matches(r#"w:val="NumChar_m1""#).count(),
+        2,
+        "both abstractNum and lvlOverride rStyle must remap to NumChar_m1: {out_num}"
+    );
+}

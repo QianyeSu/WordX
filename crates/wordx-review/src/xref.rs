@@ -1411,29 +1411,58 @@ pub fn detect_figure_blocks_with_opts(
         });
     }
 
+    let next_after_para = |p_idx: usize| -> usize {
+        let p_span = index.paragraphs[p_idx].span;
+        let mut next = p_idx + 1;
+        while next < index.paragraphs.len()
+            && index.paragraphs[next].in_textbox
+            && index.paragraphs[next].span.start >= p_span.start
+            && index.paragraphs[next].span.end <= p_span.end
+        {
+            next += 1;
+        }
+        next
+    };
+
     let find_drawing = |p_idx: usize, claimed_d: &HashSet<usize>, claimed_c: &HashSet<usize>| {
         let cap_span = index.paragraphs[p_idx].span;
-        if p_idx > 0
-            && !claimed_d.contains(&(p_idx - 1))
-            && !claimed_c.contains(&(p_idx - 1))
-            && index.paragraphs[p_idx - 1].has_drawings
-            && index.paragraphs[p_idx - 1].final_text.trim().is_empty()
-            && !index.paragraphs[p_idx - 1].in_table
-            && !index.paragraphs[p_idx - 1].in_textbox
-            && same_sdt_container(&sdt_contents, cap_span, index.paragraphs[p_idx - 1].span)
-        {
-            return Some(p_idx - 1);
+        if let Some(dp) = (0..p_idx).rev().find(|&i| !index.paragraphs[i].in_textbox) {
+            let dp_span = index.paragraphs[dp].span;
+            let skipped_only_inside_dp = ((dp + 1)..p_idx).all(|i| {
+                index.paragraphs[i].in_textbox
+                    && index.paragraphs[i].span.start >= dp_span.start
+                    && index.paragraphs[i].span.end <= dp_span.end
+            });
+            if skipped_only_inside_dp
+                && !claimed_d.contains(&dp)
+                && !claimed_c.contains(&dp)
+                && index.paragraphs[dp].has_drawings
+                && index.paragraphs[dp].final_text.trim().is_empty()
+                && !index.paragraphs[dp].in_table
+                && !index.paragraphs[dp].in_textbox
+                && !index
+                    .tables
+                    .iter()
+                    .any(|t| t.span.start >= dp_span.end && t.span.end <= cap_span.start)
+                && same_sdt_container(&sdt_contents, cap_span, dp_span)
+            {
+                return Some(dp);
+            }
         }
-        if p_idx + 1 < index.paragraphs.len()
-            && !claimed_d.contains(&(p_idx + 1))
-            && !claimed_c.contains(&(p_idx + 1))
-            && index.paragraphs[p_idx + 1].has_drawings
-            && index.paragraphs[p_idx + 1].final_text.trim().is_empty()
-            && !index.paragraphs[p_idx + 1].in_table
-            && !index.paragraphs[p_idx + 1].in_textbox
-            && same_sdt_container(&sdt_contents, cap_span, index.paragraphs[p_idx + 1].span)
+        let next = next_after_para(p_idx);
+        if next < index.paragraphs.len()
+            && !claimed_d.contains(&next)
+            && !claimed_c.contains(&next)
+            && index.paragraphs[next].has_drawings
+            && index.paragraphs[next].final_text.trim().is_empty()
+            && !index.paragraphs[next].in_table
+            && !index.paragraphs[next].in_textbox
+            && !index.tables.iter().any(|t| {
+                t.span.start >= cap_span.end && t.span.end <= index.paragraphs[next].span.start
+            })
+            && same_sdt_container(&sdt_contents, cap_span, index.paragraphs[next].span)
         {
-            return Some(p_idx + 1);
+            return Some(next);
         }
         None
     };
@@ -1449,18 +1478,19 @@ pub fn detect_figure_blocks_with_opts(
         }
         let drawing_para = find_drawing(c.p_idx, &claimed_drawing_paras, &claimed_caption_paras);
         let mut secondary_caption_para = None;
-        if c.p_idx + 1 < index.paragraphs.len()
-            && !claimed_drawing_paras.contains(&(c.p_idx + 1))
-            && !index.paragraphs[c.p_idx + 1].has_drawings
-            && !index.paragraphs[c.p_idx + 1].in_table
-            && !index.paragraphs[c.p_idx + 1].in_textbox
+        let next_p = next_after_para(c.p_idx);
+        if next_p < index.paragraphs.len()
+            && !claimed_drawing_paras.contains(&next_p)
+            && !index.paragraphs[next_p].has_drawings
+            && !index.paragraphs[next_p].in_table
+            && !index.paragraphs[next_p].in_textbox
             && same_sdt_container(
                 &sdt_contents,
                 index.paragraphs[c.p_idx].span,
-                index.paragraphs[c.p_idx + 1].span,
+                index.paragraphs[next_p].span,
             )
         {
-            let next_trimmed = index.paragraphs[c.p_idx + 1].final_text.trim();
+            let next_trimmed = index.paragraphs[next_p].final_text.trim();
             if let Some((n_extra, n_core, n_s, n_key, n_after)) =
                 parse_figure_caption_key(&cap_re, next_trimmed)
             {
@@ -1470,8 +1500,8 @@ pub fn detect_figure_blocks_with_opts(
                     && next_is_cn != c.is_chinese
                     && is_caption_tail_valid(&next_trimmed[n_after..], next_is_cn, false, true)
                 {
-                    secondary_caption_para = Some(c.p_idx + 1);
-                    claimed_caption_paras.insert(c.p_idx + 1);
+                    secondary_caption_para = Some(next_p);
+                    claimed_caption_paras.insert(next_p);
                 }
             }
         }
@@ -5724,8 +5754,10 @@ pub fn sync_toc_fields_with_opts(
         let suffix_scan = scan_toc_suffix_slice(suffix_slice);
 
         let mut trailing_sects = extract_direct_ppr_sect_prs(p_end.span.slice(doc_xml));
+        let mut sect_from_p_start = false;
         if trailing_sects.is_empty() && sp_idx != ep_idx {
             trailing_sects = extract_direct_ppr_sect_prs(p_start.span.slice(doc_xml));
+            sect_from_p_start = !trailing_sects.is_empty();
         }
         let trailing_sect_joined = if trailing_sects.is_empty() {
             None
@@ -5843,7 +5875,10 @@ pub fn sync_toc_fields_with_opts(
                 end: span_end,
             };
             if replacement != span.slice(doc_xml) {
-                if prefix_scan.has_visible && !suffix_scan.has_visible && sp_idx == ep_idx {
+                if prefix_scan.has_visible
+                    && !suffix_scan.has_visible
+                    && (sp_idx == ep_idx || sect_from_p_start)
+                {
                     for s_sp in collect_direct_ppr_sect_pr_spans(prefix_slice) {
                         patches.delete(ByteSpan {
                             start: p_start.span.start + s_sp.start,
@@ -9716,7 +9751,16 @@ pub fn sync_front_matter_paragraphs(
                 target_text_before: Some(extra_tp.text.clone()),
             });
         } else {
-            state.patches.delete(extra_tp.span);
+            let sect_prs = extract_direct_ppr_sect_prs(extra_tp.span.slice(target_doc_xml));
+            if sect_prs.is_empty() {
+                state.patches.delete(extra_tp.span);
+            } else {
+                let kept_breaks: String = sect_prs
+                    .into_iter()
+                    .map(|s| format!("<w:p><w:pPr>{s}</w:pPr></w:p>"))
+                    .collect();
+                state.patches.replace(extra_tp.span, kept_breaks);
+            }
             state.removed_count += 1;
             state.diffs.push(FrontMatterDiffItem {
                 role: FrontMatterRole::Affiliation,
