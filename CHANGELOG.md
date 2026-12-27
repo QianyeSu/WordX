@@ -5,6 +5,51 @@ All notable changes to WordX are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- Support `--part all` across `wordx read` and MCP `wordx_read` for unified multi-story reading across `document.xml`, headers, footers, footnotes, endnotes, and comments with per-item `part` tags ([#413](https://github.com/QianyeSu/WordX/issues/413), [#419](https://github.com/QianyeSu/WordX/pull/419)).
+- Add split MCP sandbox directory flags (`--allow-read-dir`, `--allow-write-dir`) and session default `--author` to `wordx mcp` ([#414](https://github.com/QianyeSu/WordX/issues/414), [#416](https://github.com/QianyeSu/WordX/pull/416)).
+- Add structural invariants (`[STRUCT-TC-NO-P]` trailing table-cell `<w:p>`, `[STRUCT-DELTEXT]` `<w:t>`/`<w:delText>` placement, `[FLD-UNBALANCED]` `<w:fldChar>` depth), `[PKG-CASE-COLLISION]` case-colliding ZIP entry checks, `[MEDIA-MAGIC]` media signature verification, and OLE2 `EncryptedPackage` detection to `wordx validate` and `wordx-pkg` ([#412](https://github.com/QianyeSu/WordX/issues/412), [#417](https://github.com/QianyeSu/WordX/pull/417)).
+
+### Security
+- Block remote CSL SSRF redirects/private targets, enforce `--no-overwrite` policy in MCP tools, and sandbox dependent-parent style resolution ([#390](https://github.com/QianyeSu/WordX/issues/390), [#403](https://github.com/QianyeSu/WordX/pull/403)).
+- Escape ASCII C0/C1/DEL control characters, line/paragraph separators, Unicode Bidi controls, and Unicode tag characters in human-readable CLI output ([#415](https://github.com/QianyeSu/WordX/issues/415), [#418](https://github.com/QianyeSu/WordX/pull/418)).
+- Harden `sanitize`, `%23` hyperlink target resolution, `outlineLvl=9`, and Markdown security/XML handling ([#430](https://github.com/QianyeSu/WordX/issues/430), [#450](https://github.com/QianyeSu/WordX/pull/450)).
+
+### Changed
+- Promote `--no-backup` to a global `Cli` flag accepted across all subcommands ([#399](https://github.com/QianyeSu/WordX/issues/399), [#408](https://github.com/QianyeSu/WordX/pull/408)).
+- Enforce workspace safety lints (`unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`), Clippy Tier 1/2 across OS targets, and CI guardrails ([#388](https://github.com/QianyeSu/WordX/issues/388), [#389](https://github.com/QianyeSu/WordX/pull/389)).
+
+### Fixed
+- Resolve `validate`, `read --part all`, terminal escaping, `--dry-run --diff`, `--if-match`, style import no-op, cross-part figure replace, and CLI wrapper edge cases ([#438](https://github.com/QianyeSu/WordX/issues/438), [#457](https://github.com/QianyeSu/WordX/pull/457)).
+- Fix schema element ordering, revision guards, `toc-styles` level bounds, and metadata/`--dry-run` handling in `wordx-review` ([#435](https://github.com/QianyeSu/WordX/issues/435), [#456](https://github.com/QianyeSu/WordX/pull/456)).
+- Resolve MCP sandbox lexical path checks, untrusted fence escaping, tool schema mismatches, `read --part all` cache reuse, and tool dispatch bugs ([#437](https://github.com/QianyeSu/WordX/issues/437), [#455](https://github.com/QianyeSu/WordX/pull/455)).
+- Fix `xref`, `split`, and `merge` edge cases including textbox drawing/field re-anchoring, multi-section links, and numbering `rStyle` handling ([#434](https://github.com/QianyeSu/WordX/issues/434), [#454](https://github.com/QianyeSu/WordX/pull/454)).
+- Fix `layout` (`landscape` `sectPr` reuse), `edit`, `edit_split`, `track`, `rich`, `textbox`, and `diff` edge cases ([#432](https://github.com/QianyeSu/WordX/issues/432), [#453](https://github.com/QianyeSu/WordX/pull/453)).
+- Fix XML integrity and edge-case bugs across `table_edit`, `sdt` (checkbox targeting and structural SDT guards), `template`, `chart` (sheet unquoting), and `figure` ([#452](https://github.com/QianyeSu/WordX/pull/452)).
+- Harden Track Changes accept/reject span coalescing, property change handling, attribute unescaping, comments, `merge_feedback`, notes, and bookmarks ([#431](https://github.com/QianyeSu/WordX/issues/431), [#451](https://github.com/QianyeSu/WordX/pull/451)).
+- Harden `wordx-bridge` XML stripping, child-tree timeouts, lock-file rules, and Word document locate/cleanup behavior ([#449](https://github.com/QianyeSu/WordX/pull/449)).
+- Harden BibTeX/RIS parsers, `docProps/custom.xml` (`xmlns:vt`), Word bibliography sources, CSL engine/styles, and Zotero DB/import ([#429](https://github.com/QianyeSu/WordX/issues/429), [#448](https://github.com/QianyeSu/WordX/pull/448)).
+- Harden citation `unlink`, `repair` (`moveFrom`/`moveTo` guards), `upgrade`, `itemdata_sync`, and EndNote revision guards ([#427](https://github.com/QianyeSu/WordX/issues/427), [#447](https://github.com/QianyeSu/WordX/pull/447)).
+- Harden Mendeley SDT parsing, revision/textbox XML scoping, `ADDIN` keyword boundaries, and finding attribution ([#428](https://github.com/QianyeSu/WordX/issues/428), [#446](https://github.com/QianyeSu/WordX/pull/446)).
+- Isolate revision/fallback scopes in `bib_sync`, fix textbox cleanup, preserve markers, guard explicit merges, and use Unicode uppercase ([#426](https://github.com/QianyeSu/WordX/issues/426), [#445](https://github.com/QianyeSu/WordX/pull/445)).
+- Isolate nested runs/fields/textboxes, decode XML entities/CDATA/UTF-16, scope `fldData`, and align streaming index parity in `wordx-span` ([#444](https://github.com/QianyeSu/WordX/pull/444)).
+- Resolve table, style, settings, patch, ignorable `xmlns:dirty`/empty `xmlns`, and run bugs in `wordx-span` ([#424](https://github.com/QianyeSu/WordX/issues/424), [#443](https://github.com/QianyeSu/WordX/pull/443)).
+- Isolate container `ins_wrapper`, add SDT/field/inline barriers, and fix single-run `fldChar`, CDATA, entity, and UTF-8 boundary handling in `wordx-span` ([#442](https://github.com/QianyeSu/WordX/pull/442)).
+- Harden ZIP directory/SFX/ZIP64/`0x7075`/OLE2 CFB parsing and atomic backup ordering in `wordx-pkg` ([#420](https://github.com/QianyeSu/WordX/issues/420), [#439](https://github.com/QianyeSu/WordX/pull/439)).
+- Harden scaffold XML, numeric character reference decoding, and template element ordering in `wordx-pkg` ([#440](https://github.com/QianyeSu/WordX/pull/440)).
+- Fix OMML n-ary bracket depth, prime/scripted bases, `ST_OnOff` flags, and empty `matrix`/`eqArr` handling ([#425](https://github.com/QianyeSu/WordX/issues/425), [#441](https://github.com/QianyeSu/WordX/pull/441)).
+- Subtract `w:gutter`, report `eastAsia`/`cs` fonts, guard `*PrChange`, and preserve math/figure elements in `--diff` ([#398](https://github.com/QianyeSu/WordX/issues/398), [#411](https://github.com/QianyeSu/WordX/pull/411)).
+- Use depth-aware body-end `sectPr` lookup across `wordx-span`, `wordx-pkg`, `wordx-review`, and CLI ([#394](https://github.com/QianyeSu/WordX/issues/394), [#410](https://github.com/QianyeSu/WordX/pull/410)).
+- Fix `CT_PPr`/`CT_RPr` child ordering and depth-aware `rPr`/anchor preservation ([#397](https://github.com/QianyeSu/WordX/issues/397), [#409](https://github.com/QianyeSu/WordX/pull/409)).
+- Guard `delete-para` and strip cloned `sectPr`/`pPrChange` from copied `pPr` elements ([#392](https://github.com/QianyeSu/WordX/issues/392), [#407](https://github.com/QianyeSu/WordX/pull/407)).
+- Fix paired markers, `pPr` tab parity, and XML-aware `snapToGrid`/`rPr` patching ([#400](https://github.com/QianyeSu/WordX/issues/400), [#406](https://github.com/QianyeSu/WordX/pull/406)).
+- Merge `pPr`/`rPr` in place, fix `CT_Style` child rank, and track paired `w:pStyle` ([#405](https://github.com/QianyeSu/WordX/pull/405)).
+- Collapse Word Find range/selection to start and scope `locate` queries on desktop bridges ([#396](https://github.com/QianyeSu/WordX/issues/396), [#404](https://github.com/QianyeSu/WordX/pull/404)).
+- Handle nested `<w:ins>` stacks and `*PrChange`/`mc:Fallback` guards in `wordx-span` and `wordx-review` ([#395](https://github.com/QianyeSu/WordX/issues/395), [#402](https://github.com/QianyeSu/WordX/pull/402)).
+- Merge note relationships, prescan bookmarks, reassemble split fields, and scan note/header-footer usage in `merge` ([#391](https://github.com/QianyeSu/WordX/issues/391), [#401](https://github.com/QianyeSu/WordX/pull/401)).
+
 ## [0.1.9] - 2026-12-17
 
 ### Added
@@ -54,6 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 For releases prior to `v0.1.7` (`v0.1.0`–`v0.1.6`), see [GitHub Releases](https://github.com/QianyeSu/WordX/releases).
 
+[0.2.0]: https://github.com/QianyeSu/WordX/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/QianyeSu/WordX/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/QianyeSu/WordX/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/QianyeSu/WordX/compare/v0.1.6...v0.1.7

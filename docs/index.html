@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WordX v0.1.9 — Pure-Rust Surgical OOXML Engine</title>
+  <title>WordX v0.2.0 — Pure-Rust Surgical OOXML Engine</title>
   <meta name="description" content="WordX: surgical UTF-8 byte-span OOXML (.docx) CLI and sandboxed 50-tool MCP server built in pure Rust for academic manuscripts and AI agents." />
   <link rel="icon" type="image/svg+xml" href="assets/wordx-tile-icon.svg" />
 
@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=0.1.9" />
+  <link rel="stylesheet" href="styles.css?v=0.2.0" />
   <script>
     (function () {
       try {
@@ -63,11 +63,11 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.wordx">01 / WORDX</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.wordxMeta">PURE RUST · OOXML BYTE-SPAN · V0.1.9</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.wordxMeta">PURE RUST · OOXML BYTE-SPAN · V0.2.0</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img class="hero-emblem" src="assets/wordx-logo.svg?v=0.1.9" alt="WordX cobalt emblem" width="128" height="128" />
+          <img class="hero-emblem" src="assets/wordx-logo.svg?v=0.2.0" alt="WordX cobalt emblem" width="128" height="128" />
 
           <div class="hero-tag">
             <span class="hero-tag__name">Word<span class="hero-tag__accent">X</span></span>
@@ -139,32 +139,32 @@
             <div class="hairline-cell">
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">OOXML Byte-Span Surgery</h3>
-              <p class="cell-desc" data-i18n="hl.c1Desc">Indexes UTF-8 byte offsets across body, headers, footers, and notes; supports targeted <code>wordx read --para</code> slicing while skipping textbox Fallback duplicates and stray heading layout inheritance.</p>
+              <p class="cell-desc" data-i18n="hl.c1Desc">Hardened across all 7 pure-Rust crates (<code>pkg</code>, <code>span</code>, <code>omml</code>, <code>cite</code>, <code>review</code>, <code>bridge</code>, <code>cli</code>); supports <code>wordx read --part all</code> and <code>search --part all</code> multi-story slicing with depth-aware revision barriers.</p>
             </div>
             <div class="hairline-cell">
               <span class="cell-num hud-label">02</span>
-              <h3 class="cell-title" data-i18n="hl.c2Title">Native OMML Math</h3>
-              <p class="cell-desc" data-i18n="hl.c2Desc">Compiles inline and display LaTeX into editable Word <code>&lt;m:oMath&gt;</code> fractions, delimiters, and right-aligned <code>#(n)</code> equations with native <code>Cambria Math</code> font validation.</p>
+              <h3 class="cell-title" data-i18n="hl.c2Title">Native OMML Math &amp; TOC</h3>
+              <p class="cell-desc" data-i18n="hl.c2Desc">Compiles inline and display LaTeX into editable Word <code>&lt;m:oMath&gt;</code> fractions, n-ary brackets, and <code>#(n)</code> equations with <code>Cambria Math</code> validation, plus <code>format toc-styles --levels</code> hardening.</p>
             </div>
             <div class="hairline-cell">
               <span class="cell-num hud-label">03</span>
               <h3 class="cell-title" data-i18n="hl.c3Title">Offline Zotero &amp; Bilingual CJK Audit</h3>
-              <p class="cell-desc" data-i18n="hl.c3Desc">Reads <code>zotero.sqlite</code> strictly read-only, audits DB URI drift (<code>--check-db-uri-drift</code>), syncs CSL-JSON via <code>cite sync-itemdata</code>, and supports bilingual GB/T 7714 <code>--author-case title</code> &amp; <code>bib-style --keep-next-bilingual</code>.</p>
+              <p class="cell-desc" data-i18n="hl.c3Desc">Reads <code>zotero.sqlite</code> read-only with hardened BibTeX/RIS &amp; CSL parsers, audits URI drift (<code>--check-db-uri-drift</code>), syncs via <code>cite sync-itemdata</code>, and supports GB/T 7714 <code>--author-case title</code> &amp; <code>--keep-next-bilingual</code>.</p>
             </div>
             <div class="hairline-cell">
               <span class="cell-num hud-label">04</span>
               <h3 class="cell-title" data-i18n="hl.c4Title">Bilingual Thesis Cross-Refs</h3>
-              <p class="cell-desc" data-i18n="hl.c4Desc">Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via native <code>SEQ</code>/<code>REF \h</code> fields with quiet-open cached sync.</p>
+              <p class="cell-desc" data-i18n="hl.c4Desc">Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via native <code>SEQ</code>/<code>REF \h</code> fields, split-field reassembly, and quiet-open cached sync.</p>
             </div>
             <div class="hairline-cell">
               <span class="cell-num hud-label">05</span>
-              <h3 class="cell-title" data-i18n="hl.c5Title">Sandboxed 50-Tool MCP Server</h3>
-              <p class="cell-desc" data-i18n="hl.c5Desc">Exposes 50 stdio JSON-RPC 2.0 tools confined to <code>--allow-dir</code> roots with <code>--toolset</code> scoping, <code>--read-only</code> audits, and <code>--untrusted-fence</code> prompt-injection isolation.</p>
+              <h3 class="cell-title" data-i18n="hl.c5Title">Split-Root 50-Tool MCP Server</h3>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Exposes 50 stdio JSON-RPC 2.0 tools with split <code>--allow-read-dir</code> / <code>--allow-write-dir</code> roots, session <code>--author</code>, <code>--toolset</code> scoping, <code>--read-only</code> audits, and <code>--untrusted-fence</code> isolation.</p>
             </div>
             <div class="hairline-cell">
               <span class="cell-num hud-label">06</span>
-              <h3 class="cell-title" data-i18n="hl.c6Title">Zero-SSD Saves &amp; Mojibake Hygiene</h3>
-              <p class="cell-desc" data-i18n="hl.c6Desc">Passthrough ZIP media copy, SHA-256 <code>--if-match</code> locks, clean <code>--word-sync</code> (skipping unmodified saves), <code>FONT_MOJIBAKE</code> CJK repair (<code>--replace-font</code>), and <code>format fonts --clean-unused</code>.</p>
+              <h3 class="cell-title" data-i18n="hl.c6Title">Validation, Hygiene &amp; Terminal Safety</h3>
+              <p class="cell-desc" data-i18n="hl.c6Desc"><code>wordx validate</code> checks structural OOXML invariants, ZIP case collisions, media magic bytes, and OLE2 <code>EncryptedPackage</code>; escapes C0/C1 &amp; Unicode Bidi output, adds global <code>--no-backup</code>, and repairs <code>FONT_MOJIBAKE</code>.</p>
             </div>
           </div>
         </div>
@@ -186,7 +186,7 @@
         <div class="section-body">
           <div class="section-head">
             <h2 class="display-title" data-i18n="arch.title">How bytes flow <span class="accent">untouched.</span></h2>
-            <p class="section-lead" data-i18n="arch.lead">Every mutation passes strict root, schema, and citation JSON gates before atomic replacement.</p>
+            <p class="section-lead" data-i18n="arch.lead">Hardened across pkg, span, omml, cite, review, bridge, and cli/mcp—every mutation passes root, schema, ZIP, and citation JSON gates before atomic replacement.</p>
           </div>
 
           <div class="plates-stack">
@@ -230,16 +230,16 @@
         <div class="section-body">
           <div class="section-head">
             <h2 class="display-title" data-i18n="ref.title">Four workflows, <span class="accent">one binary.</span></h2>
-            <p class="section-lead" data-i18n="ref.lead">Copy-ready v0.1.9 commands across surgical paragraph slicing, MCP sandboxing, bilingual Zotero sync, and font/redline hygiene.</p>
+            <p class="section-lead" data-i18n="ref.lead">Copy-ready v0.2.0 commands across multi-story reading, split-root MCP sandboxing, bilingual Zotero sync, and structural validation/format hygiene.</p>
           </div>
 
           <div class="code-shell">
             <div class="code-tabs-bar">
               <div class="code-tabs" role="tablist" aria-label="Reference workflow examples">
-                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="cli" data-i18n="tab.cli">CLI &amp; --para Read</button>
+                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="cli" data-i18n="tab.cli">CLI &amp; --part all</button>
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="mcp" data-i18n="tab.mcp">MCP Sandbox</button>
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="zotero" data-i18n="tab.zotero">Zotero &amp; CJK Bilingual</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="redline" data-i18n="tab.redline">Redline &amp; Format Fix</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="redline" data-i18n="tab.redline">Validate &amp; Format Fix</button>
               </div>
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
             </div>
@@ -306,7 +306,7 @@
               <thead>
                 <tr>
                   <th class="hud-label" data-i18n="cmp.colFeature">Capability</th>
-                  <th class="hud-label col-wordx">WordX v0.1.9</th>
+                  <th class="hud-label col-wordx">WordX v0.2.0</th>
                   <th class="hud-label">python-docx</th>
                   <th class="hud-label">Office-Word-MCP</th>
                   <th class="hud-label">word-mcp-live</th>
@@ -394,8 +394,9 @@
                 <pre class="install-alt__pre"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
 cargo install --git https://github.com/QianyeSu/WordX \
   wordx-cli
-wordx mcp --allow-dir ./manuscripts \
-  --toolset core,cite --untrusted-fence</code></pre>
+wordx mcp --allow-read-dir ./refs \
+  --allow-write-dir ./manuscripts \
+  --author "Reviewer" --toolset core,cite --untrusted-fence</code></pre>
               </div>
             </div>
 
@@ -439,7 +440,7 @@ wordx mcp --allow-dir ./manuscripts \
       <div class="footer-inner">
         <div class="footer-brand">
           <img src="assets/wordx-tile-icon.svg" alt="WordX icon" width="20" height="20" />
-          <span class="hud-label" data-i18n="foot.copy">WORDX V0.1.9 · MIT OR APACHE-2.0 · PURE-RUST OOXML</span>
+          <span class="hud-label" data-i18n="foot.copy">WORDX V0.2.0 · MIT OR APACHE-2.0 · PURE-RUST OOXML</span>
         </div>
         <div class="footer-links hud-label">
           <a href="https://wordx.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
@@ -476,6 +477,6 @@ wordx mcp --allow-dir ./manuscripts \
     </div>
   </div>
 
-  <script src="app.js?v=0.1.9"></script>
+  <script src="app.js?v=0.2.0"></script>
 </body>
 </html>
