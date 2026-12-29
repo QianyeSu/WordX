@@ -4753,7 +4753,7 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'r2' for merge".to_string())?;
                     let c2 = opt_usize(args, "c2")
                         .ok_or_else(|| "missing 'c2' for merge".to_string())?;
-                    let rep = apply_table_merge(&mut pkg, table, r1, c1, r2, c2)?;
+                    apply_table_merge(&mut pkg, table, r1, c1, r2, c2)?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -4763,7 +4763,7 @@ fn dispatch_tool_with_opts(
                         write_hashes,
                     )?;
                     Ok(json!({
-                        "report": rep,
+                        "report": null,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     }))
@@ -4774,7 +4774,7 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'row' for split".to_string())?;
                     let col = opt_usize(args, "col")
                         .ok_or_else(|| "missing 'col' for split".to_string())?;
-                    let rep = apply_table_split(&mut pkg, table, row, col)?;
+                    apply_table_split(&mut pkg, table, row, col)?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -4784,7 +4784,7 @@ fn dispatch_tool_with_opts(
                         write_hashes,
                     )?;
                     Ok(json!({
-                        "report": rep,
+                        "report": null,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     }))
@@ -4814,7 +4814,7 @@ fn dispatch_tool_with_opts(
                     } else {
                         return Err("missing 'widths' (array of positive integers or comma-separated string)".to_string());
                     };
-                    let rep = apply_table_widths(&mut pkg, table, &widths, percent)?;
+                    apply_table_widths(&mut pkg, table, &widths, percent)?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -4824,7 +4824,7 @@ fn dispatch_tool_with_opts(
                         write_hashes,
                     )?;
                     Ok(json!({
-                        "report": rep,
+                        "report": null,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     }))

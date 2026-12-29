@@ -4803,13 +4803,13 @@ fn check_format_numbering_and_layout_rules(
                     } else {
                         eff_sid
                             .and_then(crate::stats::infer_heading_level_from_name)
-                            .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+                            .map(|lvl| lvl.saturating_sub(1))
                             .or_else(|| {
                                 style_eff
                                     .as_ref()
                                     .and_then(|s| s.name.as_deref())
                                     .and_then(crate::stats::infer_heading_level_from_name)
-                                    .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+                                    .map(|lvl| lvl.saturating_sub(1))
                             })
                     }
                 })

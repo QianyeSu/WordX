@@ -4024,20 +4024,10 @@ pub fn link_equation_xrefs_with_opts(
                     continue;
                 }
 
-                let open_p = caps.get(3).map(|m| m.as_str()).unwrap_or("");
                 let raw_id = id_m.as_str();
                 let suffix = caps.get(5).map(|m| m.as_str()).unwrap_or("");
 
-                // Check compound after: allow "(1)" closing paren before checking range
-                let check_end = if !open_p.is_empty()
-                    && !suffix.is_empty()
-                    && suffix.chars().all(|c| c != ')' && c != '）')
-                {
-                    full.end()
-                } else {
-                    full.end()
-                };
-                if compound_after_re.is_match(&hay[check_end..]) {
+                if compound_after_re.is_match(&hay[full.end()..]) {
                     continue;
                 }
 
