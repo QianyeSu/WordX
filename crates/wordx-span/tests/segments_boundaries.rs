@@ -1,6 +1,7 @@
 use wordx_span::{
     BarrierKind, ByteSpan, DocumentIndex, SpanError, extract_editable_clusters,
-    extract_editable_clusters_with_opts, extract_protected_barriers_with_opts,
+    extract_editable_clusters_with_context, extract_editable_clusters_with_opts,
+    extract_protected_barriers_with_context, extract_protected_barriers_with_opts,
 };
 
 fn wrap_doc(body_inner: &str) -> String {
@@ -522,4 +523,100 @@ fn citation_tag_inside_deleted_nested_sdt_does_not_taint_outer_editable_sdt() {
     assert_barriers_strict_and_disjoint(&doc, &c, &b);
     assert_eq!(b.len(), 3);
     assert_eq!(b[1].kind, BarrierKind::Other);
+}
+
+#[test]
+fn indexed_context_extraction_matches_stateless_across_multi_paragraph_fields_and_scopes() {
+    let doc = wrap_doc(concat!(
+        // p0: fldChar inside pPr, del, moveFrom, and mc:Fallback must be ignored;
+        // then begins an outer field spanning multiple paragraphs.
+        r#"<w:p>"#,
+        r#"<w:pPr><w:rPr><w:fldChar w:fldCharType="begin"/></w:rPr></w:pPr>"#,
+        r#"<w:del w:id="1" w:author="A"><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:del>"#,
+        r#"<w:moveFrom w:id="2" w:author="A"><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:moveFrom>"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="wps"><w:r><w:t>Start </w:t></w:r></mc:Choice>"#,
+        r#"<mc:Fallback><w:r><w:fldChar w:fldCharType="begin"/></w:r></mc:Fallback></mc:AlternateContent>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Entry 1</w:t></w:r>"#,
+        r#"</w:p>"#,
+        // p1: inside outer field, opens nested field and embeds a textbox with its own field
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGEREF _Toc1 </w:instrText></w:r>"#,
+        r#"<w:r><w:drawing><w:txbxContent>"#,
+        r#"<w:p><w:r><w:t>BoxBefore</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>BoxInside</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> BoxAfter</w:t></w:r></w:p>"#,
+        r#"</w:txbxContent></w:drawing></w:r>"#,
+        r#"</w:p>"#,
+        // p2: closes inner field and outer field, then resumes editable text
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>12</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"<w:r><w:t>Resume</w:t></w:r>"#,
+        r#"</w:p>"#,
+    ));
+
+    let idx = DocumentIndex::parse(&doc).unwrap();
+    assert_eq!(idx.paragraphs.len(), 5);
+
+    // Non-sequential lookup order verifies O(log K) binary search independence from iteration order.
+    for p_idx in [4usize, 2, 0, 3, 1] {
+        let para = &idx.paragraphs[p_idx];
+        let incoming = idx.incoming_complex_fields(para.span.start);
+        for include_sdt in [false, true] {
+            let c_stateless =
+                extract_editable_clusters_with_opts(&doc, para.span, include_sdt).unwrap();
+            let c_indexed =
+                extract_editable_clusters_with_context(&doc, para.span, include_sdt, incoming)
+                    .unwrap();
+            assert_eq!(
+                c_indexed
+                    .iter()
+                    .map(|c| c.combined_text.as_str())
+                    .collect::<Vec<_>>(),
+                c_stateless
+                    .iter()
+                    .map(|c| c.combined_text.as_str())
+                    .collect::<Vec<_>>(),
+                "cluster mismatch at p{p_idx}"
+            );
+
+            let b_stateless =
+                extract_protected_barriers_with_opts(&doc, para.span, include_sdt).unwrap();
+            let b_indexed =
+                extract_protected_barriers_with_context(&doc, para.span, include_sdt, incoming)
+                    .unwrap();
+            assert_eq!(b_indexed, b_stateless, "barrier mismatch at p{p_idx}");
+            assert_barriers_strict_and_disjoint(&doc, &c_indexed, &b_indexed);
+        }
+    }
+
+    // Check specific expected incoming stacks:
+    // p0 (body): []
+    assert_eq!(
+        idx.incoming_complex_fields(idx.paragraphs[0].span.start),
+        &[]
+    );
+    // p1 (body): [true]
+    assert_eq!(
+        idx.incoming_complex_fields(idx.paragraphs[1].span.start),
+        &[true]
+    );
+    // p2 (textbox p0): [] (isolated from body's open fields)
+    assert!(idx.paragraphs[2].in_textbox);
+    assert_eq!(
+        idx.incoming_complex_fields(idx.paragraphs[2].span.start),
+        &[]
+    );
+    // p3 (textbox p1): [true] (inherits textbox's own open field)
+    assert!(idx.paragraphs[3].in_textbox);
+    assert_eq!(
+        idx.incoming_complex_fields(idx.paragraphs[3].span.start),
+        &[true]
+    );
+    // p4 (body p2): [true, false] (textbox closed, outer + inner body fields still open)
+    assert!(!idx.paragraphs[4].in_textbox);
+    assert_eq!(
+        idx.incoming_complex_fields(idx.paragraphs[4].span.start),
+        &[true, false]
+    );
 }

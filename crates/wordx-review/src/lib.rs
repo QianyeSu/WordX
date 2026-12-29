@@ -16,6 +16,7 @@ pub mod merge;
 pub mod merge_feedback;
 pub mod meta;
 pub mod numbering;
+pub(crate) mod ooxml_props;
 pub mod rich;
 pub mod sanitize;
 pub mod scope;
@@ -28,6 +29,7 @@ pub mod template;
 pub mod textbox;
 pub mod time_util;
 pub mod track;
+pub mod validate_scan;
 pub mod xref;
 
 use thiserror::Error;
@@ -59,7 +61,8 @@ pub use comments::{
 pub use diff::{DiffReport, diff_documents};
 pub use edit::{
     EditOptions, EditReport, ParaSelector, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text, edit_replace_text_with_opts, resolve_paragraph,
+    edit_replace_text, edit_replace_text_into_patches, edit_replace_text_with_opts,
+    resolve_paragraph,
 };
 pub use edit_split::{SplitParaOptions, SplitParaReport, edit_split_paragraph};
 pub use figure::{
@@ -87,14 +90,16 @@ pub use format::{
     FormatReport, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
     OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ReplaceFontReport,
     TextFormatSpec, audit_font_table, clean_stray_outline_levels, clean_unused_fonts_in_font_table,
-    format_math, format_math_in_scope, format_page, format_para, format_para_with_clear_tabs,
-    format_preset, format_text, inspect_formatting, is_safe_standard_font, normalize_color,
-    parse_font_size_pt, parse_length_twips, parse_pt_value, replace_font_in_font_table,
-    replace_font_in_xml,
+    format_math, format_math_in_scope, format_page, format_para, format_para_into_patches,
+    format_para_with_clear_tabs, format_para_with_clear_tabs_into_patches, format_preset,
+    format_text, format_text_into_patches, inspect_formatting, is_safe_standard_font,
+    normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value,
+    replace_font_in_font_table, replace_font_in_xml, resolve_scope,
 };
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
-    UpdateHyperlinkResult, add_hyperlink, list_hyperlinks, update_hyperlink, validate_hyperlinks,
+    UpdateHyperlinkResult, add_hyperlink, find_non_hyperlink_rel_error, list_hyperlinks,
+    update_hyperlink, validate_hyperlinks, validate_hyperlinks_from_scan,
 };
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
@@ -111,6 +116,7 @@ pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
     detect_mojibake_font, lint_document, lint_document_with_styles, lint_font_table_parts,
     lint_mojibake_font_table_xml, lint_mojibake_rfonts_in_xml, lint_submission_package_parts,
+    lint_word_windows_refusal_from_scans,
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
@@ -143,10 +149,11 @@ pub use rich::{
 pub use sanitize::{
     DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,
     SecurityAuditReport, SecurityFinding, SecurityRelStripResult, SecurityThreatKind,
-    anonymize_authors_in_xml, audit_media_references, audit_package_security,
-    classify_dangerous_rel_uri, collect_part_rel_ids, find_duplicate_docpr_ids,
-    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part,
-    is_ole_embedding_part, normalize_macro_enabled_content_types,
+    anonymize_authors_in_xml, audit_media_references, audit_media_references_from_scans,
+    audit_package_security, audit_package_security_from_scans, classify_dangerous_rel_uri,
+    classify_dangerous_rel_uri_for_mode, collect_part_rel_ids, find_duplicate_docpr_ids,
+    find_duplicate_docpr_ids_from_scans, fix_duplicate_docpr_ids_in_parts, inspect_metadata,
+    is_macro_or_activex_part, is_ole_embedding_part, normalize_macro_enabled_content_types,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, resolve_rel_target,
     sanitize_app_xml, sanitize_core_xml, source_part_for_rels, strip_external_template_in_settings,
     strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
@@ -182,9 +189,10 @@ pub use table_edit::{
     TableFromCsvOptions, TableFromCsvReport, TableHAlign, TablePreset, TablePropsSpec,
     parse_delimited_csv, table_append_row, table_convert_to_text, table_delete_row,
     table_delete_row_tracked, table_delete_row_with_opts, table_export, table_from_csv,
-    table_insert_row, table_merge_cells, table_set_cell, table_set_col_widths, table_set_formula,
-    table_set_props, table_split_cell, table_style_preset, table_style_three_line,
-    table_style_three_line_with_opts, toggle_checkbox,
+    table_insert_row, table_merge_cells, table_set_cell, table_set_cell_into_patches,
+    table_set_col_widths, table_set_formula, table_set_props, table_split_cell, table_style_preset,
+    table_style_three_line, table_style_three_line_with_opts, toggle_checkbox,
+    toggle_checkbox_into_patches,
 };
 pub use template::{
     TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateOccurrence,
@@ -196,6 +204,7 @@ pub use textbox::{
     read_textbox, replace_textbox_text, resolve_textbox,
 };
 pub use track::TrackChangeBuilder;
+pub use validate_scan::{PartValidationScan, ScannedHyperlink, ScannedImageRelRef};
 pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use xref::{
     CrossDocRenumberOptions, CrossDocRenumberReport, DanglingRef, EquationBlock, EquationKind,

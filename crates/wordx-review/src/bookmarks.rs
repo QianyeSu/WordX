@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, extract_editable_clusters};
+use wordx_span::{
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, extract_editable_clusters_with_context,
+};
 
 use crate::ReviewError;
 use crate::comments::{attr_decoded, find_open_tag_end};
@@ -203,7 +205,12 @@ pub fn add_bookmark(
 
     let mut patches = PatchSet::new();
     if let Some(needle) = target_text.filter(|s| !s.is_empty()) {
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
         let mut matched = None;
         for c in &clusters {
             if let Some(pos) = c.combined_text.find(needle) {

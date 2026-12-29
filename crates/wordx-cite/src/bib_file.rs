@@ -1081,9 +1081,7 @@ pub fn parse_ris(input: &str) -> Result<Vec<BibEntry>, CiteError> {
                     }
                 }
                 "JO" | "JF" | "T2" if rec.active && !val.is_empty() => {
-                    if tag == "JF" && rec.journal.is_none() {
-                        rec.journal = Some(val.to_string());
-                    } else if tag == "T2" && rec.journal.is_none() {
+                    if matches!(tag, "JF" | "T2") && rec.journal.is_none() {
                         rec.journal = Some(val.to_string());
                     } else if tag == "JO" {
                         if rec.journal.is_none() {
