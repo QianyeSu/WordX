@@ -987,6 +987,9 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         | "wordx_comments_list"
         | "wordx_table_read"
         | "wordx_cite_audit"
+        | "wordx_cite_list"
+        | "wordx_cite_search"
+        | "wordx_cite_db_info"
         | "wordx_stats"
         | "wordx_figure_list"
         | "wordx_format_inspect"
@@ -997,7 +1000,6 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_math_render" => {
             opt_str(args, "action") == Some("list") || opt_bool(args, "dry_run", false)
         }
-        "wordx_cite_list" => opt_str(args, "file").is_some(),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
             opt_str(args, "action") == Some("list")
         }
@@ -1006,7 +1008,10 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_link" => matches!(opt_str(args, "action"), Some("list" | "check")),
         "wordx_cite_edit" => opt_bool(args, "dry_run", false),
         "wordx_cite_sync_preview" => {
-            opt_str(args, "action") == Some("prefs_get") || opt_bool(args, "dry_run", false)
+            matches!(
+                opt_str(args, "action"),
+                Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
+            ) || opt_bool(args, "dry_run", false)
         }
         "wordx_format_apply" => {
             let fmt_target = opt_str(args, "target").or_else(|| opt_str(args, "action"));
@@ -13277,20 +13282,26 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 3);
 
-        // 1: filtered search with omitted query + array type
+        // 1: filtered search with omitted query + array type (fenced under untrusted_fence)
         assert_eq!(resps[0]["result"]["isError"], false);
-        let r1: Value =
-            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
+        let r1_text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        let r1_inner = r1_text
+            .strip_prefix("<untrusted_docx_content>\n")
+            .and_then(|s| s.strip_suffix("\n</untrusted_docx_content>"))
+            .unwrap_or_else(|| panic!("expected fenced wordx_cite_search output: {r1_text}"));
+        let r1: Value = serde_json::from_str(r1_inner).unwrap();
         let hits = r1["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["key"], "beta2023");
 
-        // 2: wordx_cite_list in library mode (not fenced as untrusted docx)
+        // 2: wordx_cite_list in library mode (fenced under untrusted_fence)
         assert_eq!(resps[1]["result"]["isError"], false);
         let r2_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(!r2_text.contains("<untrusted_docx_content>"));
-        let r2: Value = serde_json::from_str(r2_text).unwrap();
+        let r2_inner = r2_text
+            .strip_prefix("<untrusted_docx_content>\n")
+            .and_then(|s| s.strip_suffix("\n</untrusted_docx_content>"))
+            .unwrap_or_else(|| panic!("expected fenced wordx_cite_list output: {r2_text}"));
+        let r2: Value = serde_json::from_str(r2_inner).unwrap();
         let items = r2["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["key"], "alpha2024");
