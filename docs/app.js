@@ -883,6 +883,15 @@
     }
   }
 
+  function scrollToSection(sectionId) {
+    var target = document.getElementById(sectionId);
+    if (!target) {
+      return;
+    }
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+  }
+
   function buildRulerLabels() {
     var container = document.getElementById('ruler-labels');
     if (!container) {
@@ -897,17 +906,33 @@
         btn.type = 'button';
         btn.className = 'ruler-anchor';
         btn.setAttribute('data-section-target', sec.id);
-        btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+
+        var label = document.createElement('span');
+        label.className = 'ruler-anchor__label';
+        label.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+        btn.appendChild(label);
+
+        var suppressNextClick = false;
+
+        btn.addEventListener('click', function () {
+          if (suppressNextClick) {
+            suppressNextClick = false;
+            return;
+          }
+          scrollToSection(sec.id);
+        });
+
         btn.addEventListener('pointerdown', function (e) {
           if (e.button !== 0) {
             return;
           }
-          e.preventDefault();
+          suppressNextClick = false;
           var startY = e.clientY;
           var promoted = false;
           var rulerEl = document.getElementById('scroll-ruler');
           var holdTimer = window.setTimeout(function () {
             promoted = true;
+            suppressNextClick = true;
             enterScrubMode(e.pointerId, rulerEl || btn);
             scrollFromPointer(startY);
           }, 180);
@@ -915,6 +940,7 @@
           function onMove(ev) {
             if (!promoted && Math.abs(ev.clientY - startY) >= 5) {
               promoted = true;
+              suppressNextClick = true;
               window.clearTimeout(holdTimer);
               enterScrubMode(ev.pointerId, rulerEl || btn);
             }
@@ -929,12 +955,10 @@
             window.removeEventListener('pointerup', onUp);
             window.removeEventListener('pointercancel', onUp);
             if (promoted) {
-              exitScrubMode();
-            } else {
-              var target = document.getElementById(sec.id);
-              if (target) {
-                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }
+              exitScrubMode(rulerEl || btn);
+              window.setTimeout(function () {
+                suppressNextClick = false;
+              }, 0);
             }
           }
 
@@ -951,7 +975,14 @@
   function updateRulerLabelsLanguage() {
     for (var i = 0; i < rulerState.anchorBtns.length; i++) {
       var sec = SECTIONS[i];
-      rulerState.anchorBtns[i].textContent = state.lang === 'zh' ? sec.zh : sec.en;
+      var btn = rulerState.anchorBtns[i];
+      var label = btn.querySelector('.ruler-anchor__label');
+      var text = state.lang === 'zh' ? sec.zh : sec.en;
+      if (label) {
+        label.textContent = text;
+      } else {
+        btn.textContent = text;
+      }
     }
   }
 
@@ -1015,8 +1046,14 @@
 
     for (var b = 0; b < rulerState.anchorBtns.length; b++) {
       var btn = rulerState.anchorBtns[b];
-      btn.classList.toggle('is-active', b === activeIdx);
+      var isCurrent = b === activeIdx;
+      btn.classList.toggle('is-active', isCurrent);
       btn.classList.toggle('is-split-bottom', b === activeIdx + 1);
+      if (isCurrent) {
+        btn.setAttribute('aria-current', 'location');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
     }
   }
 
