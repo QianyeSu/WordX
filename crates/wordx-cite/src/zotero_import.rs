@@ -1122,13 +1122,12 @@ fn connector_http_request(
 }
 
 fn connector_ping(port: u16) -> Result<(), CiteError> {
-    let (status, body) = connector_http_request(port, "GET", "/connector/ping", None, &[])?;
+    let (status, _body) = connector_http_request(port, "GET", "/connector/ping", None, &[])?;
     if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(CiteError::Connector(format!(
-            "Zotero Connector /connector/ping on port {port} returned HTTP {status}: {}",
-            redact_home_path(body.trim())
+            "Zotero Connector /connector/ping on port {port} returned HTTP {status}"
         )))
     }
 }
@@ -1254,8 +1253,7 @@ fn connector_save_items_batch(port: u16, batch: &[Value]) -> Result<String, Cite
             continue;
         }
         return Err(CiteError::Connector(format!(
-            "Zotero Connector /connector/saveItems failed with HTTP {status}: {}",
-            redact_home_path(body.trim())
+            "Zotero Connector /connector/saveItems failed with HTTP {status}"
         )));
     }
 }
@@ -1275,7 +1273,7 @@ fn connector_update_session(
         map.insert("tags".to_string(), json!(tags));
     }
     let bytes = serde_json::to_vec(&Value::Object(map))?;
-    let (status, body) = connector_http_request(
+    let (status, _body) = connector_http_request(
         port,
         "POST",
         "/connector/updateSession",
@@ -1286,8 +1284,7 @@ fn connector_update_session(
         Ok(())
     } else {
         Err(CiteError::Connector(format!(
-            "Zotero Connector /connector/updateSession failed with HTTP {status}: {}",
-            redact_home_path(body.trim())
+            "Zotero Connector /connector/updateSession failed with HTTP {status}"
         )))
     }
 }
@@ -2639,6 +2636,47 @@ mod tests {
         assert_eq!(
             resolve_collection_target(Some(&col), "übersicht").as_deref(),
             Some("C10")
+        );
+    }
+
+    #[test]
+    fn connector_errors_omit_raw_response_bodies() {
+        let marker = "LOCAL_SERVICE_BANNER_MARKER";
+
+        let (ping_port, _, ping_handle) =
+            spawn_mock_connector_server(1, move |_| ("HTTP/1.1 404 Not Found", marker.to_string()));
+        let ping_err = connector_ping(ping_port).unwrap_err().to_string();
+        ping_handle.join().unwrap();
+        assert!(ping_err.contains("HTTP 404"), "err was: {ping_err}");
+        assert!(
+            !ping_err.contains(marker),
+            "connector_ping leaked raw body: {ping_err}"
+        );
+
+        let (save_port, _, save_handle) = spawn_mock_connector_server(1, move |_| {
+            ("HTTP/1.1 500 Internal Server Error", marker.to_string())
+        });
+        let save_err = connector_save_items_batch(save_port, &[json!({"title": "Test"})])
+            .unwrap_err()
+            .to_string();
+        save_handle.join().unwrap();
+        assert!(save_err.contains("HTTP 500"), "err was: {save_err}");
+        assert!(
+            !save_err.contains(marker),
+            "connector_save_items_batch leaked raw body: {save_err}"
+        );
+
+        let (upd_port, _, upd_handle) = spawn_mock_connector_server(1, move |_| {
+            ("HTTP/1.1 502 Bad Gateway", marker.to_string())
+        });
+        let upd_err = connector_update_session(upd_port, "sess-1", Some("C1"), &[])
+            .unwrap_err()
+            .to_string();
+        upd_handle.join().unwrap();
+        assert!(upd_err.contains("HTTP 502"), "err was: {upd_err}");
+        assert!(
+            !upd_err.contains(marker),
+            "connector_update_session leaked raw body: {upd_err}"
         );
     }
 }
