@@ -1425,12 +1425,27 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn run_command_with_timeout_drains_large_pipes_caps_rss_and_reaps_timeout() {
-        // Emit >64 KiB on both stdout and stderr concurrently so an undrained pipe would deadlock.
-        let ps_large =
-            "[Console]::Out.Write(('A' * 131072)); [Console]::Error.Write(('B' * 131072))";
-        let mut large_cmd = Command::new("powershell");
-        large_cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_large]);
-        let out = run_command_with_timeout(large_cmd, Duration::from_secs(10)).unwrap();
+        use std::os::windows::process::CommandExt;
+
+        // Emit >64 KiB on both stdout and stderr via native cmd.exe `type` so an undrained pipe
+        // would deadlock without paying PowerShell/.NET CLR cold-start latency under CI load.
+        let guard = TempDirGuard::create_unique("wordx-pipe-drain").unwrap();
+        let out_fixture = guard.path().join("stdout.bin");
+        let err_fixture = guard.path().join("stderr.bin");
+        fs::write(&out_fixture, vec![b'A'; 131_072]).unwrap();
+        fs::write(&err_fixture, vec![b'B'; 131_072]).unwrap();
+
+        let build_emit_cmd = || {
+            let mut cmd = Command::new("cmd");
+            cmd.env("WORDX_PIPE_OUT", &out_fixture)
+                .env("WORDX_PIPE_ERR", &err_fixture)
+                .arg("/D")
+                .arg("/C")
+                .raw_arg(r#"type "%WORDX_PIPE_OUT%" & type "%WORDX_PIPE_ERR%" 1>&2"#);
+            cmd
+        };
+
+        let out = run_command_with_timeout(build_emit_cmd(), Duration::from_secs(15)).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), 131_072);
         assert_eq!(out.stderr.len(), 131_072);
@@ -1438,22 +1453,16 @@ mod tests {
         assert!(out.stderr.iter().all(|&b| b == b'B'));
 
         // Verify per-stream cap continues draining to EOF without deadlock or memory spike.
-        let mut capped_cmd = Command::new("powershell");
-        capped_cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_large]);
         let capped =
-            run_command_with_timeout_and_cap(capped_cmd, Duration::from_secs(10), 4096).unwrap();
+            run_command_with_timeout_and_cap(build_emit_cmd(), Duration::from_secs(15), 4096)
+                .unwrap();
         assert!(capped.status.success());
         assert_eq!(capped.stdout.len(), 4096);
         assert_eq!(capped.stderr.len(), 4096);
 
-        // Verify timeout kills + reaps the direct child cleanly.
-        let mut slow_cmd = Command::new("powershell");
-        slow_cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Start-Sleep -Seconds 10",
-        ]);
+        // Verify timeout kills + reaps the process tree (cmd.exe + grandchild ping.exe) cleanly.
+        let mut slow_cmd = Command::new("cmd");
+        slow_cmd.args(["/D", "/C", "ping -n 11 127.0.0.1 >NUL"]);
         let started = Instant::now();
         let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200)).unwrap_err();
         assert!(
