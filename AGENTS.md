@@ -21,10 +21,16 @@
 
 ## 3. Open-Source PR & AI-Assisted Contribution Guardrails
 - Keep every PR narrowly scoped to a single reproducible issue or cohesive feature; never submit bulk, speculative, or unverified AI-generated PRs or issue reports (see `CONTRIBUTING.md`).
+- Enable the zero-dependency tracked pre-commit hook once per clone to catch formatting, privacy-path, naming, and script syntax issues locally before push (never runs `cargo build`, `cargo check`, `cargo clippy`, or `cargo test`):
+  ```bash
+  git config core.hooksPath .githooks
+  ```
+  Run it manually against staged changes with `./.githooks/pre-commit` (set `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to opt into local Rust copy-paste duplication checks).
 - A human contributor must inspect, understand, and locally verify all changes before opening a PR:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness`
   - `cargo test --workspace`
+  - `python3 -B tools/check_ci_guardrails.py`
 - Update regression tests and documentation (`README.md`, `skills/wordx/SKILL.md`, `docs/index.html`) whenever CLI options or MCP tool contracts change.
 - Enforce domain-descriptive naming: filenames, Rust symbols, test names, temp fixture prefixes, and comments must describe domain behavior cleanly — never `issue_<N>`, `Issue #<N>`, `wave<N>`, `v0<NN>_`, or `PR #<N>`.
 - Enforce strict privacy hygiene: never commit confidential `.docx` fixtures, local filesystem paths (such as user home-directory or local volume paths beyond existing synthetic test fixtures), or personal email addresses.

@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -21,23 +21,25 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          BASE_REF="origin/${{ github.base_ref }}"
-          if git rev-parse --verify "${BASE_REF}" >/dev/null 2>&1; then
-            CHANGED=$(git diff --name-only "${BASE_REF}...HEAD")
+          if [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD")
           else
             CHANGED=""
           fi
@@ -115,15 +117,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -168,15 +170,15 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "rust-clippy-${{ matrix.os }}"
           cache-workspace-crates: true
@@ -213,13 +215,13 @@ jobs:
         os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace tests (fast-test)
         env:
@@ -332,7 +334,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -349,11 +351,11 @@ jobs:
           )
           echo "version=$MSRV" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: msrv-${{ steps.msrv.outputs.version }}
 
@@ -364,28 +366,41 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
 
       - name: Lint GitHub Actions workflows
         env:
           GH_TOKEN: ${{ github.token }}
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/actionlint"
-          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
-          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          gh release download "v${ACTIONLINT_VERSION}" \
+            --repo rhysd/actionlint \
+            --pattern "${ARCHIVE}" \
+            --dir "$RUNNER_TEMP/actionlint"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$RUNNER_TEMP/actionlint/${ARCHIVE}" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/actionlint/${ARCHIVE}" -C "$RUNNER_TEMP/actionlint" actionlint
           "$RUNNER_TEMP/actionlint/actionlint"
 
       - name: Check JS syntax
         run: |
           node --check docs/app.js
           node --check npm/wordx/bin/wordx.js
+
+      - name: Check Git hook syntax
+        run: |
+          test -x .githooks/pre-commit
+          sh -n .githooks/pre-commit
 
       - name: Check release scripts, CI guardrails & npm manifest structure
         run: |
@@ -447,3 +462,100 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5 --cpd-summary "$GITHUB_STEP_SUMMARY"
+
+  ci-required:
+    needs:
+      - changes
+      - rust-quality
+      - rust-clippy-cross-os
+      - test-and-smoke
+      - msrv
+      - docs-check
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify required CI job results
+        shell: bash
+        env:
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_CHECK_RESULT: ${{ needs.docs-check.result }}
+          RUST_QUALITY_RESULT: ${{ needs.rust-quality.result }}
+          RUST_CLIPPY_CROSS_OS_RESULT: ${{ needs.rust-clippy-cross-os.result }}
+          TEST_AND_SMOKE_RESULT: ${{ needs.test-and-smoke.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+        run: |
+          set -euo pipefail
+
+          echo "Required CI gate summary (rust=${RUST_REQUIRED:-<empty>}):"
+          echo "  changes: ${CHANGES_RESULT:-<empty>}"
+          echo "  docs-check: ${DOCS_CHECK_RESULT:-<empty>}"
+          echo "  rust-quality: ${RUST_QUALITY_RESULT:-<empty>}"
+          echo "  rust-clippy-cross-os: ${RUST_CLIPPY_CROSS_OS_RESULT:-<empty>}"
+          echo "  test-and-smoke: ${TEST_AND_SMOKE_RESULT:-<empty>}"
+          echo "  msrv: ${MSRV_RESULT:-<empty>}"
+
+          errors=()
+
+          check_always_required() {
+            local job_name="$1"
+            local job_result="$2"
+            if [ "${job_result}" != "success" ]; then
+              errors+=("${job_name}: expected 'success', got '${job_result:-<empty>}'")
+            fi
+          }
+
+          check_rust_job() {
+            local job_name="$1"
+            local job_result="$2"
+            if [ "${RUST_REQUIRED}" = "true" ]; then
+              if [ "${job_result}" != "success" ]; then
+                errors+=("${job_name}: expected 'success' (rust=true), got '${job_result:-<empty>}'")
+              fi
+            elif [ "${RUST_REQUIRED}" = "false" ]; then
+              if [ "${job_result}" != "skipped" ] && [ "${job_result}" != "success" ]; then
+                errors+=("${job_name}: expected 'skipped' or 'success' (rust=false), got '${job_result:-<empty>}'")
+              fi
+            fi
+          }
+
+          check_always_required "changes" "${CHANGES_RESULT}"
+          check_always_required "docs-check" "${DOCS_CHECK_RESULT}"
+
+          if [ "${RUST_REQUIRED}" != "true" ] && [ "${RUST_REQUIRED}" != "false" ]; then
+            errors+=("changes.outputs.rust: expected 'true' or 'false', got '${RUST_REQUIRED:-<empty>}'")
+          else
+            check_rust_job "rust-quality" "${RUST_QUALITY_RESULT}"
+            check_rust_job "rust-clippy-cross-os" "${RUST_CLIPPY_CROSS_OS_RESULT}"
+            check_rust_job "test-and-smoke" "${TEST_AND_SMOKE_RESULT}"
+            check_rust_job "msrv" "${MSRV_RESULT}"
+          fi
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### CI Required Gate"
+              echo ""
+              echo "- \`changes.outputs.rust\`: \`${RUST_REQUIRED:-<empty>}\`"
+              echo ""
+              echo "| Job | Result |"
+              echo "| --- | --- |"
+              echo "| \`changes\` | \`${CHANGES_RESULT:-<empty>}\` |"
+              echo "| \`docs-check\` | \`${DOCS_CHECK_RESULT:-<empty>}\` |"
+              echo "| \`rust-quality\` | \`${RUST_QUALITY_RESULT:-<empty>}\` |"
+              echo "| \`rust-clippy-cross-os\` | \`${RUST_CLIPPY_CROSS_OS_RESULT:-<empty>}\` |"
+              echo "| \`test-and-smoke\` | \`${TEST_AND_SMOKE_RESULT:-<empty>}\` |"
+              echo "| \`msrv\` | \`${MSRV_RESULT:-<empty>}\` |"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ "${#errors[@]}" -gt 0 ]; then
+            echo ""
+            echo "::error::CI required gate failed:"
+            for err in "${errors[@]}"; do
+              echo "  - ${err}"
+            done
+            exit 1
+          fi
+
+          echo "CI_REQUIRED_OK rust=${RUST_REQUIRED}"
