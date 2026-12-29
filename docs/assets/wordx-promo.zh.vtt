@@ -1,0 +1,21 @@
+WEBVTT
+
+act-1
+00:00.000 --> 00:04.000
+第一幕：WordX 动态标志揭示。纯 Rust 外科手术级 .docx 命令行工具与沙箱化 MCP 服务，展示 8.8 MB 单文件二进制、5.5 至 7.9 毫秒延迟、50 个 MCP 工具以及零 DOM 重序列化特性。
+
+act-2
+00:04.000 --> 00:10.000
+第二幕：工作流对比。左侧传统 Python OpenXML 脚本需手动修补 XML 并消耗 71,975 个输出 Token；右侧单条 wordx edit replace-text 修订命令在 23.7 毫秒内完成，根节点字节完全一致，仅消耗 33,086 个输出 Token，减少 54.0%。
+
+act-3
+00:10.000 --> 00:17.000
+第三幕：中英双语词级红线与结构不变量守护。在 word/document.xml 中，英文与中文的修订插入和删除精准保留行内 Cambria Math OMML 公式 α_k = 0.94 与 Zotero 引注 [1]，不改动未变文本。右侧三项守护校验全部通过：Zotero CSL JSON 100% 合法、批注 #1 锚点完整保留、macOS Word 零弹窗打开。
+
+act-4
+00:17.000 --> 00:22.500
+第四幕：受控四任务中英双语基准测试面板（提交 d87f81f）。输出 Token 从 71,975 降至 33,086，减少 54.0%（2.18 倍）；未缓存输入 Token 减少 10.9%；总耗时从 441.0 秒降至 408.0 秒，减少 7.5%；61 项校验全部通过，macOS Word 100% 零弹窗干净打开。
+
+act-5
+00:22.500 --> 00:26.000
+第五幕：结尾展示 WordX 徽标、命令 wordx mcp --toolset core,review,cite --untrusted-fence、代码仓库 github.com/QianyeSu/WordX，纯 Rust 实现、零运行时依赖、MIT 与 Apache-2.0 双许可。

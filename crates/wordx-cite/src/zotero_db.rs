@@ -899,6 +899,22 @@ struct LibraryMeta {
     group_id: Option<i64>,
 }
 
+const EXTRA_CITEKEY_SQL_PREDICATE: &str = "(
+    INSTR(LOWER(CAST(v.value AS TEXT)), 'citation key') > 0
+    OR INSTR(LOWER(CAST(v.value AS TEXT)), 'citation-key') > 0
+    OR INSTR(LOWER(CAST(v.value AS TEXT)), 'citation_key') > 0
+    OR INSTR(LOWER(CAST(v.value AS TEXT)), 'tex.citekey') > 0
+)";
+
+const SEARCHABLE_FIELD_NAMES_SQL: &str = "'title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'proceedingsTitle', 'extra'";
+
+fn make_sql_placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Read-only Zotero SQLite citation backend supporting Zotero 6, 7, and 10 schemas.
 pub struct ZoteroSqliteBackend {
     db_path: PathBuf,
@@ -914,6 +930,8 @@ pub struct ZoteroSqliteBackend {
     has_items_library_id: bool,
     has_collections_library_id: bool,
     libraries_by_id: HashMap<i64, LibraryMeta>,
+    #[cfg(test)]
+    sql_query_count: std::cell::Cell<usize>,
 }
 
 impl ZoteroSqliteBackend {
@@ -963,6 +981,8 @@ impl ZoteroSqliteBackend {
             has_items_library_id,
             has_collections_library_id,
             libraries_by_id,
+            #[cfg(test)]
+            sql_query_count: std::cell::Cell::new(0),
         })
     }
 
@@ -994,6 +1014,25 @@ impl ZoteroSqliteBackend {
     #[cfg(test)]
     pub(crate) fn snapshot_dir_path(&self) -> Option<&Path> {
         self._snapshot_dir.as_ref().map(|d| d.0.as_path())
+    }
+
+    #[cfg(test)]
+    fn note_sql_query(&self) {
+        self.sql_query_count.set(self.sql_query_count.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn note_sql_query(&self) {}
+
+    #[cfg(test)]
+    fn reset_sql_query_count(&self) {
+        self.sql_query_count.set(0);
+    }
+
+    #[cfg(test)]
+    fn sql_query_count(&self) -> usize {
+        self.sql_query_count.get()
     }
 
     /// Returns diagnostic information about the discovered Zotero database.
@@ -1201,67 +1240,183 @@ impl ZoteroSqliteBackend {
         keys: &[&str],
         library: Option<&str>,
     ) -> Result<Vec<BibEntry>, CiteError> {
+        struct RequestedKey<'a> {
+            trimmed: &'a str,
+            clean_citekey: &'a str,
+            is_at_citekey: bool,
+        }
+
         let lib_id = self.resolve_optional_library_id(library)?;
-        let mut entries = Vec::with_capacity(keys.len());
+        let mut requested: Vec<RequestedKey<'_>> = Vec::with_capacity(keys.len());
         for &key in keys {
             let trimmed = key.trim();
+            let is_at_citekey = trimmed.starts_with('@');
             let clean_citekey = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
             if clean_citekey.is_empty() {
                 continue;
             }
-            if let Some(lid) = lib_id {
-                if !self.has_items_library_id && lid != 1 {
-                    return Err(CiteError::ItemKeyNotFound(clean_citekey.to_string()));
+            requested.push(RequestedKey {
+                trimmed,
+                clean_citekey,
+                is_at_citekey,
+            });
+        }
+        let Some(first_req) = requested.first() else {
+            return Err(CiteError::EmptyEntries);
+        };
+        if let Some(lid) = lib_id
+            && !self.has_items_library_id
+            && lid != 1
+        {
+            return Err(CiteError::ItemKeyNotFound(
+                first_req.clean_citekey.to_string(),
+            ));
+        }
+
+        let scoped_lib_id = lib_id.filter(|_| self.has_items_library_id);
+
+        // 1. Batched direct `items.key` lookup for deduplicated non-`@` keys (<= 400 params/chunk).
+        let mut direct_keys: Vec<&str> = Vec::new();
+        let mut seen_direct: HashSet<&str> = HashSet::new();
+        for req in &requested {
+            if !req.is_at_citekey && seen_direct.insert(req.trimmed) {
+                direct_keys.push(req.trimmed);
+            }
+        }
+
+        let mut direct_by_key: HashMap<String, (i64, String)> =
+            HashMap::with_capacity(direct_keys.len());
+        for chunk in direct_keys.chunks(400) {
+            let placeholders = make_sql_placeholders(chunk.len());
+            let mut params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_string()))
+                .collect();
+            let mut sql = format!(
+                "SELECT i.itemID, i.key, it.typeName
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND i.key IN ({placeholders})"
+            );
+            if let Some(lid) = scoped_lib_id {
+                let lib_idx = params_vec.len() + 1;
+                params_vec.push(rusqlite::types::Value::Integer(lid));
+                let _ = write!(sql, " AND i.libraryID = ?{lib_idx}");
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            self.note_sql_query();
+            let rows = stmt.query_map(params_from_iter(params_vec.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row_res in rows {
+                let (item_id, item_key, type_name) = row_res?;
+                direct_by_key
+                    .entry(item_key)
+                    .or_insert((item_id, type_name));
+            }
+        }
+
+        // 2. Single library-scoped `extra` scan when any `@citekey` or unmatched key remains.
+        let mut needed_citekeys: HashSet<&str> = HashSet::new();
+        for req in &requested {
+            if req.is_at_citekey || !direct_by_key.contains_key(req.trimmed) {
+                needed_citekeys.insert(req.clean_citekey);
+            }
+        }
+
+        let mut extra_by_citekey: HashMap<String, (i64, String, String)> =
+            HashMap::with_capacity(needed_citekeys.len());
+        if !needed_citekeys.is_empty() {
+            let mut sql = format!(
+                "SELECT i.itemID, i.key, it.typeName, CAST(v.value AS TEXT)
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 JOIN itemData idata ON idata.itemID = i.itemID
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND fc.fieldName = 'extra'
+                   AND {EXTRA_CITEKEY_SQL_PREDICATE}"
+            );
+            let mut param_vals: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(lid) = scoped_lib_id {
+                param_vals.push(rusqlite::types::Value::Integer(lid));
+                sql.push_str(" AND i.libraryID = ?1");
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            self.note_sql_query();
+            let rows = stmt.query_map(params_from_iter(param_vals.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row_res in rows {
+                let (item_id, item_key, type_name, extra_text) = row_res?;
+                let meta = parse_zotero_extra(&extra_text);
+                if let Some(ck) = meta.citation_key
+                    && needed_citekeys.contains(ck.as_str())
+                {
+                    extra_by_citekey
+                        .entry(ck)
+                        .or_insert((item_id, item_key, type_name));
+                    if extra_by_citekey.len() == needed_citekeys.len() {
+                        break;
+                    }
                 }
             }
-            let item_id = if !trimmed.starts_with('@') {
-                match lib_id.filter(|_| self.has_items_library_id) {
-                    Some(lid) => self
-                        .conn
-                        .query_row(
-                            "SELECT i.itemID FROM items i
-                             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
-                             LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                             WHERE i.key = ?1
-                               AND i.libraryID = ?2
-                               AND di.itemID IS NULL
-                               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
-                             LIMIT 1",
-                            params![trimmed, lid],
-                            |r| r.get(0),
-                        )
-                        .ok(),
-                    None => self
-                        .conn
-                        .query_row(
-                            "SELECT i.itemID FROM items i
-                             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
-                             LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                             WHERE i.key = ?1
-                               AND di.itemID IS NULL
-                               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
-                             LIMIT 1",
-                            params![trimmed],
-                            |r| r.get(0),
-                        )
-                        .ok(),
-                }
+        }
+
+        // 3. Validate all requested keys in exact caller order and deduplicate for batch hydration.
+        let mut ordered_item_ids: Vec<i64> = Vec::with_capacity(requested.len());
+        let mut seen_unique_ids: HashSet<i64> = HashSet::with_capacity(requested.len());
+        let mut unique_rows: Vec<(i64, String, String)> = Vec::with_capacity(requested.len());
+        for req in &requested {
+            let resolved = if !req.is_at_citekey {
+                direct_by_key
+                    .get(req.trimmed)
+                    .map(|(id, ty)| (*id, req.trimmed.to_string(), ty.clone()))
             } else {
                 None
             }
-            .or_else(|| {
-                self.find_item_id_by_extra_citekey(
-                    clean_citekey,
-                    lib_id.filter(|_| self.has_items_library_id),
-                )
-            });
+            .or_else(|| extra_by_citekey.get(req.clean_citekey).cloned());
 
-            let id =
-                item_id.ok_or_else(|| CiteError::ItemKeyNotFound(clean_citekey.to_string()))?;
-            entries.push(self.load_bib_entry(id)?);
+            let (item_id, item_key, type_name) = resolved
+                .ok_or_else(|| CiteError::ItemKeyNotFound(req.clean_citekey.to_string()))?;
+            ordered_item_ids.push(item_id);
+            if seen_unique_ids.insert(item_id) {
+                unique_rows.push((item_id, item_key, type_name));
+            }
         }
-        if entries.is_empty() {
-            return Err(CiteError::EmptyEntries);
+
+        let hydrated = self.hydrate_entries_batch(&self.conn, &unique_rows)?;
+        if ordered_item_ids.len() == unique_rows.len() {
+            return Ok(hydrated);
+        }
+
+        let index_by_id: HashMap<i64, usize> = unique_rows
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, _, _))| (*id, idx))
+            .collect();
+        let mut entries = Vec::with_capacity(ordered_item_ids.len());
+        for item_id in ordered_item_ids {
+            if let Some(&idx) = index_by_id.get(&item_id)
+                && let Some(entry) = hydrated.get(idx)
+            {
+                entries.push(entry.clone());
+            }
         }
         Ok(entries)
     }
@@ -1279,50 +1434,6 @@ impl ZoteroSqliteBackend {
             apply_auto_language_normalization(&mut entries);
         }
         Ok(entries)
-    }
-
-    fn find_item_id_by_extra_citekey(&self, citekey: &str, library_id: Option<i64>) -> Option<i64> {
-        let ascii_filter = citekey.is_ascii();
-        let mut sql = String::from(
-            "SELECT i.itemID, CAST(v.value AS TEXT)
-             FROM items i
-             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
-             LEFT JOIN deletedItems di ON i.itemID = di.itemID
-             JOIN itemData idata ON idata.itemID = i.itemID
-             JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
-             JOIN itemDataValues v ON idata.valueID = v.valueID
-             WHERE di.itemID IS NULL
-               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
-               AND fc.fieldName = 'extra'",
-        );
-        let mut param_vals: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(lid) = library_id {
-            let idx = param_vals.len() + 1;
-            param_vals.push(rusqlite::types::Value::Integer(lid));
-            let _ = write!(sql, " AND i.libraryID = ?{idx}");
-        }
-        if ascii_filter {
-            let idx = param_vals.len() + 1;
-            param_vals.push(rusqlite::types::Value::Text(citekey.to_string()));
-            let _ = write!(
-                sql,
-                " AND INSTR(LOWER(CAST(v.value AS TEXT)), LOWER(?{idx})) > 0"
-            );
-        }
-        let mut stmt = self.conn.prepare(&sql).ok()?;
-        let rows = stmt
-            .query_map(params_from_iter(param_vals.iter()), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .ok()?;
-        for row in rows.flatten() {
-            let (item_id, extra_text) = row;
-            let meta = parse_zotero_extra(&extra_text);
-            if meta.citation_key.as_deref() == Some(citekey) {
-                return Some(item_id);
-            }
-        }
-        None
     }
 
     /// Returns all non-deleted citable items (excluding attachments, notes, and annotations).
@@ -1609,10 +1720,7 @@ impl ZoteroSqliteBackend {
 
         // 1. Batched item key lookup (chunked <= 400 variables for SQLITE_MAX_VARIABLE_NUMBER = 999).
         for chunk in clean_keys.chunks(400) {
-            let placeholders: String = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = make_sql_placeholders(chunk.len());
             let sql = format!(
                 "SELECT i.itemID, i.key, it.typeName
                  FROM items i
@@ -1650,7 +1758,7 @@ impl ZoteroSqliteBackend {
             .filter(|k| !matched_keys.contains(*k))
             .collect();
         if !unmatched_keys.is_empty() {
-            let mut stmt = self.conn.prepare(
+            let extra_sql = format!(
                 "SELECT i.itemID, i.key, it.typeName, CAST(v.value AS TEXT)
                  FROM items i
                  JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
@@ -1661,13 +1769,9 @@ impl ZoteroSqliteBackend {
                  WHERE di.itemID IS NULL
                    AND it.typeName NOT IN ('attachment', 'note', 'annotation')
                    AND fc.fieldName = 'extra'
-                   AND (
-                       INSTR(LOWER(CAST(v.value AS TEXT)), 'citation key:') > 0
-                       OR INSTR(LOWER(CAST(v.value AS TEXT)), 'citation-key:') > 0
-                       OR INSTR(LOWER(CAST(v.value AS TEXT)), 'citation_key:') > 0
-                       OR INSTR(LOWER(CAST(v.value AS TEXT)), 'tex.citekey:') > 0
-                   )",
-            )?;
+                   AND {EXTRA_CITEKEY_SQL_PREDICATE}"
+            );
+            let mut stmt = self.conn.prepare(&extra_sql)?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1925,6 +2029,7 @@ impl ZoteroSqliteBackend {
         }
 
         let mut unicode_tags: Vec<String> = Vec::new();
+        let mut seen_unicode_tags: HashSet<String> = HashSet::new();
         let clean_tags: Vec<&str> = filter
             .tags
             .iter()
@@ -1958,7 +2063,58 @@ impl ZoteroSqliteBackend {
                          )"
                     );
                 } else {
-                    unicode_tags.push(tag.to_lowercase());
+                    let lower = tag.to_lowercase();
+                    if seen_unicode_tags.insert(lower.clone()) {
+                        unicode_tags.push(lower);
+                    }
+                }
+            }
+            if !unicode_tags.is_empty() {
+                let mut tag_ids_by_lower: HashMap<String, Vec<i64>> = unicode_tags
+                    .iter()
+                    .map(|t| (t.clone(), Vec::new()))
+                    .collect();
+                {
+                    let mut tag_stmt = self.conn.prepare("SELECT tagID, name FROM tags")?;
+                    self.note_sql_query();
+                    let tag_rows = tag_stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                    for row_res in tag_rows {
+                        let (tag_id, name) = row_res?;
+                        let lower = name.to_lowercase();
+                        if let Some(ids) = tag_ids_by_lower.get_mut(&lower) {
+                            ids.push(tag_id);
+                        }
+                    }
+                }
+                for req_tag in &unicode_tags {
+                    let Some(ids) = tag_ids_by_lower.get(req_tag) else {
+                        return Ok(Vec::new());
+                    };
+                    if ids.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let tag_chunks_pred: String = ids
+                        .chunks(500)
+                        .map(|chunk| {
+                            let list = chunk
+                                .iter()
+                                .map(i64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("itag.tagID IN ({list})")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    let _ = write!(
+                        sql,
+                        " AND EXISTS (
+                             SELECT 1
+                             FROM itemTags itag
+                             WHERE itag.itemID = i.itemID
+                               AND ({tag_chunks_pred})
+                         )"
+                    );
                 }
             }
         }
@@ -2015,13 +2171,14 @@ impl ZoteroSqliteBackend {
         }
 
         sql.push_str(" ORDER BY i.dateModified DESC, i.itemID DESC");
-        if unicode_tokens.is_empty() && unicode_tags.is_empty() {
+        if unicode_tokens.is_empty() {
             let limit_idx = sql_params.len() + 1;
             sql_params.push(rusqlite::types::Value::Integer(effective_limit as i64));
             let _ = write!(sql, " LIMIT ?{limit_idx}");
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
+        self.note_sql_query();
         let rows = stmt.query_map(params_from_iter(sql_params.iter()), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -2032,63 +2189,152 @@ impl ZoteroSqliteBackend {
 
         let mut matched_rows: Vec<(i64, String, String)> =
             Vec::with_capacity(effective_limit.min(64));
-        if unicode_tokens.is_empty() && unicode_tags.is_empty() {
+        if unicode_tokens.is_empty() {
             for row_res in rows {
                 matched_rows.push(row_res?);
             }
         } else {
-            let mut stmt_fields = self.conn.prepare(
-                "SELECT CAST(v.value AS TEXT)
-                 FROM itemData idata
-                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
-                 JOIN itemDataValues v ON idata.valueID = v.valueID
-                 WHERE idata.itemID = ?1
-                   AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'proceedingsTitle', 'extra')",
-            )?;
-            let mut stmt_creators = self.conn.prepare(
-                "SELECT COALESCE(c.firstName, ''), COALESCE(c.lastName, '')
-                 FROM itemCreators ic
-                 JOIN creators c ON ic.creatorID = c.creatorID
-                 WHERE ic.itemID = ?1",
-            )?;
-            let mut stmt_tags = if unicode_tags.is_empty() {
-                None
-            } else {
-                Some(self.conn.prepare(
-                    "SELECT tg.name
-                     FROM itemTags itag
-                     JOIN tags tg ON itag.tagID = tg.tagID
-                     WHERE itag.itemID = ?1",
-                )?)
-            };
-
+            const UNICODE_FILTER_PAGE_SIZE: usize = 500;
+            let mut page: Vec<(i64, String, String)> = Vec::with_capacity(UNICODE_FILTER_PAGE_SIZE);
+            let mut done = false;
             for row_res in rows {
-                let (id, key, type_name) = row_res?;
-                let tok_ok = if unicode_tokens.is_empty() {
-                    true
-                } else {
-                    item_matches_unicode_tokens(
-                        id,
-                        &key,
+                page.push(row_res?);
+                if page.len() >= UNICODE_FILTER_PAGE_SIZE {
+                    self.filter_unicode_token_page(
+                        &page,
                         &unicode_tokens,
-                        &mut stmt_fields,
-                        &mut stmt_creators,
-                    )?
-                };
-                let tag_ok = match stmt_tags {
-                    Some(ref mut st) if tok_ok => item_matches_unicode_tags(id, &unicode_tags, st)?,
-                    _ => tok_ok,
-                };
-                if tok_ok && tag_ok {
-                    matched_rows.push((id, key, type_name));
+                        effective_limit,
+                        &mut matched_rows,
+                    )?;
+                    page.clear();
                     if matched_rows.len() >= effective_limit {
+                        done = true;
                         break;
+                    }
+                }
+            }
+            if !done && !page.is_empty() {
+                self.filter_unicode_token_page(
+                    &page,
+                    &unicode_tokens,
+                    effective_limit,
+                    &mut matched_rows,
+                )?;
+            }
+        }
+
+        self.hydrate_entries_batch(&self.conn, &matched_rows)
+    }
+
+    fn filter_unicode_token_page(
+        &self,
+        page: &[(i64, String, String)],
+        unicode_tokens: &[&str],
+        effective_limit: usize,
+        matched_rows: &mut Vec<(i64, String, String)>,
+    ) -> Result<(), CiteError> {
+        if page.is_empty() || matched_rows.len() >= effective_limit {
+            return Ok(());
+        }
+
+        let mut matched: Vec<Vec<bool>> = vec![vec![false; unicode_tokens.len()]; page.len()];
+        let mut pos_by_id: HashMap<i64, usize> = HashMap::with_capacity(page.len());
+        for (idx, (id, key, _)) in page.iter().enumerate() {
+            pos_by_id.insert(*id, idx);
+            if let Some(flags) = matched.get_mut(idx) {
+                for (tok_idx, tok) in unicode_tokens.iter().enumerate() {
+                    if let Some(flag) = flags.get_mut(tok_idx)
+                        && contains_ci(key, tok)
+                    {
+                        *flag = true;
                     }
                 }
             }
         }
 
-        self.hydrate_entries_batch(&self.conn, &matched_rows)
+        let placeholders = make_sql_placeholders(page.len());
+        let id_params: Vec<rusqlite::types::Value> = page
+            .iter()
+            .map(|(id, _, _)| rusqlite::types::Value::Integer(*id))
+            .collect();
+
+        {
+            let sql = format!(
+                "SELECT idata.itemID, CAST(v.value AS TEXT)
+                 FROM itemData idata
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE idata.itemID IN ({placeholders})
+                   AND fc.fieldName IN ({SEARCHABLE_FIELD_NAMES_SQL})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            self.note_sql_query();
+            let field_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row_res in field_rows {
+                let (item_id, val) = row_res?;
+                if let Some(ref s) = val
+                    && let Some(&pos) = pos_by_id.get(&item_id)
+                    && let Some(flags) = matched.get_mut(pos)
+                {
+                    for (tok_idx, tok) in unicode_tokens.iter().enumerate() {
+                        if let Some(flag) = flags.get_mut(tok_idx)
+                            && !*flag
+                            && contains_ci(s, tok)
+                        {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let sql = format!(
+                "SELECT ic.itemID, COALESCE(c.firstName, ''), COALESCE(c.lastName, '')
+                 FROM itemCreators ic
+                 JOIN creators c ON ic.creatorID = c.creatorID
+                 WHERE ic.itemID IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            self.note_sql_query();
+            let creator_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row_res in creator_rows {
+                let (item_id, first, last) = row_res?;
+                if let Some(&pos) = pos_by_id.get(&item_id)
+                    && let Some(flags) = matched.get_mut(pos)
+                {
+                    for (tok_idx, tok) in unicode_tokens.iter().enumerate() {
+                        if let Some(flag) = flags.get_mut(tok_idx)
+                            && !*flag
+                            && (contains_ci(&first, tok) || contains_ci(&last, tok))
+                        {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (idx, row) in page.iter().enumerate() {
+            if let Some(flags) = matched.get(idx)
+                && flags.iter().all(|&m| m)
+            {
+                matched_rows.push(row.clone());
+                if matched_rows.len() >= effective_limit {
+                    break;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Hydrates `(item_id, key, type_name)` rows in chunked SQLite queries (`<= 500` IDs per
@@ -2105,10 +2351,7 @@ impl ZoteroSqliteBackend {
 
         let mut out = Vec::with_capacity(rows.len());
         for chunk in rows.chunks(500) {
-            let placeholders: String = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = make_sql_placeholders(chunk.len());
             let id_params: Vec<rusqlite::types::Value> = chunk
                 .iter()
                 .map(|(id, _, _)| rusqlite::types::Value::Integer(*id))
@@ -2125,6 +2368,7 @@ impl ZoteroSqliteBackend {
                      WHERE idata.itemID IN ({placeholders})"
                 );
                 let mut stmt = conn.prepare(&sql)?;
+                self.note_sql_query();
                 let field_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
                     let item_id: i64 = r.get(0)?;
                     let name: String = r.get(1)?;
@@ -2160,6 +2404,7 @@ impl ZoteroSqliteBackend {
                      ORDER BY ic.itemID ASC, ic.orderIndex ASC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
+                self.note_sql_query();
                 let creator_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -2183,6 +2428,7 @@ impl ZoteroSqliteBackend {
                 let sql =
                     format!("SELECT itemID, libraryID FROM items WHERE itemID IN ({placeholders})");
                 let mut stmt = conn.prepare(&sql)?;
+                self.note_sql_query();
                 let lib_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                 })?;
@@ -2215,7 +2461,9 @@ impl ZoteroSqliteBackend {
         Ok(out)
     }
 
+    #[cfg(test)]
     fn load_bib_entry(&self, item_id: i64) -> Result<BibEntry, CiteError> {
+        self.note_sql_query();
         let (key, type_name): (String, String) = self.conn.query_row(
             "SELECT i.key, it.typeName
              FROM items i
@@ -2677,22 +2925,6 @@ fn normalize_filter_item_type(raw: &str) -> String {
     }
 }
 
-fn item_matches_unicode_tags(
-    item_id: i64,
-    tags_lower: &[String],
-    stmt_tags: &mut rusqlite::Statement<'_>,
-) -> Result<bool, CiteError> {
-    let mut item_tags: Vec<String> = Vec::new();
-    let mut rows = stmt_tags.query(params![item_id])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(0)?;
-        item_tags.push(name.to_lowercase());
-    }
-    Ok(tags_lower
-        .iter()
-        .all(|needle| item_tags.iter().any(|t| t == needle)))
-}
-
 fn can_push_sqlite_like(tok_lower: &str) -> bool {
     tok_lower.chars().all(|c| {
         c.is_ascii()
@@ -2741,59 +2973,6 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
         return true;
     }
     false
-}
-
-fn item_matches_unicode_tokens(
-    item_id: i64,
-    key: &str,
-    tokens: &[&str],
-    stmt_fields: &mut rusqlite::Statement<'_>,
-    stmt_creators: &mut rusqlite::Statement<'_>,
-) -> Result<bool, CiteError> {
-    let mut matched = vec![false; tokens.len()];
-    for (idx, tok) in tokens.iter().enumerate() {
-        if contains_ci(key, tok) {
-            matched[idx] = true;
-        }
-    }
-    if matched.iter().all(|&m| m) {
-        return Ok(true);
-    }
-
-    {
-        let mut rows = stmt_fields.query(params![item_id])?;
-        while let Some(row) = rows.next()? {
-            let val: Option<String> = row.get(0)?;
-            if let Some(ref s) = val {
-                for (idx, tok) in tokens.iter().enumerate() {
-                    if !matched[idx] && contains_ci(s, tok) {
-                        matched[idx] = true;
-                    }
-                }
-                if matched.iter().all(|&m| m) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    {
-        let mut rows = stmt_creators.query(params![item_id])?;
-        while let Some(row) = rows.next()? {
-            let first: String = row.get(0)?;
-            let last: String = row.get(1)?;
-            for (idx, tok) in tokens.iter().enumerate() {
-                if !matched[idx] && (contains_ci(&first, tok) || contains_ci(&last, tok)) {
-                    matched[idx] = true;
-                }
-            }
-            if matched.iter().all(|&m| m) {
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(matched.iter().all(|&m| m))
 }
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
@@ -4390,5 +4569,429 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert!(keys.contains("EXTKEY42"));
 
         drop(backend);
+    }
+
+    fn create_synthetic_large_zotero_db(db_file: &Path, item_count: i64) {
+        let conn = crate::open_test_sqlite_db(db_file);
+        conn.execute_batch(
+            "
+            CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
+            INSERT INTO version VALUES ('userdata', 120);
+            CREATE TABLE settings (setting TEXT NOT NULL, key TEXT NOT NULL, value);
+            INSERT INTO settings VALUES ('account', 'userID', '424242');
+            CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+            INSERT INTO libraries VALUES (1, 'user'), (2, 'group');
+            CREATE TABLE groups (groupID INTEGER PRIMARY KEY, libraryID INT NOT NULL, name TEXT);
+            INSERT INTO groups VALUES (10, 2, 'Shared Lab');
+            CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+            INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+            CREATE TABLE items (
+                itemID INTEGER PRIMARY KEY,
+                itemTypeID INT NOT NULL,
+                dateAdded TEXT,
+                dateModified TEXT,
+                key TEXT NOT NULL,
+                libraryID INT NOT NULL DEFAULT 1
+            );
+            CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+            CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+            INSERT INTO fieldsCombined VALUES
+                (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'publicationTitle'), (5, 'extra');
+            CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value);
+            CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);
+            CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+            INSERT INTO creatorTypes VALUES (1, 'author');
+            CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);
+            CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);
+            CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE itemTags (itemID INT, tagID INT, type INT);
+            INSERT INTO tags VALUES (1, 'Ökologie'), (2, 'ökologie'), (3, 'climate');
+            BEGIN TRANSACTION;
+            ",
+        )
+        .unwrap();
+
+        let mut val_id = 1i64;
+        for i in 1..=item_count {
+            let key = format!("SYN{i:05}");
+            let date_mod = format!(
+                "2026-{:02}-{:02} 00:00:{:02}",
+                ((i / 28) % 12) + 1,
+                (i % 28) + 1,
+                i % 60
+            );
+            conn.execute(
+                "INSERT INTO items VALUES (?1, 1, '2025-01-01', ?2, ?3, 1)",
+                params![i, date_mod, key],
+            )
+            .unwrap();
+
+            // Place Unicode author matches near the end (oldest items) so cursor scans broadly.
+            let (first, last, title) = if i <= 25 {
+                (
+                    "Lukas".to_string(),
+                    "Müller".to_string(),
+                    format!("Alpine aerosol transport study #{i}"),
+                )
+            } else {
+                (
+                    format!("Author{i}"),
+                    format!("Smith{i}"),
+                    format!("Synthetic climate dynamics paper #{i}"),
+                )
+            };
+
+            let v_title = val_id;
+            val_id += 1;
+            let v_date = val_id;
+            val_id += 1;
+            let v_doi = val_id;
+            val_id += 1;
+            let v_extra = val_id;
+            val_id += 1;
+
+            let year = 2000 + (i % 26);
+            let doi = format!("10.1000/syn.{i:05}");
+            let extra = if i % 10 == 0 {
+                format!("Citation Key: citekey_{i:05}\nPMID: {i}")
+            } else {
+                format!("PMID: {i}\nNotes: benchmark metadata row {i}")
+            };
+
+            conn.execute(
+                "INSERT INTO itemDataValues VALUES (?1, ?2), (?3, ?4), (?5, ?6), (?7, ?8)",
+                params![
+                    v_title,
+                    title,
+                    v_date,
+                    year.to_string(),
+                    v_doi,
+                    doi,
+                    v_extra,
+                    extra
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO itemData VALUES (?1, 1, ?2), (?1, 2, ?3), (?1, 3, ?4), (?1, 5, ?5)",
+                params![i, v_title, v_date, v_doi, v_extra],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO creators VALUES (?1, ?2, ?3, 0)",
+                params![i, first, last],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO itemCreators VALUES (?1, ?1, 1, 0)", params![i])
+                .unwrap();
+            if i <= 30 {
+                let tag_id = if i % 2 == 0 { 1 } else { 2 };
+                conn.execute(
+                    "INSERT INTO itemTags VALUES (?1, ?2, 0)",
+                    params![i, tag_id],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute_batch(
+            "COMMIT;
+             CREATE INDEX idx_items_key ON items(key);
+             CREATE INDEX idx_itemData_itemID ON itemData(itemID);
+             CREATE INDEX idx_itemCreators_itemID ON itemCreators(itemID);
+             CREATE INDEX idx_itemTags_itemID ON itemTags(itemID);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn benchmark_five_thousand_item_key_lookups_and_unicode_search() {
+        let dir = make_temp_dir("bench_5000_sqlite");
+        let db_file = dir.join("zotero.sqlite");
+        create_synthetic_large_zotero_db(&db_file, 5_000);
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "bench5000").unwrap();
+
+        // 50-key lookup: 40 direct items.key + 10 @citekey extra fallbacks.
+        let mut key_owned: Vec<String> = (1..=40).map(|i| format!("SYN{:05}", i * 100)).collect();
+        for i in 1..=10 {
+            key_owned.push(format!("@citekey_{:05}", i * 100));
+        }
+        let key_refs: Vec<&str> = key_owned.iter().map(String::as_str).collect();
+
+        backend.reset_sql_query_count();
+        let t0 = std::time::Instant::now();
+        let key_entries = backend
+            .get_by_keys_in_library(&key_refs, Some("1"))
+            .unwrap();
+        let key_elapsed = t0.elapsed();
+        let key_queries = backend.sql_query_count();
+        assert_eq!(key_entries.len(), 50);
+
+        // Unicode token search ("müller") matching items near the end of the 5,000-item library.
+        backend.reset_sql_query_count();
+        let t1 = std::time::Instant::now();
+        let search_entries = backend
+            .search_entries_in_library("müller", 10, &ZoteroSearchFilter::default(), Some("1"))
+            .unwrap();
+        let search_elapsed = t1.elapsed();
+        let search_queries = backend.sql_query_count();
+        assert_eq!(search_entries.len(), 10);
+
+        // Unicode tag-only search ("ökologie") with limit 10.
+        let tag_filter = ZoteroSearchFilter {
+            tags: vec!["ökologie".to_string()],
+            ..Default::default()
+        };
+        backend.reset_sql_query_count();
+        let t2 = std::time::Instant::now();
+        let tag_entries = backend
+            .search_entries_in_library("", 10, &tag_filter, Some("1"))
+            .unwrap();
+        let tag_elapsed = t2.elapsed();
+        let tag_queries = backend.sql_query_count();
+        assert_eq!(tag_entries.len(), 10);
+
+        eprintln!(
+            "BENCH_5000 key_50: queries={key_queries} elapsed_ms={:.2} | unicode_search: queries={search_queries} elapsed_ms={:.2} | unicode_tag_search: queries={tag_queries} elapsed_ms={:.2}",
+            key_elapsed.as_secs_f64() * 1000.0,
+            search_elapsed.as_secs_f64() * 1000.0,
+            tag_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        assert!(
+            key_queries <= 8,
+            "expected bounded batch queries for 50-key lookup, got {key_queries}"
+        );
+        assert!(
+            search_queries <= 26,
+            "expected paged batch queries for 5,000-item Unicode search, got {search_queries}"
+        );
+        assert!(
+            tag_queries <= 6,
+            "expected SQL-limited queries for Unicode tag search, got {tag_queries}"
+        );
+    }
+
+    #[test]
+    fn batched_get_by_keys_preserves_order_duplicates_errors_and_library_scope() {
+        let dir = make_temp_dir("batched_keys_semantics");
+        let db_file = dir.join("zotero.sqlite");
+        create_synthetic_large_zotero_db(&db_file, 430);
+        {
+            let conn = crate::open_test_sqlite_db(&db_file);
+            conn.execute_batch(
+                "INSERT INTO items VALUES
+                     (9001, 1, '2025-05-01', '2026-05-01', 'GRPKEY01', 2);
+                 INSERT INTO itemDataValues VALUES
+                     (99001, 'Group Library Paper'),
+                     (99002, 'Citation Key: GroupCite2026');
+                 INSERT INTO itemData VALUES
+                     (9001, 1, 99001), (9001, 5, 99002);",
+            )
+            .unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "batched_keys").unwrap();
+
+        // Blank-only keys -> EmptyEntries.
+        assert!(matches!(
+            backend.get_by_keys_in_library(&["", "   ", "@", "@  "], None),
+            Err(CiteError::EmptyEntries)
+        ));
+
+        // Mixed direct keys, @citekey, bare citekey fallback, duplicates, and skipped blanks.
+        let mixed = backend
+            .get_by_keys_in_library(
+                &[
+                    " ",
+                    "SYN00001",
+                    "@citekey_00020",
+                    "SYN00001",
+                    "citekey_00030",
+                    "@citekey_00020",
+                ],
+                Some("1"),
+            )
+            .unwrap();
+        let got_keys: Vec<&str> = mixed.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            got_keys,
+            vec!["SYN00001", "SYN00020", "SYN00001", "SYN00030", "SYN00020"]
+        );
+
+        // First unresolved key in caller order is reported in ItemKeyNotFound.
+        let missing_err = backend
+            .get_by_keys_in_library(&["SYN00001", "@MissingFirst", "MissingSecond"], Some("1"))
+            .unwrap_err();
+        assert!(
+            matches!(missing_err, CiteError::ItemKeyNotFound(ref k) if k == "MissingFirst"),
+            "unexpected error: {missing_err:?}"
+        );
+
+        // Library scoping isolates library 2 from library 1.
+        assert!(matches!(
+            backend.get_by_keys_in_library(&["GRPKEY01"], Some("1")),
+            Err(CiteError::ItemKeyNotFound(ref k)) if k == "GRPKEY01"
+        ));
+        assert!(matches!(
+            backend.get_by_keys_in_library(&["@GroupCite2026"], Some("1")),
+            Err(CiteError::ItemKeyNotFound(ref k)) if k == "GroupCite2026"
+        ));
+        let group_entries = backend
+            .get_by_keys_in_library(&["GRPKEY01", "@GroupCite2026"], Some("2"))
+            .unwrap();
+        assert_eq!(group_entries.len(), 2);
+        assert_eq!(group_entries[0].key, "GRPKEY01");
+        assert_eq!(group_entries[1].key, "GRPKEY01");
+
+        // > 400 direct keys crossing the 400-key SQLite IN(...) chunk boundary.
+        let chunk_keys: Vec<String> = (1..=425).map(|i| format!("SYN{i:05}")).collect();
+        let chunk_refs: Vec<&str> = chunk_keys.iter().map(String::as_str).collect();
+        let resolved_425 = backend
+            .get_by_keys_in_library(&chunk_refs, Some("1"))
+            .unwrap();
+        assert_eq!(resolved_425.len(), 425);
+        assert_eq!(resolved_425[0].key, "SYN00001");
+        assert_eq!(resolved_425[424].key, "SYN00425");
+    }
+
+    #[test]
+    fn batched_unicode_search_matches_latin_cyrillic_greek_cjk_and_tags() {
+        let dir = make_temp_dir("batched_unicode_search");
+        let db_file = dir.join("zotero.sqlite");
+        create_synthetic_large_zotero_db(&db_file, 60);
+        {
+            let conn = crate::open_test_sqlite_db(&db_file);
+            conn.execute_batch(
+                "INSERT INTO items VALUES
+                     (1001, 1, '2025-01-01', '2026-12-30 00:00:01', 'CYR00001', 1),
+                     (1002, 1, '2025-01-01', '2026-12-30 00:00:02', 'GRK00001', 1),
+                     (1003, 1, '2025-01-01', '2026-12-30 00:00:03', 'CJK00001', 1);
+                 INSERT INTO itemDataValues VALUES
+                     (50001, 'Сибирский климат и аэрозоли'),
+                     (50002, 'Άλφα φασματοσκοπία ατμόσφαιρας'),
+                     (50003, '全球气候变化与海洋环流研究');
+                 INSERT INTO itemData VALUES
+                     (1001, 1, 50001),
+                     (1002, 1, 50002),
+                     (1003, 1, 50003);
+                 INSERT INTO creators VALUES
+                     (1001, 'Алексей', 'Иванов', 0),
+                     (1002, 'Νίκος', 'Παπαδόπουλος', 0),
+                     (1003, '三', '张', 0);
+                 INSERT INTO itemCreators VALUES
+                     (1001, 1001, 1, 0),
+                     (1002, 1002, 1, 0),
+                     (1003, 1003, 1, 0);
+                 INSERT INTO tags VALUES (10, 'Климат');
+                 INSERT INTO itemTags VALUES (1001, 10, 0);",
+            )
+            .unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "unicode_search").unwrap();
+
+        // Accented Latin (cased non-ASCII)
+        let latin = backend
+            .search_entries_in_library("MÜLLER", 5, &ZoteroSearchFilter::default(), Some("1"))
+            .unwrap();
+        assert_eq!(latin.len(), 5);
+        assert!(latin.iter().all(|e| e.first_author == "Müller"));
+
+        // Cyrillic (cased non-ASCII) + Unicode tag
+        let cyr_filter = ZoteroSearchFilter {
+            tags: vec!["климат".to_string()],
+            ..Default::default()
+        };
+        let cyr = backend
+            .search_entries_in_library("иванов", 5, &cyr_filter, Some("1"))
+            .unwrap();
+        assert_eq!(cyr.len(), 1);
+        assert_eq!(cyr[0].key, "CYR00001");
+
+        // Greek (cased non-ASCII)
+        let grk = backend
+            .search_entries_in_library("άλφα", 5, &ZoteroSearchFilter::default(), Some("1"))
+            .unwrap();
+        assert_eq!(grk.len(), 1);
+        assert_eq!(grk[0].key, "GRK00001");
+
+        // Caseless CJK (pushed to SQL LIKE)
+        let cjk = backend
+            .search_entries_in_library("气候变化", 5, &ZoteroSearchFilter::default(), Some("1"))
+            .unwrap();
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].key, "CJK00001");
+
+        // Missing Unicode tag returns empty immediately without scanning items.
+        let missing_tag_filter = ZoteroSearchFilter {
+            tags: vec!["不存在的标签".to_string()],
+            ..Default::default()
+        };
+        backend.reset_sql_query_count();
+        let empty = backend
+            .search_entries_in_library("müller", 5, &missing_tag_filter, Some("1"))
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            backend.sql_query_count(),
+            1,
+            "missing Unicode tag should short-circuit after the single tags table query"
+        );
+    }
+
+    #[test]
+    fn sql_query_counts_stay_bounded_for_key_lookups_and_unicode_search() {
+        let dir = make_temp_dir("bounded_query_counts");
+        let db_file = dir.join("zotero.sqlite");
+        create_synthetic_large_zotero_db(&db_file, 2_000);
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "bounded2000").unwrap();
+
+        // 100-key lookup (80 direct + 20 @citekey fallbacks) must stay O(1) queries, not O(N).
+        let mut keys_owned: Vec<String> = (1..=80).map(|i| format!("SYN{:05}", i * 20)).collect();
+        for i in 1..=20 {
+            keys_owned.push(format!("@citekey_{:05}", i * 20));
+        }
+        let key_refs: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
+
+        backend.reset_sql_query_count();
+        let resolved = backend
+            .get_by_keys_in_library(&key_refs, Some("1"))
+            .unwrap();
+        let key_queries = backend.sql_query_count();
+        assert_eq!(resolved.len(), 100);
+        assert!(
+            key_queries <= 8,
+            "100-key lookup executed {key_queries} SQL queries (N+1 regression detected)"
+        );
+
+        // 2,000-item Unicode token search must page in 500-item chunks (<= 1 + 4*2 + 3 = 12 queries).
+        backend.reset_sql_query_count();
+        let unicode_hits = backend
+            .search_entries_in_library("müller", 5, &ZoteroSearchFilter::default(), Some("1"))
+            .unwrap();
+        let unicode_queries = backend.sql_query_count();
+        assert_eq!(unicode_hits.len(), 5);
+        assert!(
+            unicode_queries <= 16,
+            "2,000-item Unicode search executed {unicode_queries} SQL queries (N+1 regression detected)"
+        );
+
+        // 2,000-item Unicode tag-only search must restore SQL LIMIT (<= 5 queries).
+        let tag_filter = ZoteroSearchFilter {
+            tags: vec!["ÖKOLOGIE".to_string()],
+            ..Default::default()
+        };
+        backend.reset_sql_query_count();
+        let tag_hits = backend
+            .search_entries_in_library("", 5, &tag_filter, Some("1"))
+            .unwrap();
+        let tag_queries = backend.sql_query_count();
+        assert_eq!(tag_hits.len(), 5);
+        assert!(
+            tag_queries <= 6,
+            "2,000-item Unicode tag search executed {tag_queries} SQL queries (SQL LIMIT regression detected)"
+        );
     }
 }

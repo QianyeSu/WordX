@@ -1,0 +1,21 @@
+WEBVTT
+
+act-1
+00:00.000 --> 00:04.000
+Act 1: Kinetic WordX logo reveal. Pure-Rust Surgical .docx CLI and Sandboxed MCP, featuring an 8.8 megabyte binary, 5.5 to 7.9 millisecond latency, 50 MCP tools, and zero DOM re-serialization.
+
+act-2
+00:04.000 --> 00:10.000
+Act 2: Workflow contrast. A legacy Python OpenXML script requires manual XML patching and 71,975 output tokens, compared to a single wordx edit replace-text command with --track that applies in 23.7 milliseconds with a byte-identical root and 33,086 output tokens, 54.0 percent fewer.
+
+act-3
+00:10.000 --> 00:17.000
+Act 3: Surgical bilingual redline and invariants. In word/document.xml, English and Chinese tracked insertions and deletions preserve inline Cambria Math OMML alpha sub k equals 0.94 and Zotero citation 1 outside revision wrappers. Three guard checks pass: Zotero CSL JSON 100 percent valid, Comment 1 anchors preserved, and macOS Word zero dialogs.
+
+act-4
+00:17.000 --> 00:22.500
+Act 4: Controlled four-task bilingual benchmark dashboard, commit d87f81f. Output tokens drop from 71,975 to 33,086, down 54.0 percent or 2.18 times fewer. Fresh input tokens drop 10.9 percent, wall-clock time drops 7.5 percent from 441.0 to 408.0 seconds, and 61 of 61 checks pass with 100 percent clean Word open.
+
+act-5
+00:22.500 --> 00:26.000
+Act 5: Outro showing the WordX emblem, command wordx mcp --toolset core,review,cite --untrusted-fence, repository github.com/QianyeSu/WordX, Pure Rust, zero runtime dependencies, MIT and Apache-2.0 licensed.
