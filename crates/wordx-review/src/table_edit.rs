@@ -1653,7 +1653,7 @@ fn has_negative_tbl_ind(tbl_children: &[(String, String)]) -> bool {
     };
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        if let Some(val) = read_attr_str(e, "w:w") {
+        if let Some(val) = wordx_span::attr_value_strict(e, "w:w") {
             return val.trim().parse::<i64>().is_ok_and(|w| w < 0);
         }
     }
@@ -1664,7 +1664,7 @@ fn current_tbl_jc_val(tbl_children: &[(String, String)]) -> Option<String> {
     let (_, raw) = tbl_children.iter().find(|(n, _)| n == "w:jc")?;
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        return read_attr_str(e, "w:val").map(|v| v.trim().to_ascii_lowercase());
+        return wordx_span::attr_value_strict(e, "w:val").map(|v| v.trim().to_ascii_lowercase());
     }
     None
 }
@@ -1694,11 +1694,12 @@ fn is_full_width_table(
     if let Some((_, raw)) = tbl_children.iter().find(|(n, _)| n == "w:tblW") {
         let mut reader = Reader::from_str(raw);
         if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-            let w_type = read_attr_str(e, "w:type")
+            let w_type = wordx_span::attr_value_strict(e, "w:type")
                 .unwrap_or_else(|| "dxa".to_string())
                 .trim()
                 .to_ascii_lowercase();
-            let w_val = read_attr_str(e, "w:w").and_then(|v| v.trim().parse::<u32>().ok());
+            let w_val =
+                wordx_span::attr_value_strict(e, "w:w").and_then(|v| v.trim().parse::<u32>().ok());
             match (w_type.as_str(), w_val) {
                 ("pct", Some(pct)) => return pct >= 5000,
                 ("dxa" | "", Some(dxa)) => return dxa >= usable_w,
@@ -1802,17 +1803,6 @@ fn render_pr_container(tag_name: &str, children: &[(String, String)]) -> String 
         let inner: String = children.iter().map(|(_, r)| r.as_str()).collect();
         format!("<{tag_name}>{inner}</{tag_name}>")
     }
-}
-
-fn read_attr_str(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(v.into_owned());
-            }
-        }
-    }
-    None
 }
 
 fn parse_tc_pr_direct_children(tc_pr_xml: &str) -> Result<Vec<(String, String)>, ReviewError> {
@@ -1949,9 +1939,11 @@ fn parse_tc_w_dxa(children: &[(String, String)]) -> Option<u32> {
     let (_, raw) = children.iter().find(|(n, _)| n == "w:tcW")?;
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        let w_type = read_attr_str(e, "w:type").unwrap_or_else(|| "dxa".to_string());
+        let w_type =
+            wordx_span::attr_value_strict(e, "w:type").unwrap_or_else(|| "dxa".to_string());
         if w_type == "dxa" || w_type.is_empty() {
-            return read_attr_str(e, "w:w").and_then(|v| v.trim().parse::<u32>().ok());
+            return wordx_span::attr_value_strict(e, "w:w")
+                .and_then(|v| v.trim().parse::<u32>().ok());
         }
     }
     None
@@ -2164,7 +2156,7 @@ fn row_has_tbl_header(tr_children: &[(String, String)]) -> bool {
     };
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        if let Some(val) = read_attr_str(e, "w:val") {
+        if let Some(val) = wordx_span::attr_value_strict(e, "w:val") {
             return !matches!(val.trim(), "0" | "false" | "off");
         }
     }
@@ -3871,7 +3863,9 @@ fn parse_tbl_grid_col_widths(doc_xml: &str, tbl_span: ByteSpan) -> Vec<u32> {
                     && tbl_grid_change_depth == 0
                     && qn.as_ref() == "w:gridCol"
                 {
-                    if let Some(w) = read_attr_str(e, "w:w").and_then(|v| v.parse::<u32>().ok()) {
+                    if let Some(w) =
+                        wordx_span::attr_value_strict(e, "w:w").and_then(|v| v.parse::<u32>().ok())
+                    {
                         widths.push(w);
                     }
                 }
@@ -3885,7 +3879,9 @@ fn parse_tbl_grid_col_widths(doc_xml: &str, tbl_span: ByteSpan) -> Vec<u32> {
                     && tbl_grid_change_depth == 0
                     && e.name().as_ref() == "w:gridCol"
                 {
-                    if let Some(w) = read_attr_str(e, "w:w").and_then(|v| v.parse::<u32>().ok()) {
+                    if let Some(w) =
+                        wordx_span::attr_value_strict(e, "w:w").and_then(|v| v.parse::<u32>().ok())
+                    {
                         widths.push(w);
                     }
                 }
@@ -4423,7 +4419,9 @@ fn try_toggle_w14_checkbox(
                             checked_start = Some(ev_start);
                         }
                         "w:alias" | "w:tag" if sdt_depth == 1 && in_sdt_pr => {
-                            if read_attr_str(e, "w:val").is_some_and(|v| v.contains(label)) {
+                            if wordx_span::attr_value_strict(e, "w:val")
+                                .is_some_and(|v| v.contains(label))
+                            {
                                 alias_or_tag_matches = true;
                             }
                         }
@@ -4454,7 +4452,9 @@ fn try_toggle_w14_checkbox(
                             });
                         }
                         "w:alias" | "w:tag" if sdt_depth == 1 && in_sdt_pr => {
-                            if read_attr_str(e, "w:val").is_some_and(|v| v.contains(label)) {
+                            if wordx_span::attr_value_strict(e, "w:val")
+                                .is_some_and(|v| v.contains(label))
+                            {
                                 alias_or_tag_matches = true;
                             }
                         }

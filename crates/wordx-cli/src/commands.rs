@@ -39,15 +39,9 @@ use wordx_review::{
     validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
-    DocumentIndex, DocumentStats, ParagraphSpan, ensure_track_revisions, index::decode_w_sym_elem,
-    scan_paragraphs_streaming, verify_well_formed_part_xml,
+    DocumentIndex, DocumentStats, ParagraphSpan, decode_attr_lossy, ensure_track_revisions,
+    index::decode_w_sym_elem, scan_paragraphs_streaming, verify_well_formed_part_xml,
 };
-
-pub(crate) fn decode_attr_owned(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    wordx_span::decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
-}
 
 pub(crate) fn collect_open_tag_attr_value_spans(tag: &str) -> Vec<(&str, usize, usize)> {
     let bytes = tag.as_bytes();
@@ -348,7 +342,7 @@ pub(crate) fn detect_legacy_compatibility_mode(settings_xml: &str) -> Option<u32
                     let mut val_num: Option<u32> = None;
                     for attr in e.attributes().flatten() {
                         let local = attr.key.local_name();
-                        let val = decode_attr_owned(&attr);
+                        let val = decode_attr_lossy(&attr);
                         match local.as_ref() {
                             "name" => {
                                 if val.trim() == "compatibilityMode" {
@@ -3008,7 +3002,7 @@ impl CompactParaCursor {
             "w:fldChar" => {
                 for a in e.attributes().flatten() {
                     if a.key.as_ref() == "w:fldCharType" {
-                        let val = decode_attr_owned(&a);
+                        let val = decode_attr_lossy(&a);
                         match val.as_str() {
                             "begin" => self.run_fld_begin = true,
                             "separate" => self.run_fld_sep = true,
@@ -3132,7 +3126,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                             .attributes()
                             .flatten()
                             .find(|a| a.key.as_ref() == "w:instr")
-                            .map(|a| decode_attr_owned(&a))
+                            .map(|a| decode_attr_lossy(&a))
                             .unwrap_or_default();
                         let vis = cur.is_visible();
                         cur.simple_fields.push((instr, String::new(), vis));
@@ -3162,7 +3156,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                                 .attributes()
                                 .flatten()
                                 .find(|a| a.key.as_ref() == "w:instr")
-                                .map(|a| decode_attr_owned(&a))
+                                .map(|a| decode_attr_lossy(&a))
                                 .unwrap_or_default();
                             let marker = format_compact_field_marker(&instr, "");
                             if !marker.is_empty() {
@@ -3642,7 +3636,7 @@ fn check_root_mc_ignorable(xml: &str) -> Result<(), String> {
                     if let Some(prefix) = k.strip_prefix("xmlns:") {
                         namespaces.push(prefix.to_string());
                     } else if k == "mc:Ignorable" {
-                        mc_ignorable = decode_attr_owned(&attr)
+                        mc_ignorable = decode_attr_lossy(&attr)
                             .split_whitespace()
                             .map(str::to_string)
                             .collect();
@@ -3680,7 +3674,7 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
                     let mut ext = None;
                     let mut ctype = None;
                     for attr in e.attributes().flatten() {
-                        let val = decode_attr_owned(&attr);
+                        let val = decode_attr_lossy(&attr);
                         match attr.key.as_ref() {
                             "Extension" => {
                                 ext = Some(val.to_ascii_lowercase());
@@ -3697,7 +3691,7 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
                 } else if lname.as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "PartName" {
-                            override_parts.insert(decode_attr_owned(&attr));
+                            override_parts.insert(decode_attr_lossy(&attr));
                         }
                     }
                 }
@@ -3835,7 +3829,7 @@ fn check_fld_char(
 ) {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == "w:fldCharType" || attr.key.local_name().as_ref() == "fldCharType" {
-            let val = decode_attr_owned(&attr);
+            let val = decode_attr_lossy(&attr);
             match val.as_str() {
                 "begin" => scope.fld_depth += 1,
                 "separate" if scope.fld_depth == 0 => errors.push(format!(
@@ -4065,7 +4059,7 @@ fn check_element_attrs(
 
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let val = decode_attr_owned(&attr);
+        let val = decode_attr_lossy(&attr);
 
         if key == "w14:paraId" || attr.key.local_name().as_ref() == "paraId" {
             match u32::from_str_radix(val.trim(), 16) {
@@ -4101,7 +4095,7 @@ fn parse_declared_rel_ids(rels_xml: &str) -> Result<std::collections::HashSet<St
                 if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "Id" {
-                            ids.insert(decode_attr_owned(&attr));
+                            ids.insert(decode_attr_lossy(&attr));
                         }
                     }
                 }
@@ -4124,7 +4118,7 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
                     let mut target = None;
                     let mut is_external = false;
                     for attr in e.attributes().flatten() {
-                        let val = decode_attr_owned(&attr);
+                        let val = decode_attr_lossy(&attr);
                         match attr.key.as_ref() {
                             "Id" => id = val,
                             "Target" => target = Some(val),
@@ -4217,7 +4211,7 @@ fn rels_references_media_or_external(owner_part: &str, rels_xml: &str) -> bool {
                 let mut target: Option<String> = None;
                 let mut is_external = false;
                 for attr in e.attributes().flatten() {
-                    let val = decode_attr_owned(&attr);
+                    let val = decode_attr_lossy(&attr);
                     match attr.key.as_ref() {
                         "Target" => target = Some(val.trim().to_string()),
                         "TargetMode" => {
@@ -6086,7 +6080,7 @@ fn extract_locate_segments(para_xml: &str) -> Vec<String> {
                     {
                         for a in e.attributes().flatten() {
                             if a.key.as_ref() == "w:fldCharType" {
-                                match decode_attr_owned(&a).as_str() {
+                                match decode_attr_lossy(&a).as_str() {
                                     "begin" => {
                                         flush_segment(&mut current, &mut segments);
                                         field_depth += 1;
@@ -6131,7 +6125,7 @@ fn extract_locate_segments(para_xml: &str) -> Vec<String> {
                     "w:fldChar" => {
                         for a in e.attributes().flatten() {
                             if a.key.as_ref() == "w:fldCharType" {
-                                match decode_attr_owned(&a).as_str() {
+                                match decode_attr_lossy(&a).as_str() {
                                     "begin" => {
                                         flush_segment(&mut current, &mut segments);
                                         field_depth += 1;

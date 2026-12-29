@@ -45,7 +45,7 @@ use wordx_span::{
 };
 
 use crate::commands::{
-    CommitOptions, PkgStore, commit_package, decode_attr_owned, natural_part_sort_key, parse_range,
+    CommitOptions, PkgStore, commit_package, natural_part_sort_key, parse_range,
     rels_part_for_source, resolve_part_path,
 };
 use crate::figure_cmds::enable_update_fields_in_settings;
@@ -130,7 +130,7 @@ fn count_untracked_r_link_refs(xml: &str, tracked_rids: &BTreeSet<String>) -> us
             {
                 for attr in e.attributes().flatten() {
                     if attr.key.as_ref() == "r:link" {
-                        let val = decode_attr_owned(&attr);
+                        let val = wordx_span::decode_attr_lossy(&attr);
                         if !tracked_rids.contains(val.trim()) {
                             count += 1;
                         }
@@ -185,7 +185,7 @@ fn parse_rel_records(rels_xml: &str) -> Result<Vec<ParsedRelRecord>, String> {
                 let mut target = String::new();
                 let mut target_mode = None;
                 for attr in e.attributes().flatten() {
-                    let val = decode_attr_owned(&attr);
+                    let val = wordx_span::decode_attr_lossy(&attr);
                     match attr.key.as_ref() {
                         "Id" => id = val,
                         "Type" => rel_type = val,
@@ -243,7 +243,9 @@ fn collect_rel_ids_from_notes(
                             .attributes()
                             .flatten()
                             .find(|a| a.key.as_ref() == "w:id")
-                            .and_then(|a| decode_attr_owned(&a).trim().parse::<u64>().ok())
+                            .and_then(|a| {
+                                wordx_span::decode_attr_lossy(&a).trim().parse::<u64>().ok()
+                            })
                             .is_some_and(|id| set.contains(&id)),
                         None => true,
                     };
@@ -252,7 +254,7 @@ fn collect_rel_ids_from_notes(
                     for attr in e.attributes().flatten() {
                         let k = attr.key.as_ref();
                         if k.starts_with("r:") || k == "o:relid" {
-                            let val = decode_attr_owned(&attr).trim().to_string();
+                            let val = wordx_span::decode_attr_lossy(&attr).trim().to_string();
                             if !val.is_empty() {
                                 ids.insert(val);
                             }
@@ -265,7 +267,7 @@ fn collect_rel_ids_from_notes(
                     for attr in e.attributes().flatten() {
                         let k = attr.key.as_ref();
                         if k.starts_with("r:") || k == "o:relid" {
-                            let val = decode_attr_owned(&attr).trim().to_string();
+                            let val = wordx_span::decode_attr_lossy(&attr).trim().to_string();
                             if !val.is_empty() {
                                 ids.insert(val);
                             }
@@ -314,7 +316,7 @@ fn rewrite_note_rel_ids(
                         .attributes()
                         .flatten()
                         .find(|a| a.key.as_ref() == "w:id")
-                        .and_then(|a| decode_attr_owned(&a).trim().parse::<u64>().ok())
+                        .and_then(|a| wordx_span::decode_attr_lossy(&a).trim().parse::<u64>().ok())
                         .is_some_and(|id| target_note_ids.contains(&id));
                     active_note = Some((depth, include));
                 } else if active_note.is_some_and(|(_, inc)| inc) {
@@ -365,7 +367,7 @@ fn patch_tag_rids(
         for attr in e.attributes().flatten() {
             let k = attr.key.as_ref();
             if k.starts_with("r:") || k == "o:relid" {
-                decoded.insert(k.to_string(), decode_attr_owned(&attr));
+                decoded.insert(k.to_string(), wordx_span::decode_attr_lossy(&attr));
             }
         }
     }
@@ -752,7 +754,7 @@ pub(crate) fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(
                 {
                     if e.attributes().flatten().any(|a| {
                         a.key.as_ref() == "PartName"
-                            && decode_attr_owned(&a) == "/word/settings.xml"
+                            && wordx_span::decode_attr_lossy(&a) == "/word/settings.xml"
                     }) {
                         has_settings_override = true;
                         break;
@@ -794,7 +796,7 @@ pub(crate) fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(
                 if e.local_name().as_ref() == "Relationship" =>
             {
                 for attr in e.attributes().flatten() {
-                    let val = decode_attr_owned(&attr);
+                    let val = wordx_span::decode_attr_lossy(&attr);
                     match attr.key.as_ref() {
                         "Id" => {
                             existing_ids.insert(val);
@@ -1636,7 +1638,7 @@ fn count_truthy_dirty_attrs(xml: &str) -> usize {
             {
                 if e.attributes().flatten().any(|a| {
                     a.key.as_ref() == "w:dirty" && {
-                        let owned = decode_attr_owned(&a);
+                        let owned = wordx_span::decode_attr_lossy(&a);
                         let v = owned.trim();
                         v.eq_ignore_ascii_case("true") || v == "1"
                     }
@@ -3394,10 +3396,9 @@ fn ensure_custom_override_in_ct(
             | Ok(quick_xml::events::Event::Empty(ref e))
                 if e.local_name().as_ref() == "Override" =>
             {
-                if e.attributes()
-                    .flatten()
-                    .any(|a| a.key.as_ref() == "PartName" && decode_attr_owned(&a) == part_name)
-                {
+                if e.attributes().flatten().any(|a| {
+                    a.key.as_ref() == "PartName" && wordx_span::decode_attr_lossy(&a) == part_name
+                }) {
                     return Ok((expanded.clone(), expanded != ct_xml));
                 }
             }

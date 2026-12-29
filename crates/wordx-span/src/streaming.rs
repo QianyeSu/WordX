@@ -2,11 +2,10 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::SpanError;
 use crate::index::{
-    FldCharKind, attr_str, decode_text_event, is_citation_tag_val, is_root_part_tag,
-    parse_fld_char_kind,
+    FldCharKind, decode_text_event, is_citation_tag_val, is_root_part_tag, parse_fld_char_kind,
 };
+use crate::{SpanError, decode_attr_lossy};
 
 /// Lightweight single-pass structural counters parsed without building a full `DocumentIndex`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,12 +67,12 @@ fn record_rev_attrs_bytes(e: &quick_xml::events::BytesStart<'_>, stats: &mut Doc
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
             "w:id" => {
-                if let Ok(n) = attr_str(&attr).trim().parse::<u64>() {
+                if let Ok(n) = decode_attr_lossy(&attr).trim().parse::<u64>() {
                     stats.revision_max_id = stats.revision_max_id.max(n);
                 }
             }
             "w:author" => {
-                push_unique_str(&mut stats.revision_authors, attr_str(&attr));
+                push_unique_str(&mut stats.revision_authors, decode_attr_lossy(&attr));
             }
             _ => {}
         }
@@ -104,7 +103,11 @@ fn collect_root_part_attrs(
         } else if k == "xmlns" {
             namespaces.push(String::new());
         } else if k == "mc:Ignorable" {
-            mc_ignorable.extend(attr_str(&attr).split_whitespace().map(str::to_string));
+            mc_ignorable.extend(
+                decode_attr_lossy(&attr)
+                    .split_whitespace()
+                    .map(str::to_string),
+            );
         }
     }
 }
@@ -403,7 +406,7 @@ fn handle_stream_p_style(e: &quick_xml::events::BytesStart<'_>, p_stack: &mut [A
     {
         for attr in e.attributes().flatten() {
             if attr.key.as_ref() == "w:val" {
-                p.style = attr_str(&attr);
+                p.style = decode_attr_lossy(&attr);
                 p.has_style = true;
             }
         }
@@ -448,7 +451,7 @@ fn handle_stream_sdt_tag(e: &quick_xml::events::BytesStart<'_>, sdt_stack: &mut 
         && *sdt_pr_depth > 0
     {
         for attr in e.attributes().flatten() {
-            if attr.key.as_ref() == "w:val" && is_citation_tag_val(&attr_str(&attr)) {
+            if attr.key.as_ref() == "w:val" && is_citation_tag_val(&decode_attr_lossy(&attr)) {
                 *is_cit = true;
             }
         }

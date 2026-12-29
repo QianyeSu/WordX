@@ -23,7 +23,9 @@ use wordx_review::{
 };
 use wordx_span::{DocumentIndex, ensure_update_fields};
 
-use crate::commands::{CommitOptions, commit_package, decode_attr_owned};
+use wordx_span::decode_attr_lossy;
+
+use crate::commands::{CommitOptions, commit_package};
 use crate::output::{
     WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
 };
@@ -48,7 +50,7 @@ fn rid_referenced_outside_drawing(
         {
             if e.attributes().flatten().any(|a| {
                 let k = a.key.as_ref();
-                (k.starts_with("r:") || k == "o:relid") && decode_attr_owned(&a).trim() == rid
+                (k.starts_with("r:") || k == "o:relid") && decode_attr_lossy(&a).trim() == rid
             }) {
                 return true;
             }
@@ -102,7 +104,7 @@ fn rels_target_reference_count_in_pkg(pkg: &DocxPackage, media_part: &str) -> us
                 {
                     if e.attributes().flatten().any(|a| {
                         a.key.as_ref() == "Target"
-                            && resolve_rels_target_part(&owner, &decode_attr_owned(&a)) == norm_part
+                            && resolve_rels_target_part(&owner, &decode_attr_lossy(&a)) == norm_part
                     }) {
                         count += 1;
                     }

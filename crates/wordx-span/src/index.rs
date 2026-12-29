@@ -2,7 +2,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::SpanError;
+use crate::{SpanError, decode_attr_lossy};
 
 /// Exact UTF-8 byte interval `[start, end)` inside `word/document.xml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,19 +672,19 @@ fn extract_vml_shape_meta(e: &quick_xml::events::BytesStart<'_>) -> ShapeMeta {
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
             "id" => {
-                let v = attr_str(&attr);
+                let v = decode_attr_lossy(&attr);
                 if !v.is_empty() {
                     id = Some(v);
                 }
             }
             "o:title" => {
-                let v = attr_str(&attr);
+                let v = decode_attr_lossy(&attr);
                 if !v.is_empty() {
                     title = Some(v);
                 }
             }
             "alt" => {
-                let v = attr_str(&attr);
+                let v = decode_attr_lossy(&attr);
                 if !v.is_empty() {
                     alt = Some(v);
                 }
@@ -708,13 +708,13 @@ fn merge_shape_meta(
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
             "id" | "w:id" => {
-                let v = attr_str(&attr);
+                let v = decode_attr_lossy(&attr);
                 if !v.is_empty() {
                     cand_id = Some(v);
                 }
             }
             "name" => {
-                let v = attr_str(&attr);
+                let v = decode_attr_lossy(&attr);
                 if !v.is_empty() {
                     cand_name = Some(v);
                 }
@@ -813,13 +813,6 @@ fn attach_fallback_textbox_content(
 }
 
 #[inline]
-pub(crate) fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    crate::decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
-}
-
-#[inline]
 pub(crate) fn is_root_part_tag(qname: &str) -> bool {
     matches!(
         qname,
@@ -844,7 +837,7 @@ pub(crate) enum FldCharKind {
 pub(crate) fn parse_fld_char_kind(e: &quick_xml::events::BytesStart<'_>) -> Option<FldCharKind> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == "w:fldCharType" {
-            return match attr_str(&attr).as_str() {
+            return match decode_attr_lossy(&attr).as_str() {
                 "begin" => Some(FldCharKind::Begin),
                 "separate" => Some(FldCharKind::Separate),
                 "end" => Some(FldCharKind::End),
@@ -1033,8 +1026,8 @@ pub fn decode_w_sym_elem(e: &quick_xml::events::BytesStart<'_>) -> Option<char> 
     let mut ch = None;
     for attr in e.attributes().flatten() {
         match attr.key.local_name().as_ref() {
-            "font" => font = Some(attr_str(&attr)),
-            "char" => ch = Some(attr_str(&attr)),
+            "font" => font = Some(decode_attr_lossy(&attr)),
+            "char" => ch = Some(decode_attr_lossy(&attr)),
             _ => {}
         }
     }
@@ -1045,7 +1038,7 @@ fn extract_fld_simple_instr(e: &quick_xml::events::BytesStart<'_>) -> String {
     for attr in e.attributes().flatten() {
         let k = attr.key.as_ref();
         if k == "w:instr" || k == "instr" {
-            return attr_str(&attr);
+            return decode_attr_lossy(&attr);
         }
     }
     String::new()
@@ -1060,7 +1053,7 @@ fn push_unique(vec: &mut Vec<String>, val: String) {
 fn extract_w_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == "w:id" {
-            let v = attr_str(&attr);
+            let v = decode_attr_lossy(&attr);
             if !v.is_empty() {
                 return Some(v);
             }
@@ -1072,7 +1065,7 @@ fn extract_w_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
 fn is_on_off_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == "w:val" {
-            let decoded = attr_str(&attr);
+            let decoded = decode_attr_lossy(&attr);
             let v = decoded.trim();
             return !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
@@ -1089,7 +1082,7 @@ fn record_revision_attrs(
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
             "w:id" => {
-                let id_str = attr_str(&attr);
+                let id_str = decode_attr_lossy(&attr);
                 if let Ok(id_num) = id_str.parse::<u64>() {
                     stats.max_id = stats.max_id.max(id_num);
                 }
@@ -1099,7 +1092,7 @@ fn record_revision_attrs(
                 rev_id = Some(id_str);
             }
             "w:author" => {
-                push_unique(&mut stats.authors, attr_str(&attr));
+                push_unique(&mut stats.authors, decode_attr_lossy(&attr));
             }
             _ => {}
         }
@@ -1282,8 +1275,8 @@ fn handle_bookmark_tag(
             let mut bm_name = None;
             for attr in e.attributes().flatten() {
                 match attr.key.as_ref() {
-                    "w:id" => bm_id = Some(attr_str(&attr)),
-                    "w:name" => bm_name = Some(attr_str(&attr)),
+                    "w:id" => bm_id = Some(decode_attr_lossy(&attr)),
+                    "w:name" => bm_name = Some(decode_attr_lossy(&attr)),
                     _ => {}
                 }
             }
@@ -1304,7 +1297,7 @@ fn handle_bookmark_tag(
         "w:bookmarkEnd" => {
             for attr in e.attributes().flatten() {
                 if attr.key.as_ref() == "w:id" {
-                    let id = attr_str(&attr);
+                    let id = decode_attr_lossy(&attr);
                     if let Some(bm) = bookmarks
                         .iter_mut()
                         .rev()
@@ -1462,7 +1455,7 @@ fn record_root_open_tag(
     };
     for attr in e.attributes().flatten() {
         let k = attr.key.as_ref();
-        let v = attr_str(&attr);
+        let v = decode_attr_lossy(&attr);
         if let Some(prefix) = k.strip_prefix("xmlns:") {
             namespaces.push((prefix.to_string(), v));
         } else if k == "xmlns" {
@@ -1479,7 +1472,7 @@ fn handle_p_style_tag(e: &quick_xml::events::BytesStart<'_>, p_stack: &mut [Acti
         if p.ppr_depth == 1 && p.style.is_none() {
             for attr in e.attributes().flatten() {
                 if attr.key.as_ref() == "w:val" {
-                    p.style = Some(attr_str(&attr));
+                    p.style = Some(decode_attr_lossy(&attr));
                 }
             }
         }
@@ -1491,7 +1484,7 @@ fn handle_sdt_tag_elem(e: &quick_xml::events::BytesStart<'_>, sdt_stack: &mut [A
     if let Some(sdt) = sdt_stack.last_mut() {
         if sdt.sdt_pr_depth > 0 {
             for attr in e.attributes().flatten() {
-                if attr.key.as_ref() == "w:val" && is_citation_tag_val(&attr_str(&attr)) {
+                if attr.key.as_ref() == "w:val" && is_citation_tag_val(&decode_attr_lossy(&attr)) {
                     sdt.is_citation = true;
                 }
             }
@@ -1513,7 +1506,7 @@ fn handle_comment_marker_elem(
         for attr in e.attributes().flatten() {
             if attr.key.as_ref() == "w:id" {
                 comment_refs.push(CommentRef {
-                    id: attr_str(&attr),
+                    id: decode_attr_lossy(&attr),
                     para_idx: p_stack.last().map(|p| p.index),
                 });
             }
@@ -1844,7 +1837,7 @@ impl DocumentIndex {
                         "wps:txbx" => {
                             let wps_id = e.attributes().flatten().find_map(|a| {
                                 if matches!(a.key.as_ref(), "id" | "w:id") {
-                                    let v = attr_str(&a);
+                                    let v = decode_attr_lossy(&a);
                                     if v.is_empty() { None } else { Some(v) }
                                 } else {
                                     None
@@ -1961,7 +1954,7 @@ impl DocumentIndex {
                                 if attr.key.as_ref() == "w14:paraId"
                                     || attr.key.local_name().as_ref() == "paraId"
                                 {
-                                    para_id = Some(attr_str(&attr));
+                                    para_id = Some(decode_attr_lossy(&attr));
                                 }
                             }
                             let (table_idx, row_idx, col_idx) = if let Some(t) = tbl_stack.last() {
@@ -2305,7 +2298,7 @@ impl DocumentIndex {
                                 if attr.key.as_ref() == "w14:paraId"
                                     || attr.key.local_name().as_ref() == "paraId"
                                 {
-                                    para_id = Some(attr_str(&attr));
+                                    para_id = Some(decode_attr_lossy(&attr));
                                 }
                             }
                             let (table_idx, row_idx, col_idx) = if let Some(t) = tbl_stack.last() {

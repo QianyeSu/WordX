@@ -116,9 +116,11 @@ pub(crate) fn parse_numbering_lookup(numbering_xml: &str) -> Result<NumberingLoo
                     cur_num_id = attr_u64(e, "w:numId");
                 }
                 "w:numFmt" => {
-                    if let (Some(abs), Some(ilvl), Some(fmt)) =
-                        (cur_abs_id, cur_ilvl, attr_str_val(e, "w:val"))
-                    {
+                    if let (Some(abs), Some(ilvl), Some(fmt)) = (
+                        cur_abs_id,
+                        cur_ilvl,
+                        wordx_span::attr_value_lossy(e, "w:val"),
+                    ) {
                         out.abstract_lvl_fmt.insert((abs, ilvl), fmt);
                     }
                 }
@@ -131,9 +133,11 @@ pub(crate) fn parse_numbering_lookup(numbering_xml: &str) -> Result<NumberingLoo
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
                 "w:numFmt" => {
-                    if let (Some(abs), Some(ilvl), Some(fmt)) =
-                        (cur_abs_id, cur_ilvl, attr_str_val(e, "w:val"))
-                    {
+                    if let (Some(abs), Some(ilvl), Some(fmt)) = (
+                        cur_abs_id,
+                        cur_ilvl,
+                        wordx_span::attr_value_lossy(e, "w:val"),
+                    ) {
                         out.abstract_lvl_fmt.insert((abs, ilvl), fmt);
                     }
                 }
@@ -160,23 +164,11 @@ pub(crate) fn parse_numbering_lookup(numbering_xml: &str) -> Result<NumberingLoo
     Ok(out)
 }
 
-fn decode_num_attr(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    wordx_span::decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
-}
-
-fn attr_str_val(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            return Some(decode_num_attr(&attr));
-        }
-    }
-    None
-}
-
 fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<u64> {
-    attr_str_val(e, key)?.trim().parse::<u64>().ok()
+    wordx_span::attr_value_lossy(e, key)?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 /// Lists all paragraphs in `word/document.xml` carrying `<w:numPr>` (`w:numId` > 0 and `w:ilvl`),
@@ -390,7 +382,7 @@ pub fn ensure_numbering_in_content_types(ct_xml: &str) -> Result<(String, bool),
                 if depth == 0 && e.local_name().as_ref() == "Types" {
                     root_qname = e.name().as_ref().to_string();
                 } else if e.local_name().as_ref() == "Override"
-                    && attr_str_val(e, "PartName")
+                    && wordx_span::attr_value_lossy(e, "PartName")
                         .is_some_and(|p| p.eq_ignore_ascii_case("/word/numbering.xml"))
                 {
                     return Ok((ct_xml.to_string(), false));
@@ -405,7 +397,7 @@ pub fn ensure_numbering_in_content_types(ct_xml: &str) -> Result<(String, bool),
                         end: ev_end,
                     });
                 } else if e.local_name().as_ref() == "Override"
-                    && attr_str_val(e, "PartName")
+                    && wordx_span::attr_value_lossy(e, "PartName")
                         .is_some_and(|p| p.eq_ignore_ascii_case("/word/numbering.xml"))
                 {
                     return Ok((ct_xml.to_string(), false));
@@ -472,7 +464,7 @@ pub fn ensure_numbering_in_rels(rels_xml: &str) -> Result<(String, bool), Review
                 } else if e.local_name().as_ref() == "Relationship" {
                     let mut is_numbering = false;
                     for attr in e.attributes().flatten() {
-                        let v = decode_num_attr(&attr);
+                        let v = wordx_span::decode_attr_lossy(&attr);
                         match attr.key.as_ref() {
                             "Id" => {
                                 if let Some(n) = v.strip_prefix("rId").and_then(|s| s.parse().ok())
@@ -1278,29 +1270,11 @@ pub struct NumberingInspectionMap {
     pub style_to_lvl: BTreeMap<String, (u64, u8)>,
 }
 
-fn read_attr_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(v.into_owned());
-            }
-        }
-    }
-    None
-}
-
 fn read_attr_u64_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<u64> {
-    read_attr_unescaped(e, key)?.trim().parse::<u64>().ok()
-}
-
-fn parse_on_off_attr(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    match read_attr_unescaped(e, "w:val") {
-        None => true,
-        Some(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-    }
+    wordx_span::attr_value_strict(e, key)?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 /// Inspects `word/numbering.xml`, extracting `w:num -> w:abstractNumId`, `<w:lvlOverride>`,
@@ -1320,15 +1294,15 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
     let record_rpr =
         |qn: &str, e: &quick_xml::events::BytesStart<'_>, lvl: &mut NumberingLvlInfo| match qn {
             "w:rFonts" => {
-                if let Some(f) =
-                    read_attr_unescaped(e, "w:ascii").or_else(|| read_attr_unescaped(e, "w:hAnsi"))
+                if let Some(f) = wordx_span::attr_value_strict(e, "w:ascii")
+                    .or_else(|| wordx_span::attr_value_strict(e, "w:hAnsi"))
                 {
                     let t = f.trim();
                     if !t.is_empty() {
                         lvl.font_ascii = Some(t.to_string());
                     }
                 }
-                if let Some(ea) = read_attr_unescaped(e, "w:eastAsia") {
+                if let Some(ea) = wordx_span::attr_value_strict(e, "w:eastAsia") {
                     let t = ea.trim();
                     if !t.is_empty() {
                         lvl.font_east_asia = Some(t.to_string());
@@ -1336,22 +1310,22 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
                 }
             }
             "w:sz" => {
-                if let Some(hp) =
-                    read_attr_unescaped(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok())
+                if let Some(hp) = wordx_span::attr_value_strict(e, "w:val")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
                 {
                     lvl.size_half_pt = Some(hp);
                 }
             }
             "w:color" => {
-                if let Some(c) = read_attr_unescaped(e, "w:val") {
+                if let Some(c) = wordx_span::attr_value_strict(e, "w:val") {
                     let t = c.trim();
                     if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
                         lvl.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
                     }
                 }
             }
-            "w:b" => lvl.bold = Some(parse_on_off_attr(e)),
-            "w:i" => lvl.italic = Some(parse_on_off_attr(e)),
+            "w:b" => lvl.bold = Some(wordx_span::parse_on_off_strict(e)),
+            "w:i" => lvl.italic = Some(wordx_span::parse_on_off_strict(e)),
             _ => {}
         };
 
@@ -1369,9 +1343,9 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
                         record_rpr(qn.as_ref(), e, lvl);
                     } else if lvl_depth == 2 {
                         match qn.as_ref() {
-                            "w:numFmt" => lvl.num_fmt = read_attr_unescaped(e, "w:val"),
-                            "w:lvlText" => lvl.lvl_text = read_attr_unescaped(e, "w:val"),
-                            "w:pStyle" => lvl.p_style = read_attr_unescaped(e, "w:val"),
+                            "w:numFmt" => lvl.num_fmt = wordx_span::attr_value_strict(e, "w:val"),
+                            "w:lvlText" => lvl.lvl_text = wordx_span::attr_value_strict(e, "w:val"),
+                            "w:pStyle" => lvl.p_style = wordx_span::attr_value_strict(e, "w:val"),
                             "w:start" => lvl.start = read_attr_u64_unescaped(e, "w:val"),
                             _ => {}
                         }
@@ -1428,9 +1402,9 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
                         record_rpr(qn.as_ref(), e, lvl);
                     } else if lvl_depth == 1 {
                         match qn.as_ref() {
-                            "w:numFmt" => lvl.num_fmt = read_attr_unescaped(e, "w:val"),
-                            "w:lvlText" => lvl.lvl_text = read_attr_unescaped(e, "w:val"),
-                            "w:pStyle" => lvl.p_style = read_attr_unescaped(e, "w:val"),
+                            "w:numFmt" => lvl.num_fmt = wordx_span::attr_value_strict(e, "w:val"),
+                            "w:lvlText" => lvl.lvl_text = wordx_span::attr_value_strict(e, "w:val"),
+                            "w:pStyle" => lvl.p_style = wordx_span::attr_value_strict(e, "w:val"),
                             "w:start" => lvl.start = read_attr_u64_unescaped(e, "w:val"),
                             _ => {}
                         }
