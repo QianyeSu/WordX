@@ -46,8 +46,8 @@ pub enum AuthorCase {
     Title,
 }
 
-/// Options controlling `sync_zotero_citation_previews_with_options` and
-/// `sync_zotero_citation_previews_in_parts_with_options`.
+/// Options controlling `sync_zotero_citation_previews_in_parts_with_options` and
+/// `sync_zotero_citation_previews_in_parts_with_csl`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPreviewOptions {
     #[serde(default)]
@@ -58,7 +58,7 @@ pub struct SyncPreviewOptions {
     pub author_case: AuthorCase,
 }
 
-/// A single citation field updated during `sync_zotero_citation_previews`.
+/// A single citation field updated during `sync_zotero_citation_previews_in_parts_with_options`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPreviewItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,7 +69,7 @@ pub struct SyncPreviewItem {
     pub after: String,
 }
 
-/// Summary returned by `sync_zotero_citation_previews`.
+/// Summary returned by `sync_zotero_citation_previews_in_parts_with_options`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPreviewReport {
     pub style: PreviewCiteStyle,
@@ -87,7 +87,7 @@ pub struct SyncPreviewReport {
     pub warnings: Vec<String>,
 }
 
-/// Summary returned by `mutate_zotero_citation_items`.
+/// Summary returned by `mutate_zotero_citation_items_with_opts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MutateCitationResult {
     pub field_index: usize,
@@ -97,7 +97,7 @@ pub struct MutateCitationResult {
     pub updated_doc_xml: String,
 }
 
-/// Options controlling `merge_zotero_citation_fields` and `merge_zotero_citation_fields_in_parts`.
+/// Options controlling `merge_zotero_citation_fields_in_parts`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CiteMergeOptions {
     #[serde(default)]
@@ -123,7 +123,7 @@ pub struct CiteMergedGroup {
     pub display_text: String,
 }
 
-/// Report returned by `merge_zotero_citation_fields` and `merge_zotero_citation_fields_in_parts`.
+/// Report returned by `merge_zotero_citation_fields_in_parts`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CiteMergeReport {
     pub style: Option<PreviewCiteStyle>,
@@ -347,60 +347,10 @@ pub(crate) fn contains_revision_tag(xml_fragment: &str) -> bool {
     false
 }
 
-/// Appends or removes cited entries inside an existing `ADDIN ZOTERO_ITEM CSL_CITATION`
-/// field (addressed by `field_index` string or `citationID`), updating chunked
-/// `<w:instrText>` and the visible display run via `PatchSet`.
-pub fn mutate_zotero_citation_items(
-    doc_xml: &str,
-    field_index_or_cid: &str,
-    append_entries: &[BibEntry],
-    remove_keys: &[String],
-    style: &RunStyle,
-) -> Result<MutateCitationResult, CiteError> {
-    let append_items: Vec<ResolvedCitationItem> = append_entries
-        .iter()
-        .map(|e| ResolvedCitationItem {
-            entry: e.clone(),
-            spec: CitationItemSpec {
-                key: e.key.clone(),
-                ..Default::default()
-            },
-        })
-        .collect();
-    mutate_zotero_citation_items_with_specs(
-        doc_xml,
-        field_index_or_cid,
-        &append_items,
-        remove_keys,
-        &[],
-        style,
-    )
-}
-
 /// Appends, removes, or updates per-item CSL attributes (`locator`, `label`, `prefix`, `suffix`,
 /// `suppress-author`) inside an existing `ADDIN ZOTERO_ITEM CSL_CITATION` field while preserving
-/// existing attributes on untouched entries.
-pub fn mutate_zotero_citation_items_with_specs(
-    doc_xml: &str,
-    field_index_or_cid: &str,
-    append_items: &[ResolvedCitationItem],
-    remove_keys: &[String],
-    update_specs: &[CitationItemSpec],
-    style: &RunStyle,
-) -> Result<MutateCitationResult, CiteError> {
-    mutate_zotero_citation_items_with_opts(
-        doc_xml,
-        field_index_or_cid,
-        append_items,
-        remove_keys,
-        update_specs,
-        style,
-        false,
-    )
-}
-
-/// Same as `mutate_zotero_citation_items_with_specs`, with `allow_delete` permitting full
-/// field removal when `remove_keys` empties all `citationItems`.
+/// existing attributes on untouched entries, with `allow_delete` permitting full field removal
+/// when `remove_keys` empties all `citationItems`.
 pub fn mutate_zotero_citation_items_with_opts(
     doc_xml: &str,
     field_index_or_cid: &str,
@@ -848,21 +798,6 @@ fn field_matches_selector(field: &MergeTargetField, raw: &str) -> bool {
         }
     }
     field.citation_id.as_deref() == Some(trimmed)
-}
-
-/// Merges adjacent or explicitly specified Zotero `ADDIN ZOTERO_ITEM CSL_CITATION` fields
-/// within a single `word/document.xml` string.
-pub fn merge_zotero_citation_fields(
-    doc_xml: &str,
-    opts: &CiteMergeOptions,
-) -> Result<(String, CiteMergeReport), CiteError> {
-    let (mut updated_parts, report) =
-        merge_zotero_citation_fields_in_parts(&[("word/document.xml", doc_xml)], opts)?;
-    let updated_doc = updated_parts
-        .pop()
-        .map(|(_, xml)| xml)
-        .unwrap_or_else(|| doc_xml.to_string());
-    Ok((updated_doc, report))
 }
 
 /// Merges adjacent or explicitly specified Zotero `ADDIN ZOTERO_ITEM CSL_CITATION` fields
@@ -1333,64 +1268,6 @@ pub fn merge_zotero_citation_fields_in_parts(
     ))
 }
 
-/// Scans every `ADDIN ZOTERO_ITEM` field in document order and updates its visible
-/// display run and JSON `plainCitation`/`formattedCitation` offline via `PatchSet`.
-pub fn sync_zotero_citation_previews(
-    doc_xml: &str,
-    style_mode: PreviewCiteStyle,
-) -> Result<(String, SyncPreviewReport), CiteError> {
-    sync_zotero_citation_previews_with_opts(doc_xml, style_mode, false)
-}
-
-/// Same as `sync_zotero_citation_previews`, with optional `ADDIN ZOTERO_BIBL` preview refresh.
-pub fn sync_zotero_citation_previews_with_opts(
-    doc_xml: &str,
-    style_mode: PreviewCiteStyle,
-    with_bib: bool,
-) -> Result<(String, SyncPreviewReport), CiteError> {
-    sync_zotero_citation_previews_with_options(
-        doc_xml,
-        style_mode,
-        SyncPreviewOptions {
-            with_bib,
-            bilingual: false,
-            author_case: AuthorCase::default(),
-        },
-    )
-}
-
-/// Recomputes `ZOTERO_ITEM` (and optionally `ADDIN ZOTERO_BIBL`) previews with full options
-/// including bilingual GB/T 7714 translation rendering.
-pub fn sync_zotero_citation_previews_with_options(
-    doc_xml: &str,
-    style_mode: PreviewCiteStyle,
-    opts: SyncPreviewOptions,
-) -> Result<(String, SyncPreviewReport), CiteError> {
-    let (mut updated_parts, mut report) = sync_zotero_citation_previews_in_parts_with_options(
-        &[("word/document.xml", doc_xml)],
-        style_mode,
-        opts,
-    )?;
-    for c in &mut report.changes {
-        c.part = None;
-    }
-    let updated_doc = updated_parts
-        .pop()
-        .map(|(_, xml)| xml)
-        .unwrap_or_else(|| doc_xml.to_string());
-    Ok((updated_doc, report))
-}
-
-/// Recomputes `ZOTERO_ITEM CSL_CITATION` display previews consistently across
-/// multiple OOXML parts (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`).
-/// Returns modified `(part_name, updated_xml)` pairs along with the unified report.
-pub fn sync_zotero_citation_previews_in_parts(
-    parts: &[(&str, &str)],
-    style_mode: PreviewCiteStyle,
-) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
-    sync_zotero_citation_previews_in_parts_with_opts(parts, style_mode, false)
-}
-
 struct UniqueRef {
     key: String,
     item: Value,
@@ -1416,34 +1293,13 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
     )
 }
 
-/// Recomputes `ZOTERO_ITEM` (and optionally `ADDIN ZOTERO_BIBL`) previews using an arbitrary
-/// compiled CSL 1.0.2 stylesheet.
-pub fn sync_zotero_citation_previews_with_csl(
-    doc_xml: &str,
-    csl_style: &CompiledCslStyle,
-    opts: SyncPreviewOptions,
-) -> Result<(String, SyncPreviewReport), CiteError> {
-    let (mut updated_parts, mut report) = sync_zotero_citation_previews_in_parts_with_csl(
-        &[("word/document.xml", doc_xml)],
-        csl_style,
-        opts,
-    )?;
-    for c in &mut report.changes {
-        c.part = None;
-    }
-    let updated_doc = updated_parts
-        .pop()
-        .map(|(_, xml)| xml)
-        .unwrap_or_else(|| doc_xml.to_string());
-    Ok((updated_doc, report))
-}
-
 enum PreviewRenderBackend<'a> {
     Builtin(PreviewCiteStyle),
     Csl(&'a CompiledCslStyle),
 }
 
-/// Multi-part version of `sync_zotero_citation_previews_with_options`.
+/// Recomputes `ZOTERO_ITEM` (and optionally `ADDIN ZOTERO_BIBL`) previews across multiple
+/// OOXML parts with full options including bilingual GB/T 7714 translation rendering.
 pub fn sync_zotero_citation_previews_in_parts_with_options(
     parts: &[(&str, &str)],
     style_mode: PreviewCiteStyle,
@@ -5184,11 +5040,6 @@ pub(crate) fn csl_html_to_rtf_with_base(text: &str, base_superscript: bool) -> S
     out
 }
 
-/// Converts CSL/Zotero inline HTML to Zotero `formattedCitation` RTF markup.
-pub fn csl_html_to_rtf(text: &str) -> String {
-    csl_html_to_rtf_with_base(text, false)
-}
-
 // ---------------------------------------------------------------------------
 // Citation removal across body / footnotes / endnotes
 // ---------------------------------------------------------------------------
@@ -6896,8 +6747,13 @@ mod tests {
         assert_eq!(validate_citations(&doc, &idx0).zotero_bibs, 1);
 
         // Nature numeric sync -> 1, 1–3, 1,3
-        let (nature_doc, nature_rep) =
-            sync_zotero_citation_previews(&doc, PreviewCiteStyle::NatureNumeric).unwrap();
+        let (mut nature_parts, nature_rep) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::NatureNumeric,
+            false,
+        )
+        .unwrap();
+        let nature_doc = nature_parts.pop().unwrap().1;
         assert_eq!(nature_rep.fields_scanned, 3);
         assert_eq!(nature_rep.fields_updated, 3);
         assert_eq!(nature_rep.unique_references, 3);
@@ -6908,8 +6764,13 @@ mod tests {
         assert_eq!(n_idx.fields[2].display_text, "1,3");
 
         // Author-Year sync -> (Smith & Coumou, 2024), (Smith & Coumou, 2024; Hu, 2018; Taylor et al., 2021)
-        let (ay_doc, ay_rep) =
-            sync_zotero_citation_previews(&nature_doc, PreviewCiteStyle::AuthorYear).unwrap();
+        let (mut ay_parts, ay_rep) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &nature_doc)],
+            PreviewCiteStyle::AuthorYear,
+            false,
+        )
+        .unwrap();
+        let ay_doc = ay_parts.pop().unwrap().1;
         assert_eq!(ay_rep.fields_updated, 3);
         let ay_idx = DocumentIndex::parse(&ay_doc).unwrap();
         assert!(validate_citations(&ay_doc, &ay_idx).is_ok());
@@ -6924,12 +6785,20 @@ mod tests {
         );
 
         // Mutate cidC: append K2 and remove K1 -> left with K3 + K2
-        let mut_res = mutate_zotero_citation_items(
+        let mut_res = mutate_zotero_citation_items_with_opts(
             &ay_doc,
             "cidC",
-            &[e2],
+            &[ResolvedCitationItem {
+                spec: CitationItemSpec {
+                    key: e2.key.clone(),
+                    ..Default::default()
+                },
+                entry: e2,
+            }],
             &["K1".to_string()],
+            &[],
             &RunStyle::default(),
+            false,
         )
         .unwrap();
         assert_eq!(mut_res.item_keys, vec!["K3", "K2"]);
@@ -6989,7 +6858,7 @@ mod tests {
         );
 
         // Append K2 with chapter locator while preserving K1's attributes untouched
-        let mutated = mutate_zotero_citation_items_with_specs(
+        let mutated = mutate_zotero_citation_items_with_opts(
             &doc,
             "cidRich",
             &[ResolvedCitationItem {
@@ -7006,6 +6875,7 @@ mod tests {
             &[],
             &[],
             &RunStyle::default(),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -7017,7 +6887,7 @@ mod tests {
         assert!(validate_citations(&mutated.updated_doc_xml, &idx2).is_ok());
 
         // Update K2 attributes in-place via update_specs while K1 stays untouched
-        let updated = mutate_zotero_citation_items_with_specs(
+        let updated = mutate_zotero_citation_items_with_opts(
             &mutated.updated_doc_xml,
             "cidRich",
             &[],
@@ -7031,6 +6901,7 @@ mod tests {
                 suppress_author: true,
             }],
             &RunStyle::default(),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -7073,7 +6944,7 @@ mod tests {
         let bib_doc = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{bib_field}</w:p></w:body></w:document>"#
         );
-        let bib_upd = mutate_zotero_citation_items_with_specs(
+        let bib_upd = mutate_zotero_citation_items_with_opts(
             &bib_doc,
             "cidBib",
             &[],
@@ -7084,6 +6955,7 @@ mod tests {
                 ..Default::default()
             }],
             &RunStyle::default(),
+            false,
         )
         .unwrap();
         assert_eq!(bib_upd.display_text, "(cf. 2024, sec. 7)");
@@ -7187,9 +7059,13 @@ mod tests {
         );
 
         // GB/T 7714-2015 numeric + bibliography preview
-        let (gbt_doc, gbt_rep) =
-            sync_zotero_citation_previews_with_opts(&doc, PreviewCiteStyle::Gbt7714Numeric, true)
-                .unwrap();
+        let (mut gbt_parts, gbt_rep) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::Gbt7714Numeric,
+            true,
+        )
+        .unwrap();
+        let gbt_doc = gbt_parts.pop().unwrap().1;
         assert_eq!(gbt_rep.fields_updated, 3);
         assert_eq!(gbt_rep.bib_entries_updated, 3);
         let g_idx = DocumentIndex::parse(&gbt_doc).unwrap();
@@ -7204,8 +7080,8 @@ mod tests {
         assert_eq!(g_idx.paragraphs.len(), 4);
 
         // Re-running is a clean no-op
-        let (_, gbt_noop) = sync_zotero_citation_previews_with_opts(
-            &gbt_doc,
+        let (_, gbt_noop) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &gbt_doc)],
             PreviewCiteStyle::Gbt7714Numeric,
             true,
         )
@@ -7214,9 +7090,13 @@ mod tests {
         assert_eq!(gbt_noop.bib_entries_updated, 0);
 
         // IEEE numeric (non-superscript, [1], [1]–[3], [1], [3])
-        let (ieee_doc, ieee_rep) =
-            sync_zotero_citation_previews_with_opts(&gbt_doc, PreviewCiteStyle::IeeeNumeric, true)
-                .unwrap();
+        let (mut ieee_parts, ieee_rep) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &gbt_doc)],
+            PreviewCiteStyle::IeeeNumeric,
+            true,
+        )
+        .unwrap();
+        let ieee_doc = ieee_parts.pop().unwrap().1;
         assert_eq!(ieee_rep.fields_updated, 3);
         assert_eq!(ieee_rep.bib_entries_updated, 3);
         let i_idx = DocumentIndex::parse(&ieee_doc).unwrap();
@@ -7314,12 +7194,13 @@ mod tests {
         );
 
         // GB/T 7714 author-year: CJK uses ", " + "等", Latin uses "&" / "et al."
-        let (gbt_ay_doc, gbt_ay_rep) = sync_zotero_citation_previews_with_opts(
-            &doc,
+        let (mut gbt_ay_parts, gbt_ay_rep) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
             PreviewCiteStyle::Gbt7714AuthorYear,
             true,
         )
         .unwrap();
+        let gbt_ay_doc = gbt_ay_parts.pop().unwrap().1;
         assert_eq!(gbt_ay_rep.fields_updated, 2);
         assert_eq!(gbt_ay_rep.bib_entries_updated, 5);
         let g_idx = DocumentIndex::parse(&gbt_ay_doc).unwrap();
@@ -7333,8 +7214,13 @@ mod tests {
         assert!(gbt_ay_doc.contains("[R]"));
 
         // APA 7th: 2024a / 2024b disambiguation by title + "&"
-        let (apa_doc, apa_rep) =
-            sync_zotero_citation_previews_with_opts(&doc, PreviewCiteStyle::Apa7, true).unwrap();
+        let (mut apa_parts, apa_rep) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::Apa7,
+            true,
+        )
+        .unwrap();
+        let apa_doc = apa_parts.pop().unwrap().1;
         assert_eq!(apa_rep.fields_updated, 2);
         assert_eq!(apa_rep.bib_entries_updated, 5);
         let a_idx = DocumentIndex::parse(&apa_doc).unwrap();
@@ -7371,7 +7257,7 @@ mod tests {
         );
 
         // Attach locator/prefix/suppress-author onto K2 inside cid2 before merging
-        let mutated = mutate_zotero_citation_items_with_specs(
+        let mutated = mutate_zotero_citation_items_with_opts(
             &doc_raw,
             "cid2",
             &[],
@@ -7385,13 +7271,14 @@ mod tests {
                 suppress_author: true,
             }],
             &RunStyle::default(),
+            false,
         )
         .unwrap()
         .updated_doc_xml;
 
         // Cross-paragraph merge MUST fail cleanly
-        let cross_err = merge_zotero_citation_fields(
-            &mutated,
+        let cross_err = merge_zotero_citation_fields_in_parts(
+            &[("word/document.xml", &mutated)],
             &CiteMergeOptions {
                 field_ids: vec!["cid1".to_string(), "cid3".to_string()],
                 adjacent: false,
@@ -7401,8 +7288,8 @@ mod tests {
         assert!(cross_err.is_err());
 
         // Same-paragraph merge by citationID preserves locator/prefix/suppress-author & dedups DOI
-        let (merged_doc, rep) = merge_zotero_citation_fields(
-            &mutated,
+        let (mut merged_parts, rep) = merge_zotero_citation_fields_in_parts(
+            &[("word/document.xml", &mutated)],
             &CiteMergeOptions {
                 field_ids: vec!["cid1".to_string(), "cid2".to_string()],
                 adjacent: false,
@@ -7410,6 +7297,7 @@ mod tests {
             },
         )
         .unwrap();
+        let merged_doc = merged_parts.pop().unwrap().1;
         assert_eq!(rep.groups_merged, 1);
         assert_eq!(rep.fields_absorbed, 1);
         assert_eq!(rep.duplicates_removed, 1);
@@ -7458,8 +7346,8 @@ mod tests {
             f4 = f4,
         );
 
-        let (merged_doc, rep) = merge_zotero_citation_fields(
-            &doc,
+        let (mut merged_parts, rep) = merge_zotero_citation_fields_in_parts(
+            &[("word/document.xml", &doc)],
             &CiteMergeOptions {
                 field_ids: Vec::new(),
                 adjacent: true,
@@ -7467,6 +7355,7 @@ mod tests {
             },
         )
         .unwrap();
+        let merged_doc = merged_parts.pop().unwrap().1;
 
         assert_eq!(rep.groups_merged, 2);
         assert_eq!(rep.fields_absorbed, 2);
@@ -7536,8 +7425,8 @@ mod tests {
             bib = multi_bibl,
         );
 
-        let (updated, rep) = sync_zotero_citation_previews_with_options(
-            &doc,
+        let (mut updated_parts, rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
             PreviewCiteStyle::Gbt7714Numeric,
             SyncPreviewOptions {
                 with_bib: true,
@@ -7546,6 +7435,7 @@ mod tests {
             },
         )
         .unwrap();
+        let updated = updated_parts.pop().unwrap().1;
 
         assert_eq!(rep.bib_entries_updated, 2);
         // Must preserve <w:pStyle w:val="Bibliography"/> + hanging indent on every bibliography paragraph,
@@ -7754,7 +7644,13 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f_teams}{f_same_team}{f_deep}{f_collapse}{f_blocked}{f_suppressed}</w:p></w:body></w:document>"#
         );
 
-        let (updated, _) = sync_zotero_citation_previews(&doc, PreviewCiteStyle::Apa7).unwrap();
+        let (mut updated_parts, _) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::Apa7,
+            false,
+        )
+        .unwrap();
+        let updated = updated_parts.pop().unwrap().1;
         let idx = DocumentIndex::parse(&updated).unwrap();
         assert!(validate_citations(&updated, &idx).is_ok());
         assert_eq!(
@@ -7834,24 +7730,39 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f1}{f2}{f3}{f4}</w:p></w:body></w:document>"#
         );
 
-        let (gbt_doc, _) =
-            sync_zotero_citation_previews(&doc, PreviewCiteStyle::Gbt7714Numeric).unwrap();
+        let (mut gbt_parts, _) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::Gbt7714Numeric,
+            false,
+        )
+        .unwrap();
+        let gbt_doc = gbt_parts.pop().unwrap().1;
         let g_idx = DocumentIndex::parse(&gbt_doc).unwrap();
         assert_eq!(g_idx.fields[0].display_text, "[1, p. 42]");
         assert_eq!(g_idx.fields[1].display_text, "[see 2, sec. 3]");
         assert_eq!(g_idx.fields[2].display_text, "[1, p. 5, Fig. 2]");
         assert_eq!(g_idx.fields[3].display_text, "[1,2]");
 
-        let (ieee_doc, _) =
-            sync_zotero_citation_previews(&doc, PreviewCiteStyle::IeeeNumeric).unwrap();
+        let (mut ieee_parts, _) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::IeeeNumeric,
+            false,
+        )
+        .unwrap();
+        let ieee_doc = ieee_parts.pop().unwrap().1;
         let i_idx = DocumentIndex::parse(&ieee_doc).unwrap();
         assert_eq!(i_idx.fields[0].display_text, "[1, p. 42]");
         assert_eq!(i_idx.fields[1].display_text, "[see 2, sec. 3]");
         assert_eq!(i_idx.fields[2].display_text, "[1, p. 5, Fig. 2]");
         assert_eq!(i_idx.fields[3].display_text, "[1], [2]");
 
-        let (nat_doc, _) =
-            sync_zotero_citation_previews(&doc, PreviewCiteStyle::NatureNumeric).unwrap();
+        let (mut nat_parts, _) = sync_zotero_citation_previews_in_parts_with_opts(
+            &[("word/document.xml", &doc)],
+            PreviewCiteStyle::NatureNumeric,
+            false,
+        )
+        .unwrap();
+        let nat_doc = nat_parts.pop().unwrap().1;
         let n_idx = DocumentIndex::parse(&nat_doc).unwrap();
         assert_eq!(n_idx.fields[0].display_text, "1, p. 42");
         assert_eq!(n_idx.fields[1].display_text, "see 2, sec. 3");
@@ -7989,8 +7900,8 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f1}</w:p><w:p>{bib}</w:p></w:body></w:document>"#
         );
 
-        let (num_doc, num_rep) = sync_zotero_citation_previews_with_options(
-            &doc,
+        let (mut num_parts, num_rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
             PreviewCiteStyle::Gbt7714Numeric,
             SyncPreviewOptions {
                 with_bib: true,
@@ -7999,6 +7910,7 @@ mod tests {
             },
         )
         .unwrap();
+        let num_doc = num_parts.pop().unwrap().1;
         assert_eq!(num_rep.bib_entries_updated, 6);
         let num_idx = DocumentIndex::parse(&num_doc).unwrap();
         assert!(validate_citations(&num_doc, &num_idx).is_ok());
@@ -8024,8 +7936,8 @@ mod tests {
             "(CHEN Y. Single original author test[J]. Chinese Science Bulletin, 2024, 69(2): 9-12.)"
         ));
 
-        let (ay_doc, ay_rep) = sync_zotero_citation_previews_with_options(
-            &doc,
+        let (mut ay_parts, ay_rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
             PreviewCiteStyle::Gbt7714AuthorYear,
             SyncPreviewOptions {
                 with_bib: true,
@@ -8034,6 +7946,7 @@ mod tests {
             },
         )
         .unwrap();
+        let ay_doc = ay_parts.pop().unwrap().1;
         assert_eq!(ay_rep.bib_entries_updated, 6);
         let ay_idx = DocumentIndex::parse(&ay_doc).unwrap();
         assert!(validate_citations(&ay_doc, &ay_idx).is_ok());
@@ -8118,8 +8031,8 @@ mod tests {
             host_ppr = host_ppr,
             bibl = bibl,
         );
-        let (one_updated, one_rep) = sync_zotero_citation_previews_with_options(
-            &doc_one,
+        let (mut one_parts, one_rep) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc_one)],
             PreviewCiteStyle::Gbt7714Numeric,
             SyncPreviewOptions {
                 with_bib: true,
@@ -8128,6 +8041,7 @@ mod tests {
             },
         )
         .unwrap();
+        let one_updated = one_parts.pop().unwrap().1;
         assert_eq!(one_rep.bib_entries_updated, 1);
         assert!(!one_updated.contains("<w:br/>"));
         let one_idx = DocumentIndex::parse(&one_updated).unwrap();
@@ -8259,8 +8173,8 @@ mod tests {
         );
 
         // Default AuthorCase::Upper preserves ZHAO C Y / OUYANG X Y / SMITH-JONES A B
-        let (upper_doc, _) = sync_zotero_citation_previews_with_options(
-            &doc,
+        let (mut upper_parts, _) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
             PreviewCiteStyle::Gbt7714Numeric,
             SyncPreviewOptions {
                 with_bib: true,
@@ -8269,6 +8183,7 @@ mod tests {
             },
         )
         .unwrap();
+        let upper_doc = upper_parts.pop().unwrap().1;
         let upper_idx = DocumentIndex::parse(&upper_doc).unwrap();
         assert!(validate_citations(&upper_doc, &upper_idx).is_ok());
         let upper_bib = &upper_idx.fields[1].display_text;
@@ -8286,8 +8201,8 @@ mod tests {
         );
 
         // AuthorCase::Title produces Zhao C Y / Ouyang X Y / Smith-Jones A B
-        let (title_doc, _) = sync_zotero_citation_previews_with_options(
-            &doc,
+        let (mut title_parts, _) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc)],
             PreviewCiteStyle::Gbt7714Numeric,
             SyncPreviewOptions {
                 with_bib: true,
@@ -8296,6 +8211,7 @@ mod tests {
             },
         )
         .unwrap();
+        let title_doc = title_parts.pop().unwrap().1;
         let title_idx = DocumentIndex::parse(&title_doc).unwrap();
         assert!(validate_citations(&title_doc, &title_idx).is_ok());
         let title_bib = &title_idx.fields[1].display_text;
@@ -8325,16 +8241,24 @@ mod tests {
                 .unwrap();
         let bibl = build_zotero_bib_field_xml(&RunStyle::default());
 
-        // 1. mutate_zotero_citation_items rejects Track Changes field
+        // 1. mutate_zotero_citation_items_with_opts rejects Track Changes field
         let ins_doc = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f1}</w:ins></w:p></w:body></w:document>"#
         );
-        let mut_err = mutate_zotero_citation_items(
+        let mut_err = mutate_zotero_citation_items_with_opts(
             &ins_doc,
             "cidTC1",
-            std::slice::from_ref(&e2),
+            &[ResolvedCitationItem {
+                spec: CitationItemSpec {
+                    key: e2.key.clone(),
+                    ..Default::default()
+                },
+                entry: e2.clone(),
+            }],
+            &[],
             &[],
             &RunStyle::default(),
+            false,
         )
         .unwrap_err();
         assert!(matches!(mut_err, CiteError::BibParse(_)));
@@ -8456,7 +8380,7 @@ mod tests {
             "BoldItalic Emph Strong CO2 H+ Nasa DNA Isotope Note"
         );
 
-        let rtf = csl_html_to_rtf("<i>see</i> CO<sub>2</sub> &amp; {test}");
+        let rtf = csl_html_to_rtf_with_base("<i>see</i> CO<sub>2</sub> &amp; {test}", false);
         assert_eq!(rtf, r"\i see\i0{} CO\sub 2\nosupersub{} & \{test\}");
 
         // HTML entities decoded once before XML escaping (never double-decoded!)
@@ -9167,9 +9091,10 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f1_marked}<w:r><w:t xml:space="preserve"> and </w:t></w:r>{f2_simple}</w:p></w:body></w:document>"#
         );
 
-        let (updated_parts, rep) = sync_zotero_citation_previews_in_parts(
+        let (updated_parts, rep) = sync_zotero_citation_previews_in_parts_with_opts(
             &[("word/document.xml", &doc)],
             PreviewCiteStyle::NatureNumeric,
+            false,
         )
         .unwrap();
         assert_eq!(rep.fields_updated, 2);
@@ -9204,9 +9129,10 @@ mod tests {
         }
 
         // Verify idempotency after marker-preserving sync.
-        let (re_parts, re_rep) = sync_zotero_citation_previews_in_parts(
+        let (re_parts, re_rep) = sync_zotero_citation_previews_in_parts_with_opts(
             &[("word/document.xml", updated)],
             PreviewCiteStyle::NatureNumeric,
+            false,
         )
         .unwrap();
         assert!(re_parts.is_empty());

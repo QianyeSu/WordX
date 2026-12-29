@@ -28,9 +28,10 @@
   Run it manually against staged changes with `./.githooks/pre-commit` (set `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to opt into local Rust copy-paste duplication checks).
 - A human contributor must inspect, understand, and locally verify all changes before opening a PR:
   - `cargo fmt --all -- --check`
-  - `cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness`
-  - `cargo test --workspace`
+  - `cargo clippy --locked --workspace --all-targets -- -A clippy::all -D clippy::correctness`
+  - `cargo test --locked --workspace`
   - `python3 -B tools/check_ci_guardrails.py`
+  - When adding or updating dependencies in `Cargo.toml`, refresh and commit `Cargo.lock` (for example via `cargo update --workspace` or `./tools/with_ramdisk.sh cargo check --workspace`) before running `--locked` checks.
 - Update regression tests and documentation (`README.md`, `skills/wordx/SKILL.md`, `docs/index.html`) whenever CLI options or MCP tool contracts change.
 - Enforce domain-descriptive naming: filenames, Rust symbols, test names, temp fixture prefixes, and comments must describe domain behavior cleanly — never `issue_<N>`, `Issue #<N>`, `wave<N>`, `v0<NN>_`, or `PR #<N>`.
 - Enforce strict privacy hygiene: never commit confidential `.docx` fixtures, local filesystem paths (such as user home-directory or local volume paths beyond existing synthetic test fixtures), or personal email addresses.

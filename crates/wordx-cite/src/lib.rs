@@ -81,11 +81,12 @@ use thiserror::Error;
 
 pub use audit::{
     AuditFieldError, AuditFinding, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard,
-    CitationAuditOptions, CitationLocation, CiteAuditReport, DuplicateBibliographyWork,
-    DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem, StaleCitedItem,
-    SuperscriptFinding, SuperscriptIssueKind, UncitedLibraryItem, audit_citations_in_parts,
+    BalancedFieldSpanIndex, CitationAuditOptions, CitationLocation, CiteAuditReport,
+    DuplicateBibliographyWork, DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem,
+    RunPiece, ScannedSupParagraph, StaleCitedItem, SuperscriptFinding, SuperscriptIssueKind,
+    SuperscriptXmlScanner, UncitedLibraryItem, audit_citations_in_parts,
     audit_citations_in_parts_with_options, collect_cited_keys_and_dois,
-    scan_superscript_findings_in_part,
+    evaluate_superscript_findings_from_runs, scan_superscript_findings_in_part,
 };
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
@@ -101,15 +102,12 @@ pub use bib_sync::{
     AuthorCase, CiteMergeOptions, CiteMergeReport, CiteMergedGroup, CiteRemoveOptions,
     CiteRemoveReport, CiteRemovedField, MutateCitationResult, PreviewCiteStyle, SyncPreviewItem,
     SyncPreviewOptions, SyncPreviewReport, ZoteroTrackChangeHazard, csl_html_to_ooxml_runs,
-    csl_html_to_rtf, detect_zotero_track_changes_hazards, format_author_year_items,
-    merge_zotero_citation_fields, merge_zotero_citation_fields_in_parts,
-    mutate_zotero_citation_items, mutate_zotero_citation_items_with_opts,
-    mutate_zotero_citation_items_with_specs, remove_zotero_citation_fields, strip_csl_inline_html,
-    sync_zotero_citation_previews, sync_zotero_citation_previews_in_parts,
+    detect_zotero_track_changes_hazards, format_author_year_items,
+    merge_zotero_citation_fields_in_parts, mutate_zotero_citation_items_with_opts,
+    remove_zotero_citation_fields, strip_csl_inline_html,
     sync_zotero_citation_previews_in_parts_with_csl,
     sync_zotero_citation_previews_in_parts_with_options,
-    sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_csl,
-    sync_zotero_citation_previews_with_options, sync_zotero_citation_previews_with_opts,
+    sync_zotero_citation_previews_in_parts_with_opts,
 };
 pub use csl_engine::{
     CollapseMode, CompiledCslStyle, CslBibliographySection, CslCitationInput, CslCitationSection,
@@ -151,10 +149,8 @@ pub use itemdata_sync::{
 pub use repair::{
     CiteRepairReport, CiteRepairResult, ModifiedLockCitation, NormalizedDisplayRun,
     ReassignedCitationId, RepairOptions, RepairedEndNoteField, RepairedRtfEscape,
-    RepairedZoteroPrefs, UnrecoverableTrackHazard, UnwrapTrackHazardsReport,
-    UnwrapTrackHazardsResult, UnwrappedTrackHazard, repair_citations_in_parts,
+    RepairedZoteroPrefs, UnrecoverableTrackHazard, UnwrapTrackHazardsReport, UnwrappedTrackHazard,
     repair_citations_in_parts_with_options, sanitize_zotero_json_rtf_escapes,
-    unwrap_zotero_track_hazards, unwrap_zotero_track_hazards_in_parts,
 };
 pub use unlink::{
     UnlinkFullReport, UnlinkReport, UnlinkScope, unlink_citations, unlink_citations_full,
@@ -168,11 +164,10 @@ pub use validate::{CitationErrorItem, CitationValidationReport, validate_citatio
 pub use word_sources::{WordSourceEntry, parse_word_sources_xml, scan_word_sources_in_parts};
 pub use zotero_db::{
     ZoteroDbDiscovery, ZoteroDbInfo, ZoteroExtraMetadata, ZoteroLibraryInfo, ZoteroSearchFilter,
-    ZoteroSqliteBackend, apply_auto_language_normalization, discover_zotero_data_dir,
-    discover_zotero_db, discover_zotero_db_with_roots, discover_zotero_styles_dir, expand_tilde,
-    infer_entry_language, normalize_bcp47_language, open_zotero_readonly, parse_profiles_ini,
-    parse_zotero_data_dir_from_prefs, parse_zotero_extra, resolve_db_candidate,
-    wordx_fallback_styles_dir,
+    ZoteroSqliteBackend, apply_auto_language_normalization, discover_zotero_db,
+    discover_zotero_db_with_roots, discover_zotero_styles_dir, expand_tilde, infer_entry_language,
+    normalize_bcp47_language, parse_profiles_ini, parse_zotero_data_dir_from_prefs,
+    parse_zotero_extra, resolve_db_candidate, wordx_fallback_styles_dir,
 };
 pub use zotero_import::{
     CiteImportOptions, DEFAULT_CONNECTOR_BATCH_SIZE, DEFAULT_ZOTERO_PORT, SkippedImportItem,
@@ -347,12 +342,13 @@ mod tests {
             r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="2"><w:p>{f_fn}</w:p></w:footnote></w:footnotes>"#
         );
 
-        let (updated_parts, rep) = sync_zotero_citation_previews_in_parts(
+        let (updated_parts, rep) = sync_zotero_citation_previews_in_parts_with_opts(
             &[
                 ("word/document.xml", &doc_xml),
                 ("word/footnotes.xml", &fn_xml),
             ],
             PreviewCiteStyle::NatureNumeric,
+            false,
         )
         .unwrap();
         assert_eq!(rep.fields_scanned, 2);

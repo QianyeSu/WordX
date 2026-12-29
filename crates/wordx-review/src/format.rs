@@ -2798,6 +2798,31 @@ pub fn audit_font_table(
     styles_xml: Option<&str>,
     package_parts: &[String],
 ) -> Result<FontTableAuditReport, ReviewError> {
+    crate::lint::record_doc_xml_scan();
+    let doc_used = collect_used_rfonts(doc_xml)?;
+    let styles_used = match styles_xml {
+        Some(s) => {
+            crate::lint::record_styles_xml_scan();
+            collect_used_rfonts(s)?
+        }
+        None => BTreeSet::new(),
+    };
+    audit_font_table_with_used_rfonts(
+        font_table_xml,
+        font_table_rels_xml,
+        &doc_used,
+        &styles_used,
+        package_parts,
+    )
+}
+
+pub(crate) fn audit_font_table_with_used_rfonts(
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    doc_used: &BTreeSet<String>,
+    styles_used: &BTreeSet<String>,
+    package_parts: &[String],
+) -> Result<FontTableAuditReport, ReviewError> {
     let norm_parts: BTreeSet<String> = package_parts
         .iter()
         .map(|p| p.replace('\\', "/").trim_start_matches('/').to_string())
@@ -2807,11 +2832,6 @@ pub fn audit_font_table(
         None => BTreeMap::new(),
     };
 
-    let doc_used = collect_used_rfonts(doc_xml)?;
-    let styles_used = match styles_xml {
-        Some(s) => collect_used_rfonts(s)?,
-        None => BTreeSet::new(),
-    };
     let mut used_all: BTreeSet<String> = doc_used.clone();
     used_all.extend(styles_used.iter().cloned());
 

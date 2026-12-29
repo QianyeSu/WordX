@@ -1724,22 +1724,6 @@ impl CompiledCslStyle {
         )
     }
 
-    /// Parses a CSL 1.0.2 XML string and resolves `<link rel="independent-parent"/>` if `styles_dir` is given.
-    pub fn from_str_with_dir(xml: &str, styles_dir: Option<&Path>) -> Result<Self, CiteError> {
-        let parsed = Self::parse_xml_with_path(xml, None)?;
-        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, styles_dir.is_none())
-    }
-
-    /// Parses a CSL 1.0.2 XML string inside a sandbox, disabling ambient host Zotero
-    /// `styles_dir` fallback even when `styles_dir` is `None`.
-    pub fn from_str_with_dir_sandboxed(
-        xml: &str,
-        styles_dir: Option<&Path>,
-    ) -> Result<Self, CiteError> {
-        let parsed = Self::parse_xml_with_path(xml, None)?;
-        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, false)
-    }
-
     fn parse_xml_with_path(xml: &str, file_path: Option<&Path>) -> Result<Self, CiteError> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
