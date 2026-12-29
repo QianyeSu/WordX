@@ -25,6 +25,7 @@
   - `cargo fmt --all -- --check`
   - `cargo clippy --locked --workspace --all-targets -- -A clippy::all -D clippy::correctness`
   - `cargo test --locked --workspace`
+  - `python3 -B tools/check_ci_guardrails.py`
   - When adding or updating dependencies in `Cargo.toml`, refresh and commit `Cargo.lock` (for example via `cargo check --workspace` or `cargo update`) before running `--locked` checks.
 - Update regression tests and documentation (`README.md`, `skills/wordx/SKILL.md`, `docs/index.html`) whenever CLI options or MCP tool contracts change.
 - Enforce domain-descriptive naming: filenames, Rust symbols, test names, temp fixture prefixes, and comments must describe domain behavior cleanly — never `issue_<N>`, `Issue #<N>`, `wave<N>`, `v0<NN>_`, or `PR #<N>`.
