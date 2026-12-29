@@ -561,6 +561,33 @@ fn validate_mcp_bbt_url(raw: &str) -> Result<&str, String> {
     Ok(raw)
 }
 
+/// Validates an MCP caller-supplied Zotero Connector port against the operator-configured port
+/// (`WORDX_ZOTERO_PORT`, `McpOptions::zotero_port`, or default `23119`) to prevent loopback SSRF.
+fn validate_mcp_zotero_port(
+    raw: Option<&Value>,
+    configured_port: Option<u16>,
+    param_name: &str,
+) -> Result<Option<u16>, String> {
+    let configured = configured_port.filter(|&p| p > 0);
+    let allowed_port = wordx_cite::resolve_zotero_port(configured);
+    match raw {
+        None | Some(Value::Null) => Ok(configured),
+        Some(val) => {
+            let p = val
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("invalid Zotero Connector port '{val}'"))?;
+            if p != allowed_port {
+                return Err(format!(
+                    "access denied: MCP {param_name} override ({p}) does not match configured Zotero Connector port ({allowed_port}); configure WORDX_ZOTERO_PORT on the server instead"
+                ));
+            }
+            Ok(Some(p))
+        }
+    }
+}
+
 /// Validates a CSL style reference (alias, Zotero style URI, or sandboxed `.csl` path)
 /// before any filesystem `.exists()` probe.
 fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, String> {
@@ -632,6 +659,7 @@ pub struct McpOptions {
     pub untrusted_fence: bool,
     pub no_overwrite: bool,
     pub default_author: Option<String>,
+    pub zotero_port: Option<u16>,
 }
 
 fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, String> {
@@ -740,6 +768,7 @@ pub fn cmd_mcp(
         untrusted_fence,
         no_overwrite,
         default_author: default_author.clone(),
+        zotero_port: None,
     };
     let _ = parse_allowed_toolsets(&opts.toolsets)?;
     let sandbox = McpSandbox::new_split(allow_dirs, allow_read_dirs, allow_write_dirs, read_only)?;
@@ -2152,6 +2181,7 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                         session_cfg,
                         opts.no_overwrite,
                         default_author.as_deref(),
+                        opts.zotero_port,
                         &mut doc_cache,
                         &mut recorded_hashes,
                     );
@@ -2951,6 +2981,7 @@ fn dispatch_tool(
         cfg,
         false,
         None,
+        None,
         doc_cache,
         &mut ignored,
     )
@@ -2964,6 +2995,7 @@ fn dispatch_tool_with_opts(
     cfg: &WordxConfig,
     no_overwrite: bool,
     default_author: Option<&str>,
+    allowed_zotero_port: Option<u16>,
     doc_cache: &mut McpDocCache,
     write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
@@ -6679,16 +6711,11 @@ fn dispatch_tool_with_opts(
                 }
                 "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg, write_hashes),
                 "sync_fields" => {
-                    let port = match args.get("zotero_port").and_then(Value::as_u64) {
-                        Some(n) => {
-                            let p = u16::try_from(n)
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
-                            Some(p)
-                        }
-                        None => None,
-                    };
+                    let port = validate_mcp_zotero_port(
+                        args.get("zotero_port"),
+                        allowed_zotero_port,
+                        "zotero_port",
+                    )?;
                     let cite_style = opt_str(args, "cite_style")
                         .map(|s| validate_mcp_style_ref(s, sandbox))
                         .transpose()?;
@@ -8044,16 +8071,8 @@ fn dispatch_tool_with_opts(
                         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                         None => None,
                     };
-                    let port = match args.get("port").and_then(Value::as_u64) {
-                        Some(n) => {
-                            let p = u16::try_from(n)
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
-                            Some(p)
-                        }
-                        None => None,
-                    };
+                    let port =
+                        validate_mcp_zotero_port(args.get("port"), allowed_zotero_port, "port")?;
                     let skip_duplicates = opt_bool(args, "skip_duplicates", true);
                     let split_cjk_names = opt_bool(args, "split_cjk_names", false);
                     let auto_language = opt_bool(args, "auto_language", false);
@@ -16269,7 +16288,14 @@ mod tests {
 
         let sandbox_ro = McpSandbox::new(&[dir.clone()], true).unwrap();
         let sandbox_rw = McpSandbox::new(&[dir.clone()], false).unwrap();
-        let opts = McpOptions::default();
+        let opts = McpOptions {
+            zotero_port: Some(live_port),
+            ..McpOptions::default()
+        };
+        let dead_opts = McpOptions {
+            zotero_port: Some(dead_port),
+            ..McpOptions::default()
+        };
         let cfg = WordxConfig::default();
 
         // 1. Read-only mode blocks live import without dry_run=true, allows dry_run=true
@@ -16312,62 +16338,66 @@ mod tests {
         assert_eq!(dry_rep["skipped_count"], 1);
 
         // 2. Read-write mode executes live mock Connector import and reports offline error cleanly
-        let rw_reqs = format!(
-            "{}\n{}\n",
-            json!({
-                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {
-                    "name": "wordx_cite_sync_preview",
-                    "arguments": {
-                        "action": "import",
-                        "files": [&bib_s],
-                        "collection": "Inbox",
-                        "tags": ["benchmark"],
-                        "port": live_port
-                    }
+        let live_req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "wordx_cite_sync_preview",
+                "arguments": {
+                    "action": "import",
+                    "files": [&bib_s],
+                    "collection": "Inbox",
+                    "tags": ["benchmark"],
+                    "port": live_port
                 }
-            }),
-            json!({
-                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": {
-                    "name": "wordx_cite_sync_preview",
-                    "arguments": {
-                        "action": "import",
-                        "files": [&bib_s],
-                        "port": dead_port
-                    }
-                }
-            }),
-        );
-        let mut rw_out = Vec::new();
+            }
+        })
+        .to_string();
+        let mut live_out = Vec::new();
         run_mcp_server_with_opts(
-            Cursor::new(rw_reqs.as_bytes()),
-            &mut rw_out,
+            Cursor::new(live_req.as_bytes()),
+            &mut live_out,
             &sandbox_rw,
             &opts,
+            &cfg,
+        )
+        .unwrap();
+        let dead_req = json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "wordx_cite_sync_preview",
+                "arguments": {
+                    "action": "import",
+                    "files": [&bib_s],
+                    "port": dead_port
+                }
+            }
+        })
+        .to_string();
+        let mut dead_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(dead_req.as_bytes()),
+            &mut dead_out,
+            &sandbox_rw,
+            &dead_opts,
             &cfg,
         )
         .unwrap();
         srv_handle.join().unwrap();
         dead_handle.join().unwrap();
 
-        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
-        let live_rep: Value = serde_json::from_str(
-            rw_resps[0]["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
+        let live_resp: Value =
+            serde_json::from_str(String::from_utf8(live_out).unwrap().trim()).unwrap();
+        let dead_resp: Value =
+            serde_json::from_str(String::from_utf8(dead_out).unwrap().trim()).unwrap();
+        assert_eq!(live_resp["result"]["isError"], false, "{live_resp}");
+        let live_rep: Value =
+            serde_json::from_str(live_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(live_rep["dry_run"], false);
         assert_eq!(live_rep["imported_count"], 1);
         assert_eq!(live_rep["skipped_count"], 1);
         assert_eq!(live_rep["session_ids"].as_array().unwrap().len(), 1);
-        assert_eq!(rw_resps[1]["result"]["isError"], true);
+        assert_eq!(dead_resp["result"]["isError"], true);
     }
 
     #[test]
@@ -17252,11 +17282,15 @@ mod tests {
             }),
         );
         let mut rw_out = Vec::new();
+        let rw_opts = McpOptions {
+            zotero_port: Some(zot_port),
+            ..McpOptions::default()
+        };
         run_mcp_server_with_opts(
             Cursor::new(rw_reqs.as_bytes()),
             &mut rw_out,
             &rw_sandbox,
-            &McpOptions::default(),
+            &rw_opts,
             &cfg,
         )
         .unwrap();
@@ -21162,6 +21196,158 @@ mod tests {
             rw_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
             "{rw_resp}"
         );
+    }
+
+    #[test]
+    fn mcp_zotero_port_guard_blocks_override_without_connecting() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        // Direct unit checks on validate_mcp_zotero_port.
+        assert_eq!(validate_mcp_zotero_port(None, None, "port").unwrap(), None);
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&Value::Null), None, "port").unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_mcp_zotero_port(None, Some(41234), "port").unwrap(),
+            Some(41234)
+        );
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&json!(41234)), Some(41234), "port").unwrap(),
+            Some(41234)
+        );
+        let configured_default = wordx_cite::resolve_zotero_port(None);
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&json!(configured_default)), None, "zotero_port")
+                .unwrap(),
+            Some(configured_default)
+        );
+
+        let mismatch_err =
+            validate_mcp_zotero_port(Some(&json!(41235)), Some(41234), "port").unwrap_err();
+        assert_eq!(classify_mcp_error(&mismatch_err), McpErrorCode::PathDenied);
+        assert!(validate_mcp_zotero_port(Some(&json!(0)), Some(41234), "port").is_err());
+        assert!(validate_mcp_zotero_port(Some(&json!(70000)), Some(41234), "port").is_err());
+
+        // Ephemeral loopback listener that would leak a marker if contacted.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let canary_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let body = "LOCAL_SERVICE_BANNER_MARKER";
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_zotero_port_guard");
+        let dir = _dir_guard.path().to_path_buf();
+        let bib_path = dir.join("ref.bib");
+        std::fs::write(
+            &bib_path,
+            "@article{Canary2026,\n  author = {Tester, Alpha},\n  title = {Canary Reference},\n  year = {2026}\n}\n",
+        )
+        .unwrap();
+        let doc_path = dir.join("paper.docx");
+        create_doc_with_para(&doc_path, "Paper", "Claim one");
+
+        let bib_s = bib_path.display().to_string();
+        let doc_s = doc_path.display().to_string();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        // Configure an allowed port distinct from canary_port.
+        let allowed_port = if canary_port == 23119 { 23120 } else { 23119 };
+        let opts = McpOptions {
+            zotero_port: Some(allowed_port),
+            ..McpOptions::default()
+        };
+
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "import",
+                        "files": [&bib_s],
+                        "port": canary_port,
+                        "skip_duplicates": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "sync_fields",
+                        "zotero_refresh": true,
+                        "zotero_port": canary_port
+                    }
+                }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains("LOCAL_SERVICE_BANNER_MARKER"),
+            "response must not contain canary banner: {out_str}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "ephemeral loopback listener must receive zero connections"
+        );
+        let resps: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], true, "{resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{resp}"
+            );
+        }
     }
 
     #[test]
