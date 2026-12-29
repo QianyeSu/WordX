@@ -10,7 +10,7 @@ use wordx_span::{
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
-use crate::sanitize::{classify_dangerous_rel_uri, scan_tag_attributes};
+use crate::sanitize::{classify_dangerous_rel_uri_for_mode, scan_tag_attributes};
 
 const HYPERLINK_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
@@ -449,7 +449,7 @@ pub(crate) fn validate_external_hyperlink_url(url: &str) -> Result<(), ReviewErr
             "new_url must not contain whitespace or control characters".into(),
         ));
     }
-    if let Some(scheme) = classify_dangerous_rel_uri(url) {
+    if let Some(scheme) = classify_dangerous_rel_uri_for_mode(url, true) {
         return Err(ReviewError::Edit(format!(
             "unsafe hyperlink URL scheme rejected: {scheme}"
         )));
@@ -1886,6 +1886,13 @@ mod tests {
             "data:text/html,<script>alert(1)</script>",
             "vbscript:msgbox(1)",
             "file:///tmp/secret",
+            "search-ms:query=uri-denylist-marker",
+            "ms-msdt:uri-denylist-marker",
+            "mhtml:http://example.org/a.mht",
+            "ms-word:ofe|u|https://example.org/a.docx",
+            "shell:desktop",
+            "relative/path.html",
+            "//server/share",
         ] {
             let err = update_hyperlink(
                 doc,
