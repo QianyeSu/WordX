@@ -44,9 +44,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f Cargo.lock ]; then
-            cargo generate-lockfile
+            echo "Error: Cargo.lock is missing. Commit an up-to-date Cargo.lock before running security audits." >&2
+            exit 1
           fi
           cargo audit
 
       - name: Enforce cargo-deny policies (advisories, licenses, bans, sources)
-        run: cargo deny check advisories licenses bans sources
+        run: cargo deny --locked check advisories licenses bans sources

@@ -131,7 +131,7 @@ jobs:
       - name: Check rustdoc without warnings
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --locked --workspace --no-deps
 
       - name: Clippy Tier 1 & Tier 2 (workspace & feature matrix)
         shell: bash
@@ -150,12 +150,12 @@ jobs:
             -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
             -D warnings
           )
-          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --locked --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --locked --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --locked --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --locked --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --locked --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --locked --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
   rust-clippy-cross-os:
     name: Cross-OS Clippy Tier 1 & Tier 2 (${{ matrix.os }})
@@ -198,10 +198,10 @@ jobs:
             -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
             -D warnings
           )
-          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --locked --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --locked --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --locked --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --locked --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
   test-and-smoke:
     needs: changes
@@ -224,12 +224,12 @@ jobs:
       - name: Run workspace tests (fast-test)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --profile fast-test --workspace
+        run: cargo test --locked --profile fast-test --workspace
 
       - name: Build wordx binary (fast-test)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --profile fast-test --bin wordx
+        run: cargo build --locked --profile fast-test --bin wordx
 
       - name: CLI & MCP smoke test
         shell: bash
@@ -358,7 +358,7 @@ jobs:
           key: msrv-${{ steps.msrv.outputs.version }}
 
       - name: Check MSRV compatibility
-        run: cargo check --workspace
+        run: cargo check --locked --workspace
 
   docs-check:
     runs-on: ubuntu-24.04
