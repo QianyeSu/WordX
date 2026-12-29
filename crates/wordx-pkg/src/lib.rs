@@ -3,9 +3,11 @@ pub mod scaffold;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
@@ -177,10 +179,160 @@ pub fn decode_xml_bytes_to_string(part: &str, bytes: Vec<u8>) -> Result<String, 
     })
 }
 
-#[derive(Debug, Clone)]
+type FileZipArchive = ZipArchive<BufReader<fs::File>>;
+type BytesZipArchive = ZipArchive<Cursor<Arc<[u8]>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ARCHIVE_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn open_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, PkgError> {
+    #[cfg(test)]
+    TEST_ARCHIVE_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+    Ok(ZipArchive::new(reader)?)
+}
+
 enum PackageSource {
-    File(PathBuf),
-    Bytes(Vec<u8>),
+    File {
+        path: PathBuf,
+        archive: Mutex<Option<(FileZipArchive, FileFingerprint)>>,
+    },
+    Bytes {
+        bytes: Arc<[u8]>,
+        archive: Mutex<Option<BytesZipArchive>>,
+    },
+}
+
+impl fmt::Debug for PackageSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { path, archive } => {
+                let open = archive.lock().map(|g| g.is_some()).unwrap_or(false);
+                f.debug_struct("File")
+                    .field("path", path)
+                    .field("archive_open", &open)
+                    .finish()
+            }
+            Self::Bytes { bytes, archive } => {
+                let open = archive.lock().map(|g| g.is_some()).unwrap_or(false);
+                f.debug_struct("Bytes")
+                    .field("len", &bytes.len())
+                    .field("archive_open", &open)
+                    .finish()
+            }
+        }
+    }
+}
+
+impl Clone for PackageSource {
+    fn clone(&self) -> Self {
+        match self {
+            Self::File { path, .. } => Self::File {
+                path: path.clone(),
+                archive: Mutex::new(None),
+            },
+            Self::Bytes { bytes, .. } => Self::Bytes {
+                bytes: Arc::clone(bytes),
+                archive: Mutex::new(None),
+            },
+        }
+    }
+}
+
+impl PackageSource {
+    fn with_file_archive<T>(
+        path: &Path,
+        slot: &Mutex<Option<(FileZipArchive, FileFingerprint)>>,
+        f: impl FnOnce(&mut FileZipArchive) -> Result<T, PkgError>,
+    ) -> Result<T, PkgError> {
+        let current_fp = match fs::metadata(path) {
+            Ok(meta) => FileFingerprint::from_metadata(&meta),
+            Err(err) => {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+                return Err(err.into());
+            }
+        };
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_reopen = match guard.as_ref() {
+            Some((_, cached_fp)) => *cached_fp != current_fp,
+            None => true,
+        };
+        if needs_reopen {
+            *guard = None;
+            let raw_file = fs::File::open(path)?;
+            let fp = FileFingerprint::from_metadata(&raw_file.metadata()?);
+            let ar = open_zip_archive(BufReader::new(raw_file))?;
+            *guard = Some((ar, fp));
+        }
+        let Some((archive, _)) = guard.as_mut() else {
+            return Err(PkgError::Io(std::io::Error::other(
+                "retained ZIP archive handle unexpectedly empty",
+            )));
+        };
+        f(archive)
+    }
+
+    fn with_bytes_archive<T>(
+        bytes: &Arc<[u8]>,
+        slot: &Mutex<Option<BytesZipArchive>>,
+        f: impl FnOnce(&mut BytesZipArchive) -> Result<T, PkgError>,
+    ) -> Result<T, PkgError> {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let archive = match guard.as_mut() {
+            Some(ar) => ar,
+            None => {
+                let ar = open_zip_archive(Cursor::new(Arc::clone(bytes)))?;
+                guard.insert(ar)
+            }
+        };
+        f(archive)
+    }
+
+    fn release_file_archive(&self) {
+        if let Self::File { archive, .. } = self {
+            let mut guard = archive.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn has_open_archive(&self) -> bool {
+        match self {
+            Self::File { archive, .. } => {
+                archive.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            }
+            Self::Bytes { archive, .. } => {
+                archive.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            }
+        }
+    }
 }
 
 /// Lazy OOXML `.docx` container backed by a file path or raw ZIP bytes so
@@ -196,6 +348,7 @@ pub struct DocxPackage {
     dir_entries: Vec<String>,
     dir_index: HashMap<String, usize>,
     entry_index: HashMap<String, usize>,
+    entry_sizes: HashMap<String, u64>,
     modified_parts: BTreeMap<String, Vec<u8>>,
     removed_parts: BTreeSet<String>,
     limits: PackageLimits,
@@ -876,6 +1029,7 @@ struct EntryIndexBuild {
     dir_entries: Vec<String>,
     dir_index: HashMap<String, usize>,
     entry_index: HashMap<String, usize>,
+    entry_sizes: HashMap<String, u64>,
     has_non_normalized_names: bool,
     has_duplicate_entries: bool,
 }
@@ -896,6 +1050,7 @@ fn build_entry_index<R: Read + Seek>(
     let mut dir_entries = Vec::new();
     let mut dir_index = HashMap::new();
     let mut entry_index = HashMap::with_capacity(len);
+    let mut entry_sizes = HashMap::with_capacity(len);
     let mut exact_file_seen = HashSet::with_capacity(len);
     let mut exact_dir_seen = HashSet::new();
     let mut seen_all = HashSet::with_capacity(len);
@@ -949,8 +1104,12 @@ fn build_entry_index<R: Read + Seek>(
         } else {
             if raw_name == norm && exact_file_seen.insert(norm.clone()) {
                 entry_index.insert(norm.clone(), i);
+                entry_sizes.insert(norm.clone(), uncompressed);
             } else {
-                entry_index.entry(norm.clone()).or_insert(i);
+                entry_index.entry(norm.clone()).or_insert_with(|| {
+                    entry_sizes.insert(norm.clone(), uncompressed);
+                    i
+                });
             }
             original_order.push(norm);
         }
@@ -960,6 +1119,7 @@ fn build_entry_index<R: Read + Seek>(
         dir_entries,
         dir_index,
         entry_index,
+        entry_sizes,
         has_non_normalized_names,
         has_duplicate_entries,
     })
@@ -1035,7 +1195,8 @@ fn read_prefixes_from_archive<R: Read + Seek>(
     Ok(())
 }
 
-struct IndexedArchive {
+struct IndexedArchive<R> {
+    archive: Option<ZipArchive<R>>,
     raw_entry_names: Option<Vec<String>>,
     has_non_normalized_names: bool,
     has_duplicate_entries: bool,
@@ -1043,6 +1204,7 @@ struct IndexedArchive {
     dir_entries: Vec<String>,
     dir_index: HashMap<String, usize>,
     entry_index: HashMap<String, usize>,
+    entry_sizes: HashMap<String, u64>,
 }
 
 enum Ole2Probe {
@@ -1252,20 +1414,21 @@ fn check_ole2_encrypted_header<R: Read + Seek>(reader: &mut R) -> Result<(), Pkg
 fn open_archive_with_limits<R: Read + Seek>(
     mut reader: R,
     limits: &PackageLimits,
-) -> Result<IndexedArchive, PkgError> {
+) -> Result<IndexedArchive<R>, PkgError> {
     check_ole2_encrypted_header(&mut reader)?;
     preflight_eocd_limits(&mut reader, limits)?;
     reader.seek(SeekFrom::Start(0))?;
-    let mut archive = ZipArchive::new(reader)?;
+    let mut archive = open_zip_archive(reader)?;
     let has_duplicate_names = archive.metadata().has_duplicate_names();
     let built = build_entry_index(&mut archive, limits)?;
-    let raw_entry_names = if has_duplicate_names {
+    let (raw_entry_names, retained_archive) = if has_duplicate_names {
         let mut inner = archive.into_inner();
-        Some(read_raw_cd_entry_names(&mut inner, limits)?)
+        (Some(read_raw_cd_entry_names(&mut inner, limits)?), None)
     } else {
-        None
+        (None, Some(archive))
     };
     Ok(IndexedArchive {
+        archive: retained_archive,
         raw_entry_names,
         has_non_normalized_names: built.has_non_normalized_names,
         has_duplicate_entries: built.has_duplicate_entries,
@@ -1273,6 +1436,7 @@ fn open_archive_with_limits<R: Read + Seek>(
         dir_entries: built.dir_entries,
         dir_index: built.dir_index,
         entry_index: built.entry_index,
+        entry_sizes: built.entry_sizes,
     })
 }
 
@@ -1300,37 +1464,13 @@ fn canonical_same_existing_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn collect_archive_part_sizes<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    entry_index: &HashMap<String, usize>,
-    removed_parts: &BTreeSet<String>,
-    modified_parts: &BTreeMap<String, Vec<u8>>,
-    sizes: &mut BTreeMap<String, u64>,
-) -> Result<(), PkgError> {
-    for (name, &idx) in entry_index {
-        if !removed_parts.contains(name) && !modified_parts.contains_key(name) {
-            let file = archive.by_index_raw(idx)?;
-            sizes.insert(name.clone(), file.size());
-        }
-    }
-    Ok(())
-}
-
 fn archive_parts_differ_from_modified<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     from_archive: &[(String, usize)],
     modified_parts: &BTreeMap<String, Vec<u8>>,
     max_part_bytes: u64,
 ) -> Result<bool, PkgError> {
-    // Pass 1: O(1) Central Directory uncompressed-size check with zero decompression/RAM.
-    for (name, idx) in from_archive {
-        let raw_file = archive.by_index_raw(*idx)?;
-        if raw_file.size() != modified_parts[name].len() as u64 {
-            return Ok(true);
-        }
-    }
-
-    // Pass 2: only decompress & compare bytes when all modified part lengths match originals.
+    // Only called after Pass 1 confirmed every modified part matches the original entry size.
     let mut originals = BTreeMap::new();
     read_batch_from_archive(archive, from_archive, max_part_bytes, &mut originals)?;
     for (name, new_bytes) in modified_parts {
@@ -1354,10 +1494,15 @@ impl DocxPackage {
         limits: PackageLimits,
     ) -> Result<Self, PkgError> {
         let path = path.as_ref().to_path_buf();
-        let file = BufReader::new(fs::File::open(&path)?);
+        let raw_file = fs::File::open(&path)?;
+        let fingerprint = FileFingerprint::from_metadata(&raw_file.metadata()?);
+        let file = BufReader::new(raw_file);
         let indexed = open_archive_with_limits(file, &limits)?;
         Ok(Self {
-            source: PackageSource::File(path),
+            source: PackageSource::File {
+                path,
+                archive: Mutex::new(indexed.archive.map(|ar| (ar, fingerprint))),
+            },
             raw_entry_names: indexed.raw_entry_names,
             has_non_normalized_names: indexed.has_non_normalized_names,
             has_duplicate_entries: indexed.has_duplicate_entries,
@@ -1365,6 +1510,7 @@ impl DocxPackage {
             dir_entries: indexed.dir_entries,
             dir_index: indexed.dir_index,
             entry_index: indexed.entry_index,
+            entry_sizes: indexed.entry_sizes,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
             limits,
@@ -1378,9 +1524,13 @@ impl DocxPackage {
 
     /// Loads a `.docx` container from raw ZIP bytes while enforcing custom [`PackageLimits`].
     pub fn from_bytes_with_limits(bytes: Vec<u8>, limits: PackageLimits) -> Result<Self, PkgError> {
-        let indexed = open_archive_with_limits(Cursor::new(bytes.as_slice()), &limits)?;
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let indexed = open_archive_with_limits(Cursor::new(Arc::clone(&bytes)), &limits)?;
         Ok(Self {
-            source: PackageSource::Bytes(bytes),
+            source: PackageSource::Bytes {
+                bytes,
+                archive: Mutex::new(indexed.archive),
+            },
             raw_entry_names: indexed.raw_entry_names,
             has_non_normalized_names: indexed.has_non_normalized_names,
             has_duplicate_entries: indexed.has_duplicate_entries,
@@ -1388,6 +1538,7 @@ impl DocxPackage {
             dir_entries: indexed.dir_entries,
             dir_index: indexed.dir_index,
             entry_index: indexed.entry_index,
+            entry_sizes: indexed.entry_sizes,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
             limits,
@@ -1442,15 +1593,17 @@ impl DocxPackage {
             return Err(PkgError::MissingPart(norm));
         };
         match &self.source {
-            PackageSource::File(path) => {
-                let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                let mut file = archive.by_index(idx)?;
-                read_bounded_zip_entry(&mut file, &norm, self.limits.max_part_bytes)
+            PackageSource::File { path, archive } => {
+                PackageSource::with_file_archive(path, archive, |ar| {
+                    let mut file = ar.by_index(idx)?;
+                    read_bounded_zip_entry(&mut file, &norm, self.limits.max_part_bytes)
+                })
             }
-            PackageSource::Bytes(bytes) => {
-                let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                let mut file = archive.by_index(idx)?;
-                read_bounded_zip_entry(&mut file, &norm, self.limits.max_part_bytes)
+            PackageSource::Bytes { bytes, archive } => {
+                PackageSource::with_bytes_archive(bytes, archive, |ar| {
+                    let mut file = ar.by_index(idx)?;
+                    read_bounded_zip_entry(&mut file, &norm, self.limits.max_part_bytes)
+                })
             }
         }
     }
@@ -1484,23 +1637,25 @@ impl DocxPackage {
         if !from_archive.is_empty() {
             from_archive.sort_unstable_by_key(|(_, idx)| *idx);
             match &self.source {
-                PackageSource::File(path) => {
-                    let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                    read_batch_from_archive(
-                        &mut archive,
-                        &from_archive,
-                        self.limits.max_part_bytes,
-                        &mut out,
-                    )?;
+                PackageSource::File { path, archive } => {
+                    PackageSource::with_file_archive(path, archive, |ar| {
+                        read_batch_from_archive(
+                            ar,
+                            &from_archive,
+                            self.limits.max_part_bytes,
+                            &mut out,
+                        )
+                    })?;
                 }
-                PackageSource::Bytes(bytes) => {
-                    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                    read_batch_from_archive(
-                        &mut archive,
-                        &from_archive,
-                        self.limits.max_part_bytes,
-                        &mut out,
-                    )?;
+                PackageSource::Bytes { bytes, archive } => {
+                    PackageSource::with_bytes_archive(bytes, archive, |ar| {
+                        read_batch_from_archive(
+                            ar,
+                            &from_archive,
+                            self.limits.max_part_bytes,
+                            &mut out,
+                        )
+                    })?;
                 }
             }
         }
@@ -1534,25 +1689,27 @@ impl DocxPackage {
         if !from_archive.is_empty() {
             from_archive.sort_unstable_by_key(|(_, idx)| *idx);
             match &self.source {
-                PackageSource::File(path) => {
-                    let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                    read_prefixes_from_archive(
-                        &mut archive,
-                        &from_archive,
-                        max_bytes,
-                        self.limits.max_part_bytes,
-                        &mut out,
-                    )?;
+                PackageSource::File { path, archive } => {
+                    PackageSource::with_file_archive(path, archive, |ar| {
+                        read_prefixes_from_archive(
+                            ar,
+                            &from_archive,
+                            max_bytes,
+                            self.limits.max_part_bytes,
+                            &mut out,
+                        )
+                    })?;
                 }
-                PackageSource::Bytes(bytes) => {
-                    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                    read_prefixes_from_archive(
-                        &mut archive,
-                        &from_archive,
-                        max_bytes,
-                        self.limits.max_part_bytes,
-                        &mut out,
-                    )?;
+                PackageSource::Bytes { bytes, archive } => {
+                    PackageSource::with_bytes_archive(bytes, archive, |ar| {
+                        read_prefixes_from_archive(
+                            ar,
+                            &from_archive,
+                            max_bytes,
+                            self.limits.max_part_bytes,
+                            &mut out,
+                        )
+                    })?;
                 }
             }
         }
@@ -1676,7 +1833,8 @@ impl DocxPackage {
             .collect()
     }
 
-    /// Returns the uncompressed byte size of `name` without decompressing its payload.
+    /// Returns the uncompressed byte size of `name` without decompressing its payload
+    /// or reopening the underlying ZIP archive.
     pub fn part_size(&self, name: &str) -> Result<u64, PkgError> {
         let norm = validate_part_name(name)?;
         if self.removed_parts.contains(&norm) {
@@ -1685,62 +1843,26 @@ impl DocxPackage {
         if let Some(bytes) = self.modified_parts.get(&norm) {
             return Ok(bytes.len() as u64);
         }
-        let Some(&idx) = self.entry_index.get(&norm) else {
-            return Err(PkgError::MissingPart(norm));
-        };
-        match &self.source {
-            PackageSource::File(path) => {
-                let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                let file = archive.by_index_raw(idx)?;
-                Ok(file.size())
-            }
-            PackageSource::Bytes(bytes) => {
-                let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                let file = archive.by_index_raw(idx)?;
-                Ok(file.size())
-            }
-        }
+        self.entry_sizes
+            .get(&norm)
+            .copied()
+            .ok_or(PkgError::MissingPart(norm))
     }
 
-    /// Returns a map of every active part name to its uncompressed byte size in one archive pass.
+    /// Returns a map of every active part name to its uncompressed byte size from
+    /// the in-memory entry size index without reopening the underlying ZIP archive.
     pub fn part_sizes(&self) -> Result<BTreeMap<String, u64>, PkgError> {
         let mut sizes = BTreeMap::new();
-        let needs_archive = self
-            .entry_index
-            .keys()
-            .any(|k| !self.removed_parts.contains(k) && !self.modified_parts.contains_key(k));
-
-        if needs_archive {
-            match &self.source {
-                PackageSource::File(path) => {
-                    let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                    collect_archive_part_sizes(
-                        &mut archive,
-                        &self.entry_index,
-                        &self.removed_parts,
-                        &self.modified_parts,
-                        &mut sizes,
-                    )?;
-                }
-                PackageSource::Bytes(bytes) => {
-                    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                    collect_archive_part_sizes(
-                        &mut archive,
-                        &self.entry_index,
-                        &self.removed_parts,
-                        &self.modified_parts,
-                        &mut sizes,
-                    )?;
-                }
+        for (name, &size) in &self.entry_sizes {
+            if !self.removed_parts.contains(name) && !self.modified_parts.contains_key(name) {
+                sizes.insert(name.clone(), size);
             }
         }
-
         for (name, bytes) in &self.modified_parts {
             if !self.removed_parts.contains(name) {
                 sizes.insert(name.clone(), bytes.len() as u64);
             }
         }
-
         Ok(sizes)
     }
 
@@ -1825,14 +1947,15 @@ impl DocxPackage {
         writer: &mut ZipWriter<W>,
     ) -> Result<(usize, usize), PkgError> {
         match &self.source {
-            PackageSource::File(path) => {
-                let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                self.write_archive_entries(&mut archive, writer)
-                // `archive` and its read `File` handle drop at end of scope.
+            PackageSource::File { path, archive } => {
+                PackageSource::with_file_archive(path, archive, |ar| {
+                    self.write_archive_entries(ar, writer)
+                })
             }
-            PackageSource::Bytes(bytes) => {
-                let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                self.write_archive_entries(&mut archive, writer)
+            PackageSource::Bytes { bytes, archive } => {
+                PackageSource::with_bytes_archive(bytes, archive, |ar| {
+                    self.write_archive_entries(ar, writer)
+                })
             }
         }
     }
@@ -1841,8 +1964,10 @@ impl DocxPackage {
     /// untouched entries so media compression and CRCs stay byte-identical.
     pub fn save_to_bytes(&self) -> Result<(Vec<u8>, usize, usize), PkgError> {
         let cap = match &self.source {
-            PackageSource::File(p) => fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0),
-            PackageSource::Bytes(b) => b.len(),
+            PackageSource::File { path, .. } => {
+                fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0)
+            }
+            PackageSource::Bytes { bytes, .. } => bytes.len(),
         };
         let mut out = Cursor::new(Vec::with_capacity(cap + 4096));
         let (raw_copied, rewritten) = {
@@ -1859,8 +1984,8 @@ impl DocxPackage {
     /// Returns the lowercase SHA-256 hex digest of the opened `.docx` container.
     pub fn sha256_hex(&self) -> String {
         match &self.source {
-            PackageSource::File(path) => sha256_file_hex(path).unwrap_or_default(),
-            PackageSource::Bytes(bytes) => sha256_hex(bytes),
+            PackageSource::File { path, .. } => sha256_file_hex(path).unwrap_or_default(),
+            PackageSource::Bytes { bytes, .. } => sha256_hex(bytes),
         }
     }
 
@@ -1878,41 +2003,48 @@ impl DocxPackage {
         if self.modified_parts.is_empty() {
             return Ok(false);
         }
+        // Pass 1: O(1) in-memory uncompressed-size check with zero archive I/O or decompression.
         let mut from_archive: Vec<(String, usize)> = Vec::with_capacity(self.modified_parts.len());
-        for name in self.modified_parts.keys() {
+        for (name, new_bytes) in &self.modified_parts {
             let Some(&idx) = self.entry_index.get(name) else {
                 return Ok(true);
             };
+            if self.entry_sizes.get(name).copied() != Some(new_bytes.len() as u64) {
+                return Ok(true);
+            }
             from_archive.push((name.clone(), idx));
         }
         from_archive.sort_unstable_by_key(|(_, idx)| *idx);
 
+        // Pass 2: only decompress & compare bytes when all modified part lengths match originals.
         match &self.source {
-            PackageSource::File(path) => {
-                let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                archive_parts_differ_from_modified(
-                    &mut archive,
-                    &from_archive,
-                    &self.modified_parts,
-                    self.limits.max_part_bytes,
-                )
+            PackageSource::File { path, archive } => {
+                PackageSource::with_file_archive(path, archive, |ar| {
+                    archive_parts_differ_from_modified(
+                        ar,
+                        &from_archive,
+                        &self.modified_parts,
+                        self.limits.max_part_bytes,
+                    )
+                })
             }
-            PackageSource::Bytes(bytes) => {
-                let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                archive_parts_differ_from_modified(
-                    &mut archive,
-                    &from_archive,
-                    &self.modified_parts,
-                    self.limits.max_part_bytes,
-                )
+            PackageSource::Bytes { bytes, archive } => {
+                PackageSource::with_bytes_archive(bytes, archive, |ar| {
+                    archive_parts_differ_from_modified(
+                        ar,
+                        &from_archive,
+                        &self.modified_parts,
+                        self.limits.max_part_bytes,
+                    )
+                })
             }
         }
     }
 
     /// Saves the package atomically by streaming directly to a same-directory temp file
-    /// via `ZipWriter::new(BufWriter::new(tmp_file))` (`raw_copy_file` for untouched parts),
-    /// refreshing the single rolling `*.backup_session.docx` when enabled, and clearing
-    /// macOS quarantine.
+    /// via `ZipWriter::new(BufWriter::new(HashingWriter::new(tmp_file)))` (`raw_copy_file` for
+    /// untouched parts), refreshing the single rolling `*.backup_session.docx` when enabled, and
+    /// clearing macOS quarantine.
     ///
     /// When saving in place with zero effective changes (and no duplicate or backslash-laden
     /// ZIP entries to normalize), short-circuits with zero disk writes and preserves `mtime`.
@@ -1938,7 +2070,7 @@ impl DocxPackage {
             }
         }
 
-        if let PackageSource::File(ref src) = self.source {
+        if let PackageSource::File { path: ref src, .. } = self.source {
             if sha256_before.is_some()
                 && canonical_same_existing_file(src, dest)
                 && !self.has_effective_changes()?
@@ -1980,17 +2112,28 @@ impl DocxPackage {
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)?;
-            let buf_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+            let hashing_writer = atomic::HashingWriter::new(tmp_file);
+            let buf_writer = BufWriter::with_capacity(64 * 1024, hashing_writer);
             // Core streaming atomic ZIP writer targeting same-directory temp file before rename.
             #[allow(clippy::disallowed_methods)]
             let mut zip_writer = ZipWriter::new(buf_writer);
             let (raw_copied_entries, rewritten_entries) = self.write_to_zip(&mut zip_writer)?;
+            // Explicitly release the retained read handle before atomic replacement on all platforms
+            // (mandatory on Windows so `dest` is never locked during rename, and ensures subsequent
+            // reads on Unix reopen the newly replaced file rather than an unlinked inode).
+            self.source.release_file_archive();
             let mut buf_writer = zip_writer.finish()?;
             buf_writer.flush()?;
-            let mut tmp_file = buf_writer.into_inner().map_err(|e| e.into_error())?;
+            let hashing_writer = buf_writer.into_inner().map_err(|e| e.into_error())?;
+            let (mut tmp_file, streamed_sha256) = hashing_writer.into_inner_and_digest();
             let bytes_written = usize::try_from(tmp_file.metadata()?.len()).unwrap_or(usize::MAX);
-            tmp_file.rewind()?;
-            let sha256_after = sha256_reader_hex(&mut tmp_file)?;
+            let sha256_after = match streamed_sha256 {
+                Some(digest) => digest,
+                None => {
+                    tmp_file.rewind()?;
+                    sha256_reader_hex(&mut tmp_file)?
+                }
+            };
             tmp_file.sync_all()?;
             drop(tmp_file);
             // Any read File handle inside `write_to_zip` is already dropped before replacing `dest`.
@@ -3720,5 +3863,200 @@ mod tests {
 
         let mut doc_reader = make_sparse_cfb("WordDocument");
         assert!(check_ole2_encrypted_header(&mut doc_reader).is_ok());
+    }
+
+    #[test]
+    fn docx_package_is_send_sync_debug_and_clone_reopens_lazily() {
+        fn assert_traits<T: Send + Sync + fmt::Debug + Clone>() {}
+        assert_traits::<DocxPackage>();
+
+        let dir = atomic::TempDirGuard::create_unique("wordx_pkg_clone_lazy");
+        let path = dir.path().join("doc.docx");
+        let bytes = build_sample_docx_bytes(&[(
+            "word/styles.xml",
+            b"<w:styles/>",
+            CompressionMethod::Deflated,
+        )]);
+        fs::write(&path, &bytes).unwrap();
+
+        TEST_ARCHIVE_OPEN_COUNT.with(|c| c.set(0));
+        let pkg = DocxPackage::open(&path).unwrap();
+        assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 1);
+        assert!(pkg.source.has_open_archive());
+        assert!(format!("{pkg:?}").contains("archive_open: true"));
+
+        let cloned = pkg.clone();
+        assert!(!cloned.source.has_open_archive());
+        // part_size works on cloned package without reopening the archive.
+        assert_eq!(cloned.part_size("word/styles.xml").unwrap(), 11);
+        assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 1);
+        assert!(!cloned.source.has_open_archive());
+
+        // Reading a part on the cloned package lazily reopens once and retains the handle.
+        assert_eq!(
+            cloned.read_part_string("word/styles.xml").unwrap(),
+            "<w:styles/>"
+        );
+        assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 2);
+        assert!(cloned.source.has_open_archive());
+        assert!(
+            cloned
+                .read_part_string("word/document.xml")
+                .unwrap()
+                .contains("<w:document>")
+        );
+        assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 2);
+    }
+
+    #[test]
+    fn retained_archive_handle_performs_single_open_across_reads_sizes_and_save() {
+        let dir = atomic::TempDirGuard::create_unique("wordx_pkg_single_open");
+        let path = dir.path().join("multi.docx");
+        let extras: Vec<(String, Vec<u8>)> = (1..=12)
+            .map(|i| {
+                (
+                    format!("word/header{i}.xml"),
+                    format!("<w:hdr id=\"{i}\">Header {i}</w:hdr>").into_bytes(),
+                )
+            })
+            .collect();
+        let extra_refs: Vec<(&str, &[u8], CompressionMethod)> = extras
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice(), CompressionMethod::Deflated))
+            .collect();
+        let docx_bytes = build_sample_docx_bytes(&extra_refs);
+        fs::write(&path, &docx_bytes).unwrap();
+
+        // 1. File-backed package: open + read M parts + query M part_sizes + part_sizes() +
+        //    has_effective_changes() + save_atomic() must perform exactly 1 ZipArchive::new call.
+        TEST_ARCHIVE_OPEN_COUNT.with(|c| c.set(0));
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        for (name, expected) in &extras {
+            assert_eq!(pkg.part_size(name).unwrap(), expected.len() as u64);
+            assert_eq!(pkg.read_part_bytes(name).unwrap(), *expected);
+        }
+        let all_sizes = pkg.part_sizes().unwrap();
+        assert_eq!(all_sizes.len(), extras.len() + 1);
+        assert!(!pkg.has_effective_changes().unwrap());
+
+        // Same-length modification exercises Pass 2 of has_effective_changes via retained handle.
+        let orig_doc = pkg.read_part_string("word/document.xml").unwrap();
+        pkg.set_part_string("word/document.xml", &orig_doc);
+        assert!(!pkg.has_effective_changes().unwrap());
+
+        let updated_doc =
+            "<w:document><w:body><w:p><w:r><w:t>Edited</w:t></w:r></w:p></w:body></w:document>";
+        pkg.set_part_string("word/document.xml", updated_doc);
+        assert!(pkg.has_effective_changes().unwrap());
+
+        let rep = pkg
+            .save_atomic(
+                &path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.sha256_after, sha256_file_hex(&path).unwrap());
+        assert_eq!(
+            TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()),
+            1,
+            "full file-backed lifecycle must perform exactly 1 ZipArchive::new call"
+        );
+
+        // 2. Bytes-backed package: open + read M parts + query sizes + save_to_bytes() = 1 open.
+        TEST_ARCHIVE_OPEN_COUNT.with(|c| c.set(0));
+        let mut mem_pkg = DocxPackage::from_bytes(docx_bytes).unwrap();
+        for (name, expected) in &extras {
+            assert_eq!(mem_pkg.part_size(name).unwrap(), expected.len() as u64);
+            assert_eq!(mem_pkg.read_part_bytes(name).unwrap(), *expected);
+        }
+        let _ = mem_pkg.part_sizes().unwrap();
+        mem_pkg.set_part_string("word/document.xml", updated_doc);
+        assert!(mem_pkg.has_effective_changes().unwrap());
+        let (out_bytes, raw_copied, rewritten) = mem_pkg.save_to_bytes().unwrap();
+        assert_eq!(raw_copied, extras.len());
+        assert_eq!(rewritten, 1);
+        assert!(!out_bytes.is_empty());
+        assert_eq!(
+            TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()),
+            1,
+            "full bytes-backed lifecycle must perform exactly 1 ZipArchive::new call"
+        );
+    }
+
+    #[test]
+    fn inplace_save_atomic_releases_handle_before_rename_and_supports_repeated_saves_and_reads() {
+        let dir = atomic::TempDirGuard::create_unique("wordx_pkg_repeated_save");
+        let path = dir.path().join("repeated.docx");
+        let docx_bytes = build_sample_docx_bytes(&[(
+            "word/footer1.xml",
+            b"<w:ftr>Footer v1</w:ftr>",
+            CompressionMethod::Deflated,
+        )]);
+        fs::write(&path, &docx_bytes).unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        assert!(pkg.source.has_open_archive());
+
+        // First in-place save must release the retained File handle before atomic replacement.
+        pkg.set_part_string(
+            "word/document.xml",
+            "<w:document><w:body><w:p>Pass 1</w:p></w:body></w:document>",
+        );
+        let rep1 = pkg
+            .save_atomic(
+                &path,
+                SaveOptions {
+                    session_backup: true,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            !pkg.source.has_open_archive(),
+            "retained archive handle must be released after save_atomic"
+        );
+        assert_eq!(rep1.sha256_after, sha256_file_hex(&path).unwrap());
+
+        // Subsequent read on the same package lazily reopens the saved file cleanly.
+        assert_eq!(
+            pkg.read_part_string("word/footer1.xml").unwrap(),
+            "<w:ftr>Footer v1</w:ftr>"
+        );
+        assert!(pkg.source.has_open_archive());
+
+        // Second in-place save on the same package succeeds and updates disk content.
+        pkg.set_part_string(
+            "word/document.xml",
+            "<w:document><w:body><w:p>Pass 2</w:p></w:body></w:document>",
+        );
+        let rep2 = pkg
+            .save_atomic(
+                &path,
+                SaveOptions {
+                    session_backup: true,
+                    strip_quarantine: false,
+                    expected_sha256: Some(rep1.sha256_after.clone()),
+                },
+            )
+            .unwrap();
+        assert!(!pkg.source.has_open_archive());
+        assert_ne!(rep2.sha256_after, rep1.sha256_after);
+        assert_eq!(rep2.sha256_after, sha256_file_hex(&path).unwrap());
+
+        // Freshly opening the saved file observes the latest content.
+        let reopened = DocxPackage::open(&path).unwrap();
+        assert_eq!(
+            reopened.read_part_string("word/document.xml").unwrap(),
+            "<w:document><w:body><w:p>Pass 2</w:p></w:body></w:document>"
+        );
+        assert_eq!(
+            reopened.read_part_string("word/footer1.xml").unwrap(),
+            "<w:ftr>Footer v1</w:ftr>"
+        );
     }
 }
