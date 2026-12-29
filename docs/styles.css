@@ -277,6 +277,7 @@ pre {
 }
 
 .topbar-left {
+  order: 1;
   display: flex;
   align-items: stretch;
   min-width: 0;
@@ -311,6 +312,12 @@ pre {
   scrollbar-width: none;
 }
 
+.topbar-inner > .topbar-nav {
+  order: 2;
+  margin-right: auto;
+  min-width: 0;
+}
+
 .topbar-nav::-webkit-scrollbar {
   display: none;
 }
@@ -335,6 +342,7 @@ pre {
 }
 
 .topbar-right {
+  order: 3;
   display: flex;
   align-items: stretch;
   flex-shrink: 0;
@@ -352,6 +360,7 @@ pre {
   justify-content: center;
   padding: 0 10px;
   color: var(--muted);
+  white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
 }
 
@@ -422,6 +431,7 @@ pre {
   border-left: 1px solid var(--line);
   background: var(--invert-bg);
   color: var(--invert-fg);
+  white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
 }
 
@@ -1656,13 +1666,27 @@ html[data-ruler-scrub="on"] {
 }
 
 @media (max-width: 420px) {
+  .brand-cell {
+    width: 42px;
+  }
+
   .seg-btn {
-    padding: 0 8px;
+    padding: 0 7px;
+  }
+
+  .tool-btn {
+    width: 42px;
+  }
+
+  .nav-toggle {
+    min-width: 48px;
+    width: var(--topbar-h);
   }
 
   .github-cta {
-    padding: 0 10px;
+    padding: 0 9px;
     gap: 4px;
+    letter-spacing: 0.08em;
   }
 }
 

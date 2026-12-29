@@ -1227,8 +1227,23 @@
     var toggle = document.getElementById('nav-toggle');
     var nav = document.getElementById('primary-nav');
     var topbar = document.querySelector('.topbar');
+    var topbarInner = document.querySelector('.topbar-inner');
+    var topbarLeft = document.querySelector('.topbar-left');
     if (!toggle || !nav) {
       return;
+    }
+
+    function syncNavPlacement(isDesktop) {
+      if (!topbarInner || !topbarLeft) {
+        return;
+      }
+      if (isDesktop) {
+        if (nav.parentElement !== topbarLeft) {
+          topbarLeft.appendChild(nav);
+        }
+      } else if (nav.parentElement !== topbarInner) {
+        topbarInner.appendChild(nav);
+      }
     }
 
     function isOpen() {
@@ -1279,7 +1294,9 @@
 
     var desktopNavMQ = window.matchMedia ? window.matchMedia('(min-width: 821px)') : null;
     if (desktopNavMQ) {
+      syncNavPlacement(desktopNavMQ.matches);
       var handleDesktopMatch = function (ev) {
+        syncNavPlacement(ev.matches);
         if (ev.matches && isOpen()) {
           setOpen(false);
         }
