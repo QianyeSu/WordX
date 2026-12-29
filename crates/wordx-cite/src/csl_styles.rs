@@ -128,7 +128,7 @@ pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
 pub fn redact_home_path(raw: &str) -> String {
     let mut candidates: Vec<String> = ["HOME", "USERPROFILE"]
         .into_iter()
-        .filter_map(|var| std::env::var_os(var))
+        .filter_map(std::env::var_os)
         .map(|val| val.to_string_lossy().into_owned())
         .filter(|s| !s.trim().is_empty())
         .collect();

@@ -98,11 +98,23 @@ impl TrackChangeBuilder {
         date_iso: impl Into<String>,
         max_existing_id: u64,
     ) -> Self {
+        Self::from_next_id(author, date_iso, max_existing_id + 1)
+    }
+
+    pub fn from_next_id(
+        author: impl Into<String>,
+        date_iso: impl Into<String>,
+        next_id: u64,
+    ) -> Self {
         Self {
             author: author.into(),
             date_iso: date_iso.into(),
-            next_id: max_existing_id + 1,
+            next_id,
         }
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next_id
     }
 
     pub fn alloc_id(&mut self) -> u64 {

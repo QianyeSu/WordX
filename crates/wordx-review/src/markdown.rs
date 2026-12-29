@@ -3221,6 +3221,11 @@ fn compile_md_inline_to_ooxml(
                     if anchor.is_empty() {
                         return Err(ReviewError::Edit("hyperlink anchor cannot be empty".into()));
                     }
+                    if anchor.chars().any(char::is_control) {
+                        return Err(ReviewError::Edit(
+                            "hyperlink anchor must not contain control characters".into(),
+                        ));
+                    }
                 } else {
                     crate::hyperlinks::validate_external_hyperlink_url(trimmed_url)?;
                 }

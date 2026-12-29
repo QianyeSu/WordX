@@ -7,8 +7,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, decode_attr_value, escape_xml_attr,
-    extract_editable_clusters, extract_para_style_template, find_body_end_insert_offset,
-    verify_well_formed_xml,
+    extract_editable_clusters_with_context, extract_para_style_template,
+    find_body_end_insert_offset, verify_well_formed_xml,
 };
 
 use crate::format::AlignKind;
@@ -3732,7 +3732,12 @@ pub fn renumber_figures(
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {

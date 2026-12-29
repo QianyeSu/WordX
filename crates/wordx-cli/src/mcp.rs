@@ -4,13 +4,13 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordx_cite::{
-    CitationAuditOptions, SyncItemDataOptions, ZoteroPrefsPatch, ZoteroSearchFilter,
-    ZoteroSqliteBackend,
+    BbtClient, CitationAuditOptions, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS,
+    SyncItemDataOptions, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
 };
 use wordx_omml::{compile_latex_to_omml, lint_omml, strip_outer_math_delimiters};
 use wordx_pkg::{DocxPackage, NewDocPreset, PaperPreset, sha256_file_hex, sha256_hex};
@@ -249,6 +249,7 @@ pub struct McpSandbox {
     read_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
     read_only: bool,
+    explicit_roots: bool,
 }
 
 fn canonicalize_sandbox_roots(flag: &str, raw_list: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
@@ -282,6 +283,7 @@ impl McpSandbox {
                 read_roots: roots.clone(),
                 write_roots: roots,
                 read_only,
+                explicit_roots: false,
             });
         }
 
@@ -302,11 +304,16 @@ impl McpSandbox {
             read_roots,
             write_roots,
             read_only,
+            explicit_roots: true,
         })
     }
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub fn has_explicit_roots(&self) -> bool {
+        self.explicit_roots
     }
 
     fn is_in_roots(roots: &[PathBuf], canon: &Path) -> bool {
@@ -560,6 +567,33 @@ fn validate_mcp_bbt_url(raw: &str) -> Result<&str, String> {
     Ok(raw)
 }
 
+/// Validates an MCP caller-supplied Zotero Connector port against the operator-configured port
+/// (`WORDX_ZOTERO_PORT`, `McpOptions::zotero_port`, or default `23119`) to prevent loopback SSRF.
+fn validate_mcp_zotero_port(
+    raw: Option<&Value>,
+    configured_port: Option<u16>,
+    param_name: &str,
+) -> Result<Option<u16>, String> {
+    let configured = configured_port.filter(|&p| p > 0);
+    let allowed_port = wordx_cite::resolve_zotero_port(configured);
+    match raw {
+        None | Some(Value::Null) => Ok(configured),
+        Some(val) => {
+            let p = val
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("invalid Zotero Connector port '{val}'"))?;
+            if p != allowed_port {
+                return Err(format!(
+                    "access denied: MCP {param_name} override ({p}) does not match configured Zotero Connector port ({allowed_port}); configure WORDX_ZOTERO_PORT on the server instead"
+                ));
+            }
+            Ok(Some(p))
+        }
+    }
+}
+
 /// Validates a CSL style reference (alias, Zotero style URI, or sandboxed `.csl` path)
 /// before any filesystem `.exists()` probe.
 fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, String> {
@@ -631,6 +665,7 @@ pub struct McpOptions {
     pub untrusted_fence: bool,
     pub no_overwrite: bool,
     pub default_author: Option<String>,
+    pub zotero_port: Option<u16>,
 }
 
 fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, String> {
@@ -857,6 +892,7 @@ pub fn cmd_mcp(
         untrusted_fence,
         no_overwrite,
         default_author: default_author.clone(),
+        zotero_port: None,
     };
     let _ = parse_allowed_toolsets(&opts.toolsets)?;
     let sandbox = McpSandbox::new_split(allow_dirs, allow_read_dirs, allow_write_dirs, read_only)?;
@@ -1751,6 +1787,72 @@ fn resolve_mcp_styles_dir_for_write(args: &Value, sandbox: &McpSandbox) -> Resul
     }
 }
 
+const MCP_AUTO_DISCOVERED_ZOTERO_DENIED_MSG: &str = "access denied: auto-discovered Zotero database is outside allowed MCP sandbox directory (read); pass an allowed 'db' path or add your Zotero directory via --allow-read-dir";
+
+/// Resolves an explicit `db` path or auto-discovers a Zotero SQLite database
+/// (via `WORDX_ZOTERO_DB`, `ZOTERO_DATA_DIR`, `cfg.zotero_db_path`, Zotero
+/// profiles, or `~/Zotero/zotero.sqlite`).
+///
+/// Explicit caller-supplied `db` paths are always validated against
+/// `sandbox.check_read_path` (including directory-to-`zotero.sqlite` symlink
+/// checks). Auto-discovered databases are validated against
+/// `sandbox.check_read_path` when `strict_zotero_sandbox` is enabled (explicit
+/// `--allow-dir`/`--allow-read-dir`/`--allow-write-dir` roots or
+/// `--untrusted-fence`), failing closed with `PATH_DENIED` without leaking host
+/// paths. In normal non-untrusted sessions where `--allow-dir` defaults to
+/// workspace `.`, auto-discovered local user Zotero databases are allowed so
+/// zero-config Zotero tools continue working.
+///
+/// Returns `Ok(None)` when `raw_db` is `None` and no Zotero database exists
+/// anywhere on the host, allowing callers with fallback sources (such as
+/// embedded Word Sources or intra-batch import deduplication) to proceed.
+fn resolve_mcp_zotero_db_optional(
+    raw_db: Option<&Path>,
+    sandbox: &McpSandbox,
+    cfg: &WordxConfig,
+    strict_zotero_sandbox: bool,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = raw_db {
+        let checked = sandbox.check_read_path(p)?;
+        if checked.is_dir() {
+            return sandbox
+                .check_read_path(&checked.join("zotero.sqlite"))
+                .map(Some);
+        }
+        return Ok(Some(checked));
+    }
+    match wordx_cite::discover_zotero_db(None, cfg.zotero_db_path.as_deref()) {
+        Ok(discovery) => {
+            if strict_zotero_sandbox {
+                sandbox
+                    .check_read_path(&discovery.db_path)
+                    .map(Some)
+                    .map_err(|_| MCP_AUTO_DISCOVERED_ZOTERO_DENIED_MSG.to_string())
+            } else {
+                validate_lexical_path(&discovery.db_path)?;
+                let canon = fs::canonicalize(&discovery.db_path)
+                    .map(normalize_canonical_path)
+                    .map_err(|e| format!("failed to access Zotero database: {e}"))?;
+                Ok(Some(canon))
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Resolves and validates a required Zotero SQLite database path against `McpSandbox`.
+fn resolve_mcp_zotero_db_required(
+    raw_db: Option<&Path>,
+    sandbox: &McpSandbox,
+    cfg: &WordxConfig,
+    strict_zotero_sandbox: bool,
+) -> Result<PathBuf, String> {
+    resolve_mcp_zotero_db_optional(raw_db, sandbox, cfg, strict_zotero_sandbox)?.ok_or_else(|| {
+        "Zotero SQLite database not found; pass an allowed 'db' path or add your Zotero directory via --allow-read-dir"
+            .to_string()
+    })
+}
+
 fn validate_mcp_remote_csl_url(
     raw_url: &str,
     allow_http: bool,
@@ -2267,8 +2369,9 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                         &args,
                         sandbox,
                         session_cfg,
-                        opts.no_overwrite,
+                        opts,
                         default_author.as_deref(),
+                        opts.zotero_port,
                         allowed_toolsets.as_ref(),
                         &mut doc_cache,
                         &mut recorded_hashes,
@@ -2936,21 +3039,39 @@ fn mcp_cite_relink(
     args: &Value,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
+    strict_zotero_sandbox: bool,
     input: &Path,
     dest: &Path,
     dry_run: bool,
     write_hashes: &mut Option<WriteHashes>,
     include_action: bool,
 ) -> Result<Value, String> {
-    let explicit_db = match opt_str(args, "db") {
-        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-        None => None,
-    };
     let bib_file = match opt_str(args, "bib") {
         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
         None => None,
     };
     let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+    let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_db = if bib_file.is_some() {
+        match opt_str(args, "db") {
+            Some(p) => Some(resolve_mcp_zotero_db_required(
+                Some(Path::new(p)),
+                sandbox,
+                cfg,
+                strict_zotero_sandbox,
+            )?),
+            None => None,
+        }
+    } else if opt_str(args, "db").is_some() || clean_library.is_some() {
+        Some(resolve_mcp_zotero_db_required(
+            opt_str(args, "db").map(Path::new),
+            sandbox,
+            cfg,
+            strict_zotero_sandbox,
+        )?)
+    } else {
+        resolve_mcp_zotero_db_optional(None, sandbox, cfg, strict_zotero_sandbox)?
+    };
     let style = opt_str(args, "style")
         .map(|s| validate_mcp_style_ref(s, sandbox))
         .transpose()?;
@@ -2960,7 +3081,7 @@ fn mcp_cite_relink(
     let (rep, custom_props_updated) = apply_cite_relink(
         &mut pkg,
         explicit_db.as_deref(),
-        cfg.zotero_db_path.as_deref(),
+        None,
         bib_file.as_deref(),
         library,
         style.as_deref(),
@@ -3062,12 +3183,14 @@ fn dispatch_tool(
     doc_cache: &mut McpDocCache,
 ) -> Result<Value, String> {
     let mut ignored = None;
+    let default_opts = McpOptions::default();
     dispatch_tool_with_opts(
         name,
         args,
         sandbox,
         cfg,
-        false,
+        &default_opts,
+        None,
         None,
         None,
         doc_cache,
@@ -3081,12 +3204,15 @@ fn dispatch_tool_with_opts(
     args: &Value,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
-    no_overwrite: bool,
+    opts: &McpOptions,
     default_author: Option<&str>,
+    allowed_zotero_port: Option<u16>,
     allowed_toolsets: Option<&BTreeSet<String>>,
     doc_cache: &mut McpDocCache,
     write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
+    let no_overwrite = opts.no_overwrite;
+    let strict_zotero_sandbox = sandbox.has_explicit_roots() || opts.untrusted_fence;
     match name {
         "wordx_new" => {
             let dry_run = opt_bool(args, "dry_run", false);
@@ -3656,12 +3782,13 @@ fn dispatch_tool_with_opts(
                 || !tags.is_empty()
                 || !item_types.is_empty();
             if list_libraries {
-                let explicit_db = match opt_str(args, "db") {
-                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                    None => None,
-                };
-                let (source, libs) =
-                    list_zotero_libraries(explicit_db.as_deref(), cfg.zotero_db_path.as_deref())?;
+                let validated_db = resolve_mcp_zotero_db_required(
+                    opt_str(args, "db").map(Path::new),
+                    sandbox,
+                    cfg,
+                    strict_zotero_sandbox,
+                )?;
+                let (source, libs) = list_zotero_libraries(Some(validated_db.as_path()), None)?;
                 return Ok(json!({ "source": source, "libraries": libs }));
             }
             if export_arg.is_none() && output_arg.is_some() {
@@ -3738,13 +3865,27 @@ fn dispatch_tool_with_opts(
             } else if export_arg.is_some() {
                 Err("missing required string argument 'file' when 'export' is set".to_string())
             } else if has_lib_filters {
-                let explicit_db = match opt_str(args, "db") {
-                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                    None => None,
-                };
                 let bib_file = match opt_str(args, "bib") {
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                     None => None,
+                };
+                let explicit_db = if bib_file.is_some() {
+                    match opt_str(args, "db") {
+                        Some(p) => Some(resolve_mcp_zotero_db_required(
+                            Some(Path::new(p)),
+                            sandbox,
+                            cfg,
+                            strict_zotero_sandbox,
+                        )?),
+                        None => None,
+                    }
+                } else {
+                    Some(resolve_mcp_zotero_db_required(
+                        opt_str(args, "db").map(Path::new),
+                        sandbox,
+                        cfg,
+                        strict_zotero_sandbox,
+                    )?)
                 };
                 let filter = ZoteroSearchFilter {
                     collection,
@@ -3756,7 +3897,7 @@ fn dispatch_tool_with_opts(
                     "",
                     limit.max(50),
                     explicit_db.as_deref(),
-                    cfg.zotero_db_path.as_deref(),
+                    None,
                     bib_file.as_deref(),
                     &filter,
                     false,
@@ -3773,15 +3914,15 @@ fn dispatch_tool_with_opts(
             }
         }
         "wordx_cite_db_info" => {
-            let explicit_db = match opt_str(args, "db") {
-                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                None => None,
-            };
-            let backend = ZoteroSqliteBackend::discover_and_open(
-                explicit_db.as_deref(),
-                cfg.zotero_db_path.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
+            let validated_db = resolve_mcp_zotero_db_required(
+                opt_str(args, "db").map(Path::new),
+                sandbox,
+                cfg,
+                strict_zotero_sandbox,
+            )?;
+            let backend =
+                ZoteroSqliteBackend::discover_and_open(Some(validated_db.as_path()), None)
+                    .map_err(|e| e.to_string())?;
             let info = backend.db_info().map_err(|e| e.to_string())?;
             if opt_bool(args, "list_libraries", false) {
                 let libraries = backend.list_libraries().map_err(|e| e.to_string())?;
@@ -3791,13 +3932,15 @@ fn dispatch_tool_with_opts(
             }
         }
         "wordx_cite_search" => {
-            let explicit_db = match opt_str(args, "db") {
-                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                None => None,
-            };
             if opt_bool(args, "list_libraries", false) {
+                let validated_db = resolve_mcp_zotero_db_required(
+                    opt_str(args, "db").map(Path::new),
+                    sandbox,
+                    cfg,
+                    strict_zotero_sandbox,
+                )?;
                 let (source, libraries) =
-                    list_zotero_libraries(explicit_db.as_deref(), cfg.zotero_db_path.as_deref())?;
+                    list_zotero_libraries(Some(validated_db.as_path()), None)?;
                 return Ok(json!({ "source": source, "libraries": libraries }));
             }
             let query = opt_str(args, "query").unwrap_or("");
@@ -3811,17 +3954,59 @@ fn dispatch_tool_with_opts(
                 .map(validate_mcp_bbt_url)
                 .transpose()?;
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+            let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
             let filter = ZoteroSearchFilter {
                 collection: opt_str(args, "collection").map(str::to_string),
                 recursive: opt_bool(args, "recursive", false),
                 tags: parse_str_list_arg(args, "tag"),
                 item_types: parse_str_list_arg(args, "type"),
             };
+            let has_sqlite_filters = filter.collection.is_some()
+                || !filter.tags.is_empty()
+                || !filter.item_types.is_empty()
+                || clean_library.is_some();
+            let explicit_db = if bib_file.is_some() {
+                match opt_str(args, "db") {
+                    Some(p) => Some(resolve_mcp_zotero_db_required(
+                        Some(Path::new(p)),
+                        sandbox,
+                        cfg,
+                        strict_zotero_sandbox,
+                    )?),
+                    None => None,
+                }
+            } else if use_bbt && !has_sqlite_filters && opt_str(args, "db").is_none() {
+                match resolve_mcp_zotero_db_optional(None, sandbox, cfg, strict_zotero_sandbox) {
+                    Ok(db_opt) => db_opt,
+                    Err(path_denied) => {
+                        let client = BbtClient::new(
+                            bbt_url.unwrap_or(DEFAULT_BBT_ENDPOINT),
+                            Duration::from_millis(DEFAULT_BBT_TIMEOUT_MS),
+                        );
+                        match client.search_entries(query, limit) {
+                            Ok(hits) => {
+                                return Ok(json!({
+                                    "source": format!("bbt:{}", client.endpoint()),
+                                    "hits": hits
+                                }));
+                            }
+                            Err(_) => return Err(path_denied),
+                        }
+                    }
+                }
+            } else {
+                Some(resolve_mcp_zotero_db_required(
+                    opt_str(args, "db").map(Path::new),
+                    sandbox,
+                    cfg,
+                    strict_zotero_sandbox,
+                )?)
+            };
             let (source, hits, wal_warning) = search_citations_data_with_bbt_library_and_wal(
                 query,
                 limit,
                 explicit_db.as_deref(),
-                cfg.zotero_db_path.as_deref(),
+                None,
                 bib_file.as_deref(),
                 &filter,
                 use_bbt,
@@ -3840,22 +4025,43 @@ fn dispatch_tool_with_opts(
         }
         "wordx_cite_audit" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let explicit_db = match opt_str(args, "db") {
-                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                None => None,
-            };
             let bib_file = match opt_str(args, "bib") {
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
             };
             let collection = opt_str(args, "collection");
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+            let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
             let check_db_uri_drift = opt_bool(args, "check_db_uri_drift", false);
+            let explicit_db = if bib_file.is_some() {
+                match opt_str(args, "db") {
+                    Some(p) => Some(resolve_mcp_zotero_db_required(
+                        Some(Path::new(p)),
+                        sandbox,
+                        cfg,
+                        strict_zotero_sandbox,
+                    )?),
+                    None => None,
+                }
+            } else if opt_str(args, "db").is_some()
+                || collection.is_some()
+                || clean_library.is_some()
+                || check_db_uri_drift
+            {
+                Some(resolve_mcp_zotero_db_required(
+                    opt_str(args, "db").map(Path::new),
+                    sandbox,
+                    cfg,
+                    strict_zotero_sandbox,
+                )?)
+            } else {
+                None
+            };
             let cached = doc_cache.get_or_load(&file)?;
             let (rep, wal_warning) = apply_cite_audit_in_library_with_wal_and_options(
                 &cached.pkg,
                 explicit_db.as_deref(),
-                cfg.zotero_db_path.as_deref(),
+                None,
                 bib_file.as_deref(),
                 collection,
                 library,
@@ -4871,7 +5077,7 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'r2' for merge".to_string())?;
                     let c2 = opt_usize(args, "c2")
                         .ok_or_else(|| "missing 'c2' for merge".to_string())?;
-                    let rep = apply_table_merge(&mut pkg, table, r1, c1, r2, c2)?;
+                    apply_table_merge(&mut pkg, table, r1, c1, r2, c2)?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -4881,7 +5087,7 @@ fn dispatch_tool_with_opts(
                         write_hashes,
                     )?;
                     Ok(json!({
-                        "report": rep,
+                        "report": null,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     }))
@@ -4892,7 +5098,7 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'row' for split".to_string())?;
                     let col = opt_usize(args, "col")
                         .ok_or_else(|| "missing 'col' for split".to_string())?;
-                    let rep = apply_table_split(&mut pkg, table, row, col)?;
+                    apply_table_split(&mut pkg, table, row, col)?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -4902,7 +5108,7 @@ fn dispatch_tool_with_opts(
                         write_hashes,
                     )?;
                     Ok(json!({
-                        "report": rep,
+                        "report": null,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     }))
@@ -4932,7 +5138,7 @@ fn dispatch_tool_with_opts(
                     } else {
                         return Err("missing 'widths' (array of positive integers or comma-separated string)".to_string());
                     };
-                    let rep = apply_table_widths(&mut pkg, table, &widths, percent)?;
+                    apply_table_widths(&mut pkg, table, &widths, percent)?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
                         &input,
@@ -4942,7 +5148,7 @@ fn dispatch_tool_with_opts(
                         write_hashes,
                     )?;
                     Ok(json!({
-                        "report": rep,
+                        "report": null,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     }))
@@ -5089,10 +5295,6 @@ fn dispatch_tool_with_opts(
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
 
-            let explicit_db = match opt_str(args, "db") {
-                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                None => None,
-            };
             let bib_file = match opt_str(args, "bib") {
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
@@ -5132,11 +5334,40 @@ fn dispatch_tool_with_opts(
                 None => cfg.citation_mode,
             };
 
+            let use_bbt = opt_bool(args, "bbt", false);
             let bbt_url = opt_str(args, "bbt_url")
                 .map(validate_mcp_bbt_url)
                 .transpose()?;
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+            let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
+            let mut bbt_denied_fallback: Option<String> = None;
+            let explicit_db = if bib_file.is_some() {
+                match opt_str(args, "db") {
+                    Some(p) => Some(resolve_mcp_zotero_db_required(
+                        Some(Path::new(p)),
+                        sandbox,
+                        cfg,
+                        strict_zotero_sandbox,
+                    )?),
+                    None => None,
+                }
+            } else if use_bbt && clean_library.is_none() && opt_str(args, "db").is_none() {
+                match resolve_mcp_zotero_db_optional(None, sandbox, cfg, strict_zotero_sandbox) {
+                    Ok(db_opt) => db_opt,
+                    Err(path_denied) => {
+                        bbt_denied_fallback = Some(path_denied);
+                        None
+                    }
+                }
+            } else {
+                Some(resolve_mcp_zotero_db_required(
+                    opt_str(args, "db").map(Path::new),
+                    sandbox,
+                    cfg,
+                    strict_zotero_sandbox,
+                )?)
+            };
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let mut rep = apply_cite_inject_with_bbt_and_library(
                 &mut pkg,
                 opt_str(args, "part"),
@@ -5152,10 +5383,11 @@ fn dispatch_tool_with_opts(
                 &specs,
                 mode,
                 explicit_db.as_deref(),
-                cfg.zotero_db_path.as_deref(),
+                None,
                 bib_file.as_deref(),
-                opt_bool(args, "bbt", false),
+                use_bbt,
                 bbt_url,
+                bbt_denied_fallback.as_deref(),
                 library,
                 opt_str(args, "style"),
                 opt_bool(args, "superscript", true),
@@ -6667,12 +6899,49 @@ fn dispatch_tool_with_opts(
             // Validate nested read paths inside batch ops against the MCP sandbox.
             for op in &mut ops {
                 match op {
-                    BatchOp::CiteInject { db, bib, .. } | BatchOp::CiteEdit { db, bib, .. } => {
-                        if let Some(p) = db {
-                            *p = sandbox.check_read_path(p)?;
-                        }
+                    BatchOp::CiteInject { db, bib, .. } => {
                         if let Some(p) = bib {
                             *p = sandbox.check_read_path(p)?;
+                        }
+                        if let Some(p) = db {
+                            *p = resolve_mcp_zotero_db_required(
+                                Some(p.as_path()),
+                                sandbox,
+                                cfg,
+                                strict_zotero_sandbox,
+                            )?;
+                        } else if bib.is_none() {
+                            *db = Some(resolve_mcp_zotero_db_required(
+                                None,
+                                sandbox,
+                                cfg,
+                                strict_zotero_sandbox,
+                            )?);
+                        }
+                    }
+                    BatchOp::CiteEdit {
+                        db,
+                        bib,
+                        append_keys,
+                        ..
+                    } => {
+                        if let Some(p) = bib {
+                            *p = sandbox.check_read_path(p)?;
+                        }
+                        if let Some(p) = db {
+                            *p = resolve_mcp_zotero_db_required(
+                                Some(p.as_path()),
+                                sandbox,
+                                cfg,
+                                strict_zotero_sandbox,
+                            )?;
+                        } else if bib.is_none() && !append_keys.is_empty() {
+                            *db = Some(resolve_mcp_zotero_db_required(
+                                None,
+                                sandbox,
+                                cfg,
+                                strict_zotero_sandbox,
+                            )?);
                         }
                     }
                     BatchOp::FigureReplace { image, .. } | BatchOp::FigureInsert { image, .. } => {
@@ -6701,7 +6970,7 @@ fn dispatch_tool_with_opts(
                 script,
                 None,
                 &cfg.author,
-                cfg.zotero_db_path.as_deref(),
+                None,
                 mcp_commit_opts(args, cfg, dry_run),
             )?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
@@ -6809,16 +7078,11 @@ fn dispatch_tool_with_opts(
                 }
                 "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg, write_hashes),
                 "sync_fields" => {
-                    let port = match args.get("zotero_port").and_then(Value::as_u64) {
-                        Some(n) => {
-                            let p = u16::try_from(n)
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
-                            Some(p)
-                        }
-                        None => None,
-                    };
+                    let port = validate_mcp_zotero_port(
+                        args.get("zotero_port"),
+                        allowed_zotero_port,
+                        "zotero_port",
+                    )?;
                     let cite_style = opt_str(args, "cite_style")
                         .map(|s| validate_mcp_style_ref(s, sandbox))
                         .transpose()?;
@@ -7823,6 +8087,7 @@ fn dispatch_tool_with_opts(
                     args,
                     sandbox,
                     cfg,
+                    strict_zotero_sandbox,
                     &input,
                     &dest,
                     dry_run,
@@ -7956,13 +8221,29 @@ fn dispatch_tool_with_opts(
                         .collect()
                 })
                 .unwrap_or_default();
-            let explicit_db = match opt_str(args, "db") {
-                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                None => None,
-            };
             let bib_file = match opt_str(args, "bib") {
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
+            };
+            let explicit_db = if bib_file.is_some() {
+                match opt_str(args, "db") {
+                    Some(p) => Some(resolve_mcp_zotero_db_required(
+                        Some(Path::new(p)),
+                        sandbox,
+                        cfg,
+                        strict_zotero_sandbox,
+                    )?),
+                    None => None,
+                }
+            } else if opt_str(args, "db").is_some() || !append_keys.is_empty() {
+                Some(resolve_mcp_zotero_db_required(
+                    opt_str(args, "db").map(Path::new),
+                    sandbox,
+                    cfg,
+                    strict_zotero_sandbox,
+                )?)
+            } else {
+                None
             };
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
             let item_specs_str = args.get("item_specs").and_then(|v| match v {
@@ -7991,7 +8272,7 @@ fn dispatch_tool_with_opts(
                 item_specs_str.as_deref(),
                 update_attrs_str.as_deref(),
                 explicit_db.as_deref(),
-                cfg.zotero_db_path.as_deref(),
+                None,
                 bib_file.as_deref(),
                 library,
                 allow_delete,
@@ -8170,21 +8451,21 @@ fn dispatch_tool_with_opts(
                             }
                         }
                     }
-                    let explicit_db = match opt_str(args, "db") {
-                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                        None => None,
-                    };
-                    let port = match args.get("port").and_then(Value::as_u64) {
-                        Some(n) => {
-                            let p = u16::try_from(n)
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
-                            Some(p)
-                        }
-                        None => None,
-                    };
                     let skip_duplicates = opt_bool(args, "skip_duplicates", true);
+                    let explicit_db = if let Some(p) = opt_str(args, "db") {
+                        Some(resolve_mcp_zotero_db_required(
+                            Some(Path::new(p)),
+                            sandbox,
+                            cfg,
+                            strict_zotero_sandbox,
+                        )?)
+                    } else if skip_duplicates {
+                        resolve_mcp_zotero_db_optional(None, sandbox, cfg, strict_zotero_sandbox)?
+                    } else {
+                        None
+                    };
+                    let port =
+                        validate_mcp_zotero_port(args.get("port"), allowed_zotero_port, "port")?;
                     let split_cjk_names = opt_bool(args, "split_cjk_names", false);
                     let auto_language = opt_bool(args, "auto_language", false);
                     let library = opt_str(args, "library")
@@ -8196,7 +8477,7 @@ fn dispatch_tool_with_opts(
                             collection: collection.map(str::to_string),
                             tags,
                             db: explicit_db,
-                            config_db: cfg.zotero_db_path.clone(),
+                            config_db: None,
                             port,
                             skip_duplicates,
                             split_cjk_names,
@@ -8461,22 +8742,39 @@ fn dispatch_tool_with_opts(
                         .unwrap_or_else(|| input.clone());
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
-                    let explicit_db = match opt_str(args, "db") {
-                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
-                        None => None,
-                    };
                     let bib_file = match opt_str(args, "bib") {
                         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                         None => None,
                     };
                     let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+                    let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
+                    let explicit_db = if bib_file.is_some() {
+                        match opt_str(args, "db") {
+                            Some(p) => Some(resolve_mcp_zotero_db_required(
+                                Some(Path::new(p)),
+                                sandbox,
+                                cfg,
+                                strict_zotero_sandbox,
+                            )?),
+                            None => None,
+                        }
+                    } else if opt_str(args, "db").is_some() || clean_library.is_some() {
+                        Some(resolve_mcp_zotero_db_required(
+                            opt_str(args, "db").map(Path::new),
+                            sandbox,
+                            cfg,
+                            strict_zotero_sandbox,
+                        )?)
+                    } else {
+                        resolve_mcp_zotero_db_optional(None, sandbox, cfg, strict_zotero_sandbox)?
+                    };
                     let superscript = opt_bool(args, "superscript", false);
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_cite_upgrade_temp_in_library(
                         &mut pkg,
                         explicit_db.as_deref(),
-                        cfg.zotero_db_path.as_deref(),
+                        None,
                         bib_file.as_deref(),
                         library,
                         superscript,
@@ -8509,6 +8807,7 @@ fn dispatch_tool_with_opts(
                         args,
                         sandbox,
                         cfg,
+                        strict_zotero_sandbox,
                         &input,
                         &dest,
                         dry_run,
@@ -16405,7 +16704,14 @@ mod tests {
 
         let sandbox_ro = McpSandbox::new(&[dir.clone()], true).unwrap();
         let sandbox_rw = McpSandbox::new(&[dir.clone()], false).unwrap();
-        let opts = McpOptions::default();
+        let opts = McpOptions {
+            zotero_port: Some(live_port),
+            ..McpOptions::default()
+        };
+        let dead_opts = McpOptions {
+            zotero_port: Some(dead_port),
+            ..McpOptions::default()
+        };
         let cfg = WordxConfig::default();
 
         // 1. Read-only mode blocks live import without dry_run=true, allows dry_run=true
@@ -16448,62 +16754,66 @@ mod tests {
         assert_eq!(dry_rep["skipped_count"], 1);
 
         // 2. Read-write mode executes live mock Connector import and reports offline error cleanly
-        let rw_reqs = format!(
-            "{}\n{}\n",
-            json!({
-                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {
-                    "name": "wordx_cite_sync_preview",
-                    "arguments": {
-                        "action": "import",
-                        "files": [&bib_s],
-                        "collection": "Inbox",
-                        "tags": ["benchmark"],
-                        "port": live_port
-                    }
+        let live_req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "wordx_cite_sync_preview",
+                "arguments": {
+                    "action": "import",
+                    "files": [&bib_s],
+                    "collection": "Inbox",
+                    "tags": ["benchmark"],
+                    "port": live_port
                 }
-            }),
-            json!({
-                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": {
-                    "name": "wordx_cite_sync_preview",
-                    "arguments": {
-                        "action": "import",
-                        "files": [&bib_s],
-                        "port": dead_port
-                    }
-                }
-            }),
-        );
-        let mut rw_out = Vec::new();
+            }
+        })
+        .to_string();
+        let mut live_out = Vec::new();
         run_mcp_server_with_opts(
-            Cursor::new(rw_reqs.as_bytes()),
-            &mut rw_out,
+            Cursor::new(live_req.as_bytes()),
+            &mut live_out,
             &sandbox_rw,
             &opts,
+            &cfg,
+        )
+        .unwrap();
+        let dead_req = json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "wordx_cite_sync_preview",
+                "arguments": {
+                    "action": "import",
+                    "files": [&bib_s],
+                    "port": dead_port
+                }
+            }
+        })
+        .to_string();
+        let mut dead_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(dead_req.as_bytes()),
+            &mut dead_out,
+            &sandbox_rw,
+            &dead_opts,
             &cfg,
         )
         .unwrap();
         srv_handle.join().unwrap();
         dead_handle.join().unwrap();
 
-        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
-        let live_rep: Value = serde_json::from_str(
-            rw_resps[0]["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
+        let live_resp: Value =
+            serde_json::from_str(String::from_utf8(live_out).unwrap().trim()).unwrap();
+        let dead_resp: Value =
+            serde_json::from_str(String::from_utf8(dead_out).unwrap().trim()).unwrap();
+        assert_eq!(live_resp["result"]["isError"], false, "{live_resp}");
+        let live_rep: Value =
+            serde_json::from_str(live_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(live_rep["dry_run"], false);
         assert_eq!(live_rep["imported_count"], 1);
         assert_eq!(live_rep["skipped_count"], 1);
         assert_eq!(live_rep["session_ids"].as_array().unwrap().len(), 1);
-        assert_eq!(rw_resps[1]["result"]["isError"], true);
+        assert_eq!(dead_resp["result"]["isError"], true);
     }
 
     #[test]
@@ -17388,11 +17698,15 @@ mod tests {
             }),
         );
         let mut rw_out = Vec::new();
+        let rw_opts = McpOptions {
+            zotero_port: Some(zot_port),
+            ..McpOptions::default()
+        };
         run_mcp_server_with_opts(
             Cursor::new(rw_reqs.as_bytes()),
             &mut rw_out,
             &rw_sandbox,
-            &McpOptions::default(),
+            &rw_opts,
             &cfg,
         )
         .unwrap();
@@ -21301,6 +21615,158 @@ mod tests {
     }
 
     #[test]
+    fn mcp_zotero_port_guard_blocks_override_without_connecting() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        // Direct unit checks on validate_mcp_zotero_port.
+        assert_eq!(validate_mcp_zotero_port(None, None, "port").unwrap(), None);
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&Value::Null), None, "port").unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_mcp_zotero_port(None, Some(41234), "port").unwrap(),
+            Some(41234)
+        );
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&json!(41234)), Some(41234), "port").unwrap(),
+            Some(41234)
+        );
+        let configured_default = wordx_cite::resolve_zotero_port(None);
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&json!(configured_default)), None, "zotero_port")
+                .unwrap(),
+            Some(configured_default)
+        );
+
+        let mismatch_err =
+            validate_mcp_zotero_port(Some(&json!(41235)), Some(41234), "port").unwrap_err();
+        assert_eq!(classify_mcp_error(&mismatch_err), McpErrorCode::PathDenied);
+        assert!(validate_mcp_zotero_port(Some(&json!(0)), Some(41234), "port").is_err());
+        assert!(validate_mcp_zotero_port(Some(&json!(70000)), Some(41234), "port").is_err());
+
+        // Ephemeral loopback listener that would leak a marker if contacted.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let canary_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let body = "LOCAL_SERVICE_BANNER_MARKER";
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_zotero_port_guard");
+        let dir = _dir_guard.path().to_path_buf();
+        let bib_path = dir.join("ref.bib");
+        std::fs::write(
+            &bib_path,
+            "@article{Canary2026,\n  author = {Tester, Alpha},\n  title = {Canary Reference},\n  year = {2026}\n}\n",
+        )
+        .unwrap();
+        let doc_path = dir.join("paper.docx");
+        create_doc_with_para(&doc_path, "Paper", "Claim one");
+
+        let bib_s = bib_path.display().to_string();
+        let doc_s = doc_path.display().to_string();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        // Configure an allowed port distinct from canary_port.
+        let allowed_port = if canary_port == 23119 { 23120 } else { 23119 };
+        let opts = McpOptions {
+            zotero_port: Some(allowed_port),
+            ..McpOptions::default()
+        };
+
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "import",
+                        "files": [&bib_s],
+                        "port": canary_port,
+                        "skip_duplicates": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "sync_fields",
+                        "zotero_refresh": true,
+                        "zotero_port": canary_port
+                    }
+                }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains("LOCAL_SERVICE_BANNER_MARKER"),
+            "response must not contain canary banner: {out_str}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "ephemeral loopback listener must receive zero connections"
+        );
+        let resps: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], true, "{resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{resp}"
+            );
+        }
+    }
+
+    #[test]
     fn mcp_style_ref_symlinks_and_cache_invalidation() {
         assert_eq!(tool_definitions().len(), 50);
 
@@ -23680,5 +24146,577 @@ mod tests {
         let all_resp: Value =
             serde_json::from_str(String::from_utf8(out_all).unwrap().trim()).unwrap();
         assert_eq!(all_resp["result"]["isError"], false, "resp={all_resp}");
+    }
+
+    #[test]
+    fn mcp_auto_discovered_zotero_db_enforces_sandbox_and_allow_read_dir() {
+        let _sandbox_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_zotero_sandbox_in");
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_zotero_sandbox_out");
+        let sandbox_dir = _sandbox_guard.path().to_path_buf();
+        let outside_zotero_dir = _outside_guard.path().join("Zotero");
+        fs::create_dir_all(&outside_zotero_dir).unwrap();
+        let outside_db = outside_zotero_dir.join("zotero.sqlite");
+
+        let sql = concat!(
+            "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
+            "INSERT INTO settings VALUES ('account', 'userID', '99001122');",
+            "CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL, editable INTEGER, filesEditable INTEGER, archived INTEGER);",
+            "INSERT INTO libraries VALUES (1, 'user', 1, 1, 0), (2, 'group', 1, 1, 0);",
+            "CREATE TABLE groups (groupID INTEGER PRIMARY KEY, libraryID INTEGER NOT NULL, name TEXT NOT NULL, description TEXT);",
+            "INSERT INTO groups VALUES (555111, 2, 'Shared Lab', '');",
+            "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
+            "INSERT INTO itemTypes VALUES (1, 'journalArticle');",
+            "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
+            "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, key TEXT, libraryID INT, dateModified TEXT);",
+            "INSERT INTO items VALUES (10, 1, 'CANARY01', 1, '2026-01-01');",
+            "CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
+            "INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date');",
+            "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
+            "INSERT INTO itemDataValues VALUES (1, 'SANDBOX_ESCAPE_CANARY_ITEM'), (2, '2024');",
+            "CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);",
+            "INSERT INTO itemData VALUES (10, 1, 1), (10, 2, 2);",
+            "CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);",
+            "INSERT INTO creatorTypes VALUES (1, 'author');",
+            "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);",
+            "INSERT INTO creators VALUES (1, 'Ada', 'Lovelace', 0);",
+            "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
+            "INSERT INTO itemCreators VALUES (10, 1, 1, 0);"
+        );
+        let conn = crate::cite_cmds::open_test_sqlite(&outside_db)
+            .expect("open outside Zotero sqlite fixture");
+        conn.execute_batch(sql)
+            .expect("seed outside Zotero sqlite fixture");
+        drop(conn);
+
+        let bib_path = sandbox_dir.join("refs.bib");
+        fs::write(
+            &bib_path,
+            "@article{local2024,\n  author = {Grace Hopper},\n  title = {Local Sandbox Reference},\n  journal = {Systems},\n  year = {2024}\n}\n",
+        )
+        .unwrap();
+
+        let doc_path = sandbox_dir.join("manuscript.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Sandbox Test"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        {
+            let entry = wordx_cite::BibEntry {
+                key: "LOCAL001".to_string(),
+                uri: "http://zotero.org/users/100/items/LOCAL001".to_string(),
+                title: "Local Sandbox Reference".to_string(),
+                first_author: "Hopper".to_string(),
+                year: "2024".to_string(),
+                csl_json: json!({
+                    "id": "LOCAL001",
+                    "type": "article-journal",
+                    "title": "Local Sandbox Reference",
+                    "author": [{ "family": "Hopper", "given": "Grace" }],
+                    "issued": { "date-parts": [[2024]] }
+                }),
+            };
+            let z_field = wordx_cite::ZoteroLiveBuilder::build_field_xml(
+                "cidSandboxTest",
+                &[entry],
+                "[1]",
+                true,
+            )
+            .unwrap();
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                &format!(
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                        r#"<w:body>"#,
+                        r#"<w:p><w:r><w:t>Cited text </w:t></w:r>{z_field}</w:p>"#,
+                        r#"<w:p><w:r><w:t>Second paragraph {{Lovelace, 2024}} and (Lovelace, 2024).</w:t></w:r></w:p>"#,
+                        r#"<w:sectPr/></w:body></w:document>"#
+                    ),
+                    z_field = z_field
+                ),
+            );
+            pkg.save_atomic(&doc_path, wordx_pkg::SaveOptions::default())
+                .unwrap();
+        }
+
+        let doc_s = doc_path.display().to_string();
+        let bib_s = bib_path.display().to_string();
+        let outside_dir_s = outside_zotero_dir.display().to_string();
+        let cfg = WordxConfig {
+            zotero_db_path: Some(outside_db.clone()),
+            ..WordxConfig::default()
+        };
+
+        // 1. All nine MCP citation handlers reject out-of-sandbox auto-discovered DB with PATH_DENIED
+        //    and do not leak host paths or canary contents.
+        let blocked_sandbox = McpSandbox::new(std::slice::from_ref(&sandbox_dir), false).unwrap();
+        let blocked_calls = vec![
+            json!({ "name": "wordx_cite_db_info", "arguments": {} }),
+            json!({ "name": "wordx_cite_search", "arguments": { "query": "SANDBOX_ESCAPE_CANARY_ITEM" } }),
+            json!({ "name": "wordx_cite_search", "arguments": { "list_libraries": true } }),
+            json!({ "name": "wordx_cite_list", "arguments": { "list_libraries": true } }),
+            json!({ "name": "wordx_cite_list", "arguments": { "library": "Shared Lab" } }),
+            json!({ "name": "wordx_cite_audit", "arguments": { "file": &doc_s, "check_db_uri_drift": true } }),
+            json!({ "name": "wordx_cite_inject", "arguments": { "file": &doc_s, "para": "p1", "keys": ["CANARY01"], "dry_run": true } }),
+            json!({ "name": "wordx_cite_edit", "arguments": { "file": &doc_s, "field": "0", "append_keys": ["CANARY01"], "dry_run": true } }),
+            json!({ "name": "wordx_cite_sync_preview", "arguments": { "action": "import", "files": [&bib_s], "dry_run": true } }),
+            json!({ "name": "wordx_cite_sync_preview", "arguments": { "file": &doc_s, "action": "upgrade_temp", "dry_run": true } }),
+            json!({ "name": "wordx_cite_sync_preview", "arguments": { "file": &doc_s, "action": "relink", "dry_run": true } }),
+            json!({ "name": "wordx_cite_edit", "arguments": { "file": &doc_s, "action": "relink", "dry_run": true } }),
+            json!({ "name": "wordx_batch", "arguments": { "file": &doc_s, "dry_run": true, "ops": [{ "op": "cite_inject", "para": "p1", "keys": ["CANARY01"] }] } }),
+            json!({ "name": "wordx_batch", "arguments": { "file": &doc_s, "dry_run": true, "ops": [{ "op": "cite_edit", "field": "0", "append_keys": ["CANARY01"] }] } }),
+        ];
+        let mut reqs = String::new();
+        for (idx, params) in blocked_calls.iter().enumerate() {
+            reqs.push_str(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": params
+                }))
+                .unwrap(),
+            );
+            reqs.push('\n');
+        }
+        let mut out = Vec::new();
+        run_mcp_server(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &blocked_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), blocked_calls.len());
+        for (idx, resp) in resps.iter().enumerate() {
+            let raw_resp = resp.to_string();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "call #{idx} ({}) must fail closed: {resp}",
+                blocked_calls[idx]["name"]
+            );
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "call #{idx} ({}) must return PATH_DENIED: {resp}",
+                blocked_calls[idx]["name"]
+            );
+            assert!(
+                !raw_resp.contains("99001122") && !raw_resp.contains("SANDBOX_ESCAPE_CANARY_ITEM"),
+                "call #{idx} leaked canary DB data: {resp}"
+            );
+            assert!(
+                !raw_resp.contains(&outside_dir_s),
+                "call #{idx} leaked out-of-sandbox host path: {resp}"
+            );
+        }
+
+        // 2. Alternative in-sandbox sources (bib, audit without DB, edit without append_keys,
+        //    import with skip_duplicates=false) continue working without triggering Zotero DB discovery.
+        let allowed_alt_calls = vec![
+            json!({ "name": "wordx_cite_search", "arguments": { "query": "Local", "bib": &bib_s } }),
+            json!({ "name": "wordx_cite_list", "arguments": { "bib": &bib_s } }),
+            json!({ "name": "wordx_cite_audit", "arguments": { "file": &doc_s, "bib": &bib_s } }),
+            json!({ "name": "wordx_cite_audit", "arguments": { "file": &doc_s } }),
+            json!({ "name": "wordx_cite_inject", "arguments": { "file": &doc_s, "para": "p1", "keys": ["local2024"], "bib": &bib_s, "dry_run": true } }),
+            json!({ "name": "wordx_cite_edit", "arguments": { "file": &doc_s, "field": "0", "locator": "p. 12", "dry_run": true } }),
+            json!({ "name": "wordx_cite_sync_preview", "arguments": { "action": "import", "files": [&bib_s], "skip_duplicates": false, "dry_run": true } }),
+            json!({ "name": "wordx_batch", "arguments": { "file": &doc_s, "dry_run": true, "ops": [{ "op": "cite_inject", "para": "p1", "keys": ["local2024"], "bib": &bib_s }] } }),
+        ];
+        let mut alt_reqs = String::new();
+        for (idx, params) in allowed_alt_calls.iter().enumerate() {
+            alt_reqs.push_str(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": params
+                }))
+                .unwrap(),
+            );
+            alt_reqs.push('\n');
+        }
+        let mut alt_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(alt_reqs.as_bytes()),
+            &mut alt_out,
+            &blocked_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let alt_resps: Vec<Value> = String::from_utf8(alt_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(alt_resps.len(), allowed_alt_calls.len());
+        for (idx, resp) in alt_resps.iter().enumerate() {
+            assert_eq!(
+                resp["result"]["isError"], false,
+                "alternative source call #{idx} ({}) must succeed: {resp}",
+                allowed_alt_calls[idx]["name"]
+            );
+        }
+
+        // 3. Granting the Zotero directory via --allow-read-dir allows zero-config auto-discovery.
+        let allowed_sandbox = McpSandbox::new_split(
+            std::slice::from_ref(&sandbox_dir),
+            std::slice::from_ref(&outside_zotero_dir),
+            &[],
+            false,
+        )
+        .unwrap();
+        let ok_calls = vec![
+            json!({ "name": "wordx_cite_db_info", "arguments": {} }),
+            json!({ "name": "wordx_cite_search", "arguments": { "query": "SANDBOX_ESCAPE_CANARY_ITEM" } }),
+            json!({ "name": "wordx_cite_list", "arguments": { "list_libraries": true } }),
+            json!({ "name": "wordx_cite_audit", "arguments": { "file": &doc_s, "check_db_uri_drift": true } }),
+            json!({ "name": "wordx_cite_inject", "arguments": { "file": &doc_s, "para": "p1", "keys": ["CANARY01"], "dry_run": true } }),
+            json!({ "name": "wordx_batch", "arguments": { "file": &doc_s, "dry_run": true, "ops": [{ "op": "cite_inject", "para": "p1", "keys": ["CANARY01"] }] } }),
+        ];
+        let mut ok_reqs = String::new();
+        for (idx, params) in ok_calls.iter().enumerate() {
+            ok_reqs.push_str(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": params
+                }))
+                .unwrap(),
+            );
+            ok_reqs.push('\n');
+        }
+        let mut ok_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(ok_reqs.as_bytes()),
+            &mut ok_out,
+            &allowed_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let ok_resps: Vec<Value> = String::from_utf8(ok_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ok_resps.len(), ok_calls.len());
+        for (idx, resp) in ok_resps.iter().enumerate() {
+            assert_eq!(
+                resp["result"]["isError"], false,
+                "allow-read-dir call #{idx} ({}) must succeed: {resp}",
+                ok_calls[idx]["name"]
+            );
+        }
+        let db_info_payload: Value = serde_json::from_str(
+            ok_resps[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db_info_payload["user_id"], "99001122");
+        let search_payload: Value = serde_json::from_str(
+            ok_resps[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search_payload["hits"][0]["key"], "CANARY01");
+
+        // 4. Directory passed as explicit db containing a symlinked zotero.sqlite pointing outside
+        //    the sandbox is also rejected with PATH_DENIED.
+        let link_dir = sandbox_dir.join("zotero_link_dir");
+        fs::create_dir_all(&link_dir).unwrap();
+        let link_db = link_dir.join("zotero.sqlite");
+        if try_create_test_symlink(&outside_db, &link_db) {
+            let link_dir_s = link_dir.display().to_string();
+            let req = format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "wordx_cite_db_info", "arguments": { "db": &link_dir_s } }
+                })
+            );
+            let mut link_out = Vec::new();
+            run_mcp_server(
+                Cursor::new(req.as_bytes()),
+                &mut link_out,
+                &blocked_sandbox,
+                &WordxConfig::default(),
+            )
+            .unwrap();
+            let link_resp: Value =
+                serde_json::from_str(String::from_utf8(link_out).unwrap().trim()).unwrap();
+            assert_eq!(link_resp["result"]["isError"], true, "{link_resp}");
+            assert_eq!(
+                link_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{link_resp}"
+            );
+        }
+
+        // 5. Default-root sandbox (when --allow-dir defaults to workspace `.`) allows auto-discovered
+        //    local Zotero DB in normal non-untrusted sessions, while still rejecting explicit
+        //    out-of-workspace `db` paths and rejecting auto-discovery under `--untrusted-fence`.
+        let default_sandbox = McpSandbox::new(&[], false).unwrap();
+        assert!(!default_sandbox.has_explicit_roots());
+        let outside_db_s = outside_db.display().to_string();
+        let default_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "wordx_cite_db_info", "arguments": {} }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "wordx_cite_db_info", "arguments": { "db": &outside_db_s } }
+            })
+        );
+        let mut default_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(default_reqs.as_bytes()),
+            &mut default_out,
+            &default_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let default_resps: Vec<Value> = String::from_utf8(default_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(default_resps.len(), 2);
+        assert_eq!(
+            default_resps[0]["result"]["isError"], false,
+            "default non-untrusted session must allow auto-discovered Zotero DB: {}",
+            default_resps[0]
+        );
+        let default_info: Value = serde_json::from_str(
+            default_resps[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_info["user_id"], "99001122");
+        assert_eq!(
+            default_resps[1]["result"]["isError"], true,
+            "explicit out-of-workspace db must still fail closed: {}",
+            default_resps[1]
+        );
+        assert_eq!(
+            default_resps[1]["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{}",
+            default_resps[1]
+        );
+
+        let untrusted_opts = McpOptions {
+            untrusted_fence: true,
+            ..McpOptions::default()
+        };
+        let untrusted_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "wordx_cite_db_info", "arguments": {} }
+            })
+        );
+        let mut untrusted_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(untrusted_req.as_bytes()),
+            &mut untrusted_out,
+            &default_sandbox,
+            &untrusted_opts,
+            &cfg,
+        )
+        .unwrap();
+        let untrusted_resp: Value =
+            serde_json::from_str(String::from_utf8(untrusted_out).unwrap().trim()).unwrap();
+        assert_eq!(
+            untrusted_resp["result"]["isError"], true,
+            "untrusted-fence mode must reject out-of-workspace auto-discovered DB: {untrusted_resp}"
+        );
+        assert_eq!(
+            untrusted_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{untrusted_resp}"
+        );
+        assert!(
+            !untrusted_resp.to_string().contains(&outside_dir_s),
+            "untrusted-fence response leaked host path: {untrusted_resp}"
+        );
+
+        // 6. wordx_cite_inject with bbt=true and out-of-sandbox Zotero DB calls BBT only once
+        //    (no duplicate client.resolve_citekeys call) and never falls back to out-of-sandbox SQLite.
+        let spawn_mock_bbt =
+            |response_body: String| -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let hits = Arc::new(AtomicUsize::new(0));
+                let hits_bg = Arc::clone(&hits);
+                listener.set_nonblocking(true).unwrap();
+                let handle = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while std::time::Instant::now() < deadline {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                hits_bg.fetch_add(1, Ordering::SeqCst);
+                                let mut buf = [0u8; 4096];
+                                let _ = stream.read(&mut buf);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    response_body.len(),
+                                    response_body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+                (
+                    format!("http://{addr}/better-bibtex/json-rpc"),
+                    hits,
+                    handle,
+                )
+            };
+
+        // 6a. Live BBT succeeds in a single RPC call even when auto-discovered SQLite is out-of-sandbox.
+        let csl_items = serde_json::to_string(&json!([{
+            "id": "BBT001",
+            "citation-key": "BBT001",
+            "type": "article-journal",
+            "title": "Live BBT Paper",
+            "author": [{ "family": "Turing", "given": "Alan" }],
+            "issued": { "date-parts": [[1950]] }
+        }]))
+        .unwrap();
+        let bbt_ok_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": [200, "text/plain", csl_items]
+        })
+        .to_string();
+        let (ok_url, ok_hits, ok_handle) = spawn_mock_bbt(bbt_ok_body);
+        let bbt_ok_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &doc_s,
+                        "para": "p1",
+                        "keys": ["BBT001"],
+                        "bbt": true,
+                        "bbt_url": ok_url,
+                        "dry_run": true
+                    }
+                }
+            })
+        );
+        let mut bbt_ok_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(bbt_ok_req.as_bytes()),
+            &mut bbt_ok_out,
+            &blocked_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let _ = ok_handle.join();
+        let bbt_ok_resp: Value =
+            serde_json::from_str(String::from_utf8(bbt_ok_out).unwrap().trim()).unwrap();
+        assert_eq!(
+            bbt_ok_resp["result"]["isError"], false,
+            "live BBT inject must succeed when SQLite is out-of-sandbox: {bbt_ok_resp}"
+        );
+        assert_eq!(
+            ok_hits.load(Ordering::SeqCst),
+            1,
+            "wordx_cite_inject must call BBT resolve_citekeys exactly once"
+        );
+
+        // 6b. When BBT fails and auto-discovered SQLite is out-of-sandbox, fail closed with PATH_DENIED
+        //     after a single BBT RPC call.
+        let bbt_err_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32000, "message": "BBT unavailable" }
+        })
+        .to_string();
+        let (err_url, err_hits, err_handle) = spawn_mock_bbt(bbt_err_body);
+        let bbt_err_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &doc_s,
+                        "para": "p1",
+                        "keys": ["CANARY01"],
+                        "bbt": true,
+                        "bbt_url": err_url,
+                        "dry_run": true
+                    }
+                }
+            })
+        );
+        let mut bbt_err_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(bbt_err_req.as_bytes()),
+            &mut bbt_err_out,
+            &blocked_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let _ = err_handle.join();
+        let bbt_err_resp: Value =
+            serde_json::from_str(String::from_utf8(bbt_err_out).unwrap().trim()).unwrap();
+        assert_eq!(
+            bbt_err_resp["result"]["isError"], true,
+            "failed BBT with out-of-sandbox SQLite must fail closed: {bbt_err_resp}"
+        );
+        assert_eq!(
+            bbt_err_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{bbt_err_resp}"
+        );
+        assert_eq!(
+            err_hits.load(Ordering::SeqCst),
+            1,
+            "wordx_cite_inject must call BBT resolve_citekeys exactly once on failure"
+        );
+        assert!(
+            !bbt_err_resp.to_string().contains(&outside_dir_s),
+            "BBT fallback denial leaked host path: {bbt_err_resp}"
+        );
     }
 }

@@ -592,9 +592,7 @@ pub(crate) fn read_bounded_http_response(
                     .nth(1)
                     .and_then(|s| s.parse::<u16>().ok())
                     .ok_or_else(|| {
-                        make_err(format!(
-                            "malformed HTTP status line from {context}: '{first_line}'"
-                        ))
+                        make_err(format!("malformed HTTP status line from {context}"))
                     })?;
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {

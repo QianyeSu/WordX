@@ -5,12 +5,12 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, decode_attr_value, escape_xml_attr, escape_xml_text,
-    extract_editable_clusters, space_preserve_attr, verify_well_formed_xml,
+    extract_editable_clusters_with_context, space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
-use crate::sanitize::{classify_dangerous_rel_uri, scan_tag_attributes};
+use crate::sanitize::{classify_dangerous_rel_uri_for_mode, scan_tag_attributes};
 
 const HYPERLINK_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
@@ -311,7 +311,12 @@ pub fn add_hyperlink(
     let para = resolve_paragraph(&index, selector)?;
     let existing_links = collect_hyperlink_spans(doc_xml, para.span)?;
 
-    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+    let clusters = extract_editable_clusters_with_context(
+        doc_xml,
+        para.span,
+        false,
+        index.incoming_complex_fields(para.span.start),
+    )?;
     let mut matched = None;
     let mut saw_nested_match = false;
     for c in &clusters {
@@ -449,7 +454,7 @@ pub(crate) fn validate_external_hyperlink_url(url: &str) -> Result<(), ReviewErr
             "new_url must not contain whitespace or control characters".into(),
         ));
     }
-    if let Some(scheme) = classify_dangerous_rel_uri(url) {
+    if let Some(scheme) = classify_dangerous_rel_uri_for_mode(url, true) {
         return Err(ReviewError::Edit(format!(
             "unsafe hyperlink URL scheme rejected: {scheme}"
         )));
@@ -1092,6 +1097,110 @@ pub fn validate_hyperlinks(doc_xml: &str, rels_xml: &str) -> Vec<BrokenHyperlink
         }
     }
     broken
+}
+
+/// Validates `<w:hyperlink>` items captured by [`crate::validate_scan::PartValidationScan`]
+/// against `rels_xml`, producing identical [`BrokenHyperlink`] diagnostics to
+/// [`validate_hyperlinks`] without re-parsing the XML part.
+pub fn validate_hyperlinks_from_scan(
+    scan: &crate::validate_scan::PartValidationScan,
+    rels_xml: &str,
+) -> Vec<BrokenHyperlink> {
+    if scan.quick_xml_error.is_some() {
+        return Vec::new();
+    }
+    let Ok(rels) = parse_rels_map(rels_xml) else {
+        return Vec::new();
+    };
+
+    let mut broken = Vec::new();
+    for item in &scan.hyperlinks {
+        let Some(ref rid) = item.r_id else {
+            let missing_anchor = item.anchor.as_deref().is_none_or(|a| a.trim().is_empty());
+            if missing_anchor {
+                let reason = if item.anchor.is_some() {
+                    "<w:hyperlink> has an empty w:anchor attribute and no r:id".to_string()
+                } else {
+                    "<w:hyperlink> is missing both r:id and w:anchor attributes".to_string()
+                };
+                broken.push(BrokenHyperlink {
+                    index: item.index,
+                    r_id: String::new(),
+                    text: item.text.clone(),
+                    para_idx: item.para_idx,
+                    reason,
+                });
+            }
+            continue;
+        };
+        if rid.trim().is_empty() {
+            broken.push(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason: "empty r:id attribute on <w:hyperlink>".to_string(),
+            });
+            continue;
+        }
+        match rels.get(rid) {
+            None => broken.push(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason: format!("relationship '{rid}' missing from word/_rels/document.xml.rels"),
+            }),
+            Some(entry) if entry.target.trim().is_empty() => broken.push(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason: format!("relationship '{rid}' has an empty Target"),
+            }),
+            Some(entry)
+                if entry
+                    .rel_type
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty() && !t.trim().ends_with("/hyperlink")) =>
+            {
+                let t = entry.rel_type.as_deref().unwrap_or_default().trim();
+                broken.push(BrokenHyperlink {
+                    index: item.index,
+                    r_id: rid.clone(),
+                    text: item.text.clone(),
+                    para_idx: item.para_idx,
+                    reason: format!(
+                        "relationship '{rid}' has non-hyperlink Type '{t}' (cannot be referenced by <w:hyperlink>)"
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+    broken
+}
+
+/// Checks pre-collected `<w:hyperlink r:id="...">` IDs against `rels_xml` and returns the
+/// first non-hyperlink relationship `Type` error message, if any.
+pub fn find_non_hyperlink_rel_error(hyperlink_r_ids: &[String], rels_xml: &str) -> Option<String> {
+    if hyperlink_r_ids.is_empty() {
+        return None;
+    }
+    let rels = parse_rels_map(rels_xml).ok()?;
+    for rid in hyperlink_r_ids {
+        if let Some(entry) = rels.get(rid)
+            && let Some(t) = entry.rel_type.as_deref()
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !trimmed.ends_with("/hyperlink") {
+                return Some(format!(
+                    "relationship '{rid}' has non-hyperlink Type '{trimmed}' (cannot be referenced by <w:hyperlink>)"
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewError> {
@@ -1881,6 +1990,15 @@ mod tests {
             "data:text/html,<script>alert(1)</script>",
             "vbscript:msgbox(1)",
             "file:///tmp/secret",
+            "search-ms:query=uri-denylist-marker",
+            "ms-msdt:uri-denylist-marker",
+            "mhtml:http://example.org/a.mht",
+            "ms-word:ofe|u|https://example.org/a.docx",
+            "shell:desktop",
+            "//server/share",
+            r"\\server\share",
+            "../relative/\x00path.html",
+            "#book\x07mark",
         ] {
             let err = update_hyperlink(
                 doc,
@@ -1897,6 +2015,26 @@ mod tests {
             assert!(
                 !err.to_string().is_empty(),
                 "expected error for bad URL '{bad_url}'"
+            );
+        }
+
+        // Valid schemeless relative targets and #bookmark fragments
+        for valid_url in ["../relative/path.html", "appendix.pdf", "#bookmark"] {
+            let ok = update_hyperlink(
+                doc,
+                rels,
+                &UpdateHyperlinkOptions {
+                    old_url: Some("https://example.org/old-repo"),
+                    r_id: None,
+                    new_url: valid_url,
+                    update_text: false,
+                    new_text: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                ok.updated_rels_xml.contains(valid_url),
+                "expected updated rels to contain '{valid_url}'"
             );
         }
     }

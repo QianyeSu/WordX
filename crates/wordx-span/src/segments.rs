@@ -123,6 +123,109 @@ struct PrefixFieldScope {
     del_depth: usize,
 }
 
+/// Tracks active complex field separator stacks (`begin`..`end`) isolated per
+/// `<w:txbxContent>` scope while ignoring `<w:pPr>`, `<w:del>`, and `<w:moveFrom>`
+/// subtrees. Callers are responsible for skipping `<mc:Fallback>` subtrees.
+#[derive(Debug)]
+pub(crate) struct ComplexFieldScopeTracker {
+    scopes: Vec<PrefixFieldScope>,
+}
+
+impl ComplexFieldScopeTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            scopes: vec![PrefixFieldScope::default()],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_stack(&self) -> &[bool] {
+        self.scopes
+            .last()
+            .map_or(&[], |s| s.cf_sep_stack.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn handle_start(&mut self, qname: &str, e: &quick_xml::events::BytesStart<'_>) {
+        match qname {
+            "w:txbxContent" => self.scopes.push(PrefixFieldScope::default()),
+            "w:pPr" => {
+                if let Some(s) = self.scopes.last_mut() {
+                    s.ppr_depth += 1;
+                }
+            }
+            "w:del" | "w:moveFrom" => {
+                if let Some(s) = self.scopes.last_mut()
+                    && s.ppr_depth == 0
+                {
+                    s.del_depth += 1;
+                }
+            }
+            "w:fldChar" => self.handle_fld_char(e),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn handle_empty(&mut self, qname: &str, e: &quick_xml::events::BytesStart<'_>) {
+        if qname == "w:fldChar" {
+            self.handle_fld_char(e);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn handle_end(&mut self, qname: &str) {
+        match qname {
+            "w:txbxContent" => {
+                if self.scopes.len() > 1 {
+                    self.scopes.pop();
+                }
+            }
+            "w:pPr" => {
+                if let Some(s) = self.scopes.last_mut() {
+                    s.ppr_depth = s.ppr_depth.saturating_sub(1);
+                }
+            }
+            "w:del" | "w:moveFrom" => {
+                if let Some(s) = self.scopes.last_mut()
+                    && s.ppr_depth == 0
+                {
+                    s.del_depth = s.del_depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn handle_fld_char(&mut self, e: &quick_xml::events::BytesStart<'_>) {
+        if let Some(s) = self.scopes.last_mut()
+            && s.ppr_depth == 0
+            && s.del_depth == 0
+        {
+            match parse_fld_char_kind(e) {
+                Some(FldCharKind::Begin) => s.cf_sep_stack.push(false),
+                Some(FldCharKind::Separate) => {
+                    if let Some(top) = s.cf_sep_stack.last_mut() {
+                        *top = true;
+                    }
+                }
+                Some(FldCharKind::End) => {
+                    s.cf_sep_stack.pop();
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub(crate) fn into_current_stack(mut self) -> Vec<bool> {
+        self.scopes
+            .pop()
+            .map(|s| s.cf_sep_stack)
+            .unwrap_or_default()
+    }
+}
+
 /// Scans `doc_xml[..para_start]` to recover any open complex field stack (`begin`..`end`)
 /// crossing into `para_span` from earlier paragraphs, ignoring `<mc:Fallback>` and
 /// isolating `<w:txbxContent>` scopes.
@@ -142,7 +245,7 @@ fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<
     let mut reader = Reader::from_str(prefix);
     reader.config_mut().trim_text(false);
     let mut fallback_depth = 0usize;
-    let mut scopes: Vec<PrefixFieldScope> = vec![PrefixFieldScope::default()];
+    let mut tracker = ComplexFieldScopeTracker::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -162,64 +265,13 @@ fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<
                 if fallback_depth > 0 {
                     continue;
                 }
-                match qname {
-                    "w:txbxContent" => scopes.push(PrefixFieldScope::default()),
-                    "w:pPr" => {
-                        if let Some(s) = scopes.last_mut() {
-                            s.ppr_depth += 1;
-                        }
-                    }
-                    "w:del" | "w:moveFrom" => {
-                        if let Some(s) = scopes.last_mut()
-                            && s.ppr_depth == 0
-                        {
-                            s.del_depth += 1;
-                        }
-                    }
-                    "w:fldChar" => {
-                        if let Some(s) = scopes.last_mut()
-                            && s.ppr_depth == 0
-                            && s.del_depth == 0
-                        {
-                            match parse_fld_char_kind(e) {
-                                Some(FldCharKind::Begin) => s.cf_sep_stack.push(false),
-                                Some(FldCharKind::Separate) => {
-                                    if let Some(top) = s.cf_sep_stack.last_mut() {
-                                        *top = true;
-                                    }
-                                }
-                                Some(FldCharKind::End) => {
-                                    s.cf_sep_stack.pop();
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                tracker.handle_start(qname, e);
             }
             Event::Empty(ref e) => {
                 if fallback_depth > 0 {
                     continue;
                 }
-                if e.name().as_ref() == "w:fldChar"
-                    && let Some(s) = scopes.last_mut()
-                    && s.ppr_depth == 0
-                    && s.del_depth == 0
-                {
-                    match parse_fld_char_kind(e) {
-                        Some(FldCharKind::Begin) => s.cf_sep_stack.push(false),
-                        Some(FldCharKind::Separate) => {
-                            if let Some(top) = s.cf_sep_stack.last_mut() {
-                                *top = true;
-                            }
-                        }
-                        Some(FldCharKind::End) => {
-                            s.cf_sep_stack.pop();
-                        }
-                        None => {}
-                    }
-                }
+                tracker.handle_empty(e.name().as_ref(), e);
             }
             Event::End(ref e) => {
                 let qn = e.name();
@@ -231,32 +283,13 @@ fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<
                 if fallback_depth > 0 {
                     continue;
                 }
-                match qname {
-                    "w:txbxContent" => {
-                        if scopes.len() > 1 {
-                            scopes.pop();
-                        }
-                    }
-                    "w:pPr" => {
-                        if let Some(s) = scopes.last_mut() {
-                            s.ppr_depth = s.ppr_depth.saturating_sub(1);
-                        }
-                    }
-                    "w:del" | "w:moveFrom" => {
-                        if let Some(s) = scopes.last_mut()
-                            && s.ppr_depth == 0
-                        {
-                            s.del_depth = s.del_depth.saturating_sub(1);
-                        }
-                    }
-                    _ => {}
-                }
+                tracker.handle_end(qname);
             }
             _ => {}
         }
     }
 
-    Ok(scopes.pop().map(|s| s.cf_sep_stack).unwrap_or_default())
+    Ok(tracker.into_current_stack())
 }
 
 /// Extracts contiguous editable run clusters inside `para_span` with absolute
@@ -279,6 +312,20 @@ pub fn extract_editable_clusters_with_opts(
     para_span: ByteSpan,
     include_sdt: bool,
 ) -> Result<Vec<EditableCluster>, SpanError> {
+    let _ = validate_para_span(doc_xml, para_span)?;
+    let incoming = scan_incoming_complex_fields(doc_xml, para_span.start)?;
+    extract_editable_clusters_with_context(doc_xml, para_span, include_sdt, &incoming)
+}
+
+/// Extracts contiguous editable run clusters inside `para_span` using a
+/// precomputed incoming complex field separator stack (such as from
+/// [`crate::DocumentIndex::incoming_complex_fields`]), avoiding prefix XML rescans.
+pub fn extract_editable_clusters_with_context(
+    doc_xml: &str,
+    para_span: ByteSpan,
+    include_sdt: bool,
+    incoming_complex_fields: &[bool],
+) -> Result<Vec<EditableCluster>, SpanError> {
     let base = para_span.start;
     let para_xml = validate_para_span(doc_xml, para_span)?;
     let mut reader = Reader::from_str(para_xml);
@@ -297,7 +344,7 @@ pub fn extract_editable_clusters_with_opts(
     let mut sdt_citation_stack: Vec<bool> = Vec::new();
     let mut fld_simple_depth = 0usize;
     let mut embedded_depth = 0usize;
-    let mut complex_field_depth = scan_incoming_complex_fields(doc_xml, para_span.start)?.len();
+    let mut complex_field_depth = incoming_complex_fields.len();
     let mut ppr_depth = 0usize;
     let mut fallback_depth = 0usize;
 
@@ -968,6 +1015,20 @@ pub fn extract_protected_barriers_with_opts(
     para_span: ByteSpan,
     include_sdt: bool,
 ) -> Result<Vec<ProtectedBarrier>, SpanError> {
+    let _ = validate_para_span(doc_xml, para_span)?;
+    let incoming = scan_incoming_complex_fields(doc_xml, para_span.start)?;
+    extract_protected_barriers_with_context(doc_xml, para_span, include_sdt, &incoming)
+}
+
+/// Extracts all protected non-editable barriers inside `para_span` using a
+/// precomputed incoming complex field separator stack (such as from
+/// [`crate::DocumentIndex::incoming_complex_fields`]), avoiding prefix XML rescans.
+pub fn extract_protected_barriers_with_context(
+    doc_xml: &str,
+    para_span: ByteSpan,
+    include_sdt: bool,
+    incoming_complex_fields: &[bool],
+) -> Result<Vec<ProtectedBarrier>, SpanError> {
     let base = para_span.start;
     let para_xml = validate_para_span(doc_xml, para_span)?;
     let mut reader = Reader::from_str(para_xml);
@@ -1010,7 +1071,7 @@ pub fn extract_protected_barriers_with_opts(
     let mut outer: Option<OuterBarrier> = None;
 
     // Outermost complex field (begin..end) state when not inside another outer barrier.
-    let mut cf_sep_stack: Vec<bool> = scan_incoming_complex_fields(doc_xml, para_span.start)?;
+    let mut cf_sep_stack: Vec<bool> = incoming_complex_fields.to_vec();
     let mut cf_start: Option<usize> = None;
     let mut cf_last_end: Option<usize> = None;
     let mut cf_display = String::new();
@@ -2749,6 +2810,173 @@ mod tests {
         assert_eq!(
             deep_info.ins_span.slice(doc),
             r#"<w:ins w:id="3" w:author="Carol"><w:r><w:t>Deep</w:t></w:r></w:ins>"#
+        );
+    }
+
+    #[test]
+    fn precomputed_incoming_complex_fields_match_prefix_scan_across_all_scopes() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0: ignored fldChar inside pPr, del, moveFrom, and mc:Fallback; then opens outer field (no separate yet)
+            r#"<w:p>"#,
+            r#"<w:pPr><w:rPr><w:fldChar w:fldCharType="begin"/></w:rPr></w:pPr>"#,
+            r#"<w:del w:id="1" w:author="A"><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:del>"#,
+            r#"<w:moveFrom w:id="2" w:author="A"><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:moveFrom>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="wps"><w:r><w:t>Lead</w:t></w:r></mc:Choice>"#,
+            r#"<mc:Fallback><w:r><w:fldChar w:fldCharType="begin"/></w:r></mc:Fallback></mc:AlternateContent>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> IF </w:instrText></w:r>"#,
+            r#"</w:p>"#,
+            // p1: incoming [false]; opens nested inner field + separate -> stack [false, true]
+            // Also contains a textbox with its own isolated multi-paragraph field!
+            r#"<w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF A </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:drawing><wp:inline><w:txbxContent>"#,
+            r#"<w:p><w:r><w:t>BoxStart</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>BoxMid</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>BoxEnd</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:txbxContent></wp:inline></w:drawing></w:r>"#,
+            r#"</w:p>"#,
+            // p2 (body): incoming [false, true]; closes inner field, separates outer -> [true]
+            r#"<w:p><w:r><w:t>InnerVal</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
+            // p3 (body): self-closing empty paragraph inside [true]
+            r#"<w:p/>"#,
+            // p4 (body): incoming [true]; closes outer field
+            r#"<w:p><w:r><w:t>OuterVal</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> After</w:t></w:r></w:p>"#,
+            // p5 (body): incoming []
+            r#"<w:p><w:r><w:t>Clean</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert!(
+            idx.incoming_complex_fields
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0),
+            "sparse incoming_complex_fields table must be strictly ascending by para_start"
+        );
+        assert!(
+            idx.incoming_complex_fields
+                .iter()
+                .all(|(_, stack)| !stack.is_empty()),
+            "sparse table must omit empty stacks"
+        );
+
+        let mut non_empty_count = 0usize;
+        for para in &idx.paragraphs {
+            let expected = scan_incoming_complex_fields(doc, para.span.start).unwrap();
+            let precomputed = idx.incoming_complex_fields(para.span.start);
+            assert_eq!(
+                precomputed,
+                expected.as_slice(),
+                "mismatch for paragraph p{} (in_textbox={})",
+                para.index,
+                para.in_textbox
+            );
+            if !precomputed.is_empty() {
+                non_empty_count += 1;
+            }
+            for include_sdt in [false, true] {
+                let c_stateless =
+                    extract_editable_clusters_with_opts(doc, para.span, include_sdt).unwrap();
+                let c_indexed = extract_editable_clusters_with_context(
+                    doc,
+                    para.span,
+                    include_sdt,
+                    precomputed,
+                )
+                .unwrap();
+                assert_eq!(c_indexed.len(), c_stateless.len());
+                for (a, b) in c_indexed.iter().zip(c_stateless.iter()) {
+                    assert_eq!(a.combined_text, b.combined_text);
+                    assert_eq!(a.ins_wrapper, b.ins_wrapper);
+                    assert_eq!(a.runs.len(), b.runs.len());
+                }
+
+                let b_stateless =
+                    extract_protected_barriers_with_opts(doc, para.span, include_sdt).unwrap();
+                let b_indexed = extract_protected_barriers_with_context(
+                    doc,
+                    para.span,
+                    include_sdt,
+                    precomputed,
+                )
+                .unwrap();
+                assert_eq!(b_indexed, b_stateless);
+            }
+        }
+        assert_eq!(non_empty_count, idx.incoming_complex_fields.len());
+        assert!(non_empty_count >= 5);
+    }
+
+    #[test]
+    fn indexed_scan_scales_linearly_with_early_zotero_field_at_2000_paragraphs() {
+        let build_doc = |with_early_field: bool| -> String {
+            let mut xml = String::with_capacity(260_000);
+            xml.push_str(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            );
+            if with_early_field {
+                xml.push_str(concat!(
+                    r#"<w:p><w:r><w:t xml:space="preserve">Intro </w:t></w:r>"#,
+                    r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                    r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1"} </w:instrText></w:r>"#,
+                    r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                    r#"<w:r><w:t>(Smith, 2020)</w:t></w:r>"#,
+                    r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                ));
+            } else {
+                xml.push_str(r#"<w:p><w:r><w:t>Intro (Smith, 2020)</w:t></w:r></w:p>"#);
+            }
+            for i in 1..2000 {
+                xml.push_str(&format!(
+                    r#"<w:p><w:r><w:t>Paragraph number {i} with representative academic prose content.</w:t></w:r></w:p>"#
+                ));
+            }
+            xml.push_str(r#"</w:body></w:document>"#);
+            xml
+        };
+
+        let doc_no_field = build_doc(false);
+        let doc_with_field = build_doc(true);
+
+        let idx_no_field = DocumentIndex::parse(&doc_no_field).unwrap();
+        let idx_with_field = DocumentIndex::parse(&doc_with_field).unwrap();
+        assert_eq!(idx_with_field.paragraphs.len(), 2000);
+        assert!(
+            idx_with_field.incoming_complex_fields.is_empty(),
+            "single-paragraph Zotero field should leave sparse incoming table empty"
+        );
+
+        let scan_all = |doc: &str, idx: &DocumentIndex| -> (usize, std::time::Duration) {
+            let start = std::time::Instant::now();
+            let mut total_clusters = 0usize;
+            for p in &idx.paragraphs {
+                let incoming = idx.incoming_complex_fields(p.span.start);
+                let clusters =
+                    extract_editable_clusters_with_context(doc, p.span, false, incoming).unwrap();
+                total_clusters += clusters.len();
+            }
+            (total_clusters, start.elapsed())
+        };
+
+        // Warm up once, then measure both.
+        let _ = scan_all(&doc_no_field, &idx_no_field);
+        let (clusters_no_field, dur_no_field) = scan_all(&doc_no_field, &idx_no_field);
+        let (clusters_with_field, dur_with_field) = scan_all(&doc_with_field, &idx_with_field);
+
+        assert_eq!(clusters_no_field, 2000);
+        assert_eq!(clusters_with_field, 2000);
+
+        // With prefix re-parsing, doc_with_field is >25x slower than doc_no_field at 2000 paragraphs.
+        // With precomputed incoming states, both perform identical O(N) work (~1.0x ratio).
+        let baseline_ns = dur_no_field.as_nanos().max(1);
+        let with_field_ns = dur_with_field.as_nanos();
+        assert!(
+            with_field_ns <= baseline_ns * 4,
+            "indexed scan with early Zotero field regressed to super-linear time: with_field={dur_with_field:?} vs no_field={dur_no_field:?}"
         );
     }
 }

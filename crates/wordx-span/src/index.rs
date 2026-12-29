@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
@@ -219,6 +221,11 @@ pub struct DocumentIndex {
     pub drawing_count: usize,
     #[serde(default)]
     pub textboxes: Vec<TextboxSpan>,
+    /// Sparse sorted table of `(para_span.start, cf_sep_stack)` snapshots for
+    /// `<w:p>` elements outside `<mc:Fallback>` that open inside one or more
+    /// cross-paragraph complex fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incoming_complex_fields: Vec<(usize, Vec<bool>)>,
 }
 
 #[derive(Debug)]
@@ -1273,6 +1280,7 @@ fn handle_bookmark_tag(
     ev_end: usize,
     p_stack: &[ActivePara],
     bookmarks: &mut Vec<BookmarkSpan>,
+    open_bookmarks: &mut HashMap<String, Vec<usize>>,
 ) -> bool {
     match qname {
         "w:bookmarkStart" => {
@@ -1286,6 +1294,8 @@ fn handle_bookmark_tag(
                 }
             }
             if let (Some(id), Some(name)) = (bm_id, bm_name) {
+                let bm_idx = bookmarks.len();
+                open_bookmarks.entry(id.clone()).or_default().push(bm_idx);
                 bookmarks.push(BookmarkSpan {
                     id,
                     name,
@@ -1303,10 +1313,8 @@ fn handle_bookmark_tag(
             for attr in e.attributes().flatten() {
                 if attr.key.as_ref() == "w:id" {
                     let id = attr_str(&attr);
-                    if let Some(bm) = bookmarks
-                        .iter_mut()
-                        .rev()
-                        .find(|b| b.id == id && b.end_span.is_none())
+                    if let Some(bm_idx) = open_bookmarks.get_mut(&id).and_then(Vec::pop)
+                        && let Some(bm) = bookmarks.get_mut(bm_idx)
                     {
                         bm.end_span = Some(ByteSpan {
                             start: ev_start,
@@ -1710,8 +1718,7 @@ impl FieldParseState {
         for idx in run.begin_field_indices {
             if let Some(af) = self.field_stack.iter_mut().rev().find(|f| f.index == idx) {
                 af.begin_run_span = run_span;
-            }
-            if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
+            } else if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
                 f.begin_run_span = run_span;
                 f.full_span.start = run_span.start;
             }
@@ -1719,8 +1726,7 @@ impl FieldParseState {
         for idx in run.sep_field_indices {
             if let Some(af) = self.field_stack.iter_mut().rev().find(|f| f.index == idx) {
                 af.separate_run_span = Some(run_span);
-            }
-            if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
+            } else if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
                 f.separate_run_span = Some(run_span);
             }
         }
@@ -1739,11 +1745,59 @@ impl FieldParseState {
 }
 
 impl DocumentIndex {
+    /// Returns the precomputed incoming complex field separator stack (`begin`..`end`)
+    /// active at the opening `<w:p>` tag at `para_start`.
+    ///
+    /// Returns `&[]` in `O(1)` when no cross-paragraph complex fields exist, and
+    /// performs an `O(log K)` binary search over the sparse table otherwise.
+    #[inline]
+    pub fn incoming_complex_fields(&self, para_start: usize) -> &[bool] {
+        if self.incoming_complex_fields.is_empty() {
+            return &[];
+        }
+        match self
+            .incoming_complex_fields
+            .binary_search_by_key(&para_start, |&(start, _)| start)
+        {
+            Ok(idx) => self
+                .incoming_complex_fields
+                .get(idx)
+                .map_or(&[], |(_, stack)| stack.as_slice()),
+            Err(_) => &[],
+        }
+    }
+
     /// Parses `word/document.xml` in a single zero-copy forward pass and records
     /// exact UTF-8 byte intervals without modifying or re-serializing anything.
     pub fn parse(xml: &str) -> Result<Self, SpanError> {
+        Self::parse_impl::<false>(xml, false).map(|(idx, _)| idx)
+    }
+
+    /// Parses an OOXML story part in a single forward pass while enforcing full XML
+    /// well-formedness and lexical namespace-scope checks (`XmlWellFormedChecker`).
+    ///
+    /// When `collect_hyperlink_rids` is `true`, also collects `r:id` values from top-level
+    /// `<w:hyperlink>` elements outside `<mc:Fallback>`, matching `list_hyperlinks`.
+    pub fn parse_strict(
+        xml: &str,
+        collect_hyperlink_rids: bool,
+    ) -> Result<(Self, Vec<String>), SpanError> {
+        Self::parse_impl::<true>(xml, collect_hyperlink_rids)
+    }
+
+    fn parse_impl<const STRICT: bool>(
+        xml: &str,
+        collect_hyperlink_rids: bool,
+    ) -> Result<(Self, Vec<String>), SpanError> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
+        let mut wf_checker = if STRICT {
+            Some(crate::patch::XmlWellFormedChecker::new())
+        } else {
+            None
+        };
+        let mut hyperlink_r_ids = Vec::new();
+        let mut hyperlink_depth = 0usize;
 
         let mut root_open_tag_span = ByteSpan { start: 0, end: 0 };
         let mut found_root = false;
@@ -1759,8 +1813,11 @@ impl DocumentIndex {
         let mut rev_tracker = RevisionTracker::default();
         let mut comment_refs = Vec::new();
         let mut bookmarks: Vec<BookmarkSpan> = Vec::new();
+        let mut open_bookmarks: HashMap<String, Vec<usize>> = HashMap::new();
         let mut drawing_count = 0usize;
         let mut textboxes: Vec<TextboxSpan> = Vec::new();
+        let mut incoming_complex_fields: Vec<(usize, Vec<bool>)> = Vec::new();
+        let mut cf_tracker = crate::segments::ComplexFieldScopeTracker::new();
 
         let mut p_stack: Vec<ActivePara> = Vec::new();
         let mut tbl_stack: Vec<ActiveTable> = Vec::new();
@@ -1797,6 +1854,20 @@ impl DocumentIndex {
             let ev_end = reader.buffer_position() as usize;
 
             match event {
+                Event::Eof => {
+                    if STRICT && let Some(ref checker) = wf_checker {
+                        checker.finish(ev_start)?;
+                    }
+                    break;
+                }
+                ref ev => {
+                    if STRICT && let Some(ref mut checker) = wf_checker {
+                        checker.check_event(xml, ev_start, ev)?;
+                    }
+                }
+            }
+
+            match event {
                 Event::Eof => break,
                 Event::Start(ref e) => {
                     let qn = e.name();
@@ -1815,6 +1886,8 @@ impl DocumentIndex {
                         fb_tracker.handle_start(qname, e, ev_start);
                         continue;
                     }
+
+                    cf_tracker.handle_start(qname, e);
 
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
@@ -1837,6 +1910,20 @@ impl DocumentIndex {
                                 textbox_indices: Vec::new(),
                                 fallback_matched_count: 0,
                             });
+                        }
+                        "w:hyperlink" if STRICT && collect_hyperlink_rids => {
+                            if hyperlink_depth == 0 {
+                                for attr in e.attributes().flatten() {
+                                    if attr.key.as_ref() == "r:id" {
+                                        let v = attr_str(&attr);
+                                        if !v.trim().is_empty() {
+                                            hyperlink_r_ids.push(v);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            hyperlink_depth += 1;
                         }
                         "wps:txbx" => {
                             let wps_id = e.attributes().flatten().find_map(|a| {
@@ -1951,6 +2038,10 @@ impl DocumentIndex {
                             }
                         }
                         "w:p" => {
+                            let incoming_cf = cf_tracker.current_stack();
+                            if !incoming_cf.is_empty() {
+                                incoming_complex_fields.push((ev_start, incoming_cf.to_vec()));
+                            }
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -2167,6 +2258,7 @@ impl DocumentIndex {
                                 ev_end,
                                 &p_stack,
                                 &mut bookmarks,
+                                &mut open_bookmarks,
                             ) {
                                 handle_doc_inline_char_tag(
                                     qname,
@@ -2197,6 +2289,8 @@ impl DocumentIndex {
                         continue;
                     }
 
+                    cf_tracker.handle_empty(qname, e);
+
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
                         record_root_open_tag(
@@ -2223,6 +2317,19 @@ impl DocumentIndex {
                         "v:textbox" => {
                             pending_v_textbox_choice = None;
                             last_choice_tb_idx = None;
+                        }
+                        "w:hyperlink"
+                            if STRICT && collect_hyperlink_rids && hyperlink_depth == 0 =>
+                        {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == "r:id" {
+                                    let v = attr_str(&attr);
+                                    if !v.trim().is_empty() {
+                                        hyperlink_r_ids.push(v);
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         "wps:txbx" => {
                             pending_wps_txbx = None;
@@ -2295,6 +2402,10 @@ impl DocumentIndex {
                             last_choice_tb_idx = Some(tb_idx);
                         }
                         "w:p" => {
+                            let incoming_cf = cf_tracker.current_stack();
+                            if !incoming_cf.is_empty() {
+                                incoming_complex_fields.push((ev_start, incoming_cf.to_vec()));
+                            }
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -2527,6 +2638,7 @@ impl DocumentIndex {
                                 ev_end,
                                 &p_stack,
                                 &mut bookmarks,
+                                &mut open_bookmarks,
                             ) {
                                 handle_doc_inline_char_tag(
                                     qname,
@@ -2607,6 +2719,8 @@ impl DocumentIndex {
                         continue;
                     }
 
+                    cf_tracker.handle_end(qname);
+
                     match qname {
                         "mc:AlternateContent" => {
                             if let Some(ac) = ac_stack.pop() {
@@ -2623,6 +2737,9 @@ impl DocumentIndex {
                         }
                         "w:drawing" => {
                             drawing_meta_stack.pop();
+                        }
+                        "w:hyperlink" if STRICT && collect_hyperlink_rids => {
+                            hyperlink_depth = hyperlink_depth.saturating_sub(1);
                         }
                         _ if is_vml_shape_tag(qname) => {
                             vml_choice_stack.pop();
@@ -2923,25 +3040,29 @@ impl DocumentIndex {
         }
         let ignorable_ok = missing_ignorable_prefixes.is_empty();
 
-        Ok(Self {
-            root_open_tag_span,
-            namespaces,
-            mc_ignorable,
-            ignorable_ok,
-            missing_ignorable_prefixes,
-            paragraphs,
-            tables,
-            fields,
-            orphan_fld_chars,
-            simple_fields_count,
-            sdt_citation_spans,
-            math_spans,
-            revision_stats,
-            comment_refs,
-            bookmarks,
-            drawing_count,
-            textboxes,
-        })
+        Ok((
+            Self {
+                root_open_tag_span,
+                namespaces,
+                mc_ignorable,
+                ignorable_ok,
+                missing_ignorable_prefixes,
+                paragraphs,
+                tables,
+                fields,
+                orphan_fld_chars,
+                simple_fields_count,
+                sdt_citation_spans,
+                math_spans,
+                revision_stats,
+                comment_refs,
+                bookmarks,
+                drawing_count,
+                textboxes,
+                incoming_complex_fields,
+            },
+            hyperlink_r_ids,
+        ))
     }
 }
 
