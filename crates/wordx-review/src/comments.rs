@@ -4,8 +4,8 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, extract_editable_clusters,
-    space_preserve_attr, verify_well_formed_xml,
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text,
+    extract_editable_clusters_with_context, space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::ReviewError;
@@ -1074,7 +1074,12 @@ pub fn add_comment_with_range_and_extensible(
     let anchored_text;
 
     if let Some(needle) = target_text.filter(|s| !s.is_empty()) {
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
         let mut matched = None;
         for c in &clusters {
             if let Some(pos) = c.combined_text.find(needle) {
