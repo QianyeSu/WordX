@@ -125,37 +125,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Check rustdoc without warnings
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps
-
-      - name: Clippy Tier 1 & Tier 2 (workspace & feature matrix)
+      - name: Check formatting, rustdoc, and Clippy Tier 1 & Tier 2
         shell: bash
-        run: |
-          set -euo pipefail
-          TIER1_FLAGS=(
-            -A clippy::all -D clippy::correctness -D clippy::suspicious
-            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-            -D clippy::undocumented_unsafe_blocks -D warnings
-          )
-          TIER2_FLAGS=(
-            -A clippy::all -D clippy::correctness -D clippy::suspicious
-            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
-            -D clippy::unwrap_used -D clippy::expect_used
-            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
-            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-            -D warnings
-          )
-          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+        run: bash tools/run_ci_checks.sh --rust-quality
 
   rust-clippy-cross-os:
     name: Cross-OS Clippy Tier 1 & Tier 2 (${{ matrix.os }})
@@ -183,25 +155,7 @@ jobs:
 
       - name: Check Clippy Tier 1 & Tier 2 across OS targets
         shell: bash
-        run: |
-          set -euo pipefail
-          TIER1_FLAGS=(
-            -A clippy::all -D clippy::correctness -D clippy::suspicious
-            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-            -D clippy::undocumented_unsafe_blocks -D warnings
-          )
-          TIER2_FLAGS=(
-            -A clippy::all -D clippy::correctness -D clippy::suspicious
-            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
-            -D clippy::unwrap_used -D clippy::expect_used
-            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
-            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-            -D warnings
-          )
-          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+        run: bash tools/run_ci_checks.sh --cross-os-clippy
 
   test-and-smoke:
     needs: changes

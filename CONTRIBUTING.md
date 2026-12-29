@@ -32,12 +32,16 @@ Any code or skill contribution must respect WordX's core architectural invariant
 1. **Discuss large changes first**: Open a focused issue before starting architectural rewrites or adding external crate dependencies (remember our MSRV in `Cargo.toml` and dependency policies in `deny.toml`).
 2. **Keep PRs focused**: Target one bug fix or cohesive feature per PR with minimal synthetic regression tests covering edge cases.
 3. **Run the full check suite locally before opening a PR**:
-   ```bash
-   cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness
-   cargo test --workspace
-   ```
-   *(On macOS, prefer `./tools/with_ramdisk.sh cargo test --release --workspace` to run builds in RAM and avoid SSD write amplification.)*
+   - macOS (runs Cargo builds in RAM to avoid SSD write amplification):
+     ```bash
+     ./tools/with_ramdisk.sh ./tools/run_ci_checks.sh
+     ```
+   - Linux:
+     ```bash
+     ./tools/run_ci_checks.sh
+     ```
+   - Pass `--base-ref origin/main` (e.g. `./tools/run_ci_checks.sh --base-ref origin/main`) to also run PR-diff hygiene checks against `origin/main`.
+   - The script mirrors CI by running formatting (`cargo fmt --all -- --check`), warning-free rustdoc (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), Tier 1 and Tier 2 Clippy across the workspace feature matrix, `fast-test` workspace tests (`RUSTFLAGS="-D warnings" cargo test --profile fast-test --workspace`), and `tools/check_ci_guardrails.py` (self-test, privacy/hygiene checks, and `--cpd`).
 
 ## Security Vulnerabilities
 
