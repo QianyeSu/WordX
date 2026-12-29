@@ -23,6 +23,8 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+collapsible_if = "deny"
+collapsible_match = "deny"
 
 [workspace.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate"] }

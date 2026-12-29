@@ -147,6 +147,7 @@ jobs:
             -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
             -D clippy::unwrap_used -D clippy::expect_used
             -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::collapsible_if -D clippy::collapsible_match
             -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
             -D warnings
           )
@@ -195,6 +196,7 @@ jobs:
             -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
             -D clippy::unwrap_used -D clippy::expect_used
             -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::collapsible_if -D clippy::collapsible_match
             -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
             -D warnings
           )
