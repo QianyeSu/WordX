@@ -688,7 +688,6 @@ fn mcp_dry_run_write_hashes_if_match_and_protocol_checks() {
 }
 
 #[test]
-#[allow(clippy::disallowed_methods)]
 fn mcp_auto_discovered_zotero_env_and_home_enforce_sandbox() {
     let guard = TempDirGuard::create_unique("mcp_zotero_env_sandbox");
     let sandbox_dir = guard.join("sandbox");
@@ -698,7 +697,11 @@ fn mcp_auto_discovered_zotero_env_and_home_enforce_sandbox() {
     fs::create_dir_all(&outside_zotero_dir).unwrap();
 
     let outside_db = outside_zotero_dir.join("zotero.sqlite");
-    let conn = rusqlite::Connection::open(&outside_db).unwrap();
+    let conn = rusqlite::Connection::open_with_flags(
+        &outside_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .unwrap();
     conn.execute_batch(concat!(
         "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
         "INSERT INTO settings VALUES ('account', 'userID', '99001122');",
