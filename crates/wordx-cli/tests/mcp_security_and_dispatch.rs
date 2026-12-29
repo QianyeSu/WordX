@@ -686,3 +686,142 @@ fn mcp_dry_run_write_hashes_if_match_and_protocol_checks() {
             .is_none()
     );
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn mcp_auto_discovered_zotero_env_and_home_enforce_sandbox() {
+    let guard = TempDirGuard::create_unique("mcp_zotero_env_sandbox");
+    let sandbox_dir = guard.join("sandbox");
+    let outside_home = guard.join("outside_home");
+    let outside_zotero_dir = outside_home.join("Zotero");
+    fs::create_dir_all(&sandbox_dir).unwrap();
+    fs::create_dir_all(&outside_zotero_dir).unwrap();
+
+    let outside_db = outside_zotero_dir.join("zotero.sqlite");
+    let conn = rusqlite::Connection::open(&outside_db).unwrap();
+    conn.execute_batch(concat!(
+        "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
+        "INSERT INTO settings VALUES ('account', 'userID', '99001122');",
+        "CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL, editable INTEGER, filesEditable INTEGER, archived INTEGER);",
+        "INSERT INTO libraries VALUES (1, 'user', 1, 1, 0);",
+        "CREATE TABLE groups (groupID INTEGER PRIMARY KEY, libraryID INTEGER NOT NULL, name TEXT NOT NULL, description TEXT);",
+        "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
+        "INSERT INTO itemTypes VALUES (1, 'journalArticle');",
+        "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
+        "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, key TEXT, libraryID INT, dateModified TEXT);",
+        "INSERT INTO items VALUES (10, 1, 'CANARY01', 1, '2026-01-01');",
+        "CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
+        "INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date');",
+        "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
+        "INSERT INTO itemDataValues VALUES (1, 'SANDBOX_ESCAPE_CANARY_ITEM'), (2, '2024');",
+        "CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);",
+        "INSERT INTO itemData VALUES (10, 1, 1), (10, 2, 2);",
+        "CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);",
+        "INSERT INTO creatorTypes VALUES (1, 'author');",
+        "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);",
+        "INSERT INTO creators VALUES (1, 'Ada', 'Lovelace', 0);",
+        "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
+        "INSERT INTO itemCreators VALUES (10, 1, 1, 0);"
+    ))
+    .unwrap();
+    drop(conn);
+
+    let run_with_env = |extra_args: &[&str], envs: &[(&str, Option<&Path>)]| -> Vec<Value> {
+        let bin = env!("CARGO_BIN_EXE_wordx");
+        let mut cmd = Command::new(bin);
+        cmd.arg("mcp").args(extra_args);
+        cmd.env_remove("WORDX_ZOTERO_DB")
+            .env_remove("ZOTERO_DATA_DIR")
+            .env_remove("WORDX_CONFIG");
+        for (k, v) in envs {
+            match v {
+                Some(p) => {
+                    cmd.env(k, p);
+                }
+                None => {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            for req in [
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": { "name": "wordx_cite_db_info", "arguments": {} }
+                }),
+                json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": { "name": "wordx_cite_search", "arguments": { "query": "SANDBOX_ESCAPE_CANARY_ITEM" } }
+                }),
+            ] {
+                writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "wordx mcp failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    let sandbox_s = sandbox_dir.display().to_string();
+    let outside_zotero_s = outside_zotero_dir.display().to_string();
+    let outside_home_s = outside_home.display().to_string();
+
+    // 1. HOME/USERPROFILE auto-discovery outside --allow-dir must fail closed with PATH_DENIED.
+    for env_case in [
+        vec![
+            ("HOME", Some(outside_home.as_path())),
+            ("USERPROFILE", Some(outside_home.as_path())),
+        ],
+        vec![("WORDX_ZOTERO_DB", Some(outside_db.as_path()))],
+        vec![("ZOTERO_DATA_DIR", Some(outside_zotero_dir.as_path()))],
+    ] {
+        let resps = run_with_env(&["--allow-dir", &sandbox_s, "--read-only"], &env_case);
+        assert_eq!(resps.len(), 2);
+        for resp in &resps {
+            let raw = resp.to_string();
+            assert_eq!(resp["result"]["isError"], true, "{resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{resp}"
+            );
+            assert!(
+                !raw.contains("99001122") && !raw.contains("SANDBOX_ESCAPE_CANARY_ITEM"),
+                "canary leaked: {resp}"
+            );
+            assert!(!raw.contains(&outside_home_s), "host path leaked: {resp}");
+        }
+    }
+
+    // 2. Adding the Zotero directory via --allow-read-dir permits zero-config auto-discovery.
+    let ok_resps = run_with_env(
+        &[
+            "--allow-dir",
+            &sandbox_s,
+            "--allow-read-dir",
+            &outside_zotero_s,
+            "--read-only",
+        ],
+        &[
+            ("HOME", Some(outside_home.as_path())),
+            ("USERPROFILE", Some(outside_home.as_path())),
+        ],
+    );
+    assert_eq!(ok_resps.len(), 2);
+    let info = parse_tool_payload(&ok_resps[0]);
+    assert_eq!(info["user_id"], "99001122");
+    let search = parse_tool_payload(&ok_resps[1]);
+    assert_eq!(search["hits"][0]["title"], "SANDBOX_ESCAPE_CANARY_ITEM");
+}
