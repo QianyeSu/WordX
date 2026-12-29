@@ -1670,6 +1670,87 @@ pub fn lint_word_windows_refusal_parts(
     issues
 }
 
+/// Evaluates the Word-for-Windows refusal rules using pre-computed
+/// [`crate::validate_scan::PartValidationScan`] results instead of re-parsing XML parts.
+pub fn lint_word_windows_refusal_from_scans(
+    package_parts: &[String],
+    doc_scan: &crate::validate_scan::PartValidationScan,
+    settings_scan: Option<&crate::validate_scan::PartValidationScan>,
+    numbering_scan: Option<&crate::validate_scan::PartValidationScan>,
+    custom_xml: Option<&str>,
+    extra_story_scans: &[(&str, &crate::validate_scan::PartValidationScan)],
+    check_doc_nested_sdt: bool,
+) -> Vec<LintIssue> {
+    let mut issues = Vec::new();
+
+    let has_footnotes_part = package_parts.iter().any(|p| p == "word/footnotes.xml");
+    let has_endnotes_part = package_parts.iter().any(|p| p == "word/endnotes.xml");
+
+    for (part_name, scan) in std::iter::once(("word/document.xml", doc_scan))
+        .chain(settings_scan.map(|s| ("word/settings.xml", s)))
+    {
+        if scan.has_footnote_pr && !has_footnotes_part {
+            issues.push(LintIssue {
+                code: "WIN_MISSING_NOTES_PART".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: None,
+                message: format!(
+                    "{part_name} declares <w:footnotePr> but word/footnotes.xml is missing from the package (Word for Windows refuses to open)"
+                ),
+                snippet: "<w:footnotePr>".to_string(),
+            });
+        }
+        if scan.has_endnote_pr && !has_endnotes_part {
+            issues.push(LintIssue {
+                code: "WIN_MISSING_NOTES_PART".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: None,
+                message: format!(
+                    "{part_name} declares <w:endnotePr> but word/endnotes.xml is missing from the package (Word for Windows refuses to open)"
+                ),
+                snippet: "<w:endnotePr>".to_string(),
+            });
+        }
+    }
+
+    if let (Some(cxml), Some(nscan)) = (custom_xml, numbering_scan)
+        && has_mark_as_final_true(cxml)
+    {
+        let pic_bullets = nscan.num_pic_bullet_count;
+        if pic_bullets >= 2 {
+            issues.push(LintIssue {
+                code: "WIN_MARK_FINAL_PIC_BULLET".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: None,
+                message: format!(
+                    "docProps/custom.xml sets _MarkAsFinal=true alongside {pic_bullets} <w:numPicBullet> elements in word/numbering.xml (Word for Windows refuses to open)"
+                ),
+                snippet: format!("_MarkAsFinal=true, numPicBullet={pic_bullets}"),
+            });
+        }
+    }
+
+    let doc_iter = check_doc_nested_sdt.then_some(("word/document.xml", doc_scan));
+    for (part_name, scan) in doc_iter
+        .into_iter()
+        .chain(extra_story_scans.iter().copied())
+    {
+        for (para_idx, snippet) in &scan.nested_sdts {
+            issues.push(LintIssue {
+                code: "WIN_NESTED_SDT".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: *para_idx,
+                message: format!(
+                    "{part_name}: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)"
+                ),
+                snippet: snippet.clone(),
+            });
+        }
+    }
+
+    issues
+}
+
 /// Inspects package-level parts (`docProps/core.xml`, `docProps/app.xml`, `word/comments.xml`,
 /// `word/commentsExtended.xml`) for pre-submission privacy and review leak hazards (`SUB003`, `SUB004`).
 pub fn lint_submission_package_parts(
@@ -4784,13 +4865,13 @@ fn check_format_numbering_and_layout_rules(
                     } else {
                         eff_sid
                             .and_then(crate::stats::infer_heading_level_from_name)
-                            .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+                            .map(|lvl| lvl.saturating_sub(1))
                             .or_else(|| {
                                 style_eff
                                     .as_ref()
                                     .and_then(|s| s.name.as_deref())
                                     .and_then(crate::stats::infer_heading_level_from_name)
-                                    .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+                                    .map(|lvl| lvl.saturating_sub(1))
                             })
                     }
                 })

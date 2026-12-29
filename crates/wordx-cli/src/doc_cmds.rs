@@ -5434,6 +5434,110 @@ mod tests {
     }
 
     #[test]
+    fn link_add_and_sanitize_enforce_uri_scheme_allowlist() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_uri_allowlist");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("links.docx");
+        let out_path = dir.join("sanitized.docx");
+
+        crate::commands::apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:body><w:p><w:r><w:t>AlphaMarker</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let add_err = cmd_link_add(
+            &path,
+            None,
+            None,
+            Some("AlphaMarker"),
+            "AlphaMarker",
+            "search-ms:query=uri-denylist-marker",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            add_err.to_string().contains("search-ms:"),
+            "unexpected error: {add_err}"
+        );
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap()
+            .replace(
+                "</Relationships>",
+                concat!(
+                    r#"  <Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="search-ms:query=uri-denylist-marker" TargetMode="External"/>"#,
+                    "\n",
+                    r#"  <Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="../relative/path.html" TargetMode="External"/>"#,
+                    "\n",
+                    r#"  <Relationship Id="rId11" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="appendix.pdf" TargetMode="External"/>"#,
+                    "\n",
+                    r##"  <Relationship Id="rId12" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="#bookmark" TargetMode="External"/>"##,
+                    "\n</Relationships>",
+                ),
+            );
+        pkg.set_part_string("word/_rels/document.xml.rels", &rels);
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:body><w:p>"#,
+                r#"<w:hyperlink r:id="rId9"><w:r><w:t>AlphaMarker</w:t></w:r></w:hyperlink>"#,
+                r#"<w:hyperlink r:id="rId10"><w:r><w:t>Relative</w:t></w:r></w:hyperlink>"#,
+                r#"<w:hyperlink r:id="rId11"><w:r><w:t>Appendix</w:t></w:r></w:hyperlink>"#,
+                r#"<w:hyperlink r:id="rId12"><w:r><w:t>Bookmark</w:t></w:r></w:hyperlink>"#,
+                r#"</w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let before = crate::commands::build_validate_report(&path).unwrap();
+        assert!(!before.security_audit.is_clean);
+        assert_eq!(before.security_audit.dangerous_rel_uris, 1);
+
+        cmd_sanitize(
+            &path,
+            Some(&out_path),
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let after = crate::commands::build_validate_report(&out_path).unwrap();
+        assert!(after.ok);
+        assert!(after.security_audit.is_clean);
+        assert_eq!(after.security_audit.dangerous_rel_uris, 0);
+        let after_pkg = DocxPackage::open(&out_path).unwrap();
+        let after_rels = after_pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        assert!(!after_rels.contains("search-ms:"));
+        assert!(after_rels.contains("../relative/path.html"));
+        assert!(after_rels.contains("appendix.pdf"));
+        assert!(after_rels.contains("#bookmark"));
+    }
+
+    #[test]
     fn footnote_convert_and_props_roundtrip_passes_validate() {
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fn_conv");
         let dir = _dir_guard.path().to_path_buf();

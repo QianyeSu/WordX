@@ -1990,7 +1990,10 @@ mod tests {
     #[test]
     fn apply_figure_audit_matches_per_part_reads_with_single_batch_zip_access() {
         use wordx_pkg::SaveOptions;
-        use wordx_review::{FigureAuditOptions, FigureSourceStatus, audit_figures_with_sources};
+        use wordx_review::{
+            FigureAuditExtendedOptions, FigureAuditOptions, FigureSourceStatus,
+            audit_figures_with_opts,
+        };
 
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_figure_audit_batch_test");
@@ -2069,15 +2072,15 @@ mod tests {
         let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
         let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
         let candidates = scan_source_dir_candidates(&src_dir).unwrap();
-        let per_part_report = audit_figures_with_sources(
+        let per_part_report = audit_figures_with_opts(
             &doc_xml,
             rels_xml.as_deref(),
             Some(redact_home_path(&src_dir.display().to_string())),
             Some(&candidates),
-            &FigureAuditOptions {
+            &FigureAuditExtendedOptions::from(&FigureAuditOptions {
                 min_dpi: 300.0,
                 require_opaque: true,
-            },
+            }),
             |part| pkg.read_part_bytes(part).ok(),
             sha256_hex,
         )

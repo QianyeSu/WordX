@@ -7,8 +7,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, decode_attr_value, escape_xml_attr,
-    extract_editable_clusters, extract_para_style_template, find_body_end_insert_offset,
-    verify_well_formed_xml,
+    extract_editable_clusters_with_context, extract_para_style_template,
+    find_body_end_insert_offset, verify_well_formed_xml,
 };
 
 use crate::format::AlignKind;
@@ -19,6 +19,7 @@ const EMU_PER_CM: f64 = 360_000.0;
 const EMU_PER_PT: f64 = 12_700.0;
 const DEFAULT_DPI: f64 = 96.0;
 /// ~6.5 inches (standard printable text width on Letter/A4 with 1-inch margins).
+#[cfg(test)]
 const MAX_TEXTWIDTH_EMU: u64 = 5_943_600;
 const IMAGE_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
@@ -349,7 +350,7 @@ pub fn inspect_image_dimensions(
     })
 }
 
-/// Audit thresholds controlling `audit_figures_with_sources`.
+/// Audit thresholds controlling [`audit_figures_with_opts`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FigureAuditOptions {
     pub min_dpi: f64,
@@ -579,35 +580,6 @@ fn match_source_candidate<'a>(
     (FigureSourceStatus::Unmatched, None)
 }
 
-/// Audits all DrawingML figures in `doc_xml` against embedded media bytes, optional
-/// `--source-dir` SHA-256 candidates, minimum DPI, aspect ratio tolerance (3%), PNG alpha channels,
-/// and printable-margin overflow.
-pub fn audit_figures_with_sources<R, B, H>(
-    doc_xml: &str,
-    rels_xml: Option<&str>,
-    source_dir_redacted: Option<String>,
-    source_candidates: Option<&[SourceMediaCandidate]>,
-    opts: &FigureAuditOptions,
-    read_media: R,
-    sha256_fn: H,
-) -> Result<FigureAuditReport, ReviewError>
-where
-    R: FnMut(&str) -> Option<B>,
-    B: AsRef<[u8]>,
-    H: FnMut(&[u8]) -> String,
-{
-    let ext_opts = FigureAuditExtendedOptions::from(opts);
-    audit_figures_with_opts(
-        doc_xml,
-        rels_xml,
-        source_dir_redacted,
-        source_candidates,
-        &ext_opts,
-        read_media,
-        sha256_fn,
-    )
-}
-
 /// Audits all DrawingML figures in `doc_xml` with full accessibility (`descr`) and
 /// printable-margin overflow diagnostics controlled by [`FigureAuditExtendedOptions`].
 pub fn audit_figures_with_opts<R, B, H>(
@@ -635,111 +607,6 @@ where
         &mut read_media,
         &mut sha256_fn,
     )
-}
-
-/// Per-part figure audit entry emitted by [`audit_figures_in_parts`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PartFigureAuditEntry {
-    pub part_name: String,
-    #[serde(flatten)]
-    pub entry: FigureAuditEntry,
-}
-
-/// Multi-part aggregate figure audit report covering `word/document.xml`, headers, and footers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PartFigureAuditReport {
-    pub total_figures: usize,
-    pub min_dpi: f64,
-    pub require_opaque: bool,
-    pub require_alt_text: bool,
-    pub check_margin_overflow: bool,
-    pub source_dir: Option<String>,
-    pub stale_count: usize,
-    pub low_dpi_count: usize,
-    pub alpha_count: usize,
-    pub distortion_count: usize,
-    pub missing_alt_text_count: usize,
-    pub margin_overflow_count: usize,
-    pub total_issues: usize,
-    pub figures: Vec<PartFigureAuditEntry>,
-}
-
-/// Audits DrawingML figures across multiple OOXML parts (`(part_name, part_xml, optional_rels_xml)`),
-/// using `word/document.xml` section textwidth as the printable width fallback for headers/footers.
-pub fn audit_figures_in_parts<R, B, H>(
-    parts: &[(&str, &str, Option<&str>)],
-    source_dir_redacted: Option<String>,
-    source_candidates: Option<&[SourceMediaCandidate]>,
-    opts: &FigureAuditExtendedOptions,
-    mut read_media: R,
-    mut sha256_fn: H,
-) -> Result<PartFigureAuditReport, ReviewError>
-where
-    R: FnMut(&str) -> Option<B>,
-    B: AsRef<[u8]>,
-    H: FnMut(&[u8]) -> String,
-{
-    let doc_fallback_width = parts
-        .iter()
-        .find(|(name, _, _)| *name == "word/document.xml")
-        .map(|(_, xml, _)| section_textwidth_emu(xml, None));
-
-    let mut all_figures = Vec::new();
-    let mut stale_count = 0usize;
-    let mut low_dpi_count = 0usize;
-    let mut alpha_count = 0usize;
-    let mut distortion_count = 0usize;
-    let mut missing_alt_text_count = 0usize;
-    let mut margin_overflow_count = 0usize;
-    let mut total_issues = 0usize;
-
-    for &(part_name, part_xml, rels_xml) in parts {
-        let rep = audit_figures_for_part_internal(
-            part_name,
-            part_xml,
-            rels_xml,
-            if part_name == "word/document.xml" {
-                None
-            } else {
-                doc_fallback_width
-            },
-            source_dir_redacted.clone(),
-            source_candidates,
-            opts,
-            &mut read_media,
-            &mut sha256_fn,
-        )?;
-        stale_count += rep.stale_count;
-        low_dpi_count += rep.low_dpi_count;
-        alpha_count += rep.alpha_count;
-        distortion_count += rep.distortion_count;
-        missing_alt_text_count += rep.missing_alt_text_count;
-        margin_overflow_count += rep.margin_overflow_count;
-        total_issues += rep.total_issues;
-        for entry in rep.figures {
-            all_figures.push(PartFigureAuditEntry {
-                part_name: part_name.to_string(),
-                entry,
-            });
-        }
-    }
-
-    Ok(PartFigureAuditReport {
-        total_figures: all_figures.len(),
-        min_dpi: opts.min_dpi,
-        require_opaque: opts.require_opaque,
-        require_alt_text: opts.require_alt_text,
-        check_margin_overflow: opts.check_margin_overflow,
-        source_dir: source_dir_redacted,
-        stale_count,
-        low_dpi_count,
-        alpha_count,
-        distortion_count,
-        missing_alt_text_count,
-        margin_overflow_count,
-        total_issues,
-        figures: all_figures,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1125,16 +992,6 @@ pub fn compute_target_emu_with_max_width(
     }
 }
 
-/// Computes target `(cx_emu, cy_emu)` preserving image aspect ratio, clamping automatic
-/// widths to `MAX_TEXTWIDTH_EMU`.
-pub fn compute_target_emu(
-    info: &ImageInfo,
-    width_cm: Option<f64>,
-    height_cm: Option<f64>,
-) -> (u64, u64) {
-    compute_target_emu_with_max_width(info, width_cm, height_cm, MAX_TEXTWIDTH_EMU)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtentSpan {
     pub span: ByteSpan,
@@ -1237,11 +1094,6 @@ pub fn resolve_part_image_rels(part_name: &str, rels_xml: &str) -> HashMap<Strin
         }
     }
     map
-}
-
-/// Parses `word/_rels/document.xml.rels` into `rId -> normalized archive path`.
-pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
-    resolve_part_image_rels("word/document.xml", rels_xml)
 }
 
 fn collect_skipped_outer_spans(xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
@@ -1544,43 +1396,6 @@ pub fn list_figures(
     list_figures_for_part("word/document.xml", doc_xml, rels_xml)
 }
 
-/// A figure entry tagged with its owning OOXML part (e.g. `word/document.xml`, `word/header1.xml`,
-/// `word/footer1.xml`) and global cross-part index.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PartFigureEntry {
-    pub part_name: String,
-    pub global_index: usize,
-    #[serde(flatten)]
-    pub figure: FigureEntry,
-}
-
-/// Lists non-fallback `<w:drawing>` figures across multiple OOXML parts
-/// (`(part_name, part_xml, optional_rels_xml)`), supporting `word/document.xml`, headers, and footers.
-pub fn list_figures_in_parts(
-    parts: &[(&str, &str, Option<&str>)],
-) -> Result<Vec<PartFigureEntry>, ReviewError> {
-    let mut out = Vec::new();
-    for &(part_name, part_xml, rels_xml) in parts {
-        for figure in list_figures_for_part(part_name, part_xml, rels_xml)? {
-            let global_index = out.len();
-            out.push(PartFigureEntry {
-                part_name: part_name.to_string(),
-                global_index,
-                figure,
-            });
-        }
-    }
-    Ok(out)
-}
-
-/// Alias for [`list_figures_in_parts`] supporting multi-part figure inspection across
-/// `word/document.xml`, headers, and footers.
-pub fn list_figures_across_parts(
-    parts: &[(&str, &str, Option<&str>)],
-) -> Result<Vec<PartFigureEntry>, ReviewError> {
-    list_figures_in_parts(parts)
-}
-
 /// Ensures `[Content_Types].xml` declares `<Default Extension="svg" ContentType="image/svg+xml"/>`.
 pub fn ensure_svg_content_type(ct_xml: &str) -> Result<(String, bool), ReviewError> {
     ensure_image_content_type(ct_xml, "svg", "image/svg+xml")
@@ -1879,28 +1694,6 @@ pub fn build_drawing_xml(
     )
 }
 
-/// Builds a self-contained `<w:drawing ...>` XML block with in-place namespace declarations
-/// (`xmlns:wp`, `xmlns:a`, `xmlns:pic`, `xmlns:r`) so `<w:document>` root is never polluted.
-pub fn build_inline_drawing_xml(
-    rid: &str,
-    cx_emu: u64,
-    cy_emu: u64,
-    doc_pr_id: u64,
-    name: &str,
-    descr: Option<&str>,
-) -> String {
-    build_drawing_xml(
-        rid,
-        cx_emu,
-        cy_emu,
-        doc_pr_id,
-        name,
-        descr,
-        FigureWrapMode::Inline,
-        FigureHAlign::Center,
-    )
-}
-
 /// Builds a self-contained `<w:drawing ...>` XML block (`<wp:inline>` or `<wp:anchor>`) for vector
 /// SVG graphics with optional PNG fallback (`r:embed="{png_rid}"` + `<asvg:svgBlip r:embed="{svg_rid}"/>`).
 #[allow(clippy::too_many_arguments)]
@@ -1918,31 +1711,6 @@ pub fn build_svg_drawing_xml_with_wrap(
     let blip_xml = build_svg_blip_xml(png_rid, svg_rid);
     build_drawing_with_blip_xml(
         &blip_xml, cx_emu, cy_emu, doc_pr_id, name, descr, wrap, h_align,
-    )
-}
-
-/// Builds a self-contained `<w:drawing ...>` XML block for vector SVG graphics with optional PNG
-/// fallback (`r:embed="{png_rid}"` + `<asvg:svgBlip r:embed="{svg_rid}"/>`). When `png_rid` is
-/// `None`, emits SVG-only with `svg_rid` on both `<a:blip>` and `<asvg:svgBlip>`.
-pub fn build_svg_drawing_xml(
-    png_rid: Option<&str>,
-    svg_rid: &str,
-    cx_emu: u64,
-    cy_emu: u64,
-    doc_pr_id: u64,
-    name: &str,
-    descr: Option<&str>,
-) -> String {
-    build_svg_drawing_xml_with_wrap(
-        png_rid,
-        svg_rid,
-        cx_emu,
-        cy_emu,
-        doc_pr_id,
-        name,
-        descr,
-        FigureWrapMode::Inline,
-        FigureHAlign::Center,
     )
 }
 
@@ -2147,9 +1915,6 @@ pub struct FigurePropsUpdate {
     pub wrap: Option<FigureWrapMode>,
     pub h_align: Option<FigureHAlign>,
 }
-
-/// Compatibility alias for [`FigurePropsUpdate`].
-pub type FigurePropsSpec = FigurePropsUpdate;
 
 /// Structured report returned by [`patch_figure_properties`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3280,16 +3045,6 @@ pub fn patch_figure_properties(
     Ok((updated_doc, report))
 }
 
-/// Alias for [`patch_figure_properties`].
-pub fn patch_figure_props(
-    doc_xml: &str,
-    rels_xml: Option<&str>,
-    selector: &FigureSelector,
-    spec: &FigurePropsSpec,
-) -> Result<(String, FigurePropsReport), ReviewError> {
-    patch_figure_properties(doc_xml, rels_xml, selector, spec)
-}
-
 /// Auto-fix helper that clamps any DrawingML figures wider than `section_textwidth_emu`
 /// down to the printable column width while preserving aspect ratio (zero-touch no-op when
 /// all figures already fit within margins).
@@ -3638,24 +3393,6 @@ pub fn insert_figure_paragraph_with_opts(
     Ok((updated, new_para_idx))
 }
 
-/// Inserts a new centered paragraph containing an inline `<w:drawing>` after `after_para_idx`
-/// (or appends at the end of `w:body` if `after_para_idx` is `None`).
-pub fn insert_figure_paragraph(
-    doc_xml: &str,
-    drawing_xml: &str,
-    caption: Option<&str>,
-    after_para_idx: Option<usize>,
-) -> Result<(String, usize), ReviewError> {
-    insert_figure_paragraph_with_opts(
-        doc_xml,
-        drawing_xml,
-        caption,
-        after_para_idx,
-        None,
-        &FigureInsertOptions::default(),
-    )
-}
-
 /// Simultaneous, collision-free renumbering rule for `Figure N` / `Fig. N` references.
 #[derive(Debug, Clone)]
 pub enum RenumberRule {
@@ -3738,7 +3475,12 @@ pub fn renumber_figures(
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -3875,7 +3617,8 @@ mod tests {
         assert_eq!(info.width_px, 1200);
         assert_eq!(info.height_px, 600);
 
-        let (cx, cy) = compute_target_emu(&info, Some(10.0), None);
+        let (cx, cy) =
+            compute_target_emu_with_max_width(&info, Some(10.0), None, MAX_TEXTWIDTH_EMU);
         assert_eq!(cx, 3_600_000);
         assert_eq!(cy, 1_800_000);
 
@@ -3904,9 +3647,25 @@ mod tests {
         assert!(rels2.contains(r#"Target="media/image1.png""#));
 
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
-        let drawing = build_inline_drawing_xml(&rid, 3_600_000, 1_800_000, 1, "Fig1", Some("desc"));
-        let (doc2, p_idx) =
-            insert_figure_paragraph(doc, &drawing, Some("Figure 1 | Test."), Some(0)).unwrap();
+        let drawing = build_drawing_xml(
+            &rid,
+            3_600_000,
+            1_800_000,
+            1,
+            "Fig1",
+            Some("desc"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
+        );
+        let (doc2, p_idx) = insert_figure_paragraph_with_opts(
+            doc,
+            &drawing,
+            Some("Figure 1 | Test."),
+            Some(0),
+            None,
+            &FigureInsertOptions::default(),
+        )
+        .unwrap();
         assert_eq!(p_idx, 1);
         verify_well_formed_xml(&doc2).unwrap();
 
@@ -3996,7 +3755,7 @@ mod tests {
         assert!(ct2.contains(r#"Extension="svg" ContentType="image/svg+xml""#));
         assert!(!ensure_svg_content_type(&ct2).unwrap().1);
 
-        let drawing_fb = build_svg_drawing_xml(
+        let drawing_fb = build_svg_drawing_xml_with_wrap(
             Some("rId4"),
             "rId5",
             3_600_000,
@@ -4004,6 +3763,8 @@ mod tests {
             1,
             "VectorFig1",
             Some("Vector chart"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
         );
         verify_well_formed_xml(&drawing_fb).unwrap();
         assert!(drawing_fb.contains(r#"<a:blip r:embed="rId4">"#));
@@ -4012,16 +3773,32 @@ mod tests {
             r#"<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId5"/>"#
         ));
 
-        let drawing_only =
-            build_svg_drawing_xml(None, "rId5", 3_600_000, 1_800_000, 2, "SvgOnly", None);
+        let drawing_only = build_svg_drawing_xml_with_wrap(
+            None,
+            "rId5",
+            3_600_000,
+            1_800_000,
+            2,
+            "SvgOnly",
+            None,
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
+        );
         verify_well_formed_xml(&drawing_only).unwrap();
         assert!(drawing_only.contains(r#"<a:blip r:embed="rId5">"#));
         assert!(drawing_only.contains(r#"<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId5"/>"#));
 
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
         let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="t" Target="media/image1.png"/><Relationship Id="rId5" Type="t" Target="media/image2.svg"/></Relationships>"#;
-        let (doc2, _) =
-            insert_figure_paragraph(doc, &drawing_fb, Some("Fig. 1 | Vector."), Some(0)).unwrap();
+        let (doc2, _) = insert_figure_paragraph_with_opts(
+            doc,
+            &drawing_fb,
+            Some("Fig. 1 | Vector."),
+            Some(0),
+            None,
+            &FigureInsertOptions::default(),
+        )
+        .unwrap();
         verify_well_formed_xml(&doc2).unwrap();
         let figs = list_figures(&doc2, Some(rels)).unwrap();
         assert_eq!(figs.len(), 1);
@@ -4262,13 +4039,15 @@ mod tests {
         png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
 
         // 16.10 cm = 5_796_000 EMU (> A4 with L=1304, R=1304, gutter=284 -> 9014 twips = 5_723_890 EMU = 15.90 cm)
-        let wide_drawing = build_inline_drawing_xml(
+        let wide_drawing = build_drawing_xml(
             "rId1",
             5_796_000,
             2_898_000,
             1,
             "GutterOverflow",
             Some("Fig"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
         );
         let doc = format!(
             concat!(
@@ -4396,15 +4175,15 @@ mod tests {
             },
         ];
 
-        let rep = audit_figures_with_sources(
+        let rep = audit_figures_with_opts(
             doc,
             Some(rels),
             Some("~/figs".to_string()),
             Some(&cands),
-            &FigureAuditOptions {
+            &FigureAuditExtendedOptions::from(&FigureAuditOptions {
                 min_dpi: 300.0,
                 require_opaque: true,
-            },
+            }),
             |p| match p {
                 "word/media/fig4.png" => Some(png_rgba.clone()),
                 "word/media/photo.jpg" => Some(jpg_sof0.clone()),
@@ -4444,15 +4223,15 @@ mod tests {
         preloaded.insert("word/media/photo.jpg".to_string(), jpg_sof0);
         preloaded.insert("word/media/plot.svg".to_string(), svg_bytes);
 
-        let rep_borrowed = audit_figures_with_sources(
+        let rep_borrowed = audit_figures_with_opts(
             doc,
             Some(rels),
             Some("~/figs".to_string()),
             Some(&cands),
-            &FigureAuditOptions {
+            &FigureAuditExtendedOptions::from(&FigureAuditOptions {
                 min_dpi: 300.0,
                 require_opaque: true,
-            },
+            }),
             |p| preloaded.get(p).map(Vec::as_slice),
             |b| format!("len:{}", b.len()),
         )
@@ -4514,21 +4293,25 @@ mod tests {
 
     #[test]
     fn list_figures_guards_mc_fallback_and_supports_multipart_headers_footers() {
-        let choice_drawing = build_inline_drawing_xml(
+        let choice_drawing = build_drawing_xml(
             "rId4",
             3_600_000,
             1_800_000,
             10,
             "ChoiceFigure",
             Some("Primary vector figure"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
         );
-        let fallback_drawing = build_inline_drawing_xml(
+        let fallback_drawing = build_drawing_xml(
             "rId99",
             1_000_000,
             1_000_000,
             10,
             "FallbackFigure",
             Some("Duplicate fallback"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
         );
         let doc = format!(
             concat!(
@@ -4549,51 +4332,61 @@ mod tests {
         assert_eq!(figs[0].blip_rid.as_deref(), Some("rId4"));
         assert_eq!(figs[0].name.as_deref(), Some("ChoiceFigure"));
 
-        let hdr_drawing = build_inline_drawing_xml(
+        let hdr_drawing = build_drawing_xml(
             "rId1",
             1_800_000,
             900_000,
             11,
             "HeaderLogo",
             Some("Header logo"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
         );
         let hdr_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r>{hdr_drawing}</w:r></w:p></w:hdr>"#
         );
         let hdr_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="media/logo.png"/></Relationships>"#;
 
-        let ftr_drawing =
-            build_inline_drawing_xml("rId2", 900_000, 450_000, 12, "FooterSeal", None);
+        let ftr_drawing = build_drawing_xml(
+            "rId2",
+            900_000,
+            450_000,
+            12,
+            "FooterSeal",
+            None,
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
+        );
         let ftr_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r>{ftr_drawing}</w:r></w:p></w:ftr>"#
         );
         let ftr_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="t" Target="../word/media/seal.png"/></Relationships>"#;
 
-        let all_parts = list_figures_across_parts(&[
-            ("word/document.xml", &doc, Some(doc_rels)),
-            ("word/header1.xml", &hdr_xml, Some(hdr_rels)),
-            ("word/footer1.xml", &ftr_xml, Some(ftr_rels)),
-        ])
-        .unwrap();
+        let doc_figs = list_figures_for_part("word/document.xml", &doc, Some(doc_rels)).unwrap();
+        let hdr_figs = list_figures_for_part("word/header1.xml", &hdr_xml, Some(hdr_rels)).unwrap();
+        let ftr_figs = list_figures_for_part("word/footer1.xml", &ftr_xml, Some(ftr_rels)).unwrap();
 
-        assert_eq!(all_parts.len(), 3);
-        assert_eq!(all_parts[0].part_name, "word/document.xml");
-        assert_eq!(all_parts[0].global_index, 0);
-        assert_eq!(all_parts[1].part_name, "word/header1.xml");
+        assert_eq!(doc_figs.len() + hdr_figs.len() + ftr_figs.len(), 3);
+        assert_eq!(doc_figs.len(), 1);
         assert_eq!(
-            all_parts[1].figure.media_target.as_deref(),
+            doc_figs[0].media_target.as_deref(),
+            Some("word/media/image1.png")
+        );
+        assert_eq!(hdr_figs.len(), 1);
+        assert_eq!(
+            hdr_figs[0].media_target.as_deref(),
             Some("word/media/logo.png")
         );
-        assert_eq!(all_parts[2].part_name, "word/footer1.xml");
+        assert_eq!(ftr_figs.len(), 1);
         assert_eq!(
-            all_parts[2].figure.media_target.as_deref(),
+            ftr_figs[0].media_target.as_deref(),
             Some("word/media/seal.png")
         );
     }
 
     #[test]
     fn patch_figure_properties_edits_descr_title_resize_and_inline_anchor_with_zero_touch_noop() {
-        let svg_drawing = build_svg_drawing_xml(
+        let svg_drawing = build_svg_drawing_xml_with_wrap(
             Some("rId4"),
             "rId5",
             3_600_000, // 10 cm
@@ -4601,15 +4394,19 @@ mod tests {
             1,
             "Figure 1",
             None,
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
         );
         // Second figure with caption "Figure 10 | ..." to ensure prefix matching doesn't collide
-        let png_drawing = build_inline_drawing_xml(
+        let png_drawing = build_drawing_xml(
             "rId6",
             1_800_000,
             1_800_000,
             2,
             "Figure 10",
             Some("Existing & kept"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
         );
 
         let doc = format!(
@@ -4683,11 +4480,11 @@ mod tests {
         assert_eq!(doc1_noop, doc1);
 
         // 3) Convert inline -> anchor (square, right) + resize exceeding portrait margin (25 cm -> clamped to 5_731_510 EMU)
-        let (doc2, rep2) = patch_figure_props(
+        let (doc2, rep2) = patch_figure_properties(
             &doc1,
             Some(rels),
             &FigureSelector::Index(0),
-            &FigurePropsSpec {
+            &FigurePropsUpdate {
                 width_cm: Some(25.0),
                 wrap: Some(FigureWrapMode::Square),
                 h_align: Some(FigureHAlign::Right),
@@ -4835,11 +4632,27 @@ mod tests {
         png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
 
         // Wide figure (20 cm = 7_200_000 EMU > 5_731_510 EMU printable width) without descr
-        let wide_drawing =
-            build_inline_drawing_xml("rId1", 7_200_000, 3_600_000, 1, "WidePanel", None);
+        let wide_drawing = build_drawing_xml(
+            "rId1",
+            7_200_000,
+            3_600_000,
+            1,
+            "WidePanel",
+            None,
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
+        );
         // Normal figure (10 cm = 3_600_000 EMU) with empty whitespace descr
-        let ok_drawing =
-            build_inline_drawing_xml("rId1", 3_600_000, 1_800_000, 2, "NormalPanel", Some("   "));
+        let ok_drawing = build_drawing_xml(
+            "rId1",
+            3_600_000,
+            1_800_000,
+            2,
+            "NormalPanel",
+            Some("   "),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
+        );
 
         let doc = format!(
             concat!(
@@ -4856,16 +4669,16 @@ mod tests {
         );
         let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="media/panel.png"/></Relationships>"#;
 
-        // Legacy audit_figures_with_sources reports structured fields + FIGURE_MARGIN_OVERFLOW
-        let rep_legacy = audit_figures_with_sources(
+        // Basic FigureAuditOptions conversion reports structured fields + FIGURE_MARGIN_OVERFLOW
+        let rep_legacy = audit_figures_with_opts(
             &doc,
             Some(rels),
             None,
             None,
-            &FigureAuditOptions {
+            &FigureAuditExtendedOptions::from(&FigureAuditOptions {
                 min_dpi: 300.0,
                 require_opaque: false,
-            },
+            }),
             |_| Some(png_bytes.as_slice()),
             |b| format!("len:{}", b.len()),
         )
@@ -5063,8 +4876,15 @@ mod tests {
             r#"<w:sectPr><w:pgSz w:w="11906"/><w:sectPrChange w:id="5" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
             r#"</w:body></w:document>"#,
         );
-        let (out_change, idx_change) =
-            insert_figure_paragraph(doc_change, drawing, Some("Fig. 1"), None).unwrap();
+        let (out_change, idx_change) = insert_figure_paragraph_with_opts(
+            doc_change,
+            drawing,
+            Some("Fig. 1"),
+            None,
+            None,
+            &FigureInsertOptions::default(),
+        )
+        .unwrap();
         assert_eq!(idx_change, 1);
         verify_well_formed_xml(&out_change).unwrap();
         let draw_pos = out_change.find("<w:drawing>").unwrap();
@@ -5078,8 +4898,15 @@ mod tests {
             r#"<w:body><w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/></w:sectPr></w:pPr><w:r><w:t>Sec 1</w:t></w:r></w:p>"#,
             r#"<w:p><w:r><w:t>Sec 2</w:t></w:r></w:p></w:body></w:document>"#,
         );
-        let (out_inline, idx_inline) =
-            insert_figure_paragraph(doc_inline, drawing, None, None).unwrap();
+        let (out_inline, idx_inline) = insert_figure_paragraph_with_opts(
+            doc_inline,
+            drawing,
+            None,
+            None,
+            None,
+            &FigureInsertOptions::default(),
+        )
+        .unwrap();
         assert_eq!(idx_inline, 2);
         verify_well_formed_xml(&out_inline).unwrap();
         let parsed = DocumentIndex::parse(&out_inline).unwrap();

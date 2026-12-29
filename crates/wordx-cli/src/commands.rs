@@ -26,17 +26,18 @@ use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, BookmarkIssue,
     BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, FilteredStatsReport, LintIssue,
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
-    MergeReport, NoteKind, ParaSelector, ReviewError, RichMode, ScopeQuery, SecurityAuditReport,
-    StatsFilterOptions, StatsOptions, StatsView, TemplateFillOptions, TemplateFillReport,
-    TemplateInspectReport, TemplateValue, TextboxReplaceReport, TextboxSelector,
-    append_markdown_to_pkg_ext, audit_media_references, audit_package_security,
-    compute_document_stats, compute_document_stats_filtered, extract_inline_outline_lvl,
-    fill_templates_in_parts, find_duplicate_docpr_ids, infer_heading_level_from_name,
+    MergeReport, NoteKind, ParaSelector, PartValidationScan, ReviewError, RichMode, ScopeQuery,
+    SecurityAuditReport, StatsFilterOptions, StatsOptions, StatsView, TemplateFillOptions,
+    TemplateFillReport, TemplateInspectReport, TemplateValue, TextboxReplaceReport,
+    TextboxSelector, append_markdown_to_pkg_ext, audit_media_references_from_scans,
+    audit_package_security_from_scans, compute_document_stats, compute_document_stats_filtered,
+    extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids_from_scans,
+    find_non_hyperlink_rel_error, infer_heading_level_from_name,
     inspect_templates_in_parts_with_opts, lint_font_table_parts, lint_submission_package_parts,
-    list_notes, list_textboxes, merge_packages, parse_comments, parse_comments_full,
-    parse_styles_heading_levels, read_textbox, replace_textbox_text, resolve_paragraph,
-    resolve_rel_target, resolve_section_para_range, source_part_for_rels, sync_app_xml_stats,
-    validate_bookmarks, validate_hyperlinks,
+    lint_word_windows_refusal_from_scans, list_notes, list_textboxes, merge_packages,
+    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
+    replace_textbox_text, resolve_paragraph, resolve_rel_target, resolve_section_para_range,
+    source_part_for_rels, sync_app_xml_stats, validate_hyperlinks, validate_hyperlinks_from_scan,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ParagraphSpan, decode_attr_lossy, ensure_track_revisions,
@@ -408,56 +409,61 @@ fn commit_package_with_bridge(
         }
     }
 
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    if let Err(e) = check_xml_well_formed(&doc_xml) {
-        return Err(format!(
-            "pre-write gate blocked save: word/document.xml: {e}"
-        ));
-    }
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    if !idx.ignorable_ok {
-        return Err(format!(
-            "pre-write gate blocked save: missing mc:Ignorable namespaces {:?}",
-            idx.missing_ignorable_prefixes
-        ));
-    }
-    let cite_rep = validate_citations(&doc_xml, &idx);
-    let zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
-    if !zotero_track_changes_hazards.is_empty() {
-        eprintln!(
-            "[wordx WARNING] {} Zotero citation field(s) nested inside Track Changes (<w:ins>/<w:del>); Zotero may fail to refresh.",
-            zotero_track_changes_hazards.len()
-        );
-    }
-    if !cite_rep.is_ok() {
-        return Err(format!(
-            "pre-write gate blocked save: {} corrupted citation field(s) (first: {})",
-            cite_rep.errors.len(),
-            cite_rep.errors[0].message
-        ));
+    let modified_parts: Vec<String> = pkg
+        .modified_part_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let doc_xml_modified = modified_parts.iter().any(|p| p == "word/document.xml");
+    let doc_rels_modified = modified_parts
+        .iter()
+        .any(|p| p == "word/_rels/document.xml.rels");
+
+    let mut doc_hyperlink_rids: Option<Vec<String>> = None;
+    if doc_xml_modified {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let collect_hlinks = pkg.has_part("word/_rels/document.xml.rels");
+        let (idx, hlink_rids) =
+            parse_part_index_strict_counted("word/document.xml", &doc_xml, collect_hlinks)
+                .map_err(|e| format!("pre-write gate blocked save: word/document.xml: {e}"))?;
+        if !idx.ignorable_ok {
+            return Err(format!(
+                "pre-write gate blocked save: missing mc:Ignorable namespaces {:?}",
+                idx.missing_ignorable_prefixes
+            ));
+        }
+        let cite_rep = validate_citations(&doc_xml, &idx);
+        let zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
+        if !zotero_track_changes_hazards.is_empty() {
+            eprintln!(
+                "[wordx WARNING] {} Zotero citation field(s) nested inside Track Changes (<w:ins>/<w:del>); Zotero may fail to refresh.",
+                zotero_track_changes_hazards.len()
+            );
+        }
+        if !cite_rep.is_ok() {
+            return Err(format!(
+                "pre-write gate blocked save: {} corrupted citation field(s) (first: {})",
+                cite_rep.errors.len(),
+                cite_rep.errors[0].message
+            ));
+        }
+        doc_hyperlink_rids = Some(hlink_rids);
     }
 
-    let mut check_doc_hyperlinks = false;
-    for part in pkg.modified_part_names() {
+    for part in &modified_parts {
+        let part = part.as_str();
         if part == "word/document.xml" {
-            check_doc_hyperlinks = true;
             continue;
-        }
-        if part == "word/_rels/document.xml.rels" {
-            check_doc_hyperlinks = true;
         }
         if part.ends_with(".xml") || part.ends_with(".rels") {
             let xml = pkg
                 .read_part_string(part)
                 .map_err(|e| format!("pre-write gate blocked save: {part}: {e}"))?;
-            if let Err(e) = check_xml_well_formed(&xml) {
-                return Err(format!("pre-write gate blocked save: {part}: {e}"));
-            }
             if part.ends_with(".xml") {
                 if part == "word/footnotes.xml" || part == "word/endnotes.xml" {
-                    let p_idx = DocumentIndex::parse(&xml)
+                    let (p_idx, _) = parse_part_index_strict_counted(part, &xml, false)
                         .map_err(|e| format!("pre-write gate blocked save: {part}: {e}"))?;
                     if !p_idx.ignorable_ok {
                         return Err(format!(
@@ -477,7 +483,7 @@ fn commit_package_with_bridge(
                     || part.starts_with("word/footer")
                     || part == "word/comments.xml"
                 {
-                    let p_idx = DocumentIndex::parse(&xml)
+                    let (p_idx, _) = parse_part_index_strict_counted(part, &xml, false)
                         .map_err(|e| format!("pre-write gate blocked save: {part}: {e}"))?;
                     if !p_idx.ignorable_ok {
                         return Err(format!(
@@ -486,6 +492,9 @@ fn commit_package_with_bridge(
                         ));
                     }
                 } else {
+                    if let Err(e) = check_xml_well_formed(&xml) {
+                        return Err(format!("pre-write gate blocked save: {part}: {e}"));
+                    }
                     if let Err(e) = check_root_mc_ignorable(&xml) {
                         return Err(format!("pre-write gate blocked save: {part}: {e}"));
                     }
@@ -510,6 +519,9 @@ fn commit_package_with_bridge(
                     }
                 }
             } else {
+                if let Err(e) = check_xml_well_formed(&xml) {
+                    return Err(format!("pre-write gate blocked save: {part}: {e}"));
+                }
                 let mut rel_errors = Vec::new();
                 validate_rels_targets(part, &xml, &mut rel_errors);
                 if !rel_errors.is_empty() {
@@ -522,18 +534,30 @@ fn commit_package_with_bridge(
         }
     }
 
-    if check_doc_hyperlinks && pkg.has_part("word/_rels/document.xml.rels") {
+    if (doc_xml_modified || doc_rels_modified) && pkg.has_part("word/_rels/document.xml.rels") {
         let rels_xml = pkg
             .read_part_string("word/_rels/document.xml.rels")
             .map_err(|e| {
                 format!("pre-write gate blocked save: word/_rels/document.xml.rels: {e}")
             })?;
-        for broken in validate_hyperlinks(&doc_xml, &rels_xml) {
-            if broken.reason.contains("non-hyperlink Type") {
+        if let Some(ref hlink_rids) = doc_hyperlink_rids {
+            if let Some(reason) = find_non_hyperlink_rel_error(hlink_rids, &rels_xml) {
                 return Err(format!(
-                    "pre-write gate blocked save: word/document.xml: {}",
-                    broken.reason
+                    "pre-write gate blocked save: word/document.xml: {reason}"
                 ));
+            }
+        } else {
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            record_part_xml_parse("word/document.xml");
+            for broken in validate_hyperlinks(&doc_xml, &rels_xml) {
+                if broken.reason.contains("non-hyperlink Type") {
+                    return Err(format!(
+                        "pre-write gate blocked save: word/document.xml: {}",
+                        broken.reason
+                    ));
+                }
             }
         }
     }
@@ -3750,25 +3774,6 @@ pub fn rels_part_for_source(part_name: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RevTextScope {
-    Del,
-    Ins,
-}
-
-struct TcCheckState {
-    tbl_depth: usize,
-    has_p: bool,
-    last_block_is_tbl: bool,
-}
-
-#[derive(Default)]
-struct InvariantScope {
-    rev_stack: Vec<RevTextScope>,
-    fld_depth: usize,
-    tc_stack: Vec<TcCheckState>,
-}
-
 fn check_media_magic(part: &str, prefix: &[u8]) -> Option<String> {
     let base = part.rsplit('/').next().unwrap_or(part);
     let (_, ext) = base.rsplit_once('.')?;
@@ -3818,270 +3823,6 @@ fn check_media_magic(part: &str, prefix: &[u8]) -> Option<String> {
         Some(format!(
             "[MEDIA-MAGIC] {part}: file header does not match .{ext_lower} signature"
         ))
-    }
-}
-
-fn check_fld_char(
-    part_name: &str,
-    e: &quick_xml::events::BytesStart<'_>,
-    scope: &mut InvariantScope,
-    errors: &mut Vec<String>,
-) {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == "w:fldCharType" || attr.key.local_name().as_ref() == "fldCharType" {
-            let val = decode_attr_lossy(&attr);
-            match val.as_str() {
-                "begin" => scope.fld_depth += 1,
-                "separate" if scope.fld_depth == 0 => errors.push(format!(
-                    "[FLD-UNBALANCED] {part_name}: <w:fldChar w:fldCharType=\"separate\"/> without matching begin"
-                )),
-                "end" => {
-                    if scope.fld_depth == 0 {
-                        errors.push(format!(
-                            "[FLD-UNBALANCED] {part_name}: <w:fldChar w:fldCharType=\"end\"/> without matching begin"
-                        ));
-                    } else {
-                        scope.fld_depth -= 1;
-                    }
-                }
-                _ => {}
-            }
-            break;
-        }
-    }
-}
-
-fn validate_para_ids_and_doc_invariants(
-    part_name: &str,
-    xml: &str,
-    check_rels_and_rev_ids: Option<(&str, &std::collections::HashSet<String>)>,
-    errors: &mut Vec<String>,
-) {
-    let mut reader = Reader::from_str(xml);
-    let mut seen_rev_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut fallback_depth = 0usize;
-    let mut scopes = vec![InvariantScope::default()];
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                check_element_attrs(
-                    part_name,
-                    e,
-                    check_rels_and_rev_ids,
-                    &mut seen_rev_ids,
-                    errors,
-                );
-                if matches!(
-                    qn.as_ref(),
-                    "w:txbxContent" | "w:footnote" | "w:endnote" | "w:comment"
-                ) {
-                    scopes.push(InvariantScope::default());
-                    continue;
-                }
-                if let Some(scope) = scopes.last_mut() {
-                    match qn.as_ref() {
-                        "w:tc" => scope.tc_stack.push(TcCheckState {
-                            tbl_depth: 0,
-                            has_p: false,
-                            last_block_is_tbl: false,
-                        }),
-                        "w:tbl" => {
-                            if let Some(tc) = scope.tc_stack.last_mut() {
-                                if tc.tbl_depth == 0 {
-                                    tc.last_block_is_tbl = true;
-                                }
-                                tc.tbl_depth += 1;
-                            }
-                        }
-                        "w:p" => {
-                            if let Some(tc) = scope.tc_stack.last_mut() {
-                                if tc.tbl_depth == 0 {
-                                    tc.has_p = true;
-                                    tc.last_block_is_tbl = false;
-                                }
-                            }
-                        }
-                        "w:del" => scope.rev_stack.push(RevTextScope::Del),
-                        "w:ins" | "w:moveFrom" | "w:moveTo" => {
-                            scope.rev_stack.push(RevTextScope::Ins)
-                        }
-                        "w:t" if scope.rev_stack.contains(&RevTextScope::Del) => {
-                            errors.push(format!(
-                                "[STRUCT-DELTEXT] {part_name}: <w:t> inside <w:del> (must use <w:delText>)"
-                            ));
-                        }
-                        "w:delText" if !scope.rev_stack.contains(&RevTextScope::Del) => {
-                            errors.push(format!(
-                                "[STRUCT-DELTEXT] {part_name}: <w:delText> outside <w:del>"
-                            ));
-                        }
-                        "w:fldChar" => check_fld_char(part_name, e, scope, errors),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 {
-                    continue;
-                }
-                check_element_attrs(
-                    part_name,
-                    e,
-                    check_rels_and_rev_ids,
-                    &mut seen_rev_ids,
-                    errors,
-                );
-                let qn = e.name();
-                if let Some(scope) = scopes.last_mut() {
-                    match qn.as_ref() {
-                        "w:tc" => errors.push(format!(
-                            "[STRUCT-TC-NO-P] {part_name}: empty <w:tc/> missing required trailing <w:p>"
-                        )),
-                        "w:tbl" => {
-                            if let Some(tc) = scope.tc_stack.last_mut() {
-                                if tc.tbl_depth == 0 {
-                                    tc.last_block_is_tbl = true;
-                                }
-                            }
-                        }
-                        "w:p" => {
-                            if let Some(tc) = scope.tc_stack.last_mut() {
-                                if tc.tbl_depth == 0 {
-                                    tc.has_p = true;
-                                    tc.last_block_is_tbl = false;
-                                }
-                            }
-                        }
-                        "w:t" if scope.rev_stack.contains(&RevTextScope::Del) => {
-                            errors.push(format!(
-                                "[STRUCT-DELTEXT] {part_name}: <w:t/> inside <w:del> (must use <w:delText>)"
-                            ));
-                        }
-                        "w:delText" if !scope.rev_stack.contains(&RevTextScope::Del) => {
-                            errors.push(format!(
-                                "[STRUCT-DELTEXT] {part_name}: <w:delText/> outside <w:del>"
-                            ));
-                        }
-                        "w:fldChar" => check_fld_char(part_name, e, scope, errors),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if matches!(
-                    qn.as_ref(),
-                    "w:txbxContent" | "w:footnote" | "w:endnote" | "w:comment"
-                ) {
-                    if scopes.len() > 1 {
-                        if let Some(finished) = scopes.pop() {
-                            if finished.fld_depth > 0 {
-                                let label = match qn.as_ref() {
-                                    "w:txbxContent" => " in text box",
-                                    "w:footnote" => " in footnote",
-                                    "w:endnote" => " in endnote",
-                                    "w:comment" => " in comment",
-                                    _ => "",
-                                };
-                                errors.push(format!(
-                                    "[FLD-UNBALANCED] {part_name}: {} unclosed <w:fldChar w:fldCharType=\"begin\"/>{label}",
-                                    finished.fld_depth
-                                ));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let Some(scope) = scopes.last_mut() {
-                    match qn.as_ref() {
-                        "w:tc" => {
-                            if let Some(tc) = scope.tc_stack.pop() {
-                                if !tc.has_p || tc.last_block_is_tbl {
-                                    errors.push(format!(
-                                        "[STRUCT-TC-NO-P] {part_name}: <w:tc> must end with a <w:p> paragraph"
-                                    ));
-                                }
-                            }
-                        }
-                        "w:tbl" => {
-                            if let Some(tc) = scope.tc_stack.last_mut() {
-                                tc.tbl_depth = tc.tbl_depth.saturating_sub(1);
-                            }
-                        }
-                        "w:del" | "w:moveFrom" | "w:ins" | "w:moveTo" => {
-                            let _ = scope.rev_stack.pop();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Err(_) => break,
-            _ => {}
-        }
-    }
-
-    if let Some(root) = scopes.first() {
-        if root.fld_depth > 0 {
-            errors.push(format!(
-                "[FLD-UNBALANCED] {part_name}: {} unclosed <w:fldChar w:fldCharType=\"begin\"/>",
-                root.fld_depth
-            ));
-        }
-    }
-}
-
-fn check_element_attrs(
-    part_name: &str,
-    e: &quick_xml::events::BytesStart<'_>,
-    rel_ids: Option<(&str, &std::collections::HashSet<String>)>,
-    seen_rev_ids: &mut std::collections::HashSet<String>,
-    errors: &mut Vec<String>,
-) {
-    let qn = e.name();
-    let is_rev = qn.as_ref() == "w:ins" || qn.as_ref() == "w:del";
-
-    for attr in e.attributes().flatten() {
-        let key = attr.key.as_ref();
-        let val = decode_attr_lossy(&attr);
-
-        if key == "w14:paraId" || attr.key.local_name().as_ref() == "paraId" {
-            match u32::from_str_radix(val.trim(), 16) {
-                Ok(n) if n > 0 && n < 0x8000_0000 => {}
-                Ok(_) => errors.push(format!(
-                    "{part_name}: invalid w14:paraId='{val}' (must be in 00000001..7FFFFFFF)"
-                )),
-                Err(_) => errors.push(format!("{part_name}: non-hex w14:paraId='{val}'")),
-            }
-        }
-
-        if is_rev && key == "w:id" && !seen_rev_ids.insert(val.clone()) {
-            errors.push(format!("{part_name}: duplicate revision w:id='{val}'"));
-        }
-
-        if let Some((rels_part, rels)) = rel_ids {
-            if matches!(key, "r:id" | "r:embed" | "r:link") && !rels.contains(val.as_str()) {
-                errors.push(format!(
-                    "{part_name}: missing relationship Id '{val}' in {rels_part}"
-                ));
-            }
-        }
     }
 }
 
@@ -4151,6 +3892,34 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
 thread_local! {
     static CHECK_SINGLE_DOCX_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHECK_SINGLE_DOC_INDEX_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PART_XML_PARSE_COUNTS: std::cell::RefCell<BTreeMap<String, usize>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn record_part_xml_parse(_part_name: &str) {
+    #[cfg(test)]
+    PART_XML_PARSE_COUNTS.with(|m| {
+        *m.borrow_mut().entry(_part_name.to_string()).or_insert(0) += 1;
+    });
+}
+
+fn scan_part_counted(part_name: &str, xml: &str) -> PartValidationScan {
+    record_part_xml_parse(part_name);
+    PartValidationScan::scan(part_name, xml)
+}
+
+fn parse_part_index_counted(part_name: &str, xml: &str) -> Result<DocumentIndex, String> {
+    record_part_xml_parse(part_name);
+    DocumentIndex::parse(xml).map_err(|e| e.to_string())
+}
+
+fn parse_part_index_strict_counted(
+    part_name: &str,
+    xml: &str,
+    collect_hyperlink_rids: bool,
+) -> Result<(DocumentIndex, Vec<String>), String> {
+    record_part_xml_parse(part_name);
+    DocumentIndex::parse_strict(xml, collect_hyperlink_rids).map_err(|e| e.to_string())
 }
 
 pub(crate) fn open_docx_counted(path: &Path) -> Result<DocxPackage, String> {
@@ -4162,6 +3931,7 @@ pub(crate) fn open_docx_counted(path: &Path) -> Result<DocxPackage, String> {
 pub(crate) fn parse_doc_index_counted(doc_xml: &str) -> Result<DocumentIndex, String> {
     #[cfg(test)]
     CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(c.get() + 1));
+    record_part_xml_parse("word/document.xml");
     DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())
 }
 
@@ -4169,6 +3939,7 @@ pub(crate) fn parse_doc_index_counted(doc_xml: &str) -> Result<DocumentIndex, St
 pub(crate) fn reset_counted_io() {
     CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.set(0));
     CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(0));
+    PART_XML_PARSE_COUNTS.with(|m| m.borrow_mut().clear());
 }
 
 #[cfg(test)]
@@ -4176,6 +3947,11 @@ pub(crate) fn counted_io_counts() -> (usize, usize) {
     let opens = CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.get());
     let indexes = CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.get());
     (opens, indexes)
+}
+
+#[cfg(test)]
+pub(crate) fn part_xml_parse_count(part_name: &str) -> usize {
+    PART_XML_PARSE_COUNTS.with(|m| m.borrow().get(part_name).copied().unwrap_or(0))
 }
 
 fn is_core_validate_part(part_name: &str) -> bool {
@@ -4360,11 +4136,23 @@ fn build_validate_report_core(
 
     let mut part_errors = Vec::new();
 
+    // Single streaming validation scan per XML part.
+    let doc_scan = scan_part_counted("word/document.xml", doc_xml);
+    let mut scanned_xml_parts: BTreeMap<String, PartValidationScan> = BTreeMap::new();
+    for (name, xml) in &decoded_parts {
+        if name.ends_with(".xml") {
+            scanned_xml_parts.insert(name.clone(), scan_part_counted(name, xml));
+        }
+    }
+
     if !pkg.has_part("[Content_Types].xml") {
         part_errors.push("missing [Content_Types].xml".to_string());
     } else if let Some(ct_xml) = decoded_parts.get("[Content_Types].xml") {
-        if let Err(e) = check_xml_well_formed(ct_xml) {
-            part_errors.push(format!("[Content_Types].xml: XML error: {e}"));
+        if let Some(err) = scanned_xml_parts
+            .get("[Content_Types].xml")
+            .and_then(|s| s.well_formed_error.as_deref())
+        {
+            part_errors.push(format!("[Content_Types].xml: XML error: {err}"));
         } else {
             validate_content_types(ct_xml, &pkg, &mut part_errors);
         }
@@ -4386,12 +4174,12 @@ fn build_validate_report_core(
     };
 
     let mut broken_hyperlinks = if let Some(rels_xml) = doc_rels_xml {
-        validate_hyperlinks(doc_xml, rels_xml)
+        validate_hyperlinks_from_scan(&doc_scan, rels_xml)
     } else {
         Vec::new()
     };
 
-    let mut bookmark_errors = validate_bookmarks(doc_xml);
+    let mut bookmark_errors = doc_scan.bookmark_issues.clone();
 
     let declared_rels = match doc_rels_xml {
         Some(rels_xml) => {
@@ -4410,13 +4198,12 @@ fn build_validate_report_core(
         None => None,
     };
 
-    if let Err(e) = check_xml_well_formed(doc_xml) {
+    if let Some(ref e) = doc_scan.well_formed_error {
         part_errors.push(format!("word/document.xml: XML error: {e}"));
     }
     let empty_rels = std::collections::HashSet::new();
-    validate_para_ids_and_doc_invariants(
+    doc_scan.evaluate_doc_invariants(
         "word/document.xml",
-        doc_xml,
         Some((
             "word/_rels/document.xml.rels",
             declared_rels.as_ref().unwrap_or(&empty_rels),
@@ -4424,7 +4211,7 @@ fn build_validate_report_core(
         &mut part_errors,
     );
 
-    let mut story_parts_for_refusal_check: Vec<(&str, &str)> = Vec::new();
+    let mut story_scans_for_refusal_check: Vec<(&str, &PartValidationScan)> = Vec::new();
 
     for part_name in &part_names {
         let is_indexable = (part_name.starts_with("word/header")
@@ -4450,10 +4237,11 @@ fn build_validate_report_core(
         );
         if is_indexable {
             if let Some(xml) = decoded_parts.get(part_name) {
-                if let Err(e) = check_xml_well_formed(xml) {
-                    part_errors.push(format!("{part_name}: XML error: {e}"));
+                let scan = scanned_xml_parts.get(part_name);
+                if let Some(err) = scan.and_then(|s| s.well_formed_error.as_deref()) {
+                    part_errors.push(format!("{part_name}: XML error: {err}"));
                 }
-                match DocumentIndex::parse(xml) {
+                match parse_part_index_counted(part_name, xml) {
                     Ok(p_idx) => {
                         if !p_idx.ignorable_ok {
                             part_errors.push(format!(
@@ -4466,26 +4254,31 @@ fn build_validate_report_core(
                         let part_rels_ids = part_rels_xml
                             .and_then(|rxml| parse_declared_rel_ids(rxml).ok())
                             .unwrap_or_default();
-                        validate_para_ids_and_doc_invariants(
-                            part_name,
-                            xml,
-                            Some((rels_part.as_str(), &part_rels_ids)),
-                            &mut part_errors,
-                        );
+                        if let Some(scan) = scan {
+                            scan.evaluate_doc_invariants(
+                                part_name,
+                                Some((rels_part.as_str(), &part_rels_ids)),
+                                &mut part_errors,
+                            );
+                        }
                         if part_name != "word/comments.xml" {
-                            story_parts_for_refusal_check.push((part_name.as_str(), xml.as_str()));
-                            for mut h in validate_hyperlinks(xml, part_rels_xml.unwrap_or("")) {
-                                if h.reason.contains("word/_rels/document.xml.rels") {
-                                    h.reason = h
-                                        .reason
-                                        .replace("word/_rels/document.xml.rels", &rels_part);
+                            if let Some(scan) = scan {
+                                story_scans_for_refusal_check.push((part_name.as_str(), scan));
+                                for mut h in
+                                    validate_hyperlinks_from_scan(scan, part_rels_xml.unwrap_or(""))
+                                {
+                                    if h.reason.contains("word/_rels/document.xml.rels") {
+                                        h.reason = h
+                                            .reason
+                                            .replace("word/_rels/document.xml.rels", &rels_part);
+                                    }
+                                    h.reason = format!("{part_name}: {}", h.reason);
+                                    broken_hyperlinks.push(h);
                                 }
-                                h.reason = format!("{part_name}: {}", h.reason);
-                                broken_hyperlinks.push(h);
-                            }
-                            for mut b in validate_bookmarks(xml) {
-                                b.message = format!("{part_name}: {}", b.message);
-                                bookmark_errors.push(b);
+                                for mut b in scan.bookmark_issues.clone() {
+                                    b.message = format!("{part_name}: {}", b.message);
+                                    bookmark_errors.push(b);
+                                }
                             }
                             if matches!(
                                 part_name.as_str(),
@@ -4518,18 +4311,27 @@ fn build_validate_report_core(
             }
         } else if is_other_xml || is_extra_rels {
             if let Some(xml) = decoded_parts.get(part_name) {
-                if let Err(e) = check_xml_well_formed(xml) {
-                    part_errors.push(format!("{part_name}: XML error: {e}"));
-                } else if is_extra_rels {
-                    validate_rels_targets(part_name, xml, &mut part_errors);
-                } else {
-                    if let Err(e) = check_root_mc_ignorable(xml) {
-                        part_errors.push(format!("{part_name}: {e}"));
+                if is_extra_rels {
+                    if let Err(e) = check_xml_well_formed(xml) {
+                        part_errors.push(format!("{part_name}: XML error: {e}"));
+                    } else {
+                        validate_rels_targets(part_name, xml, &mut part_errors);
                     }
-                    if part_name == "docProps/core.xml" {
-                        validate_core_properties_xml(xml, &mut part_errors);
-                    } else if part_name == "docProps/app.xml" {
-                        validate_app_properties_xml(xml, &mut part_errors);
+                } else if let Some(scan) = scanned_xml_parts.get(part_name) {
+                    if let Some(ref e) = scan.well_formed_error {
+                        part_errors.push(format!("{part_name}: XML error: {e}"));
+                    } else {
+                        if !scan.missing_root_ignorable.is_empty() {
+                            part_errors.push(format!(
+                                "{part_name}: missing mc:Ignorable namespaces {:?}",
+                                scan.missing_root_ignorable
+                            ));
+                        }
+                        if part_name == "docProps/core.xml" {
+                            validate_core_properties_xml(xml, &mut part_errors);
+                        } else if part_name == "docProps/app.xml" {
+                            validate_app_properties_xml(xml, &mut part_errors);
+                        }
                     }
                 }
             } else if let Some(err) = decode_errors.get(part_name) {
@@ -4537,13 +4339,14 @@ fn build_validate_report_core(
             }
         } else if part_name != "[Content_Types].xml" && part_name != "word/_rels/document.xml.rels"
         {
-            if let Some(xml) = decoded_parts.get(part_name) {
-                if part_name.ends_with(".xml") {
-                    if let Err(e) = check_xml_well_formed(xml) {
-                        part_errors.push(format!("{part_name}: XML error: {e}"));
-                    } else if let Err(e) = check_root_mc_ignorable(xml) {
-                        part_errors.push(format!("{part_name}: {e}"));
-                    }
+            if let Some(scan) = scanned_xml_parts.get(part_name) {
+                if let Some(ref e) = scan.well_formed_error {
+                    part_errors.push(format!("{part_name}: XML error: {e}"));
+                } else if !scan.missing_root_ignorable.is_empty() {
+                    part_errors.push(format!(
+                        "{part_name}: missing mc:Ignorable namespaces {:?}",
+                        scan.missing_root_ignorable
+                    ));
                 }
             } else if let Some(err) = decode_errors.get(part_name) {
                 part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
@@ -4551,13 +4354,13 @@ fn build_validate_report_core(
         }
     }
 
-    for issue in wordx_review::lint::lint_word_windows_refusal_parts(
+    for issue in lint_word_windows_refusal_from_scans(
         &part_names,
-        doc_xml,
-        decoded_parts.get("word/settings.xml").map(String::as_str),
-        decoded_parts.get("word/numbering.xml").map(String::as_str),
+        &doc_scan,
+        scanned_xml_parts.get("word/settings.xml"),
+        scanned_xml_parts.get("word/numbering.xml"),
         decoded_parts.get("docProps/custom.xml").map(String::as_str),
-        &story_parts_for_refusal_check,
+        &story_scans_for_refusal_check,
         true,
     ) {
         let loc = issue
@@ -4583,8 +4386,8 @@ fn build_validate_report_core(
         ));
     }
 
-    let mut docpr_refs: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml)];
-    for (part, xml) in &decoded_parts {
+    let mut docpr_scans: Vec<(&str, &PartValidationScan)> = vec![("word/document.xml", &doc_scan)];
+    for (part, scan) in &scanned_xml_parts {
         let is_docpr_part = ((part.starts_with("word/header") || part.starts_with("word/footer"))
             && part.ends_with(".xml"))
             || matches!(
@@ -4592,10 +4395,10 @@ fn build_validate_report_core(
                 "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
             );
         if is_docpr_part {
-            docpr_refs.push((part.as_str(), xml.as_str()));
+            docpr_scans.push((part.as_str(), scan));
         }
     }
-    let duplicate_docpr_ids = match find_duplicate_docpr_ids(&docpr_refs) {
+    let duplicate_docpr_ids = match find_duplicate_docpr_ids_from_scans(&docpr_scans) {
         Ok(dups) => {
             for d in &dups {
                 part_errors.push(format!(
@@ -4608,17 +4411,20 @@ fn build_validate_report_core(
         Err(_) => Vec::new(),
     };
 
-    let mut xml_refs_all: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml)];
-    let mut xml_refs_no_ct: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml)];
+    let mut xml_scans_all: Vec<(&str, &PartValidationScan)> =
+        vec![("word/document.xml", &doc_scan)];
+    let mut xml_scans_no_ct: Vec<(&str, &PartValidationScan)> =
+        vec![("word/document.xml", &doc_scan)];
     let mut rels_refs: Vec<(&str, &str)> = Vec::new();
     for (name, xml) in &decoded_parts {
         if name.ends_with(".rels") {
             rels_refs.push((name.as_str(), xml.as_str()));
-        } else if name.ends_with(".xml") {
-            xml_refs_all.push((name.as_str(), xml.as_str()));
-            if name != "[Content_Types].xml" {
-                xml_refs_no_ct.push((name.as_str(), xml.as_str()));
-            }
+        }
+    }
+    for (name, scan) in &scanned_xml_parts {
+        xml_scans_all.push((name.as_str(), scan));
+        if name != "[Content_Types].xml" {
+            xml_scans_no_ct.push((name.as_str(), scan));
         }
     }
 
@@ -4652,9 +4458,9 @@ fn build_validate_report_core(
             Err(e) => part_errors.push(format!("[MEDIA-MAGIC] failed reading media headers: {e}")),
         }
     }
-    let (unused_media_parts, unused_media_bytes) = match audit_media_references(
+    let (unused_media_parts, unused_media_bytes) = match audit_media_references_from_scans(
         &media_parts,
-        &xml_refs_no_ct,
+        &xml_scans_no_ct,
         &rels_refs,
     ) {
         Ok(audit) => {
@@ -4675,7 +4481,7 @@ fn build_validate_report_core(
         Err(_) => (Vec::new(), 0),
     };
     let unused_media_count = unused_media_parts.len();
-    let security_audit = audit_package_security(&part_names, &xml_refs_all, &rels_refs)
+    let security_audit = audit_package_security_from_scans(&part_names, &xml_scans_all, &rels_refs)
         .map_err(|e| e.to_string())?;
     if security_audit.ole_embeddings > 0 {
         let ole_parts: Vec<String> = security_audit
@@ -7187,6 +6993,181 @@ pub fn cmd_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_pass_validation_and_dirty_part_commit_parse_counts() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_parse_count_regression");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("manuscript.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+  <Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+</Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+</Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    <w:p w14:paraId="00000001">
+      <w:bookmarkStart w:id="1" w:name="sec1"/>
+      <w:hyperlink r:id="rIdH1"><w:r><w:t>Example</w:t></w:r></w:hyperlink>
+      <w:bookmarkEnd w:id="1"/>
+    </w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>"#,
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:r><w:t>Running Header</w:t></w:r></w:p>
+</w:hdr>"#,
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1"><w:p><w:r><w:t>Note 1</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#,
+        );
+        pkg.set_part_string(
+            "docProps/core.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:title>Initial Title</dc:title>
+</cp:coreProperties>"#,
+        );
+        pkg.save_atomic(
+            &doc_path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // 1. CLI validation via build_validate_report_from_pkg: <= 2 parses of word/document.xml
+        //    and <= 2 parses per secondary story part.
+        let opened = DocxPackage::open(&doc_path).unwrap();
+        reset_counted_io();
+        let artifacts = build_validate_report_from_pkg(&opened).unwrap();
+        assert!(
+            artifacts.report.ok,
+            "unexpected validation errors: {:?}",
+            artifacts.report.part_errors
+        );
+        assert_eq!(part_xml_parse_count("word/document.xml"), 2);
+        assert_eq!(part_xml_parse_count("word/header1.xml"), 2);
+        assert_eq!(part_xml_parse_count("word/footnotes.xml"), 2);
+
+        // 2. MCP cached validation via build_validate_report_from_cached: 1 parse of word/document.xml.
+        reset_counted_io();
+        let cached_rep =
+            build_validate_report_from_cached(&opened, &artifacts.doc_xml, &artifacts.idx).unwrap();
+        assert!(cached_rep.ok);
+        assert_eq!(part_xml_parse_count("word/document.xml"), 1);
+
+        let commit_opts = CommitOptions {
+            session_backup: false,
+            dry_run: false,
+            diff: false,
+            word_sync: false,
+            expected_sha256: None,
+        };
+
+        // 3. Metadata-only commit: 0 parses of word/document.xml.
+        let mut meta_pkg = DocxPackage::open(&doc_path).unwrap();
+        meta_pkg.set_part_string(
+            "docProps/core.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:title>Updated Title</dc:title>
+</cp:coreProperties>"#,
+        );
+        reset_counted_io();
+        commit_package_with_bridge(
+            &mut meta_pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            commit_opts.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(part_xml_parse_count("word/document.xml"), 0);
+
+        // 4. Document body edit commit: 1 single parse of word/document.xml.
+        let mut doc_pkg = DocxPackage::open(&doc_path).unwrap();
+        let updated_doc = doc_pkg
+            .read_part_string("word/document.xml")
+            .unwrap()
+            .replace("Example", "Updated Example");
+        doc_pkg.set_part_string("word/document.xml", &updated_doc);
+        reset_counted_io();
+        commit_package_with_bridge(
+            &mut doc_pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            commit_opts.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(part_xml_parse_count("word/document.xml"), 1);
+
+        // 5. Footnotes-only edit commit: 0 parses of word/document.xml, 1 parse of word/footnotes.xml.
+        let mut note_pkg = DocxPackage::open(&doc_path).unwrap();
+        let updated_notes = note_pkg
+            .read_part_string("word/footnotes.xml")
+            .unwrap()
+            .replace("Note 1", "Note 1 revised");
+        note_pkg.set_part_string("word/footnotes.xml", &updated_notes);
+        reset_counted_io();
+        commit_package_with_bridge(
+            &mut note_pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            commit_opts,
+            None,
+        )
+        .unwrap();
+        assert_eq!(part_xml_parse_count("word/document.xml"), 0);
+        assert_eq!(part_xml_parse_count("word/footnotes.xml"), 1);
+    }
 
     #[test]
     fn validate_catches_bad_rels_mime_invalid_para_id_missing_rid_and_dup_rev_id() {

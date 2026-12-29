@@ -300,9 +300,10 @@ fn is_word_story_xml(norm_path: &str) -> bool {
         || file_name.starts_with("comments")
 }
 
-// Raw ZIP writer for staging field-safe temporary copies in a private TempDirGuard directory
-// (never mutates or overwrites user document targets, which go through wordx-pkg).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "raw ZIP writer for staging field-safe temporary copies in a private TempDirGuard directory"
+)]
 fn new_raw_zip_writer<W: Write + std::io::Seek>(inner: W) -> ZipWriter<W> {
     ZipWriter::new(inner)
 }

@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, PatchSet, RunBuilder, RunStyle, TableRowSpan,
-    extract_editable_clusters_with_opts, extract_para_style_template, parse_table_structure,
+    extract_editable_clusters_with_context, extract_para_style_template, parse_table_structure,
     verify_well_formed_xml,
 };
 
-use crate::track::{build_run_with_rpr_xml, emit_cluster_slice};
+use crate::ooxml_props::rpr_rank;
+use crate::rich::{InlineMarkupConfig, InlinePiece, parse_inline_markup_with_config};
+use crate::track::{build_run_with_rpr_xml, cluster_run_offsets, emit_cluster_slice};
 use crate::{ReviewError, TrackChangeBuilder};
 
 /// JSON-compatible value tree for template substitution via [`fill_templates_in_parts`].
@@ -314,7 +316,12 @@ pub fn inspect_templates_in_parts_with_opts(
         let mut open_sections: Vec<(String, usize, String)> = Vec::new();
 
         for p in &index.paragraphs {
-            let clusters = extract_editable_clusters_with_opts(xml, p.span, include_sdt)?;
+            let clusters = extract_editable_clusters_with_context(
+                xml,
+                p.span,
+                include_sdt,
+                index.incoming_complex_fields(p.span.start),
+            )?;
             for cluster in &clusters {
                 let (tokens, warns) = scan_cluster_tokens(&cluster.combined_text);
                 for w in warns {
@@ -426,211 +433,6 @@ pub fn inspect_templates_in_parts_with_opts(
         .collect();
 
     Ok(report)
-}
-
-#[derive(Debug, Clone)]
-enum RichPiece {
-    Text {
-        text: String,
-        bold: bool,
-        italic: bool,
-        vert_align: Option<&'static str>,
-    },
-    Math {
-        latex: String,
-        display: bool,
-    },
-}
-
-fn find_closing_unescaped(slice: &[char], delim: char) -> Option<usize> {
-    let mut i = 0;
-    while i < slice.len() {
-        if slice[i] == '\\' && i + 1 < slice.len() {
-            i += 2;
-            continue;
-        }
-        if slice[i] == delim {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_closing_double(slice: &[char], delim: char) -> Option<usize> {
-    let mut i = 0;
-    while i + 1 < slice.len() {
-        if slice[i] == '\\' && i + 1 < slice.len() {
-            i += 2;
-            continue;
-        }
-        if slice[i] == delim && slice[i + 1] == delim {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_template_rich_markup(input: &str) -> Vec<RichPiece> {
-    let mut pieces = Vec::new();
-    let mut plain = String::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-
-    let flush_plain = |plain: &mut String, pieces: &mut Vec<RichPiece>| {
-        if !plain.is_empty() {
-            pieces.push(RichPiece::Text {
-                text: std::mem::take(plain),
-                bold: false,
-                italic: false,
-                vert_align: None,
-            });
-        }
-    };
-
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '\\')
-        {
-            plain.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
-            if let Some(end_rel) = find_closing_double(&chars[i + 2..], '$') {
-                flush_plain(&mut plain, &mut pieces);
-                let latex: String = chars[i + 2..i + 2 + end_rel].iter().collect();
-                pieces.push(RichPiece::Math {
-                    latex,
-                    display: true,
-                });
-                i = i + 2 + end_rel + 2;
-                continue;
-            }
-        }
-        if c == '$' {
-            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '$') {
-                flush_plain(&mut plain, &mut pieces);
-                let latex: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-                pieces.push(RichPiece::Math {
-                    latex,
-                    display: false,
-                });
-                i = i + 1 + end_rel + 1;
-                continue;
-            }
-        }
-        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            if let Some(end_rel) = find_closing_double(&chars[i + 2..], '*') {
-                flush_plain(&mut plain, &mut pieces);
-                let inner: String = chars[i + 2..i + 2 + end_rel].iter().collect();
-                pieces.push(RichPiece::Text {
-                    text: inner,
-                    bold: true,
-                    italic: false,
-                    vert_align: None,
-                });
-                i = i + 2 + end_rel + 2;
-                continue;
-            }
-        }
-        if c == '*' {
-            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '*') {
-                flush_plain(&mut plain, &mut pieces);
-                let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-                pieces.push(RichPiece::Text {
-                    text: inner,
-                    bold: false,
-                    italic: true,
-                    vert_align: None,
-                });
-                i = i + 1 + end_rel + 1;
-                continue;
-            }
-        }
-        if c == '^' {
-            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '^') {
-                flush_plain(&mut plain, &mut pieces);
-                let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-                pieces.push(RichPiece::Text {
-                    text: inner,
-                    bold: false,
-                    italic: false,
-                    vert_align: Some("superscript"),
-                });
-                i = i + 1 + end_rel + 1;
-                continue;
-            }
-        }
-        if c == '~' {
-            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '~') {
-                flush_plain(&mut plain, &mut pieces);
-                let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-                pieces.push(RichPiece::Text {
-                    text: inner,
-                    bold: false,
-                    italic: false,
-                    vert_align: Some("subscript"),
-                });
-                i = i + 1 + end_rel + 1;
-                continue;
-            }
-        }
-        plain.push(c);
-        i += 1;
-    }
-
-    flush_plain(&mut plain, &mut pieces);
-    pieces
-}
-
-fn rpr_child_order(name: &str) -> usize {
-    const ORDER: &[&str] = &[
-        "w:rStyle",
-        "w:rFonts",
-        "w:b",
-        "w:bCs",
-        "w:i",
-        "w:iCs",
-        "w:caps",
-        "w:smallCaps",
-        "w:strike",
-        "w:dstrike",
-        "w:outline",
-        "w:shadow",
-        "w:emboss",
-        "w:imprint",
-        "w:noProof",
-        "w:snapToGrid",
-        "w:vanish",
-        "w:webHidden",
-        "w:color",
-        "w:spacing",
-        "w:w",
-        "w:kern",
-        "w:position",
-        "w:sz",
-        "w:szCs",
-        "w:highlight",
-        "w:u",
-        "w:effect",
-        "w:bdr",
-        "w:shd",
-        "w:fitText",
-        "w:vertAlign",
-        "w:rtl",
-        "w:cs",
-        "w:em",
-        "w:lang",
-        "w:eastAsianLayout",
-        "w:specVanish",
-        "w:oMath",
-    ];
-    if name == "w:rPrChange" {
-        return ORDER.len() + 1;
-    }
-    ORDER.iter().position(|&t| t == name).unwrap_or(ORDER.len())
 }
 
 fn scan_rpr_direct_children(
@@ -807,10 +609,10 @@ fn merge_rpr_with_inline(
             (raw.to_string(), raw_close_start)
         };
 
-    let insert_pos = |rank: usize| {
+    let insert_pos = |rank: u8| {
         children
             .iter()
-            .filter(|(n, _)| rpr_child_order(n) > rank)
+            .filter(|(n, _)| rpr_rank(n) > rank)
             .map(|(_, sp)| sp.start)
             .min()
             .unwrap_or(close_start)
@@ -818,20 +620,20 @@ fn merge_rpr_with_inline(
 
     let mut edits: Vec<(usize, usize, usize, String)> = Vec::new();
     if bold {
-        let pos_b = insert_pos(rpr_child_order("w:b"));
+        let pos_b = insert_pos(rpr_rank("w:b"));
         queue_on_off_rpr_edit(&out, &children, "w:b", pos_b, 0, &mut edits);
         let pos_bcs = if children.iter().any(|(n, _)| n == "w:b") {
-            insert_pos(rpr_child_order("w:bCs"))
+            insert_pos(rpr_rank("w:bCs"))
         } else {
             pos_b
         };
         queue_on_off_rpr_edit(&out, &children, "w:bCs", pos_bcs, 1, &mut edits);
     }
     if italic {
-        let pos_i = insert_pos(rpr_child_order("w:i"));
+        let pos_i = insert_pos(rpr_rank("w:i"));
         queue_on_off_rpr_edit(&out, &children, "w:i", pos_i, 2, &mut edits);
         let pos_ics = if children.iter().any(|(n, _)| n == "w:i") {
-            insert_pos(rpr_child_order("w:iCs"))
+            insert_pos(rpr_rank("w:iCs"))
         } else {
             pos_i
         };
@@ -849,8 +651,8 @@ fn merge_rpr_with_inline(
             }
         } else {
             edits.push((
-                insert_pos(rpr_child_order("w:vertAlign")),
-                insert_pos(rpr_child_order("w:vertAlign")),
+                insert_pos(rpr_rank("w:vertAlign")),
+                insert_pos(rpr_rank("w:vertAlign")),
                 4,
                 format!(r#"<w:vertAlign w:val="{va}"/>"#),
             ));
@@ -888,7 +690,7 @@ fn compile_template_replacement_xml(
         };
     }
 
-    let pieces = parse_template_rich_markup(value);
+    let pieces = parse_inline_markup_with_config(value, InlineMarkupConfig::TEMPLATE);
     let mut out = String::new();
     let mut buffered_runs = String::new();
 
@@ -908,16 +710,24 @@ fn compile_template_replacement_xml(
     };
 
     for piece in pieces {
-        match piece {
-            RichPiece::Text {
+        let (latex, display) = match piece {
+            InlinePiece::Run {
                 text,
                 bold,
                 italic,
-                vert_align,
+                sup,
+                sub,
             } => {
                 if text.is_empty() {
                     continue;
                 }
+                let vert_align = if sup {
+                    Some("superscript")
+                } else if sub {
+                    Some("subscript")
+                } else {
+                    None
+                };
                 let merged_rpr =
                     merge_rpr_with_inline(base_rpr, default_style, bold, italic, vert_align);
                 let rpr_opt = if merged_rpr.is_empty() {
@@ -926,37 +736,26 @@ fn compile_template_replacement_xml(
                     Some(merged_rpr.as_str())
                 };
                 buffered_runs.push_str(&build_run_with_rpr_xml(rpr_opt, &text, false));
+                continue;
             }
-            RichPiece::Math { latex, display } => {
-                flush_runs(&mut buffered_runs, &mut out, &mut tb)?;
-                let omml = compile_latex_to_omml(&latex, display).map_err(|e| {
-                    ReviewError::Edit(format!("invalid template math '{latex}': {e}"))
-                })?;
-                let issues = lint_omml(&omml);
-                if !issues.is_empty() {
-                    return Err(ReviewError::Edit(format!(
-                        "template math '{latex}' failed OMML lint: {}",
-                        issues[0].message
-                    )));
-                }
-                out.push_str(&omml);
-            }
+            InlinePiece::Math(latex) => (latex, false),
+            InlinePiece::DisplayMath(latex) => (latex, true),
+        };
+        flush_runs(&mut buffered_runs, &mut out, &mut tb)?;
+        let omml = compile_latex_to_omml(&latex, display)
+            .map_err(|e| ReviewError::Edit(format!("invalid template math '{latex}': {e}")))?;
+        let issues = lint_omml(&omml);
+        if !issues.is_empty() {
+            return Err(ReviewError::Edit(format!(
+                "template math '{latex}' failed OMML lint: {}",
+                issues[0].message
+            )));
         }
+        out.push_str(&omml);
     }
 
     flush_runs(&mut buffered_runs, &mut out, &mut tb)?;
     Ok(out)
-}
-
-fn cluster_run_offsets(cluster: &EditableCluster) -> Vec<(usize, usize)> {
-    let mut out = Vec::with_capacity(cluster.runs.len());
-    let mut acc = 0usize;
-    for r in &cluster.runs {
-        let next = acc + r.text.len();
-        out.push((acc, next));
-        acc = next;
-    }
-    out
 }
 
 fn first_matching_rpr<'a>(
@@ -1357,7 +1156,12 @@ fn strip_section_tags_from_row(
     let mut fallback_next_id = idx.revision_stats.max_id + 1;
     for p in &idx.paragraphs {
         let tpl = extract_para_style_template(p.span.slice(row_xml));
-        let clusters = extract_editable_clusters_with_opts(row_xml, p.span, include_sdt)?;
+        let clusters = extract_editable_clusters_with_context(
+            row_xml,
+            p.span,
+            include_sdt,
+            idx.incoming_complex_fields(p.span.start),
+        )?;
         for cluster in &clusters {
             let (tokens, _) = scan_cluster_tokens(&cluster.combined_text);
             let segs: Vec<ReplacedSegment> = tokens
@@ -1584,6 +1388,7 @@ enum ArrayRowMatch {
 
 fn detect_array_row_match(
     xml: &str,
+    index: &DocumentIndex,
     row: &TableRowSpan,
     data: &TemplateValue,
     include_sdt: bool,
@@ -1594,7 +1399,12 @@ fn detect_array_row_match(
 
     for cell in &row.cells {
         for &p_span in &cell.paragraph_spans {
-            let clusters = extract_editable_clusters_with_opts(xml, p_span, include_sdt)?;
+            let clusters = extract_editable_clusters_with_context(
+                xml,
+                p_span,
+                include_sdt,
+                index.incoming_complex_fields(p_span.start),
+            )?;
             for c in &clusters {
                 let (tokens, _) = scan_cluster_tokens(&c.combined_text);
                 for t in tokens {
@@ -1684,7 +1494,12 @@ fn fill_scalar_paragraphs_in_xml(
             continue;
         }
         let tpl = extract_para_style_template(p.span.slice(xml));
-        let clusters = extract_editable_clusters_with_opts(xml, p.span, opts.include_sdt)?;
+        let clusters = extract_editable_clusters_with_context(
+            xml,
+            p.span,
+            opts.include_sdt,
+            idx.incoming_complex_fields(p.span.start),
+        )?;
         for cluster in &clusters {
             let (tokens, raw_warns) = scan_cluster_tokens(&cluster.combined_text);
             for w in raw_warns {
@@ -1831,7 +1646,8 @@ fn fill_fragment_recursive(
         let mut removed_count = 0usize;
 
         for row in &rows {
-            let Some(row_match) = detect_array_row_match(xml, row, data, opts.include_sdt)? else {
+            let Some(row_match) = detect_array_row_match(xml, &idx, row, data, opts.include_sdt)?
+            else {
                 planned.push(PlannedRowOp::Keep);
                 continue;
             };

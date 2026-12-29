@@ -315,8 +315,10 @@ pub fn write_bytes_atomic(
 
 #[cfg(not(windows))]
 pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(), PkgError> {
-    // Same-directory atomic POSIX rename replacing `dest` after temp write + sync_all().
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "same-directory atomic POSIX rename replacing dest after temp write + sync_all()"
+    )]
     fs::rename(tmp, dest)?;
     Ok(())
 }
@@ -1522,8 +1524,10 @@ mod tests {
 
         let mut buf = Cursor::new(Vec::new());
         {
-            // Test fixture builder constructing synthetic .docx/ZIP bytes in memory.
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture builder constructing synthetic .docx/ZIP bytes in memory"
+            )]
             let mut w = ZipWriter::new(&mut buf);
             for (name, data, method) in entries {
                 let opts = SimpleFileOptions::default().compression_method(*method);

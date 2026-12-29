@@ -14,13 +14,14 @@ pub use index::{
     ParagraphSpan, RevisionStats, TableSpan, TextboxParagraphSpan, TextboxSpan,
 };
 pub use patch::{
-    OMML_NS_URI, PatchOp, PatchSet, ensure_part_xmlns, find_body_end_insert_offset,
-    verify_well_formed_part_xml, verify_well_formed_xml,
+    OMML_NS_URI, PatchOp, PatchSet, XmlWellFormedChecker, ensure_part_xmlns,
+    find_body_end_insert_offset, verify_well_formed_part_xml, verify_well_formed_xml,
 };
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
 pub use segments::{
     BarrierKind, EditableCluster, EditableRun, InsWrapperInfo, ProtectedBarrier,
-    extract_editable_clusters, extract_editable_clusters_with_opts,
+    extract_editable_clusters, extract_editable_clusters_with_context,
+    extract_editable_clusters_with_opts, extract_protected_barriers_with_context,
     extract_protected_barriers_with_opts,
 };
 pub use settings::{

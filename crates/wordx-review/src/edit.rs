@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use wordx_cite::detect_citations;
 use wordx_span::{
     BarrierKind, ByteSpan, DocumentIndex, EditableCluster, EditableRun, InsWrapperInfo,
-    ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle, extract_editable_clusters,
-    extract_editable_clusters_with_opts, extract_para_style_template,
+    ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle,
+    extract_editable_clusters_with_context, extract_editable_clusters_with_opts,
+    extract_para_style_template, extract_protected_barriers_with_context,
     extract_protected_barriers_with_opts, inject_ppr_revision_marker,
 };
 
@@ -2184,6 +2185,89 @@ pub fn edit_replace_text_with_opts(
     Ok((updated, rep.base))
 }
 
+/// Appends replacement patches for a single paragraph into `patches` and advances
+/// `next_rev_id` without immediately applying `patches` to `doc_xml`.
+///
+/// Returns `(report, needs_math_ns)` where `needs_math_ns` indicates whether the
+/// caller should invoke `wordx_span::ensure_part_xmlns` for `xmlns:m` after applying.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_replace_text_into_patches(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    selector: &ParaSelector,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    opts: &ReplaceTextOptions,
+    patches: &mut PatchSet,
+    next_rev_id: &mut u64,
+) -> Result<(ReplaceTextReport, bool), ReviewError> {
+    if old_text.is_empty() {
+        return Err(ReviewError::Edit("old_text cannot be empty".to_string()));
+    }
+
+    let para = resolve_paragraph(index, selector)?;
+    let mut tb = if opts.base.track_changes {
+        Some(TrackChangeBuilder::from_next_id(
+            &opts.base.author,
+            opts.base.resolved_date(),
+            *next_rev_id,
+        ))
+    } else {
+        None
+    };
+
+    let patch_start_len = patches.len();
+    let mut tracker = VertAlignTracker::default();
+    let count = replace_in_para_span_detailed(
+        doc_xml,
+        para.span,
+        Some(index.incoming_complex_fields(para.span.start)),
+        old_text,
+        new_text,
+        replace_all,
+        opts.include_sdt,
+        opts.base.mode,
+        opts.base.word_diff,
+        opts.preserve_vert_align,
+        tb.as_mut(),
+        patches,
+        &mut tracker,
+    )?;
+
+    if count == 0 {
+        return Err(ReviewError::Edit(format!(
+            "text '{old_text}' not found in any editable segment of p{} (note: fields/math are protected barriers)",
+            para.index
+        )));
+    }
+
+    if let Some(tb) = tb {
+        *next_rev_id = tb.next_id();
+    }
+
+    let appended_has_math = patches.ops()[patch_start_len..]
+        .iter()
+        .any(|op| op.replacement.contains("<m:oMath"));
+    let needs_math_ns = appended_has_math
+        || !index.math_spans.is_empty()
+        || (!contains_barrier_token(old_text)
+            && replacement_contains_math(new_text, opts.base.mode)?);
+    let warnings = tracker.into_warnings(para.index, opts.base.mode == RichMode::Plain);
+    Ok((
+        ReplaceTextReport {
+            base: EditReport {
+                action: "replace_text".to_string(),
+                para_idx: para.index,
+                replacements: count,
+                track_changes: opts.base.track_changes,
+            },
+            warnings,
+        },
+        needs_math_ns,
+    ))
+}
+
 /// Same as [`edit_replace_text_with_opts`], honoring [`ReplaceTextOptions`]
 /// (including `preserve_vert_align`) and returning [`ReplaceTextReport`] with
 /// structured `<w:vertAlign>` diagnostic warnings.
@@ -2196,68 +2280,28 @@ pub fn edit_replace_text_detailed(
     replace_all: bool,
     opts: &ReplaceTextOptions,
 ) -> Result<(String, ReplaceTextReport), ReviewError> {
-    if old_text.is_empty() {
-        return Err(ReviewError::Edit("old_text cannot be empty".to_string()));
-    }
-
-    let para = resolve_paragraph(index, selector)?;
-    let mut tb = if opts.base.track_changes {
-        Some(TrackChangeBuilder::new(
-            &opts.base.author,
-            opts.base.resolved_date(),
-            index.revision_stats.max_id,
-        ))
-    } else {
-        None
-    };
-
     let mut patches = PatchSet::new();
-    let mut tracker = VertAlignTracker::default();
-    let count = replace_in_para_span_detailed(
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let (rep, needs_math_ns) = edit_replace_text_into_patches(
         doc_xml,
-        para.span,
+        index,
+        selector,
         old_text,
         new_text,
         replace_all,
-        opts.include_sdt,
-        opts.base.mode,
-        opts.base.word_diff,
-        opts.preserve_vert_align,
-        tb.as_mut(),
+        opts,
         &mut patches,
-        &mut tracker,
+        &mut next_rev_id,
     )?;
 
-    if count == 0 {
-        return Err(ReviewError::Edit(format!(
-            "text '{old_text}' not found in any editable segment of p{} (note: fields/math are protected barriers)",
-            para.index
-        )));
-    }
-
     let updated = patches.apply(doc_xml)?;
-    let needs_math_ns = updated.contains("<m:oMath")
-        || (!contains_barrier_token(old_text)
-            && replacement_contains_math(new_text, opts.base.mode)?);
-    let updated = if needs_math_ns {
+    let updated = if needs_math_ns || updated.contains("<m:oMath") {
         wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
             .map_err(|e| ReviewError::Xml(e.to_string()))?
     } else {
         updated
     };
-    let warnings = tracker.into_warnings(para.index, opts.base.mode == RichMode::Plain);
-    Ok((
-        updated,
-        ReplaceTextReport {
-            base: EditReport {
-                action: "replace_text".to_string(),
-                para_idx: para.index,
-                replacements: count,
-                track_changes: opts.base.track_changes,
-            },
-            warnings,
-        },
-    ))
+    Ok((updated, rep))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2277,6 +2321,7 @@ pub(crate) fn replace_in_para_span(
     replace_in_para_span_detailed(
         doc_xml,
         para_span,
+        None,
         old_text,
         new_text,
         replace_all,
@@ -2294,6 +2339,7 @@ pub(crate) fn replace_in_para_span(
 pub(crate) fn replace_in_para_span_detailed(
     doc_xml: &str,
     para_span: ByteSpan,
+    incoming_cf: Option<&[bool]>,
     old_text: &str,
     new_text: &str,
     replace_all: bool,
@@ -2306,7 +2352,10 @@ pub(crate) fn replace_in_para_span_detailed(
     tracker: &mut VertAlignTracker,
 ) -> Result<usize, ReviewError> {
     let para_xml = para_span.slice(doc_xml);
-    let clusters = extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?;
+    let clusters = match incoming_cf {
+        Some(cf) => extract_editable_clusters_with_context(doc_xml, para_span, include_sdt, cf)?,
+        None => extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?,
+    };
     let tpl = extract_para_style_template(para_xml);
     let mut count = 0usize;
     let has_barrier_token = contains_barrier_token(old_text);
@@ -2504,6 +2553,7 @@ pub(crate) fn replace_in_para_span_detailed(
         count = apply_barrier_aware_replace(
             doc_xml,
             para_span,
+            incoming_cf,
             &clusters,
             old_text,
             new_text,
@@ -3473,6 +3523,7 @@ impl BarrierReplacePlan {
 fn apply_barrier_aware_replace(
     doc_xml: &str,
     para_span: ByteSpan,
+    incoming_cf: Option<&[bool]>,
     clusters: &[EditableCluster],
     old_text: &str,
     new_text: &str,
@@ -3487,7 +3538,10 @@ fn apply_barrier_aware_replace(
     patches: &mut PatchSet,
     tracker: &mut VertAlignTracker,
 ) -> Result<usize, ReviewError> {
-    let barriers = extract_protected_barriers_with_opts(doc_xml, para_span, include_sdt)?;
+    let barriers = match incoming_cf {
+        Some(cf) => extract_protected_barriers_with_context(doc_xml, para_span, include_sdt, cf)?,
+        None => extract_protected_barriers_with_opts(doc_xml, para_span, include_sdt)?,
+    };
     if barriers.is_empty() {
         return Ok(0);
     }
@@ -4634,7 +4688,12 @@ pub fn edit_delete_paragraph(
     }
 
     let ins_spans = find_top_level_ins_spans_in_para(doc_xml, para.span)?;
-    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+    let clusters = extract_editable_clusters_with_context(
+        doc_xml,
+        para.span,
+        false,
+        index.incoming_complex_fields(para.span.start),
+    )?;
 
     // Remove bare math outside revision wrappers so no orphan <m:oMath> remains.
     for m in &index.math_spans {

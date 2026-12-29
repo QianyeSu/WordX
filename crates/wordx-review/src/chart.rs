@@ -820,15 +820,7 @@ fn parse_cache_container(
             Event::Empty(ref e) => {
                 let qname = e.name();
                 let ln = wordx_span::xml_local_name(qname.as_ref());
-                if depth == 1
-                    && matches!(ln, "strCache" | "numCache" | "multiLvlStrCache")
-                    && cache_span.is_none()
-                {
-                    cache_span = Some(ByteSpan {
-                        start: base_offset + ev_start,
-                        end: base_offset + ev_end,
-                    });
-                } else if container_kind.is_some()
+                if (depth == 1 || container_kind.is_some())
                     && matches!(ln, "strCache" | "numCache" | "multiLvlStrCache")
                     && cache_span.is_none()
                 {
