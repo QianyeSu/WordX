@@ -20,6 +20,7 @@ use crate::numbering::{
     ListKind, NumberingLookup, ensure_numbering_in_content_types, ensure_numbering_in_rels,
     parse_numbering_lookup, upsert_numbering_definition,
 };
+use crate::rich::{find_closing_double, find_closing_unescaped};
 use crate::sanitize::{inspect_metadata, resolve_rel_target};
 use crate::stats::infer_heading_level_from_name;
 use crate::styles::resolve_style_id;
@@ -2816,7 +2817,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             continue;
         }
         if c == '`' {
-            if let Some(rel) = find_closing(&chars[i + 1..], '`') {
+            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '`') {
                 flush(&mut plain, &mut out);
                 let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
                 out.push(MdInline::Text {
@@ -2845,7 +2846,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             continue;
         }
         if c == '$' {
-            if let Some(rel) = find_closing(&chars[i + 1..], '$') {
+            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '$') {
                 flush(&mut plain, &mut out);
                 let latex: String = chars[i + 1..i + 1 + rel].iter().collect();
                 out.push(MdInline::Math(latex));
@@ -2854,10 +2855,10 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             }
         }
         if c == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
-            if let Some(close_bracket) = find_closing(&chars[i + 2..], ']') {
+            if let Some(close_bracket) = find_closing_unescaped(&chars[i + 2..], ']') {
                 let after_b = i + 2 + close_bracket + 1;
                 if after_b < chars.len() && chars[after_b] == '(' {
-                    if let Some(close_paren) = find_closing(&chars[after_b + 1..], ')') {
+                    if let Some(close_paren) = find_closing_unescaped(&chars[after_b + 1..], ')') {
                         flush(&mut plain, &mut out);
                         let alt: String = chars[i + 2..i + 2 + close_bracket].iter().collect();
                         let url: String = chars[after_b + 1..after_b + 1 + close_paren]
@@ -2871,7 +2872,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             }
         }
         if c == '[' && i + 1 < chars.len() && chars[i + 1] == '^' {
-            if let Some(close_bracket) = find_closing(&chars[i + 2..], ']') {
+            if let Some(close_bracket) = find_closing_unescaped(&chars[i + 2..], ']') {
                 let after_b = i + 2 + close_bracket + 1;
                 let id_slice = &chars[i + 2..i + 2 + close_bracket];
                 let valid_id = !id_slice.is_empty()
@@ -2889,10 +2890,10 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             }
         }
         if c == '[' {
-            if let Some(close_bracket) = find_closing(&chars[i + 1..], ']') {
+            if let Some(close_bracket) = find_closing_unescaped(&chars[i + 1..], ']') {
                 let after_b = i + 1 + close_bracket + 1;
                 if after_b < chars.len() && chars[after_b] == '(' {
-                    if let Some(close_paren) = find_closing(&chars[after_b + 1..], ')') {
+                    if let Some(close_paren) = find_closing_unescaped(&chars[after_b + 1..], ')') {
                         flush(&mut plain, &mut out);
                         let label: String = chars[i + 1..i + 1 + close_bracket].iter().collect();
                         let url: String = chars[after_b + 1..after_b + 1 + close_paren]
@@ -2940,7 +2941,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             }
         }
         if c == '*' {
-            if let Some(rel) = find_closing(&chars[i + 1..], '*') {
+            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '*') {
                 flush(&mut plain, &mut out);
                 let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
                 out.push(MdInline::Text {
@@ -2957,7 +2958,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             }
         }
         if c == '^' {
-            if let Some(rel) = find_closing(&chars[i + 1..], '^') {
+            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '^') {
                 flush(&mut plain, &mut out);
                 let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
                 out.push(MdInline::Text {
@@ -2991,7 +2992,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             }
         }
         if c == '~' && !(i + 1 < chars.len() && chars[i + 1] == '~') {
-            if let Some(rel) = find_closing(&chars[i + 1..], '~') {
+            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '~') {
                 flush(&mut plain, &mut out);
                 let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
                 out.push(MdInline::Text {
@@ -3012,36 +3013,6 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
     }
     flush(&mut plain, &mut out);
     out
-}
-
-fn find_closing(slice: &[char], delim: char) -> Option<usize> {
-    let mut i = 0;
-    while i < slice.len() {
-        if slice[i] == '\\' && i + 1 < slice.len() {
-            i += 2;
-            continue;
-        }
-        if slice[i] == delim {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_closing_double(slice: &[char], delim: char) -> Option<usize> {
-    let mut i = 0;
-    while i + 1 < slice.len() {
-        if slice[i] == '\\' {
-            i += 2;
-            continue;
-        }
-        if slice[i] == delim && slice[i + 1] == delim {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 fn find_closing_triple(slice: &[char], delim: char) -> Option<usize> {
