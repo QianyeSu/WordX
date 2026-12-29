@@ -4,14 +4,16 @@ on:
   push:
     tags:
       - "v*"
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (defaults to ref or release tag)"
+        description: "Release tag to build and publish (defaults to ref)"
         required: false
         type: string
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -27,26 +29,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - id: meta
         shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}"
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag: $TAG (expected vX.Y.Z)" >&2
             exit 1
           fi
-          VERSION="${TAG#v}"
-          python3 - <<PY
+          export VERSION="${TAG#v}"
+          python3 - <<'PY'
+          import os
           import pathlib
           import tomllib
 
+          version = os.environ["VERSION"]
           cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
           cargo_ver = cargo["workspace"]["package"]["version"]
-          assert cargo_ver == "${VERSION}", f"Cargo.toml version {cargo_ver} != ${VERSION}"
-          print("PREFLIGHT_VERSION_OK version=${VERSION}")
+          assert cargo_ver == version, f"Cargo.toml version {cargo_ver} != {version}"
+          print(f"PREFLIGHT_VERSION_OK version={version}")
           PY
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
