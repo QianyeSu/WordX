@@ -765,10 +765,75 @@ const SUPERSCRIPT_UNIT_TOKENS: &[&str] = &[
     "Hz", "kHz", "MHz", "GHz", "V", "A", "L", "mL", "%", "°",
 ];
 
+/// A single coalesced or raw text piece within a paragraph, tagged with superscript state.
 #[derive(Debug, Clone)]
-struct RunPiece {
-    text: String,
-    is_superscript: bool,
+pub struct RunPiece {
+    pub text: String,
+    pub is_superscript: bool,
+}
+
+/// Pre-scanned superscript run pieces for a single paragraph, produced during a
+/// single-pass XML scan and consumed by [`evaluate_superscript_findings_from_runs`].
+#[derive(Debug, Clone)]
+pub struct ScannedSupParagraph {
+    pub para_idx: usize,
+    pub para_id: Option<String>,
+    pub runs: Vec<RunPiece>,
+}
+
+/// Sorted index of balanced field and SDT citation byte spans for O(log N) run containment checks.
+#[derive(Debug, Clone, Default)]
+pub struct BalancedFieldSpanIndex {
+    spans: Vec<ByteSpan>,
+    prefix_max_end: Vec<usize>,
+}
+
+impl BalancedFieldSpanIndex {
+    /// Builds a balanced field span index from a pre-parsed [`DocumentIndex`].
+    pub fn new(index: &DocumentIndex) -> Self {
+        let mut spans: Vec<ByteSpan> = index
+            .fields
+            .iter()
+            .filter(|f| f.balanced)
+            .map(|f| f.full_span)
+            .collect();
+        spans.extend(index.sdt_citation_spans.iter().copied());
+        spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
+        let mut prefix_max_end: Vec<usize> = Vec::with_capacity(spans.len());
+        let mut running_max_end = 0usize;
+        for sp in &spans {
+            running_max_end = running_max_end.max(sp.end);
+            prefix_max_end.push(running_max_end);
+        }
+        Self {
+            spans,
+            prefix_max_end,
+        }
+    }
+
+    /// Returns `true` if the byte range `[run_start, run_end]` is contained inside a balanced
+    /// field or SDT citation span (respecting textbox story boundaries when `txbx_start` is set).
+    pub fn contains_run(
+        &self,
+        run_start: usize,
+        run_end: usize,
+        txbx_start: Option<usize>,
+    ) -> bool {
+        let upper = self.spans.partition_point(|sp| sp.start <= run_start);
+        for i in (0..upper).rev() {
+            if self.prefix_max_end[i] < run_end {
+                break;
+            }
+            let sp = self.spans[i];
+            if txbx_start.is_some_and(|tb| sp.start < tb) {
+                break;
+            }
+            if sp.start <= run_start && run_end <= sp.end {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn is_corresponding_marker(c: char) -> bool {
@@ -1556,13 +1621,15 @@ fn make_para_snippet(para_text: &str, needle: &str) -> String {
     }
 }
 
-/// Scans an OOXML text part (`word/document.xml`, `footnotes.xml`, `endnotes.xml`) in a single pass
-/// for non-field `<w:vertAlign w:val="superscript"/>` runs indicating hardcoded citations (`NakedCitation`)
-/// or accidental superscript formatting leakage (`SuperscriptLeak`).
-pub fn scan_superscript_findings_in_part(
+/// Evaluates superscript citation and formatting-leak rules on pre-scanned paragraph run pieces.
+///
+/// Paragraphs must be supplied in the exact order in which their closing `</w:p>` tags appear
+/// in `xml`.
+pub fn evaluate_superscript_findings_from_runs(
     part_name: &str,
     xml: &str,
     index: &DocumentIndex,
+    paragraphs: &[ScannedSupParagraph],
 ) -> Vec<SuperscriptFinding> {
     let max_idx = index
         .paragraphs
@@ -1575,21 +1642,6 @@ pub fn scan_superscript_findings_in_part(
         if let Some(slot) = para_by_idx.get_mut(p.index) {
             *slot = Some(p);
         }
-    }
-
-    let mut balanced_field_spans: Vec<ByteSpan> = index
-        .fields
-        .iter()
-        .filter(|f| f.balanced)
-        .map(|f| f.full_span)
-        .collect();
-    balanced_field_spans.extend(index.sdt_citation_spans.iter().copied());
-    balanced_field_spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
-    let mut balanced_prefix_max_end: Vec<usize> = Vec::with_capacity(balanced_field_spans.len());
-    let mut running_max_end = 0usize;
-    for sp in &balanced_field_spans {
-        running_max_end = running_max_end.max(sp.end);
-        balanced_prefix_max_end.push(running_max_end);
     }
 
     let mut citation_field_spans: Vec<ByteSpan> = index
@@ -1609,41 +1661,18 @@ pub fn scan_superscript_findings_in_part(
         .collect();
     citation_field_spans.extend(index.sdt_citation_spans.iter().copied());
 
-    struct ActiveSupRun {
-        start: usize,
-        ignored: bool,
-        is_superscript: bool,
-        has_note_ref: bool,
-        in_wt: bool,
-        text: String,
-    }
-
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
     let mut findings = Vec::new();
-    let mut next_para_idx = 0usize;
-    let mut para_stack: Vec<(usize, Option<String>, Vec<RunPiece>)> = Vec::new();
     let mut entered_body = false;
     let mut active_byline_markers: HashSet<String> = HashSet::new();
     let mut last_byline_para: Option<usize> = None;
 
-    struct TxbxStoryState {
-        start: usize,
-        prev_fld_simple_depth: usize,
-        prev_math_depth: usize,
-    }
-
-    let mut fallback_depth = 0usize;
-    let mut ppr_depth = 0usize;
-    let mut rpr_change_depth = 0usize;
-    let mut math_depth = 0usize;
-    let mut del_depth = 0usize;
-    let mut fld_simple_depth = 0usize;
-    let mut txbx_story_stack: Vec<TxbxStoryState> = Vec::new();
-    let mut run_stack: Vec<ActiveSupRun> = Vec::new();
-
-    let mut flush_paragraph = |p_idx: usize, para_id: Option<String>, raw_runs: Vec<RunPiece>| {
+    for ScannedSupParagraph {
+        para_idx,
+        para_id,
+        runs: raw_runs,
+    } in paragraphs
+    {
+        let p_idx = *para_idx;
         let mut coalesced: Vec<RunPiece> = Vec::with_capacity(raw_runs.len());
         for piece in raw_runs {
             if piece.text.is_empty() {
@@ -1655,7 +1684,7 @@ pub fn scan_superscript_findings_in_part(
                     continue;
                 }
             }
-            coalesced.push(piece);
+            coalesced.push(piece.clone());
         }
 
         let para_text: String = coalesced.iter().map(|r| r.text.as_str()).collect();
@@ -1686,7 +1715,7 @@ pub fn scan_superscript_findings_in_part(
         }
 
         if coalesced.iter().all(|r| !r.is_superscript) {
-            return;
+            continue;
         }
 
         let prev_non_empty = (0..p_idx)
@@ -1783,10 +1812,67 @@ pub fn scan_superscript_findings_in_part(
             }
             preceding.push_str(&piece.text);
         }
-    };
+    }
 
-    let push_non_sup_barrier = |stack: &mut Vec<(usize, Option<String>, Vec<RunPiece>)>| {
-        if let Some((_, _, runs)) = stack.last_mut()
+    findings
+}
+
+/// Scans an OOXML text part (`word/document.xml`, `footnotes.xml`, `endnotes.xml`) in a single pass
+/// for non-field `<w:vertAlign w:val="superscript"/>` runs indicating hardcoded citations (`NakedCitation`)
+struct ActiveSupRun {
+    start: usize,
+    ignored: bool,
+    is_superscript: bool,
+    has_note_ref: bool,
+    in_wt: bool,
+    text: String,
+}
+
+struct TxbxStoryState {
+    start: usize,
+    prev_fld_simple_depth: usize,
+    prev_math_depth: usize,
+}
+
+/// Streaming event-driven XML scanner that collects [`ScannedSupParagraph`] records
+/// from an OOXML story part so callers can fold superscript run collection into a
+/// single shared `quick_xml::Reader` pass.
+pub struct SuperscriptXmlScanner {
+    balanced_fields: BalancedFieldSpanIndex,
+    scanned_paragraphs: Vec<ScannedSupParagraph>,
+    next_para_idx: usize,
+    para_stack: Vec<(usize, Option<String>, Vec<RunPiece>)>,
+    fallback_depth: usize,
+    ppr_depth: usize,
+    rpr_change_depth: usize,
+    math_depth: usize,
+    del_depth: usize,
+    fld_simple_depth: usize,
+    txbx_story_stack: Vec<TxbxStoryState>,
+    run_stack: Vec<ActiveSupRun>,
+}
+
+impl SuperscriptXmlScanner {
+    /// Creates a new streaming superscript run scanner for `index`.
+    pub fn new(index: &DocumentIndex) -> Self {
+        Self {
+            balanced_fields: BalancedFieldSpanIndex::new(index),
+            scanned_paragraphs: Vec::with_capacity(index.paragraphs.len()),
+            next_para_idx: 0,
+            para_stack: Vec::new(),
+            fallback_depth: 0,
+            ppr_depth: 0,
+            rpr_change_depth: 0,
+            math_depth: 0,
+            del_depth: 0,
+            fld_simple_depth: 0,
+            txbx_story_stack: Vec::new(),
+            run_stack: Vec::new(),
+        }
+    }
+
+    fn push_non_sup_barrier(&mut self) {
+        if let Some((_, _, runs)) = self.para_stack.last_mut()
             && runs
                 .last()
                 .is_some_and(|r| r.is_superscript || !r.text.ends_with(char::is_whitespace))
@@ -1796,27 +1882,24 @@ pub fn scan_superscript_findings_in_part(
                 is_superscript: false,
             });
         }
-    };
+    }
 
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event();
-        let ev_end = reader.buffer_position() as usize;
+    /// Consumes a single `quick_xml` event along with its byte span `[ev_start, ev_end)`.
+    pub fn on_event(&mut self, ev: &Event<'_>, ev_start: usize, ev_end: usize) {
         match ev {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => {
+            Event::Start(e) => {
                 let qn = e.name();
                 if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
+                    self.fallback_depth += 1;
+                    return;
                 }
-                if fallback_depth > 0 {
-                    continue;
+                if self.fallback_depth > 0 {
+                    return;
                 }
                 match qn.as_ref() {
                     "w:p" => {
-                        let p_idx = next_para_idx;
-                        next_para_idx += 1;
+                        let p_idx = self.next_para_idx;
+                        self.next_para_idx += 1;
                         let mut p_id = None;
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == "paraId"
@@ -1828,34 +1911,34 @@ pub fn scan_superscript_findings_in_part(
                                 }
                             }
                         }
-                        para_stack.push((p_idx, p_id, Vec::new()));
+                        self.para_stack.push((p_idx, p_id, Vec::new()));
                     }
-                    "w:pPr" if !para_stack.is_empty() => ppr_depth += 1,
-                    "w:rPrChange" => rpr_change_depth += 1,
+                    "w:pPr" if !self.para_stack.is_empty() => self.ppr_depth += 1,
+                    "w:rPrChange" => self.rpr_change_depth += 1,
                     "m:oMath" | "m:oMathPara" => {
-                        if ppr_depth == 0 && del_depth == 0 {
-                            push_non_sup_barrier(&mut para_stack);
+                        if self.ppr_depth == 0 && self.del_depth == 0 {
+                            self.push_non_sup_barrier();
                         }
-                        math_depth += 1;
+                        self.math_depth += 1;
                     }
-                    "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
-                        push_non_sup_barrier(&mut para_stack);
+                    "w:drawing" if self.ppr_depth == 0 && self.del_depth == 0 => {
+                        self.push_non_sup_barrier();
                     }
-                    "w:del" | "w:moveFrom" if ppr_depth == 0 => del_depth += 1,
+                    "w:del" | "w:moveFrom" if self.ppr_depth == 0 => self.del_depth += 1,
                     "w:txbxContent" => {
-                        txbx_story_stack.push(TxbxStoryState {
+                        self.txbx_story_stack.push(TxbxStoryState {
                             start: ev_start,
-                            prev_fld_simple_depth: fld_simple_depth,
-                            prev_math_depth: math_depth,
+                            prev_fld_simple_depth: self.fld_simple_depth,
+                            prev_math_depth: self.math_depth,
                         });
-                        fld_simple_depth = 0;
-                        math_depth = 0;
+                        self.fld_simple_depth = 0;
+                        self.math_depth = 0;
                     }
-                    "w:fldSimple" => fld_simple_depth += 1,
+                    "w:fldSimple" => self.fld_simple_depth += 1,
                     "w:r" => {
-                        run_stack.push(ActiveSupRun {
+                        self.run_stack.push(ActiveSupRun {
                             start: ev_start,
-                            ignored: ppr_depth > 0 || del_depth > 0,
+                            ignored: self.ppr_depth > 0 || self.del_depth > 0,
                             is_superscript: false,
                             has_note_ref: false,
                             in_wt: false,
@@ -1863,12 +1946,12 @@ pub fn scan_superscript_findings_in_part(
                         });
                     }
                     "w:vertAlign"
-                        if ppr_depth == 0
-                            && del_depth == 0
-                            && rpr_change_depth == 0
-                            && math_depth == 0 =>
+                        if self.ppr_depth == 0
+                            && self.del_depth == 0
+                            && self.rpr_change_depth == 0
+                            && self.math_depth == 0 =>
                     {
-                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored)
+                        if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored)
                             && attr_w_val_matches(e, |v| {
                                 v.trim().eq_ignore_ascii_case("superscript")
                             })
@@ -1877,41 +1960,43 @@ pub fn scan_superscript_findings_in_part(
                         }
                     }
                     "w:footnoteReference" | "w:endnoteReference" => {
-                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored) {
+                        if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored) {
                             r.has_note_ref = true;
                         }
                     }
                     "w:fldChar" => {
-                        if ppr_depth == 0 && del_depth == 0 {
-                            push_non_sup_barrier(&mut para_stack);
+                        if self.ppr_depth == 0 && self.del_depth == 0 {
+                            self.push_non_sup_barrier();
                         }
                     }
-                    "w:t" if ppr_depth == 0 && del_depth == 0 => {
-                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored) {
+                    "w:t" if self.ppr_depth == 0 && self.del_depth == 0 => {
+                        if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored) {
                             r.in_wt = true;
                         }
                     }
                     _ => {}
                 }
             }
-            Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 {
-                    continue;
+            Event::Empty(e) => {
+                if self.fallback_depth > 0 {
+                    return;
                 }
                 match e.name().as_ref() {
                     "w:p" => {
-                        next_para_idx += 1;
+                        self.next_para_idx += 1;
                     }
-                    "m:oMath" | "m:oMathPara" | "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
-                        push_non_sup_barrier(&mut para_stack);
+                    "m:oMath" | "m:oMathPara" | "w:drawing"
+                        if self.ppr_depth == 0 && self.del_depth == 0 =>
+                    {
+                        self.push_non_sup_barrier();
                     }
                     "w:vertAlign"
-                        if ppr_depth == 0
-                            && del_depth == 0
-                            && rpr_change_depth == 0
-                            && math_depth == 0 =>
+                        if self.ppr_depth == 0
+                            && self.del_depth == 0
+                            && self.rpr_change_depth == 0
+                            && self.math_depth == 0 =>
                     {
-                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored)
+                        if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored)
                             && attr_w_val_matches(e, |v| {
                                 v.trim().eq_ignore_ascii_case("superscript")
                             })
@@ -1920,79 +2005,66 @@ pub fn scan_superscript_findings_in_part(
                         }
                     }
                     "w:footnoteReference" | "w:endnoteReference" => {
-                        if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored) {
+                        if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored) {
                             r.has_note_ref = true;
                         }
                     }
                     "w:fldChar" => {
-                        if ppr_depth == 0 && del_depth == 0 {
-                            push_non_sup_barrier(&mut para_stack);
+                        if self.ppr_depth == 0 && self.del_depth == 0 {
+                            self.push_non_sup_barrier();
                         }
                     }
                     _ => {}
                 }
             }
-            Ok(Event::Text(ref e)) if fallback_depth == 0 && del_depth == 0 => {
-                if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored && r.in_wt) {
+            Event::Text(e) if self.fallback_depth == 0 && self.del_depth == 0 => {
+                if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored && r.in_wt) {
                     r.text.push_str(&e.xml10_content());
                 }
             }
-            Ok(Event::CData(ref e)) if fallback_depth == 0 && del_depth == 0 => {
-                if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored && r.in_wt) {
+            Event::CData(e) if self.fallback_depth == 0 && self.del_depth == 0 => {
+                if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored && r.in_wt) {
                     r.text.push_str(e.as_ref());
                 }
             }
-            Ok(Event::GeneralRef(ref e)) if fallback_depth == 0 && del_depth == 0 => {
-                if let Some(r) = run_stack.last_mut().filter(|r| !r.ignored && r.in_wt)
+            Event::GeneralRef(e) if self.fallback_depth == 0 && self.del_depth == 0 => {
+                if let Some(r) = self.run_stack.last_mut().filter(|r| !r.ignored && r.in_wt)
                     && let Ok(t) = wordx_span::decode_general_ref(e)
                 {
                     r.text.push_str(&t);
                 }
             }
-            Ok(Event::End(ref e)) => {
+            Event::End(e) => {
                 let qn = e.name();
                 if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
+                    self.fallback_depth = self.fallback_depth.saturating_sub(1);
+                    return;
                 }
-                if fallback_depth > 0 {
-                    continue;
+                if self.fallback_depth > 0 {
+                    return;
                 }
                 match qn.as_ref() {
                     "w:t" => {
-                        if let Some(r) = run_stack.last_mut() {
+                        if let Some(r) = self.run_stack.last_mut() {
                             r.in_wt = false;
                         }
                     }
                     "w:r" => {
-                        if let Some(r) = run_stack.pop()
+                        if let Some(r) = self.run_stack.pop()
                             && !r.ignored
                             && !r.text.is_empty()
                         {
                             let run_end = ev_end;
-                            let txbx_start = txbx_story_stack.last().map(|s| s.start);
-                            let upper =
-                                balanced_field_spans.partition_point(|sp| sp.start <= r.start);
-                            let mut in_balanced_field = false;
-                            for i in (0..upper).rev() {
-                                if balanced_prefix_max_end[i] < run_end {
-                                    break;
-                                }
-                                let sp = balanced_field_spans[i];
-                                if txbx_start.is_some_and(|tb| sp.start < tb) {
-                                    break;
-                                }
-                                if sp.start <= r.start && run_end <= sp.end {
-                                    in_balanced_field = true;
-                                    break;
-                                }
-                            }
+                            let txbx_start = self.txbx_story_stack.last().map(|s| s.start);
+                            let in_balanced_field = self
+                                .balanced_fields
+                                .contains_run(r.start, run_end, txbx_start);
                             let is_sup = r.is_superscript
                                 && !in_balanced_field
-                                && fld_simple_depth == 0
-                                && math_depth == 0
+                                && self.fld_simple_depth == 0
+                                && self.math_depth == 0
                                 && !r.has_note_ref;
-                            if let Some((_, _, runs)) = para_stack.last_mut() {
+                            if let Some((_, _, runs)) = self.para_stack.last_mut() {
                                 runs.push(RunPiece {
                                     text: r.text,
                                     is_superscript: is_sup,
@@ -2000,25 +2072,37 @@ pub fn scan_superscript_findings_in_part(
                             }
                         }
                     }
-                    "w:fldSimple" => fld_simple_depth = fld_simple_depth.saturating_sub(1),
+                    "w:fldSimple" => {
+                        self.fld_simple_depth = self.fld_simple_depth.saturating_sub(1);
+                    }
                     "w:txbxContent" => {
-                        if let Some(prev) = txbx_story_stack.pop() {
-                            fld_simple_depth = prev.prev_fld_simple_depth;
-                            math_depth = prev.prev_math_depth;
+                        if let Some(prev) = self.txbx_story_stack.pop() {
+                            self.fld_simple_depth = prev.prev_fld_simple_depth;
+                            self.math_depth = prev.prev_math_depth;
                         }
                     }
-                    "w:pPr" if !para_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
-                    "w:rPrChange" => rpr_change_depth = rpr_change_depth.saturating_sub(1),
-                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                    "w:drawing" if ppr_depth == 0 && del_depth == 0 => {
-                        push_non_sup_barrier(&mut para_stack);
+                    "w:pPr" if !self.para_stack.is_empty() => {
+                        self.ppr_depth = self.ppr_depth.saturating_sub(1);
                     }
-                    "w:del" | "w:moveFrom" if ppr_depth == 0 => {
-                        del_depth = del_depth.saturating_sub(1);
+                    "w:rPrChange" => {
+                        self.rpr_change_depth = self.rpr_change_depth.saturating_sub(1);
+                    }
+                    "m:oMath" | "m:oMathPara" => {
+                        self.math_depth = self.math_depth.saturating_sub(1);
+                    }
+                    "w:drawing" if self.ppr_depth == 0 && self.del_depth == 0 => {
+                        self.push_non_sup_barrier();
+                    }
+                    "w:del" | "w:moveFrom" if self.ppr_depth == 0 => {
+                        self.del_depth = self.del_depth.saturating_sub(1);
                     }
                     "w:p" => {
-                        if let Some((p_idx, p_id, runs)) = para_stack.pop() {
-                            flush_paragraph(p_idx, p_id, runs);
+                        if let Some((para_idx, para_id, runs)) = self.para_stack.pop() {
+                            self.scanned_paragraphs.push(ScannedSupParagraph {
+                                para_idx,
+                                para_id,
+                                runs,
+                            });
                         }
                     }
                     _ => {}
@@ -2028,7 +2112,35 @@ pub fn scan_superscript_findings_in_part(
         }
     }
 
-    findings
+    /// Consumes the scanner and returns the collected paragraphs.
+    pub fn finish(self) -> Vec<ScannedSupParagraph> {
+        self.scanned_paragraphs
+    }
+}
+
+/// Scans an OOXML story part for naked superscript citations (`NakedSuperscriptCitation`)
+/// or accidental superscript formatting leakage (`SuperscriptLeak`).
+pub fn scan_superscript_findings_in_part(
+    part_name: &str,
+    xml: &str,
+    index: &DocumentIndex,
+) -> Vec<SuperscriptFinding> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut scanner = SuperscriptXmlScanner::new(index);
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event();
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => scanner.on_event(&ev, ev_start, ev_end),
+        }
+    }
+
+    let scanned_paragraphs = scanner.finish();
+    evaluate_superscript_findings_from_runs(part_name, xml, index, &scanned_paragraphs)
 }
 
 fn is_bibliography_kind(kind: CitationKind) -> bool {

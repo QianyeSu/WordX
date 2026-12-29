@@ -113,10 +113,11 @@ pub use layout::{
     unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 pub use lint::{
-    FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
-    detect_mojibake_font, lint_document, lint_document_with_styles, lint_font_table_parts,
+    FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, LintXmlScan, StylesLintCache,
+    audit_document_fonts, detect_mojibake_font, lint_document, lint_document_with_scan,
+    lint_document_with_styles, lint_font_table_parts, lint_font_table_parts_with_scan,
     lint_mojibake_font_table_xml, lint_mojibake_rfonts_in_xml, lint_submission_package_parts,
-    lint_word_windows_refusal_from_scans,
+    lint_word_windows_refusal_from_scans, lint_word_windows_refusal_parts_with_scan,
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,

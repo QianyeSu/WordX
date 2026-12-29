@@ -33,7 +33,7 @@ use wordx_review::{
     audit_package_security_from_scans, compute_document_stats, compute_document_stats_filtered,
     extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids_from_scans,
     find_non_hyperlink_rel_error, infer_heading_level_from_name,
-    inspect_templates_in_parts_with_opts, lint_font_table_parts, lint_submission_package_parts,
+    inspect_templates_in_parts_with_opts, lint_submission_package_parts,
     lint_word_windows_refusal_from_scans, list_notes, list_textboxes, merge_packages,
     parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
     replace_textbox_text, resolve_paragraph, resolve_rel_target, resolve_section_para_range,
@@ -4729,28 +4729,34 @@ fn collect_lint_issues_from_parts(
     comments_ext_xml: Option<&str>,
     profile: LintProfile,
 ) -> Vec<LintIssue> {
-    let mut issues = wordx_review::lint::lint_document_with_settings(
+    let styles_cache = wordx_review::lint::StylesLintCache::parse(styles_xml);
+    let scan = wordx_review::lint::LintXmlScan::scan(doc_xml, idx, &styles_cache, profile);
+
+    let mut issues = wordx_review::lint::lint_document_with_scan(
         doc_xml,
-        styles_xml,
         numbering_xml,
         settings_xml,
         idx,
+        &styles_cache,
+        &scan,
         profile,
     );
-    issues.extend(wordx_review::lint::lint_word_windows_refusal_parts(
-        pkg_parts,
-        doc_xml,
-        settings_xml,
-        numbering_xml,
-        custom_xml,
-        &[],
-        false,
-    ));
-    issues.extend(lint_font_table_parts(
+    issues.extend(
+        wordx_review::lint::lint_word_windows_refusal_parts_with_scan(
+            pkg_parts,
+            settings_xml,
+            numbering_xml,
+            custom_xml,
+            &[],
+            false,
+            &scan,
+        ),
+    );
+    issues.extend(wordx_review::lint::lint_font_table_parts_with_scan(
         font_table_xml,
         font_table_rels_xml,
-        doc_xml,
-        styles_xml,
+        &styles_cache,
+        &scan,
         pkg_parts,
         profile,
     ));
@@ -4835,24 +4841,25 @@ fn build_lint_issues_with_predecoded(
     ))
 }
 
-pub fn build_lint_issues(
+fn build_lint_issues_with_context(
     pkg: &DocxPackage,
     profile: LintProfile,
-) -> Result<Vec<LintIssue>, String> {
+) -> Result<(Vec<LintIssue>, String, Option<String>, DocumentIndex), String> {
     let part_names = lint_part_names_for_profile(profile);
-    let batch = pkg
+    let mut batch = pkg
         .read_parts_batch_strings(part_names)
         .map_err(|e| e.to_string())?;
     let doc_xml = batch
-        .get("word/document.xml")
+        .remove("word/document.xml")
         .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-    let idx = parse_doc_index_counted(doc_xml)?;
+    let styles_xml = batch.remove("word/styles.xml");
+    let idx = parse_doc_index_counted(&doc_xml)?;
     let pkg_parts = pkg.part_names();
-    Ok(collect_lint_issues_from_parts(
+    let issues = collect_lint_issues_from_parts(
         &pkg_parts,
-        doc_xml,
+        &doc_xml,
         &idx,
-        batch.get("word/styles.xml").map(String::as_str),
+        styles_xml.as_deref(),
         batch.get("word/numbering.xml").map(String::as_str),
         batch.get("word/settings.xml").map(String::as_str),
         batch.get("docProps/custom.xml").map(String::as_str),
@@ -4865,7 +4872,15 @@ pub fn build_lint_issues(
         batch.get("word/comments.xml").map(String::as_str),
         batch.get("word/commentsExtended.xml").map(String::as_str),
         profile,
-    ))
+    );
+    Ok((issues, doc_xml, styles_xml, idx))
+}
+
+pub fn build_lint_issues(
+    pkg: &DocxPackage,
+    profile: LintProfile,
+) -> Result<Vec<LintIssue>, String> {
+    build_lint_issues_with_context(pkg, profile).map(|(issues, _, _, _)| issues)
 }
 
 pub fn template_xml_parts(pkg: &DocxPackage) -> Vec<String> {
@@ -5088,21 +5103,9 @@ pub fn cmd_lint_with_scope(
     json_out: bool,
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let mut issues = build_lint_issues(&pkg, profile)?;
+    let (mut issues, doc_xml, styles_xml, idx) = build_lint_issues_with_context(&pkg, profile)?;
 
     if !scope.is_empty() || range.is_some() {
-        let doc_xml = pkg
-            .read_part_string("word/document.xml")
-            .map_err(|e| e.to_string())?;
-        let styles_xml = if pkg.has_part("word/styles.xml") {
-            Some(
-                pkg.read_part_string("word/styles.xml")
-                    .map_err(|e| e.to_string())?,
-            )
-        } else {
-            None
-        };
-        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
         let mut allowed_vec = scope
             .resolve(&doc_xml, styles_xml.as_deref(), &idx)
             .map_err(|e| e.to_string())?;
@@ -12274,4 +12277,133 @@ pub fn cmd_doctor(json_out: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lint_scan_tests {
+    use super::*;
+
+    fn build_sample_lint_package() -> DocxPackage {
+        let empty_zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).expect("open empty zip");
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Introduction</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>Body text with citation</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgNumType w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Section one end.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgNumType w:start="1"/><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let styles_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let settings_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/></w:settings>"#,
+        );
+        let font_table_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:font w:name="Times New Roman"/></w:fonts>"#,
+        );
+        pkg.set_part_string("word/document.xml", doc_xml);
+        pkg.set_part_string("word/styles.xml", styles_xml);
+        pkg.set_part_string("word/settings.xml", settings_xml);
+        pkg.set_part_string("word/fontTable.xml", font_table_xml);
+        let (bytes, _, _) = pkg.save_to_bytes().expect("serialize sample docx");
+        DocxPackage::from_bytes(bytes).expect("reopen sample docx")
+    }
+
+    #[test]
+    fn build_lint_issues_and_scoped_cli_stay_within_single_scan_budget() {
+        let pkg = build_sample_lint_package();
+
+        for profile in [
+            LintProfile::General,
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            reset_counted_io();
+            wordx_review::lint::reset_lint_scan_counters();
+
+            let issues =
+                build_lint_issues(&pkg, profile).expect("build_lint_issues should succeed");
+            assert!(
+                !issues.is_empty(),
+                "expected sample fixture to produce findings for {profile:?}"
+            );
+
+            let (_opens, doc_index_parses) = counted_io_counts();
+            let scan_counts = wordx_review::lint::lint_scan_counters();
+            let total_doc_xml_parses = doc_index_parses + scan_counts.doc_xml_scans;
+
+            assert_eq!(
+                doc_index_parses, 1,
+                "profile={profile:?} expected 1 DocumentIndex::parse, got {doc_index_parses}"
+            );
+            assert_eq!(
+                scan_counts.doc_xml_scans, 1,
+                "profile={profile:?} expected 1 LintXmlScan, got {scan_counts:?}"
+            );
+            assert!(
+                total_doc_xml_parses <= 2,
+                "profile={profile:?} expected <= 2 total word/document.xml parses, got {total_doc_xml_parses}"
+            );
+            assert!(
+                scan_counts.styles_xml_scans <= 1,
+                "profile={profile:?} expected <= 1 word/styles.xml parse, got {scan_counts:?}"
+            );
+            assert_eq!(
+                scan_counts.inline_para_ppr_scans, 0,
+                "profile={profile:?} expected 0 per-paragraph <w:pPr> re-parses, got {scan_counts:?}"
+            );
+        }
+
+        // Verify cmd_lint_with_scope reuses doc_xml, styles_xml, and DocumentIndex without extra parses.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "wordx_lint_scan_budget_{}.docx",
+            std::process::id()
+        ));
+        let (bytes, _, _) = pkg.save_to_bytes().expect("serialize temp docx");
+        std::fs::write(&tmp_path, bytes).expect("write temp docx");
+
+        reset_counted_io();
+        wordx_review::lint::reset_lint_scan_counters();
+        cmd_lint_with_scope(
+            &tmp_path,
+            LintProfile::Academic,
+            FailOn::None,
+            Some("0-1"),
+            &ScopeQuery::default(),
+            false,
+            false,
+        )
+        .expect("cmd_lint_with_scope should succeed");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let (_opens, doc_index_parses) = counted_io_counts();
+        let scan_counts = wordx_review::lint::lint_scan_counters();
+        assert_eq!(
+            doc_index_parses, 1,
+            "scoped lint must not re-parse DocumentIndex"
+        );
+        assert_eq!(
+            scan_counts.doc_xml_scans, 1,
+            "scoped lint must scan doc_xml once"
+        );
+        assert_eq!(
+            scan_counts.styles_xml_scans, 1,
+            "scoped lint must parse styles_xml once"
+        );
+        assert_eq!(
+            scan_counts.inline_para_ppr_scans, 0,
+            "scoped lint must not re-parse per-paragraph <w:pPr>"
+        );
+    }
 }
