@@ -1395,8 +1395,10 @@ fn write_csl_bytes_atomic(
             f.write_all(bytes)?;
             f.sync_all()?;
         }
-        // Same-directory atomic POSIX rename after temp .csl write + sync_all().
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "same-directory atomic POSIX rename after temp .csl write + sync_all()"
+        )]
         let rename_res = fs::rename(&tmp_path, &dest_path);
         if let Err(err) = rename_res {
             let _ = fs::remove_file(&tmp_path);
