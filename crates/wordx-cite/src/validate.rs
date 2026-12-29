@@ -116,16 +116,16 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
                         .strip_suffix("CSL_BIBLIOGRAPHY")
                         .map(str::trim)
                         .unwrap_or(rest);
-                    if json_candidate.starts_with('{') {
-                        if let Err(err) = serde_json::from_str::<Value>(json_candidate) {
-                            report.errors.push(CitationErrorItem {
-                                field_index: field.index,
-                                kind,
-                                para_idx: field.para_idx,
-                                message: format!("corrupted Zotero BIBL JSON: {err}"),
-                                snippet: snippet(json_candidate),
-                            });
-                        }
+                    if json_candidate.starts_with('{')
+                        && let Err(err) = serde_json::from_str::<Value>(json_candidate)
+                    {
+                        report.errors.push(CitationErrorItem {
+                            field_index: field.index,
+                            kind,
+                            para_idx: field.para_idx,
+                            message: format!("corrupted Zotero BIBL JSON: {err}"),
+                            snippet: snippet(json_candidate),
+                        });
                     }
                 }
             }
@@ -175,16 +175,16 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
             CitationKind::MendeleyLegacy => {
                 report.mendeley_cites += 1;
                 let trimmed = field.instr_text.trim();
-                if let Some(json_part) = trimmed.strip_prefix("ADDIN CSL_CITATION").map(str::trim) {
-                    if let Err(err) = serde_json::from_str::<Value>(json_part) {
-                        report.errors.push(CitationErrorItem {
-                            field_index: field.index,
-                            kind,
-                            para_idx: field.para_idx,
-                            message: format!("corrupted Mendeley CSL_CITATION JSON: {err}"),
-                            snippet: snippet(json_part),
-                        });
-                    }
+                if let Some(json_part) = trimmed.strip_prefix("ADDIN CSL_CITATION").map(str::trim)
+                    && let Err(err) = serde_json::from_str::<Value>(json_part)
+                {
+                    report.errors.push(CitationErrorItem {
+                        field_index: field.index,
+                        kind,
+                        para_idx: field.para_idx,
+                        message: format!("corrupted Mendeley CSL_CITATION JSON: {err}"),
+                        snippet: snippet(json_part),
+                    });
                 }
             }
             CitationKind::NoteExpressRef | CitationKind::NoteExpressBib => {

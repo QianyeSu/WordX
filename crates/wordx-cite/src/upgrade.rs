@@ -286,11 +286,12 @@ fn scan_temp_markers(text: &str) -> Vec<ScannedMarker> {
     while i < bytes.len() {
         if bytes[i] == b'{' {
             // Skip {{mustache}} template variables completely.
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                if let Some(close) = text[i + 2..].find("}}") {
-                    i += 2 + close + 2;
-                    continue;
-                }
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'{'
+                && let Some(close) = text[i + 2..].find("}}")
+            {
+                i += 2 + close + 2;
+                continue;
             }
             if let Some(rel_close) = find_closing_single_brace(&text[i + 1..]) {
                 let inner = &text[i + 1..i + 1 + rel_close];
@@ -304,20 +305,21 @@ fn scan_temp_markers(text: &str) -> Vec<ScannedMarker> {
                     continue;
                 }
             }
-        } else if bytes[i] == b'[' {
-            if let Some(rel_close) = text[i + 1..].find(']') {
-                let inner = &text[i + 1..i + 1 + rel_close];
-                if !inner.contains('[') && !inner.contains('\n') {
-                    if let Some(parsed_items) = parse_bracket_citekeys(inner) {
-                        out.push(ScannedMarker {
-                            start: i,
-                            end: i + 1 + rel_close + 1,
-                            parsed_items,
-                        });
-                        i = i + 1 + rel_close + 1;
-                        continue;
-                    }
-                }
+        } else if bytes[i] == b'['
+            && let Some(rel_close) = text[i + 1..].find(']')
+        {
+            let inner = &text[i + 1..i + 1 + rel_close];
+            if !inner.contains('[')
+                && !inner.contains('\n')
+                && let Some(parsed_items) = parse_bracket_citekeys(inner)
+            {
+                out.push(ScannedMarker {
+                    start: i,
+                    end: i + 1 + rel_close + 1,
+                    parsed_items,
+                });
+                i = i + 1 + rel_close + 1;
+                continue;
             }
         }
         i += text[i..].chars().next().map_or(1, char::len_utf8);
@@ -1422,13 +1424,13 @@ fn parse_numbered_reference_line(plain: &str) -> Option<(usize, &str)> {
     let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits_len > 0 && digits_len <= 3 {
         let rest = &trimmed[digits_len..];
-        if let Some(after_sep) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
-            if after_sep.starts_with(char::is_whitespace) {
-                let n = trimmed[..digits_len].parse::<usize>().ok()?;
-                let body = after_sep.trim();
-                if (1..=999).contains(&n) && !body.is_empty() {
-                    return Some((n, body));
-                }
+        if let Some(after_sep) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))
+            && after_sep.starts_with(char::is_whitespace)
+        {
+            let n = trimmed[..digits_len].parse::<usize>().ok()?;
+            let body = after_sep.trim();
+            if (1..=999).contains(&n) && !body.is_empty() {
+                return Some((n, body));
             }
         }
     }
@@ -1770,26 +1772,25 @@ fn scan_plain_citation_candidates(cluster: &EditableCluster) -> Vec<PlainCandida
                     }
                 }
             }
-        } else if bytes[i] == b'[' {
-            if let Some(rel_close) = text[i + 1..].find(']') {
-                let end = i + 1 + rel_close + 1;
-                let inner = &text[i + 1..end - 1];
-                if !inner.contains('[')
-                    && !inner.contains('\n')
-                    && !covered_ranges.iter().any(|&(s, e)| i < e && end > s)
-                {
-                    if let Some(nums) = parse_numeric_list(inner) {
-                        out.push(PlainCandidate {
-                            start: i,
-                            end,
-                            display_text: text[i..end].to_string(),
-                            superscript: false,
-                            kind: CandidateKind::Numeric(nums),
-                        });
-                        i = end;
-                        continue;
-                    }
-                }
+        } else if bytes[i] == b'['
+            && let Some(rel_close) = text[i + 1..].find(']')
+        {
+            let end = i + 1 + rel_close + 1;
+            let inner = &text[i + 1..end - 1];
+            if !inner.contains('[')
+                && !inner.contains('\n')
+                && !covered_ranges.iter().any(|&(s, e)| i < e && end > s)
+                && let Some(nums) = parse_numeric_list(inner)
+            {
+                out.push(PlainCandidate {
+                    start: i,
+                    end,
+                    display_text: text[i..end].to_string(),
+                    superscript: false,
+                    kind: CandidateKind::Numeric(nums),
+                });
+                i = end;
+                continue;
             }
         }
         i += text[i..].chars().next().map_or(1, char::len_utf8);
@@ -1893,8 +1894,7 @@ fn looks_like_math_or_unit_superscript(before: &str, sup_trimmed: &str) -> bool 
     if let Some(last_tok) = b
         .split(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ';'))
         .next_back()
-    {
-        if matches!(
+        && matches!(
             last_tok,
             "m" | "cm"
                 | "mm"
@@ -1918,9 +1918,9 @@ fn looks_like_math_or_unit_superscript(before: &str, sup_trimmed: &str) -> bool 
                 | "n"
                 | "R"
                 | "r"
-        ) {
-            return true;
-        }
+        )
+    {
+        return true;
     }
     false
 }
@@ -2060,10 +2060,10 @@ fn parse_single_author_year_seg(seg: &str) -> Option<AuthorYearSeg> {
     if !is_plausible_author_token(&author1) {
         return None;
     }
-    if let Some(ref a2) = author2 {
-        if !is_plausible_author_token(a2) {
-            return None;
-        }
+    if let Some(ref a2) = author2
+        && !is_plausible_author_token(a2)
+    {
+        return None;
     }
 
     Some(AuthorYearSeg {

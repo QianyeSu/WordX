@@ -139,12 +139,12 @@ pub fn extract_zotero_metadata(instr: &str) -> (Option<String>, Vec<String>) {
         for item in items {
             if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
                 for uri in uris {
-                    if let Some(u) = uri.as_str() {
-                        if let Some(key) = u.rsplit('/').next() {
-                            if !key.is_empty() && !keys.iter().any(|k| k == key) {
-                                keys.push(key.to_string());
-                            }
-                        }
+                    if let Some(u) = uri.as_str()
+                        && let Some(key) = u.rsplit('/').next()
+                        && !key.is_empty()
+                        && !keys.iter().any(|k| k == key)
+                    {
+                        keys.push(key.to_string());
                     }
                 }
             }
@@ -198,10 +198,10 @@ fn detect_citations_inner(
             CitationKind::WordBuiltIn => {
                 let mut keys = Vec::new();
                 let mut tokens = field.instr_text.split_whitespace();
-                if tokens.next().is_some_and(|kw| kw == "CITATION") {
-                    if let Some(tag) = tokens.next().filter(|t| !t.starts_with('\\')) {
-                        keys.push(tag.to_string());
-                    }
+                if tokens.next().is_some_and(|kw| kw == "CITATION")
+                    && let Some(tag) = tokens.next().filter(|t| !t.starts_with('\\'))
+                {
+                    keys.push(tag.to_string());
                 }
                 (None, keys)
             }

@@ -182,12 +182,12 @@ impl EndNoteCiteEntry {
     pub fn to_csl_map(&self) -> Option<(Map<String, Value>, Option<String>)> {
         let rec = self.record.as_ref();
         let mut raw_authors = rec.map(|r| r.authors.clone()).unwrap_or_default();
-        if raw_authors.is_empty() {
-            if let Some(ref a) = self.author {
-                let t = a.trim();
-                if !t.is_empty() {
-                    raw_authors.push(t.to_string());
-                }
+        if raw_authors.is_empty()
+            && let Some(ref a) = self.author
+        {
+            let t = a.trim();
+            if !t.is_empty() {
+                raw_authors.push(t.to_string());
             }
         }
         let title = rec
@@ -301,10 +301,10 @@ impl EndNoteCiteEntry {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or("");
-        if let Some(y) = extract_4digit_year(year_str) {
-            if let Ok(yn) = y.parse::<i64>() {
-                csl.insert("issued".to_string(), json!({ "date-parts": [[yn]] }));
-            }
+        if let Some(y) = extract_4digit_year(year_str)
+            && let Ok(yn) = y.parse::<i64>()
+        {
+            csl.insert("issued".to_string(), json!({ "date-parts": [[yn]] }));
         }
 
         let rec_num = self.effective_rec_num().map(str::to_string);
@@ -452,10 +452,10 @@ pub(crate) fn decode_endnote_fld_data(fld_data: &str) -> Result<String, CiteErro
     };
 
     let trimmed = decoded.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    if !trimmed.starts_with('<') {
-        if let Some(pos) = trimmed.find("<EndNote") {
-            return Ok(trimmed[pos..].to_string());
-        }
+    if !trimmed.starts_with('<')
+        && let Some(pos) = trimmed.find("<EndNote")
+    {
+        return Ok(trimmed[pos..].to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -767,10 +767,10 @@ pub fn parse_endnote_en_cite_field(
                         cite.cur_url.clear();
                     } else if name == "ref-type" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "name" {
-                                if let Ok(v) = wordx_span::decode_attr_value(&attr) {
-                                    cite.ref_type_attr = v.trim().to_string();
-                                }
+                            if attr.key.as_ref() == "name"
+                                && let Ok(v) = wordx_span::decode_attr_value(&attr)
+                            {
+                                cite.ref_type_attr = v.trim().to_string();
                             }
                         }
                     }
@@ -781,10 +781,10 @@ pub fn parse_endnote_en_cite_field(
                 let name = e.name().as_ref().to_string();
                 if in_cite && name == "ref-type" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "name" {
-                            if let Ok(v) = wordx_span::decode_attr_value(&attr) {
-                                cite.ref_type_attr = v.trim().to_string();
-                            }
+                        if attr.key.as_ref() == "name"
+                            && let Ok(v) = wordx_span::decode_attr_value(&attr)
+                        {
+                            cite.ref_type_attr = v.trim().to_string();
                         }
                     }
                 }
@@ -1363,14 +1363,12 @@ pub(crate) fn split_endnote_author_for_csl(name: &str) -> EndNoteAuthorParts {
 
 pub(crate) fn extract_4digit_year(raw: &str) -> Option<String> {
     for win in raw.as_bytes().windows(4) {
-        if win.iter().all(|b| b.is_ascii_digit()) {
-            if let Ok(s) = std::str::from_utf8(win) {
-                if let Ok(y) = s.parse::<u16>() {
-                    if (1000..=2100).contains(&y) {
-                        return Some(s.to_string());
-                    }
-                }
-            }
+        if win.iter().all(|b| b.is_ascii_digit())
+            && let Ok(s) = std::str::from_utf8(win)
+            && let Ok(y) = s.parse::<u16>()
+            && (1000..=2100).contains(&y)
+        {
+            return Some(s.to_string());
         }
     }
     None

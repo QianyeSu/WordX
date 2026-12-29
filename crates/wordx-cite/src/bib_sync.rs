@@ -422,13 +422,12 @@ pub fn mutate_zotero_citation_items_with_opts(
             target_field = Some(field);
             break;
         }
-        if let Some(json_str) = extract_zotero_json_slice(&field.instr_text) {
-            if let Ok(val) = serde_json::from_str::<Value>(json_str) {
-                if val.get("citationID").and_then(|v| v.as_str()) == Some(field_index_or_cid) {
-                    target_field = Some(field);
-                    break;
-                }
-            }
+        if let Some(json_str) = extract_zotero_json_slice(&field.instr_text)
+            && let Ok(val) = serde_json::from_str::<Value>(json_str)
+            && val.get("citationID").and_then(|v| v.as_str()) == Some(field_index_or_cid)
+        {
+            target_field = Some(field);
+            break;
         }
     }
 
@@ -567,18 +566,17 @@ pub fn mutate_zotero_citation_items_with_opts(
                         n
                     });
                 }
-            } else if let Some(js) = extract_zotero_json_slice(&f.instr_text) {
-                if let Ok(v) = serde_json::from_str::<Value>(js) {
-                    if let Some(arr) = v.get("citationItems").and_then(|x| x.as_array()) {
-                        for item in arr {
-                            let key = canonical_item_key(item);
-                            ref_order.entry(key).or_insert_with(|| {
-                                let n = next_num;
-                                next_num += 1;
-                                n
-                            });
-                        }
-                    }
+            } else if let Some(js) = extract_zotero_json_slice(&f.instr_text)
+                && let Ok(v) = serde_json::from_str::<Value>(js)
+                && let Some(arr) = v.get("citationItems").and_then(|x| x.as_array())
+            {
+                for item in arr {
+                    let key = canonical_item_key(item);
+                    ref_order.entry(key).or_insert_with(|| {
+                        let n = next_num;
+                        next_num += 1;
+                        n
+                    });
                 }
             }
         }
@@ -623,10 +621,10 @@ fn copy_missing_item_attrs(target: &mut Value, source: &Value) {
         return;
     };
     for key in ["locator", "label", "prefix", "suffix", "suppress-author"] {
-        if !t_obj.contains_key(key) {
-            if let Some(val) = s_obj.get(key) {
-                t_obj.insert(key.to_string(), val.clone());
-            }
+        if !t_obj.contains_key(key)
+            && let Some(val) = s_obj.get(key)
+        {
+            t_obj.insert(key.to_string(), val.clone());
         }
     }
 }
@@ -842,10 +840,10 @@ fn parse_zotero_merge_field(
 
 fn field_matches_selector(field: &MergeTargetField, raw: &str) -> bool {
     let trimmed = raw.trim();
-    if let Ok(idx) = trimmed.parse::<usize>() {
-        if idx == field.field.index {
-            return true;
-        }
+    if let Ok(idx) = trimmed.parse::<usize>()
+        && idx == field.field.index
+    {
+        return true;
     }
     field.citation_id.as_deref() == Some(trimmed)
 }
@@ -968,13 +966,13 @@ pub fn merge_zotero_citation_fields_in_parts(
                             hit_zotero_part = Some(p_idx);
                             break;
                         }
-                        if let Ok(num) = sel.parse::<usize>() {
-                            if part.index.fields.iter().any(|f| {
+                        if let Ok(num) = sel.parse::<usize>()
+                            && part.index.fields.iter().any(|f| {
                                 f.index == num
                                     && classify_instr(&f.instr_text) != CitationKind::ZoteroItem
-                            }) {
-                                hit_non_zotero = true;
-                            }
+                            })
+                        {
+                            hit_non_zotero = true;
                         }
                     }
                     if let Some(p_idx) = hit_zotero_part {
@@ -1053,13 +1051,12 @@ pub fn merge_zotero_citation_fields_in_parts(
             let mut by_para: std::collections::BTreeMap<usize, Vec<usize>> =
                 std::collections::BTreeMap::new();
             for (zf_idx, zf) in part.zotero_fields.iter().enumerate() {
-                if let (Some(p), Some(ep)) = (zf.field.para_idx, zf.field.end_para_idx) {
-                    if p == ep
-                        && !zf.field.in_revision
-                        && !contains_revision_tag(zf.field.full_span.slice(&part.xml))
-                    {
-                        by_para.entry(p).or_default().push(zf_idx);
-                    }
+                if let (Some(p), Some(ep)) = (zf.field.para_idx, zf.field.end_para_idx)
+                    && p == ep
+                    && !zf.field.in_revision
+                    && !contains_revision_tag(zf.field.full_span.slice(&part.xml))
+                {
+                    by_para.entry(p).or_default().push(zf_idx);
                 }
             }
             for (_para, mut indices) in by_para {
@@ -1557,10 +1554,8 @@ fn sync_zotero_citation_previews_in_parts_internal(
                         note_index,
                     });
                 }
-                CitationKind::ZoteroBibl if with_bib => {
-                    if field.balanced {
-                        bib_fields.push(ParsedBibField { part_idx, field });
-                    }
+                CitationKind::ZoteroBibl if with_bib && field.balanced => {
+                    bib_fields.push(ParsedBibField { part_idx, field });
                 }
                 _ => {}
             }
@@ -1775,17 +1770,16 @@ fn sync_zotero_citation_previews_in_parts_internal(
             let rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
             let multi_para = bib_lines.len() > 1;
 
-            if part_has_grid {
-                if let Some(p_idx) = bf.field.para_idx
-                    && let Some(&para_span) = part_para_spans[bf.part_idx].get(p_idx)
-                {
-                    patch_para_snap_to_grid_zero(
-                        part_xml,
-                        para_span,
-                        max_grid_end,
-                        &mut part_patches[bf.part_idx],
-                    );
-                }
+            if part_has_grid
+                && let Some(p_idx) = bf.field.para_idx
+                && let Some(&para_span) = part_para_spans[bf.part_idx].get(p_idx)
+            {
+                patch_para_snap_to_grid_zero(
+                    part_xml,
+                    para_span,
+                    max_grid_end,
+                    &mut part_patches[bf.part_idx],
+                );
             }
 
             let mut para_ppr = if multi_para || !same_para {
@@ -1943,10 +1937,10 @@ fn uri_or_id_matches_key(candidate: &str, keys: &[String]) -> bool {
 fn citation_item_matches_any_key(item: &Value, keys: &[String]) -> bool {
     if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
         for uri in uris {
-            if let Some(u) = uri.as_str() {
-                if uri_or_id_matches_key(u, keys) {
-                    return true;
-                }
+            if let Some(u) = uri.as_str()
+                && uri_or_id_matches_key(u, keys)
+            {
+                return true;
             }
         }
     }
@@ -1964,10 +1958,10 @@ fn citation_item_matches_any_key(item: &Value, keys: &[String]) -> bool {
         .get("itemData")
         .and_then(|d| d.get("citation-key"))
         .and_then(|v| v.as_str())
+        && !ck.is_empty()
+        && keys.iter().any(|k| k == ck)
     {
-        if !ck.is_empty() && keys.iter().any(|k| k == ck) {
-            return true;
-        }
+        return true;
     }
     false
 }
@@ -1988,12 +1982,12 @@ fn extract_item_keys(items: &[Value]) -> Vec<String> {
     for item in items {
         if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
             for uri in uris {
-                if let Some(u) = uri.as_str() {
-                    if let Some(k) = u.rsplit('/').next() {
-                        if !k.is_empty() && !keys.iter().any(|existing| existing == k) {
-                            keys.push(k.to_string());
-                        }
-                    }
+                if let Some(u) = uri.as_str()
+                    && let Some(k) = u.rsplit('/').next()
+                    && !k.is_empty()
+                    && !keys.iter().any(|existing| existing == k)
+                {
+                    keys.push(k.to_string());
                 }
             }
         }
@@ -2002,14 +1996,13 @@ fn extract_item_keys(items: &[Value]) -> Vec<String> {
 }
 
 fn canonical_item_key(item: &Value) -> String {
-    if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
-        if let Some(first_uri) = uris
+    if let Some(uris) = item.get("uris").and_then(|v| v.as_array())
+        && let Some(first_uri) = uris
             .iter()
             .find_map(|u| u.as_str())
             .filter(|s| !s.is_empty())
-        {
-            return first_uri.to_string();
-        }
+    {
+        return first_uri.to_string();
     }
     if let Some(id_val) = item.get("id") {
         match id_val {
@@ -4585,11 +4578,11 @@ fn parse_rfonts(
 
 fn parse_sz(e: &quick_xml::events::BytesStart<'_>, style: &mut RunStyle, found_size: &mut bool) {
     for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == "w:val" {
-            if let Ok(v) = attr.value.parse::<u16>() {
-                style.size_half_pt = v;
-                *found_size = true;
-            }
+        if attr.key.as_ref() == "w:val"
+            && let Ok(v) = attr.value.parse::<u16>()
+        {
+            style.size_half_pt = v;
+            *found_size = true;
         }
     }
 }

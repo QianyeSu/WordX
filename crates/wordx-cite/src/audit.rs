@@ -292,10 +292,10 @@ pub fn collect_cited_keys_and_dois(
             for item in items {
                 if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
                     for u in uris.iter().filter_map(|v| v.as_str()) {
-                        if let Some(k) = extract_item_key_from_uri(u) {
-                            if seen_keys.insert(k.to_string()) {
-                                keys.push(k.to_string());
-                            }
+                        if let Some(k) = extract_item_key_from_uri(u)
+                            && seen_keys.insert(k.to_string())
+                        {
+                            keys.push(k.to_string());
                         }
                     }
                 }
@@ -304,10 +304,9 @@ pub fn collect_cited_keys_and_dois(
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    && seen_keys.insert(id_str.to_string())
                 {
-                    if seen_keys.insert(id_str.to_string()) {
-                        keys.push(id_str.to_string());
-                    }
+                    keys.push(id_str.to_string());
                 }
                 if let Some(item_data) = item.get("itemData") {
                     if let Some(ck) = item_data
@@ -315,10 +314,9 @@ pub fn collect_cited_keys_and_dois(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
+                        && seen_keys.insert(ck.to_string())
                     {
-                        if seen_keys.insert(ck.to_string()) {
-                            keys.push(ck.to_string());
-                        }
+                        keys.push(ck.to_string());
                     }
                     if let Some(raw_doi) = item_data.get("DOI").and_then(|v| v.as_str()) {
                         let norm = normalize_doi_value(raw_doi);
@@ -835,12 +833,11 @@ fn starts_with_affiliation_marker(s: &str) -> bool {
         if matches!(first, '①'..='⑩') || is_corresponding_marker(first) {
             return true;
         }
-        if first.is_ascii_alphabetic() {
-            if let Some(second) = chars.next() {
-                if matches!(second, '.' | ')' | '）' | ' ' | '\t') {
-                    return true;
-                }
-            }
+        if first.is_ascii_alphabetic()
+            && let Some(second) = chars.next()
+            && matches!(second, '.' | ')' | '）' | ' ' | '\t')
+        {
+            return true;
         }
     }
     false
@@ -865,16 +862,16 @@ fn looks_like_affiliation_block(para_text: &str) -> bool {
         });
     if let Some(inner) = paren_inner {
         let inner_t = inner.trim();
-        if !inner_t.is_empty() && !ends_with_prose_sentence(inner_t) {
-            if (starts_with_affiliation_marker(inner_t)
+        if !inner_t.is_empty()
+            && !ends_with_prose_sentence(inner_t)
+            && ((starts_with_affiliation_marker(inner_t)
                 && has_address_or_institution_structure(inner_t))
                 || ((inner_t.contains(';') || inner_t.contains('；'))
                     && has_address_or_institution_structure(inner_t))
                 || (has_postal_code_token(inner_t)
-                    && (inner_t.contains(',') || inner_t.contains('，')))
-            {
-                return true;
-            }
+                    && (inner_t.contains(',') || inner_t.contains('，'))))
+        {
+            return true;
         }
         return false;
     }
@@ -1048,11 +1045,10 @@ fn scan_top_level_para_xml(
                     _ if p_depth == 1
                         && ppr_change_depth == 0
                         && rpr_change_depth == 0
-                        && del_depth == 0 =>
+                        && del_depth == 0
+                        && on_tag(qname, e, ppr_depth > 0, run_depth) =>
                     {
-                        if on_tag(qname, e, ppr_depth > 0, run_depth) {
-                            return true;
-                        }
+                        return true;
                     }
                     _ => {}
                 }
@@ -1363,10 +1359,8 @@ fn is_author_list_paragraph(
     let near_front = part_name == "word/document.xml" && !seen_body_section && para_idx < 30;
     let after_title =
         prev_non_empty.is_some_and(|pp| is_title_or_heading_style(pp.style.as_deref()));
-    if near_front || after_title {
-        if name_count >= 2 || has_corr_marker || after_title {
-            return true;
-        }
+    if (near_front || after_title) && (name_count >= 2 || has_corr_marker || after_title) {
+        return true;
     }
 
     false
@@ -1647,11 +1641,11 @@ pub fn scan_superscript_findings_in_part(
             if piece.text.is_empty() {
                 continue;
             }
-            if let Some(last) = coalesced.last_mut() {
-                if last.is_superscript == piece.is_superscript {
-                    last.text.push_str(&piece.text);
-                    continue;
-                }
+            if let Some(last) = coalesced.last_mut()
+                && last.is_superscript == piece.is_superscript
+            {
+                last.text.push_str(&piece.text);
+                continue;
             }
             coalesced.push(piece);
         }
@@ -1922,10 +1916,8 @@ pub fn scan_superscript_findings_in_part(
                             r.has_note_ref = true;
                         }
                     }
-                    "w:fldChar" => {
-                        if ppr_depth == 0 && del_depth == 0 {
-                            push_non_sup_barrier(&mut para_stack);
-                        }
+                    "w:fldChar" if ppr_depth == 0 && del_depth == 0 => {
+                        push_non_sup_barrier(&mut para_stack);
                     }
                     _ => {}
                 }
@@ -2921,10 +2913,10 @@ fn extract_csl_year(item_data: &Value) -> Option<String> {
         if let Some(n) = first_part.as_i64() {
             return Some(n.to_string());
         }
-        if let Some(s) = first_part.as_str() {
-            if let Some(y) = extract_4digit_year(s) {
-                return Some(y);
-            }
+        if let Some(s) = first_part.as_str()
+            && let Some(y) = extract_4digit_year(s)
+        {
+            return Some(y);
         }
     }
     issued
@@ -2992,13 +2984,13 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
                 _ => {}
             },
             Ok(Event::Empty(ref e)) if fallback_depth == 0 => {
-                if e.name().as_ref() == "w:sdt" {
-                    if let Some(&idx) = start_to_idx.get(&pos) {
-                        out[idx] = ins_depth > 0 || del_depth > 0;
-                        seen.insert(idx);
-                        if seen.len() == sdt_spans.len() {
-                            break;
-                        }
+                if e.name().as_ref() == "w:sdt"
+                    && let Some(&idx) = start_to_idx.get(&pos)
+                {
+                    out[idx] = ins_depth > 0 || del_depth > 0;
+                    seen.insert(idx);
+                    if seen.len() == sdt_spans.len() {
+                        break;
                     }
                 }
             }
@@ -3104,10 +3096,10 @@ pub(crate) fn strip_rtf_to_plain_unicode(raw: &str) -> String {
                         }
 
                         if word == "uc" {
-                            if let Some(n) = param {
-                                if let Some(top) = uc_stack.last_mut() {
-                                    *top = n.max(0) as usize;
-                                }
+                            if let Some(n) = param
+                                && let Some(top) = uc_stack.last_mut()
+                            {
+                                *top = n.max(0) as usize;
                             }
                             i = j;
                         } else if word == "u" {
@@ -3264,15 +3256,15 @@ pub(crate) fn detect_zotero_modified_lock(
         .map(|s| normalize_ws(&s))
         .filter(|s| !s.is_empty());
 
-    if let (Some(p), Some(fp)) = (&plain, &fmt_plain) {
-        if p != fp {
-            return Some((
-                format!(
-                    "Zotero citation properties.plainCitation ('{p}') diverges from formattedCitation cache ('{fp}')"
-                ),
-                Some(fp.clone()),
-            ));
-        }
+    if let (Some(p), Some(fp)) = (&plain, &fmt_plain)
+        && p != fp
+    {
+        return Some((
+            format!(
+                "Zotero citation properties.plainCitation ('{p}') diverges from formattedCitation cache ('{fp}')"
+            ),
+            Some(fp.clone()),
+        ));
     }
 
     if !disp.is_empty() {
@@ -3285,15 +3277,15 @@ pub(crate) fn detect_zotero_modified_lock(
                     Some(p.clone()),
                 ));
             }
-        } else if let Some(ref fp) = fmt_plain {
-            if &disp != fp {
-                return Some((
-                    format!(
-                        "Zotero citation display text ('{disp}') diverges from properties.formattedCitation cache ('{fp}')"
-                    ),
-                    Some(fp.clone()),
-                ));
-            }
+        } else if let Some(ref fp) = fmt_plain
+            && &disp != fp
+        {
+            return Some((
+                format!(
+                    "Zotero citation display text ('{disp}') diverges from properties.formattedCitation cache ('{fp}')"
+                ),
+                Some(fp.clone()),
+            ));
         }
     } else if let Some(ref expected) = plain.as_ref().or(fmt_plain.as_ref()) {
         return Some((
@@ -3900,79 +3892,82 @@ impl BibCrossCheckTracker {
     ) {
         let numeric_indices = parse_numeric_citation_indices(&field.display_text);
         let mut recorded_structured = false;
-        if kind == CitationKind::EndNoteCite {
-            if let Ok(parsed) = crate::endnote::parse_endnote_en_cite_field(
+        if kind == CitationKind::EndNoteCite
+            && let Ok(parsed) = crate::endnote::parse_endnote_en_cite_field(
                 &field.instr_text,
                 field.fld_data.as_deref(),
-            ) {
-                for cite in &parsed.cites {
-                    let author = cite
-                        .author
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            cite.record
-                                .as_ref()
-                                .and_then(|r| r.authors.first())
-                                .map(|a| crate::endnote::split_endnote_author_for_csl(a).family)
-                                .filter(|s| !s.is_empty())
-                        });
-                    let year = cite
-                        .year
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            cite.record
-                                .as_ref()
-                                .and_then(|r| r.year.as_deref())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })
-                        .map(str::to_string);
-                    let title = cite
-                        .record
-                        .as_ref()
-                        .and_then(|r| r.title.as_deref())
-                        .map(crate::bib_sync::strip_csl_inline_html)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let doi = cite
-                        .record
-                        .as_ref()
-                        .and_then(|r| r.doi.as_deref())
-                        .map(normalize_doi_value)
-                        .filter(|s| !s.is_empty());
-                    let pages = cite
-                        .record
-                        .as_ref()
-                        .and_then(|r| r.pages.as_deref())
-                        .or(cite.pages.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let container_title = cite
-                        .record
-                        .as_ref()
-                        .and_then(|r| r.secondary_title.as_deref().or(r.publisher.as_deref()))
-                        .map(crate::bib_sync::strip_csl_inline_html)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    if author.is_some() || title.is_some() {
-                        recorded_structured = true;
-                        for &n in &numeric_indices {
-                            self.all_cited_numeric_indices.insert(n);
-                        }
-                        let id = format!(
-                            "endnote:{}::{}::{}",
-                            author.as_deref().unwrap_or(""),
-                            year.as_deref().unwrap_or(""),
-                            title.as_deref().unwrap_or("")
-                        );
-                        let entry = self.cited_items.entry(id.clone()).or_insert_with(|| {
-                            CitedCrossCheckItem {
+            )
+        {
+            for cite in &parsed.cites {
+                let author = cite
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        cite.record
+                            .as_ref()
+                            .and_then(|r| r.authors.first())
+                            .map(|a| crate::endnote::split_endnote_author_for_csl(a).family)
+                            .filter(|s| !s.is_empty())
+                    });
+                let year = cite
+                    .year
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        cite.record
+                            .as_ref()
+                            .and_then(|r| r.year.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string);
+                let title = cite
+                    .record
+                    .as_ref()
+                    .and_then(|r| r.title.as_deref())
+                    .map(crate::bib_sync::strip_csl_inline_html)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let doi = cite
+                    .record
+                    .as_ref()
+                    .and_then(|r| r.doi.as_deref())
+                    .map(normalize_doi_value)
+                    .filter(|s| !s.is_empty());
+                let pages = cite
+                    .record
+                    .as_ref()
+                    .and_then(|r| r.pages.as_deref())
+                    .or(cite.pages.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let container_title = cite
+                    .record
+                    .as_ref()
+                    .and_then(|r| r.secondary_title.as_deref().or(r.publisher.as_deref()))
+                    .map(crate::bib_sync::strip_csl_inline_html)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if author.is_some() || title.is_some() {
+                    recorded_structured = true;
+                    for &n in &numeric_indices {
+                        self.all_cited_numeric_indices.insert(n);
+                    }
+                    let id = format!(
+                        "endnote:{}::{}::{}",
+                        author.as_deref().unwrap_or(""),
+                        year.as_deref().unwrap_or(""),
+                        title.as_deref().unwrap_or("")
+                    );
+                    let entry =
+                        self.cited_items
+                            .entry(id.clone())
+                            .or_insert_with(|| CitedCrossCheckItem {
                                 identity: id,
                                 item_key: None,
                                 title,
@@ -3983,11 +3978,9 @@ impl BibCrossCheckTracker {
                                 container_title,
                                 numeric_indices: BTreeSet::new(),
                                 first_location: location.clone(),
-                            }
-                        });
-                        for &n in &numeric_indices {
-                            entry.numeric_indices.insert(n);
-                        }
+                            });
+                    for &n in &numeric_indices {
+                        entry.numeric_indices.insert(n);
                     }
                 }
             }
@@ -4095,47 +4088,48 @@ impl BibCrossCheckTracker {
         xml: &str,
         field: &wordx_span::FieldSpan,
     ) {
-        if let Some(json_str) = extract_zotero_bibl_json_slice(&field.instr_text) {
-            if let Ok(val) = serde_json::from_str::<Value>(json_str) {
-                if let Some(omitted) = val.get("omitted").and_then(|v| v.as_array()) {
-                    if !omitted.is_empty() {
-                        let keys: Vec<String> = omitted
-                            .iter()
-                            .filter_map(|e| extract_bibl_entry_key_or_uri(e).0)
-                            .collect();
-                        let sample = if keys.is_empty() {
-                            format!("{} omitted entry(ies)", omitted.len())
-                        } else {
-                            keys.join(", ")
-                        };
-                        self.bibl_lock_findings.push(AuditFinding {
-                            code: "ZOTERO_BIBL_LOCK_OVERRIDE".to_string(),
-                            severity: "warning".to_string(),
-                            part: part_name.to_string(),
-                            para_idx: field.para_idx,
-                            field_index: Some(field.index),
-                            citation_id: None,
-                            item_key: keys.first().cloned(),
-                            title: None,
-                            current_value: Some(format!("omitted:[{sample}]")),
-                            suggested_value: Some("omitted:[]".to_string()),
-                            message: format!(
-                                "ADDIN ZOTERO_BIBL contains {} active 'omitted' lock override(s): {}",
-                                omitted.len(),
-                                sample
-                            ),
-                        });
-                    }
-                }
-                if let Some(custom_val) = val.get("custom") {
-                    let custom_count = match custom_val {
-                        Value::Array(a) => a.len(),
-                        Value::Object(o) => o.len(),
-                        Value::String(s) if !s.trim().is_empty() => 1,
-                        _ => 0,
-                    };
-                    if custom_count > 0 {
-                        self.bibl_lock_findings.push(AuditFinding {
+        if let Some(json_str) = extract_zotero_bibl_json_slice(&field.instr_text)
+            && let Ok(val) = serde_json::from_str::<Value>(json_str)
+        {
+            if let Some(omitted) = val.get("omitted").and_then(|v| v.as_array())
+                && !omitted.is_empty()
+            {
+                let keys: Vec<String> = omitted
+                    .iter()
+                    .filter_map(|e| extract_bibl_entry_key_or_uri(e).0)
+                    .collect();
+                let sample = if keys.is_empty() {
+                    format!("{} omitted entry(ies)", omitted.len())
+                } else {
+                    keys.join(", ")
+                };
+                self.bibl_lock_findings.push(AuditFinding {
+                    code: "ZOTERO_BIBL_LOCK_OVERRIDE".to_string(),
+                    severity: "warning".to_string(),
+                    part: part_name.to_string(),
+                    para_idx: field.para_idx,
+                    field_index: Some(field.index),
+                    citation_id: None,
+                    item_key: keys.first().cloned(),
+                    title: None,
+                    current_value: Some(format!("omitted:[{sample}]")),
+                    suggested_value: Some("omitted:[]".to_string()),
+                    message: format!(
+                        "ADDIN ZOTERO_BIBL contains {} active 'omitted' lock override(s): {}",
+                        omitted.len(),
+                        sample
+                    ),
+                });
+            }
+            if let Some(custom_val) = val.get("custom") {
+                let custom_count = match custom_val {
+                    Value::Array(a) => a.len(),
+                    Value::Object(o) => o.len(),
+                    Value::String(s) if !s.trim().is_empty() => 1,
+                    _ => 0,
+                };
+                if custom_count > 0 {
+                    self.bibl_lock_findings.push(AuditFinding {
                             code: "ZOTERO_BIBL_LOCK_OVERRIDE".to_string(),
                             severity: "warning".to_string(),
                             part: part_name.to_string(),
@@ -4150,62 +4144,62 @@ impl BibCrossCheckTracker {
                                 "ADDIN ZOTERO_BIBL contains {custom_count} active 'custom' manual bibliography lock override(s)"
                             ),
                         });
-                    }
                 }
-                if let Some(uncited) = val.get("uncited").and_then(|v| v.as_array()) {
-                    for entry in uncited {
-                        let (key_opt, uri_opt, title_opt) = extract_bibl_entry_key_or_uri(entry);
-                        let key = key_opt.unwrap_or_default();
-                        let uri = uri_opt.unwrap_or_default();
-                        if !key.is_empty() || !uri.is_empty() {
-                            self.bibl_uncited_entries.push(ZoteroBiblUncitedEntry {
-                                part: part_name.to_string(),
-                                para_idx: field.para_idx,
-                                field_index: Some(field.index),
-                                key,
-                                uri,
-                                title: title_opt,
-                            });
-                        }
+            }
+            if let Some(uncited) = val.get("uncited").and_then(|v| v.as_array()) {
+                for entry in uncited {
+                    let (key_opt, uri_opt, title_opt) = extract_bibl_entry_key_or_uri(entry);
+                    let key = key_opt.unwrap_or_default();
+                    let uri = uri_opt.unwrap_or_default();
+                    if !key.is_empty() || !uri.is_empty() {
+                        self.bibl_uncited_entries.push(ZoteroBiblUncitedEntry {
+                            part: part_name.to_string(),
+                            para_idx: field.para_idx,
+                            field_index: Some(field.index),
+                            key,
+                            uri,
+                            title: title_opt,
+                        });
                     }
                 }
             }
         }
 
-        if let (Some(sep), Some(end)) = (field.separate_run_span, field.end_run_span) {
-            if sep.end <= end.start && end.start <= xml.len() {
-                let disp_xml = &xml[sep.end..end.start];
-                let lines = extract_rendered_bibl_lines(disp_xml);
-                if !lines.is_empty() {
-                    self.has_rendered_zotero_bibl = true;
-                    let parsed: Vec<(String, Option<usize>)> = lines
-                        .into_iter()
-                        .map(|line| {
-                            let leading_num = parse_leading_bib_number(&line);
-                            (line, leading_num)
-                        })
-                        .collect();
-                    let has_numbered = parsed.iter().any(|(_, num)| num.is_some());
-                    let start_len = self.rendered_entries.len();
-                    for (line, leading_num) in parsed {
-                        if has_numbered
-                            && leading_num.is_none()
-                            && self.rendered_entries.len() > start_len
-                            && let Some(prev) = self.rendered_entries.last_mut()
-                            && prev.leading_num.is_some()
-                        {
-                            prev.text.push(' ');
-                            prev.text.push_str(&line);
-                        } else {
-                            self.rendered_entries.push(RenderedRefEntry {
-                                source_is_zotero_bibl: true,
-                                part: part_name.to_string(),
-                                para_idx: field.para_idx,
-                                field_index: Some(field.index),
-                                text: line,
-                                leading_num,
-                            });
-                        }
+        if let (Some(sep), Some(end)) = (field.separate_run_span, field.end_run_span)
+            && sep.end <= end.start
+            && end.start <= xml.len()
+        {
+            let disp_xml = &xml[sep.end..end.start];
+            let lines = extract_rendered_bibl_lines(disp_xml);
+            if !lines.is_empty() {
+                self.has_rendered_zotero_bibl = true;
+                let parsed: Vec<(String, Option<usize>)> = lines
+                    .into_iter()
+                    .map(|line| {
+                        let leading_num = parse_leading_bib_number(&line);
+                        (line, leading_num)
+                    })
+                    .collect();
+                let has_numbered = parsed.iter().any(|(_, num)| num.is_some());
+                let start_len = self.rendered_entries.len();
+                for (line, leading_num) in parsed {
+                    if has_numbered
+                        && leading_num.is_none()
+                        && self.rendered_entries.len() > start_len
+                        && let Some(prev) = self.rendered_entries.last_mut()
+                        && prev.leading_num.is_some()
+                    {
+                        prev.text.push(' ');
+                        prev.text.push_str(&line);
+                    } else {
+                        self.rendered_entries.push(RenderedRefEntry {
+                            source_is_zotero_bibl: true,
+                            part: part_name.to_string(),
+                            para_idx: field.para_idx,
+                            field_index: Some(field.index),
+                            text: line,
+                            leading_num,
+                        });
                     }
                 }
             }
@@ -5214,17 +5208,19 @@ fn parse_numeric_citation_indices(raw: &str) -> Vec<usize> {
         if let Some((a_str, b_str)) =
             seg.split_once(|c| matches!(c, '-' | '\u{2013}' | '\u{2014}' | '\u{2212}'))
         {
-            if let (Ok(a), Ok(b)) = (a_str.trim().parse::<usize>(), b_str.trim().parse::<usize>()) {
-                if (1..=999).contains(&a) && (a..=999).contains(&b) && b - a <= 50 {
-                    for n in a..=b {
-                        out.push(n);
-                    }
+            if let (Ok(a), Ok(b)) = (a_str.trim().parse::<usize>(), b_str.trim().parse::<usize>())
+                && (1..=999).contains(&a)
+                && (a..=999).contains(&b)
+                && b - a <= 50
+            {
+                for n in a..=b {
+                    out.push(n);
                 }
             }
-        } else if let Ok(n) = seg.parse::<usize>() {
-            if (1..=999).contains(&n) {
-                out.push(n);
-            }
+        } else if let Ok(n) = seg.parse::<usize>()
+            && (1..=999).contains(&n)
+        {
+            out.push(n);
         }
     }
     out
@@ -5564,10 +5560,8 @@ fn strip_heading_prefix(raw: &str) -> String {
             break;
         }
     }
-    if saw_num {
-        if let Some(&(idx, _)) = chars.peek() {
-            t = t[idx..].trim_start();
-        }
+    if saw_num && let Some(&(idx, _)) = chars.peek() {
+        t = t[idx..].trim_start();
     }
     t.trim().to_string()
 }
@@ -5770,8 +5764,8 @@ fn is_post_references_boundary(plain_text: &str, style: Option<&str>) -> bool {
         "通信作者",
     ];
     for pfx in CJK_BACK_MATTER_PREFIXES {
-        if let Some(rest) = trimmed.strip_prefix(pfx) {
-            if rest.is_empty()
+        if let Some(rest) = trimmed.strip_prefix(pfx)
+            && (rest.is_empty()
                 || rest.starts_with(|c: char| {
                     matches!(c, ':' | '：' | ' ' | '\t' | '　' | '—' | '-' | '–')
                         || (*pfx == "附录"
@@ -5788,10 +5782,9 @@ fn is_post_references_boundary(plain_text: &str, style: Option<&str>) -> bool {
                                         | '九'
                                         | '十'
                                 )))
-                })
-            {
-                return true;
-            }
+                }))
+        {
+            return true;
         }
     }
 

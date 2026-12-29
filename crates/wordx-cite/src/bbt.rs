@@ -557,10 +557,10 @@ pub(crate) fn read_bounded_http_response(
                     raw.truncate(rem);
                     dec.pos = 0;
                 }
-            } else if let Some(len) = content_length {
-                if raw.len().saturating_sub(body_start) >= len {
-                    break;
-                }
+            } else if let Some(len) = content_length
+                && raw.len().saturating_sub(body_start) >= len
+            {
+                break;
             }
         }
 
@@ -689,81 +689,80 @@ fn normalize_bbt_search_item(raw: &Value) -> Result<Map<String, Value>, CiteErro
         .ok_or_else(|| CiteError::BibParse("BBT search entry must be a JSON object".into()))?;
     let mut out = obj.clone();
 
-    if !out.contains_key("author") {
-        if let Some(creators) = obj.get("creators").and_then(|v| v.as_array()) {
-            let mut authors = Vec::new();
-            for c in creators {
-                let ctype = c
-                    .get("creatorType")
+    if !out.contains_key("author")
+        && let Some(creators) = obj.get("creators").and_then(|v| v.as_array())
+    {
+        let mut authors = Vec::new();
+        for c in creators {
+            let ctype = c
+                .get("creatorType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("author");
+            if ctype != "author" {
+                continue;
+            }
+            if let Some(name) = c
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                authors.push(json!({ "literal": name.trim() }));
+            } else if c.get("fieldMode").and_then(|v| v.as_i64()) == Some(1) {
+                let fam = c
+                    .get("lastName")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("author");
-                if ctype != "author" {
-                    continue;
+                    .unwrap_or("")
+                    .trim();
+                if !fam.is_empty() {
+                    authors.push(json!({ "literal": fam }));
                 }
-                if let Some(name) = c
-                    .get("name")
+            } else {
+                let fam = c
+                    .get("lastName")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    authors.push(json!({ "literal": name.trim() }));
-                } else if c.get("fieldMode").and_then(|v| v.as_i64()) == Some(1) {
-                    let fam = c
-                        .get("lastName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if !fam.is_empty() {
-                        authors.push(json!({ "literal": fam }));
+                    .unwrap_or("")
+                    .trim();
+                let giv = c
+                    .get("firstName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !fam.is_empty() {
+                    let (given_opt, suffix_opt, comma_suffix) = parse_zotero_firstname_suffix(giv);
+                    let mut person = Map::new();
+                    person.insert("family".to_string(), json!(fam));
+                    if let Some(g) = given_opt {
+                        person.insert("given".to_string(), json!(g));
                     }
-                } else {
-                    let fam = c
-                        .get("lastName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let giv = c
-                        .get("firstName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if !fam.is_empty() {
-                        let (given_opt, suffix_opt, comma_suffix) =
-                            parse_zotero_firstname_suffix(giv);
-                        let mut person = Map::new();
-                        person.insert("family".to_string(), json!(fam));
-                        if let Some(g) = given_opt {
-                            person.insert("given".to_string(), json!(g));
-                        }
-                        if let Some(s) = suffix_opt {
-                            person.insert("suffix".to_string(), json!(s));
-                        }
-                        if comma_suffix {
-                            person.insert("comma-suffix".to_string(), json!(true));
-                        }
-                        authors.push(Value::Object(person));
+                    if let Some(s) = suffix_opt {
+                        person.insert("suffix".to_string(), json!(s));
                     }
+                    if comma_suffix {
+                        person.insert("comma-suffix".to_string(), json!(true));
+                    }
+                    authors.push(Value::Object(person));
                 }
             }
-            if !authors.is_empty() {
-                out.insert("author".to_string(), Value::Array(authors));
-            }
+        }
+        if !authors.is_empty() {
+            out.insert("author".to_string(), Value::Array(authors));
         }
     }
 
-    if !out.contains_key("issued") {
-        if let Some(date_str) = obj.get("date").and_then(|v| v.as_str()) {
-            out.insert("issued".to_string(), json!({ "literal": date_str }));
-        }
+    if !out.contains_key("issued")
+        && let Some(date_str) = obj.get("date").and_then(|v| v.as_str())
+    {
+        out.insert("issued".to_string(), json!({ "literal": date_str }));
     }
-    if !out.contains_key("container-title") {
-        if let Some(pub_title) = obj.get("publicationTitle").and_then(|v| v.as_str()) {
-            out.insert("container-title".to_string(), json!(pub_title));
-        }
+    if !out.contains_key("container-title")
+        && let Some(pub_title) = obj.get("publicationTitle").and_then(|v| v.as_str())
+    {
+        out.insert("container-title".to_string(), json!(pub_title));
     }
-    if !out.contains_key("id") {
-        if let Some(item_key) = obj.get("itemKey").and_then(|v| v.as_str()) {
-            out.insert("id".to_string(), json!(item_key));
-        }
+    if !out.contains_key("id")
+        && let Some(item_key) = obj.get("itemKey").and_then(|v| v.as_str())
+    {
+        out.insert("id".to_string(), json!(item_key));
     }
 
     Ok(out)

@@ -380,15 +380,14 @@ fn derive_zotero_explicit_key(
     {
         return Some(k.to_string());
     }
-    if let Some(uri) = source_uri {
-        if let Some(k) = uri
+    if let Some(uri) = source_uri
+        && let Some(k) = uri
             .strip_prefix("urn:wordx:bibtex:")
             .or_else(|| uri.strip_prefix("urn:wordx:ris:"))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            return Some(k.to_string());
-        }
+    {
+        return Some(k.to_string());
     }
     if let Some(id_str) = data
         .get("id")
@@ -488,10 +487,10 @@ fn extract_csl_year(csl: &Map<String, Value>) -> Option<String> {
                 _ => {}
             }
         }
-        if let Some(lit) = issued.get("literal").and_then(|v| v.as_str()) {
-            if let Some(y) = extract_4digit_year(lit) {
-                return Some(y);
-            }
+        if let Some(lit) = issued.get("literal").and_then(|v| v.as_str())
+            && let Some(y) = extract_4digit_year(lit)
+        {
+            return Some(y);
         }
     }
     if let Some(y) = csl.get("year") {
@@ -524,18 +523,17 @@ fn first_author_key_prefix(csl: &Map<String, Value>) -> String {
         .get("author")
         .or_else(|| csl.get("editor"))
         .and_then(|v| v.as_array())
+        && let Some(first) = arr.first()
     {
-        if let Some(first) = arr.first() {
-            let raw = first
-                .get("family")
-                .or_else(|| first.get("literal"))
-                .or_else(|| first.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let alpha: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            if !alpha.is_empty() {
-                return alpha;
-            }
+        let raw = first
+            .get("family")
+            .or_else(|| first.get("literal"))
+            .or_else(|| first.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let alpha: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if !alpha.is_empty() {
+            return alpha;
         }
     }
     "Ref".to_string()
