@@ -19,6 +19,9 @@
 
   var I18N = {
     en: {
+      'nav.skip': 'Skip to main content',
+      'nav.menuOpen': 'Open section navigation',
+      'nav.menuClose': 'Close section navigation',
       'nav.wordx': 'WORDX',
       'nav.highlights': 'HIGHLIGHTS',
       'nav.architecture': 'ARCHITECTURE',
@@ -122,6 +125,9 @@
       'foot.top': 'TOP ↑'
     },
     zh: {
+      'nav.skip': '跳到主要内容',
+      'nav.menuOpen': '展开章节导航',
+      'nav.menuClose': '收起章节导航',
       'nav.wordx': 'WORDX',
       'nav.highlights': '核心特性',
       'nav.architecture': '架构流水线',
@@ -710,6 +716,16 @@
     }
   }
 
+  function syncNavToggleLabel() {
+    var toggle = document.getElementById('nav-toggle');
+    if (!toggle) {
+      return;
+    }
+    var dict = I18N[state.lang] || I18N.en;
+    var isOpen = toggle.getAttribute('aria-expanded') === 'true';
+    toggle.setAttribute('aria-label', dict[isOpen ? 'nav.menuClose' : 'nav.menuOpen']);
+  }
+
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
@@ -738,6 +754,7 @@
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
     }
 
+    syncNavToggleLabel();
     renderMarquee();
     renderStage(state.stageIdx, false);
     renderCodeTab(state.tab);
@@ -1005,6 +1022,11 @@
     for (var n = 0; n < navLinks.length; n++) {
       var isMatch = navLinks[n].getAttribute('data-section') === SECTIONS[activeIdx].id;
       navLinks[n].classList.toggle('is-active', isMatch);
+      if (isMatch) {
+        navLinks[n].setAttribute('aria-current', 'location');
+      } else {
+        navLinks[n].removeAttribute('aria-current');
+      }
     }
 
     for (var b = 0; b < rulerState.anchorBtns.length; b++) {
@@ -1201,6 +1223,75 @@
     });
   }
 
+  function bindMobileNav() {
+    var toggle = document.getElementById('nav-toggle');
+    var nav = document.getElementById('primary-nav');
+    var topbar = document.querySelector('.topbar');
+    if (!toggle || !nav) {
+      return;
+    }
+
+    function isOpen() {
+      return nav.classList.contains('is-open');
+    }
+
+    function setOpen(open, options) {
+      nav.classList.toggle('is-open', open);
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      syncNavToggleLabel();
+
+      if (open && options && options.focusFirst) {
+        var firstLink = nav.querySelector('.nav-link');
+        if (firstLink) {
+          firstLink.focus();
+        }
+      } else if (!open && options && options.returnFocus) {
+        toggle.focus();
+      }
+    }
+
+    toggle.addEventListener('click', function () {
+      var nextOpen = !isOpen();
+      setOpen(nextOpen, { focusFirst: nextOpen });
+    });
+
+    var navLinks = nav.querySelectorAll('.nav-link');
+    for (var i = 0; i < navLinks.length; i++) {
+      navLinks[i].addEventListener('click', function () {
+        if (isOpen()) {
+          setOpen(false);
+        }
+      });
+    }
+
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && isOpen()) {
+        ev.preventDefault();
+        setOpen(false, { returnFocus: true });
+      }
+    });
+
+    document.addEventListener('click', function (ev) {
+      if (isOpen() && topbar && !topbar.contains(ev.target)) {
+        setOpen(false);
+      }
+    });
+
+    var desktopNavMQ = window.matchMedia ? window.matchMedia('(min-width: 821px)') : null;
+    if (desktopNavMQ) {
+      var handleDesktopMatch = function (ev) {
+        if (ev.matches && isOpen()) {
+          setOpen(false);
+        }
+      };
+      if (desktopNavMQ.addEventListener) {
+        desktopNavMQ.addEventListener('change', handleDesktopMatch);
+      } else if (desktopNavMQ.addListener) {
+        desktopNavMQ.addListener(handleDesktopMatch);
+      }
+    }
+  }
+
   function init() {
     state.lang = getSavedLang();
     applyTheme(state.theme);
@@ -1208,6 +1299,7 @@
     buildRulerTape();
     buildRulerLabels();
     applyLanguage(state.lang);
+    bindMobileNav();
 
     var themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {

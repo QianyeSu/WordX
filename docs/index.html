@@ -23,6 +23,7 @@
   </script>
 </head>
 <body>
+  <a href="#main-content" class="skip-link hud-label" data-i18n="nav.skip">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
@@ -31,8 +32,8 @@
         <a href="#wordx" class="brand-cell" aria-label="WordX home">
           <img src="assets/wordx-tile-icon.svg" alt="WordX" width="26" height="26" />
         </a>
-        <nav class="topbar-nav" aria-label="Primary navigation">
-          <a href="#wordx" class="nav-link hud-label is-active" data-section="wordx" data-i18n="nav.wordx">WORDX</a>
+        <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation">
+          <a href="#wordx" class="nav-link hud-label is-active" aria-current="location" data-section="wordx" data-i18n="nav.wordx">WORDX</a>
           <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
           <a href="#architecture" class="nav-link hud-label" data-section="architecture" data-i18n="nav.architecture">ARCHITECTURE</a>
           <a href="#reference" class="nav-link hud-label" data-section="reference" data-i18n="nav.reference">REFERENCE</a>
@@ -53,11 +54,18 @@
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
         </a>
+        <button type="button" id="nav-toggle" class="tool-btn nav-toggle" aria-expanded="false" aria-controls="primary-nav" aria-label="Open section navigation">
+          <span class="nav-toggle__bars" aria-hidden="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </span>
+        </button>
       </div>
     </div>
   </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <!-- 01 / WORDX -->
     <section id="wordx" class="section-band section-band--hero" data-anchor-label="WORDX">
       <div class="rail">
