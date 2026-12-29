@@ -5,12 +5,12 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, decode_attr_value, escape_xml_attr, escape_xml_text,
-    extract_editable_clusters, space_preserve_attr, verify_well_formed_xml,
+    extract_editable_clusters_with_context, space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
-use crate::sanitize::{classify_dangerous_rel_uri, scan_tag_attributes};
+use crate::sanitize::{classify_dangerous_rel_uri_for_mode, scan_tag_attributes};
 
 const HYPERLINK_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
@@ -311,7 +311,12 @@ pub fn add_hyperlink(
     let para = resolve_paragraph(&index, selector)?;
     let existing_links = collect_hyperlink_spans(doc_xml, para.span)?;
 
-    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+    let clusters = extract_editable_clusters_with_context(
+        doc_xml,
+        para.span,
+        false,
+        index.incoming_complex_fields(para.span.start),
+    )?;
     let mut matched = None;
     let mut saw_nested_match = false;
     for c in &clusters {
@@ -449,7 +454,7 @@ pub(crate) fn validate_external_hyperlink_url(url: &str) -> Result<(), ReviewErr
             "new_url must not contain whitespace or control characters".into(),
         ));
     }
-    if let Some(scheme) = classify_dangerous_rel_uri(url) {
+    if let Some(scheme) = classify_dangerous_rel_uri_for_mode(url, true) {
         return Err(ReviewError::Edit(format!(
             "unsafe hyperlink URL scheme rejected: {scheme}"
         )));
@@ -1886,6 +1891,15 @@ mod tests {
             "data:text/html,<script>alert(1)</script>",
             "vbscript:msgbox(1)",
             "file:///tmp/secret",
+            "search-ms:query=uri-denylist-marker",
+            "ms-msdt:uri-denylist-marker",
+            "mhtml:http://example.org/a.mht",
+            "ms-word:ofe|u|https://example.org/a.docx",
+            "shell:desktop",
+            "//server/share",
+            r"\\server\share",
+            "../relative/\x00path.html",
+            "#book\x07mark",
         ] {
             let err = update_hyperlink(
                 doc,
@@ -1902,6 +1916,26 @@ mod tests {
             assert!(
                 !err.to_string().is_empty(),
                 "expected error for bad URL '{bad_url}'"
+            );
+        }
+
+        // Valid schemeless relative targets and #bookmark fragments
+        for valid_url in ["../relative/path.html", "appendix.pdf", "#bookmark"] {
+            let ok = update_hyperlink(
+                doc,
+                rels,
+                &UpdateHyperlinkOptions {
+                    old_url: Some("https://example.org/old-repo"),
+                    r_id: None,
+                    new_url: valid_url,
+                    update_text: false,
+                    new_text: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                ok.updated_rels_xml.contains(valid_url),
+                "expected updated rels to contain '{valid_url}'"
             );
         }
     }

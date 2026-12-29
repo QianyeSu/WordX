@@ -960,10 +960,10 @@ pub fn merge_zotero_citation_fields_in_parts(
                     let mut hit_zotero_part = None;
                     let mut hit_non_zotero = false;
                     for (p_idx, part) in parsed_parts.iter().enumerate() {
-                        if let Some(_) = part
+                        if part
                             .zotero_fields
                             .iter()
-                            .position(|zf| field_matches_selector(zf, sel))
+                            .any(|zf| field_matches_selector(zf, sel))
                         {
                             hit_zotero_part = Some(p_idx);
                             break;

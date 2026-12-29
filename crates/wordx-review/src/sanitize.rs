@@ -1405,30 +1405,104 @@ fn normalize_archive_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-/// Classifies dangerous relationship target URI schemes (`javascript:`, `vbscript:`, `data:`,
-/// `file:`, `smb:`) or UNC network share paths (`\\server\share` / `//server/share`).
-pub fn classify_dangerous_rel_uri(target: &str) -> Option<&'static str> {
-    let trimmed = target.trim();
-    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
-        return Some("UNC network share");
+const ALLOWED_EXTERNAL_URI_SCHEMES: &[&str] = &["https", "http", "mailto", "ftp"];
+
+fn extract_uri_scheme(cleaned: &str) -> Option<&str> {
+    let colon = cleaned.find(':')?;
+    let scheme = cleaned.get(..colon)?;
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
     }
-    let cleaned: String = trimmed
+    if bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+fn classify_non_allowlisted_scheme(scheme: &str) -> &'static str {
+    match scheme {
+        "javascript" => "javascript:",
+        "vbscript" => "vbscript:",
+        "data" => "data:",
+        "file" => "file:",
+        "smb" => "smb:",
+        "search-ms" => "search-ms:",
+        "ms-msdt" => "ms-msdt:",
+        "mhtml" => "mhtml:",
+        "ms-word" => "ms-word:",
+        "shell" => "shell:",
+        _ => "non-allowlisted URI scheme",
+    }
+}
+
+fn normalize_uri_for_classification(trimmed: &str) -> String {
+    trimmed
         .chars()
         .filter(|c| !c.is_control() && !c.is_whitespace())
         .flat_map(char::to_lowercase)
-        .collect();
-    for (prefix, label) in [
-        ("javascript:", "javascript:"),
-        ("vbscript:", "vbscript:"),
-        ("data:", "data:"),
-        ("file:", "file:"),
-        ("smb:", "smb:"),
-    ] {
-        if cleaned.starts_with(prefix) {
-            return Some(label);
+        .collect()
+}
+
+fn starts_with_unc_or_network_prefix(s: &str) -> bool {
+    s.starts_with("\\\\") || s.starts_with("//") || s.starts_with("/\\") || s.starts_with("\\/")
+}
+
+/// Classifies dangerous relationship target URIs against an explicit safe-scheme allowlist
+/// (`https:`, `http:`, `mailto:`, `ftp:`), rejecting control characters and UNC / scheme-relative
+/// network paths (`\\`, `//`, `/\`, `\/`).
+///
+/// When `is_external` is `true` (`TargetMode="External"`), targets with an explicit URI scheme
+/// MUST use an allowlisted scheme after stripping control/whitespace characters and lowercasing,
+/// while valid schemeless relative `.docx` link targets (e.g. `../relative/path.html`,
+/// `appendix.pdf`) and `#bookmark` fragments are allowed.
+///
+/// When `is_external` is `false` (internal OOXML archive relationship), relative archive paths
+/// (e.g. `styles.xml`, `../media/image1.png`) and `#bookmark` fragment anchors without a URI
+/// scheme are allowed, while UNC/network prefixes, control characters, and any URI scheme prefix
+/// are flagged.
+pub fn classify_dangerous_rel_uri_for_mode(
+    target: &str,
+    is_external: bool,
+) -> Option<&'static str> {
+    let trimmed = target.trim();
+    let cleaned = normalize_uri_for_classification(trimmed);
+    if starts_with_unc_or_network_prefix(trimmed) || starts_with_unc_or_network_prefix(&cleaned) {
+        return Some("UNC network share");
+    }
+
+    if let Some(scheme) = extract_uri_scheme(&cleaned) {
+        if is_external {
+            if !ALLOWED_EXTERNAL_URI_SCHEMES.contains(&scheme) {
+                return Some(classify_non_allowlisted_scheme(scheme));
+            }
+        } else if ALLOWED_EXTERNAL_URI_SCHEMES.contains(&scheme) {
+            return Some("unexpected URI scheme in internal relationship");
+        } else {
+            return Some(classify_non_allowlisted_scheme(scheme));
         }
     }
+
+    if target.chars().any(char::is_control) {
+        return Some("control character in URI");
+    }
+
     None
+}
+
+/// Classifies dangerous relationship target URI schemes outside the safe allowlist
+/// (`https:`, `http:`, `mailto:`, `ftp:`), control characters, or UNC / scheme-relative network
+/// paths (`\\server\share`, `//server/share`).
+///
+/// Valid schemeless relative `.docx` link targets (e.g. `../relative/path.html`, `appendix.pdf`)
+/// and `#bookmark` fragments without control characters or network prefixes are allowed.
+///
+/// For relationship-mode-aware checks (which also reject URI schemes on internal relationships),
+/// prefer [`classify_dangerous_rel_uri_for_mode`].
+pub fn classify_dangerous_rel_uri(target: &str) -> Option<&'static str> {
+    classify_dangerous_rel_uri_for_mode(target, true)
 }
 
 /// Returns `true` when `part_name` corresponds to an embedded binary OLE object
@@ -1507,10 +1581,10 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
 }
 
 /// Audits package parts, `[Content_Types].xml`, `word/settings.xml`, `*.rels`, and XML parts for
-/// active security threats (`javascript:`/`vbscript:`/`data:`/`file:`/`smb:`/UNC relationships,
-/// `<w:attachedTemplate>`, external tracking-pixel image links, and VBA/ActiveX macro parts),
-/// while separately reporting benign embedded OLE objects (`embeddings/*.bin`) without marking
-/// the package unclean.
+/// active security threats (non-allowlisted URI schemes, UNC/scheme-relative paths, or unexpected
+/// schemes in internal relationships, `<w:attachedTemplate>`, external tracking-pixel image links,
+/// and VBA/ActiveX macro parts), while separately reporting benign embedded OLE objects
+/// (`embeddings/*.bin`) without marking the package unclean.
 pub fn audit_package_security(
     part_names: &[String],
     xml_parts: &[(&str, &str)],
@@ -1571,7 +1645,9 @@ pub fn audit_package_security(
                         settings_rels.insert(rel.id.to_string(), rel.target.to_string());
                     }
 
-                    if let Some(scheme) = classify_dangerous_rel_uri(rel.target) {
+                    if let Some(scheme) =
+                        classify_dangerous_rel_uri_for_mode(rel.target, rel.is_external)
+                    {
                         findings.push(SecurityFinding {
                             kind: SecurityThreatKind::DangerousRelUri,
                             part: rels_path.to_string(),
@@ -1819,7 +1895,9 @@ pub fn strip_security_rels_in_xml(
         if strip_tracking_links && is_external && is_image_rel_type(rel_type) {
             return Some(2);
         }
-        if strip_tracking_links && classify_dangerous_rel_uri(target).is_some() {
+        if strip_tracking_links
+            && classify_dangerous_rel_uri_for_mode(target, is_external).is_some()
+        {
             return Some(3);
         }
         let _ = id;
@@ -2662,5 +2740,174 @@ mod tests {
         assert!(clean_ct.contains(
             r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"></Override>"#
         ));
+    }
+
+    #[test]
+    fn uri_scheme_allowlist_classifies_external_internal_and_obfuscated_targets() {
+        for safe_external in [
+            "https://example.org/path?a=1#frag",
+            "HTTPS://EXAMPLE.ORG/PATH",
+            "http://example.org",
+            "mailto:reviewer@example.org",
+            "MAILTO:reviewer@example.org",
+            "ftp://ftp.example.org/pub/file.txt",
+        ] {
+            assert_eq!(
+                classify_dangerous_rel_uri_for_mode(safe_external, true),
+                None,
+                "expected allowlisted external URI to pass: {safe_external}"
+            );
+            assert_eq!(
+                classify_dangerous_rel_uri(safe_external),
+                None,
+                "expected allowlisted URI to pass: {safe_external}"
+            );
+            assert!(
+                classify_dangerous_rel_uri_for_mode(safe_external, false).is_some(),
+                "expected URI scheme on internal relationship to be rejected: {safe_external}"
+            );
+        }
+
+        for safe_schemeless in [
+            "styles.xml",
+            "media/image1.png",
+            "../media/image1.png",
+            "../relative/path.html",
+            "appendix.pdf",
+            "./appendix.pdf",
+            "/word/styles.xml",
+            "#bookmark",
+            "#section",
+            "#section:1",
+        ] {
+            assert_eq!(
+                classify_dangerous_rel_uri_for_mode(safe_schemeless, false),
+                None,
+                "expected internal relative target to pass: {safe_schemeless}"
+            );
+            assert_eq!(
+                classify_dangerous_rel_uri_for_mode(safe_schemeless, true),
+                None,
+                "expected schemeless external relative/fragment target to pass: {safe_schemeless}"
+            );
+            assert_eq!(
+                classify_dangerous_rel_uri(safe_schemeless),
+                None,
+                "expected schemeless target to pass default check: {safe_schemeless}"
+            );
+        }
+
+        for blocked in [
+            "search-ms:query=uri-denylist-marker",
+            "Search-MS:query=mixed-case",
+            "sea\trch-\nms:query=obfuscated",
+            "ms-msdt:uri-denylist-marker",
+            "MS-MSDT:uri-denylist-marker",
+            "mhtml:http://example.org/doc.mht",
+            "ms-word:ofe|u|https://example.org/a.docx",
+            "ms-excel:ofe|u|https://example.org/a.xlsx",
+            "shell:desktop",
+            "custom+proto://host/path",
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "smb://fileserver/share",
+            r"\\fileserver\share\doc.docx",
+            "//fileserver/share/doc.docx",
+            r"/\fileserver/share/doc.docx",
+            r"\/fileserver/share/doc.docx",
+            "/\t/fileserver/share/doc.docx",
+            "https://example.org/with\r\ncontrol",
+            "../relative/\x00path.html",
+            "appendix\n.pdf",
+            "#book\x07mark",
+        ] {
+            assert!(
+                classify_dangerous_rel_uri_for_mode(blocked, true).is_some(),
+                "expected external target to be blocked: {blocked}"
+            );
+            assert!(
+                classify_dangerous_rel_uri_for_mode(blocked, false).is_some(),
+                "expected internal target to be blocked: {blocked}"
+            );
+            assert!(
+                classify_dangerous_rel_uri(blocked).is_some(),
+                "expected target to be blocked: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_and_strip_enforce_allowlist_while_preserving_relative_and_bookmark_external_rels() {
+        let parts = vec![
+            "word/document.xml".to_string(),
+            "word/_rels/document.xml.rels".to_string(),
+        ];
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body><w:p>"#,
+            r#"<w:hyperlink r:id="rId1"><w:r><w:t>SafeWeb</w:t></w:r></w:hyperlink>"#,
+            r#"<w:hyperlink r:id="rId2"><w:r><w:t>SafeMail</w:t></w:r></w:hyperlink>"#,
+            r#"<w:hyperlink r:id="rId3"><w:r><w:t>SearchMs</w:t></w:r></w:hyperlink>"#,
+            r#"<w:hyperlink r:id="rId4"><w:r><w:t>Msdt</w:t></w:r></w:hyperlink>"#,
+            r#"<w:hyperlink r:id="rId5"><w:r><w:t>RelExt</w:t></w:r></w:hyperlink>"#,
+            r#"<w:hyperlink r:id="rId6"><w:r><w:t>Appendix</w:t></w:r></w:hyperlink>"#,
+            r#"<w:hyperlink r:id="rId7"><w:r><w:t>Bookmark</w:t></w:r></w:hyperlink>"#,
+            r#"<w:hyperlink r:id="rId8"><w:r><w:t>CtrlChar</w:t></w:r></w:hyperlink>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let doc_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId0" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/docs" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="mailto:team@example.org" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="search-ms:query=uri-denylist-marker" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="ms-msdt:uri-denylist-marker" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="../relative/path.html" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="appendix.pdf" TargetMode="External"/>"#,
+            r##"<Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="#bookmark" TargetMode="External"/>"##,
+            r#"<Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="appendix&#x0a;.pdf" TargetMode="External"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        let audit = audit_package_security(
+            &parts,
+            &[("word/document.xml", doc_xml)],
+            &[("word/_rels/document.xml.rels", doc_rels)],
+        )
+        .unwrap();
+        assert!(!audit.is_clean);
+        assert_eq!(audit.dangerous_rel_uris, 3);
+
+        let stripped =
+            strip_security_rels_in_xml(doc_rels, "word/document.xml", false, false, true).unwrap();
+        assert_eq!(stripped.removed_dangerous_rels, 3);
+        assert!(stripped.removed_hyperlink_rids.contains("rId3"));
+        assert!(stripped.removed_hyperlink_rids.contains("rId4"));
+        assert!(stripped.removed_hyperlink_rids.contains("rId8"));
+        assert!(!stripped.removed_hyperlink_rids.contains("rId5"));
+        assert!(!stripped.removed_hyperlink_rids.contains("rId6"));
+        assert!(!stripped.removed_hyperlink_rids.contains("rId7"));
+        assert!(stripped.updated_xml.contains("styles.xml"));
+        assert!(stripped.updated_xml.contains("https://example.org/docs"));
+        assert!(stripped.updated_xml.contains("mailto:team@example.org"));
+        assert!(stripped.updated_xml.contains("../relative/path.html"));
+        assert!(stripped.updated_xml.contains("appendix.pdf"));
+        assert!(stripped.updated_xml.contains("#bookmark"));
+        assert!(!stripped.updated_xml.contains("search-ms:"));
+        assert!(!stripped.updated_xml.contains("ms-msdt:"));
+        assert!(!stripped.updated_xml.contains("appendix&#x0a;.pdf"));
+
+        let after_audit = audit_package_security(
+            &parts,
+            &[("word/document.xml", doc_xml)],
+            &[("word/_rels/document.xml.rels", &stripped.updated_xml)],
+        )
+        .unwrap();
+        assert!(after_audit.is_clean);
+        assert_eq!(after_audit.dangerous_rel_uris, 0);
     }
 }
