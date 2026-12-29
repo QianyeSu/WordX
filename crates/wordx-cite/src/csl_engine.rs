@@ -1728,22 +1728,6 @@ impl CompiledCslStyle {
         )
     }
 
-    /// Parses a CSL 1.0.2 XML string and resolves `<link rel="independent-parent"/>` if `styles_dir` is given.
-    pub fn from_str_with_dir(xml: &str, styles_dir: Option<&Path>) -> Result<Self, CiteError> {
-        let parsed = Self::parse_xml_with_path(xml, None)?;
-        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, styles_dir.is_none())
-    }
-
-    /// Parses a CSL 1.0.2 XML string inside a sandbox, disabling ambient host Zotero
-    /// `styles_dir` fallback even when `styles_dir` is `None`.
-    pub fn from_str_with_dir_sandboxed(
-        xml: &str,
-        styles_dir: Option<&Path>,
-    ) -> Result<Self, CiteError> {
-        let parsed = Self::parse_xml_with_path(xml, None)?;
-        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, false)
-    }
-
     fn parse_xml_with_path(xml: &str, file_path: Option<&Path>) -> Result<Self, CiteError> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
@@ -4055,13 +4039,25 @@ fn apply_formatting_inner(
 // Evaluator Context & AST Execution
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
-struct ItemDerivedMeta {
-    item: Value,
+#[derive(Debug, Clone)]
+struct ItemDerivedMeta<'a> {
+    item: &'a Value,
     citation_number: usize,
     year_suffix: String,
     et_al_use_first_override: Option<usize>,
     disambiguate_flag: bool,
+}
+
+impl<'a> ItemDerivedMeta<'a> {
+    fn new(item: &'a Value, citation_number: usize) -> Self {
+        Self {
+            item,
+            citation_number,
+            year_suffix: String::new(),
+            et_al_use_first_override: None,
+            disambiguate_flag: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4074,7 +4070,8 @@ struct EvalOutcome {
 struct EvalContext<'a> {
     style: &'a CompiledCslStyle,
     locale: &'a ResolvedLocale,
-    meta: &'a ItemDerivedMeta,
+    item: &'a Value,
+    meta: &'a ItemDerivedMeta<'a>,
     is_citation: bool,
     is_subsequent: bool,
     position: &'a str,
@@ -4110,13 +4107,13 @@ impl<'a> EvalContext<'a> {
                     None
                 }
             }
-            "locator" => self.meta.item.get("locator").and_then(|v| match v {
+            "locator" => self.item.get("locator").and_then(|v| match v {
                 Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
                 Value::Number(n) => Some(n.to_string()),
                 _ => None,
             }),
             _ => {
-                let data = self.meta.item.get("itemData").unwrap_or(&self.meta.item);
+                let data = self.item.get("itemData").unwrap_or(self.item);
                 if let Some(val) = data.get(var) {
                     match val {
                         Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -4171,10 +4168,10 @@ impl<'a> EvalContext<'a> {
             if self.suppress_author_active && var == "author" {
                 return false;
             }
-            return !parse_persons_from_item(&self.meta.item, var).is_empty();
+            return !parse_persons_from_item(self.item, var).is_empty();
         }
         if is_csl_date_variable(var) {
-            return !parse_csl_date(&self.meta.item, var).is_empty();
+            return !parse_csl_date(self.item, var).is_empty();
         }
         self.variable_raw(var).is_some()
     }
@@ -4307,7 +4304,7 @@ impl<'a> EvalContext<'a> {
                 }
             }
             CslTextSource::Variable(var) => {
-                let data = self.meta.item.get("itemData").unwrap_or(&self.meta.item);
+                let data = self.item.get("itemData").unwrap_or(self.item);
                 let mut raw = if t.form.as_deref() == Some("short") {
                     match var.as_str() {
                         "container-title" => data
@@ -4463,7 +4460,7 @@ impl<'a> EvalContext<'a> {
             if self.suppress_author_active && var == "author" {
                 continue;
             }
-            let persons = parse_persons_from_item(&self.meta.item, var);
+            let persons = parse_persons_from_item(self.item, var);
             if persons.is_empty() {
                 continue;
             }
@@ -4476,7 +4473,11 @@ impl<'a> EvalContext<'a> {
                 self.style.initialize_with_hyphen,
                 self.locale,
                 self.is_subsequent,
-                self.meta.et_al_use_first_override,
+                if self.is_sort_key {
+                    None
+                } else {
+                    self.meta.et_al_use_first_override
+                },
                 self.is_sort_key,
             );
             if names_str.is_empty() {
@@ -4629,7 +4630,7 @@ impl<'a> EvalContext<'a> {
                 non_empty_var: false,
             };
         }
-        let parsed = parse_csl_date(&self.meta.item, &d.variable);
+        let parsed = parse_csl_date(self.item, &d.variable);
         if parsed.is_empty() {
             return EvalOutcome {
                 text: String::new(),
@@ -4709,8 +4710,7 @@ impl<'a> EvalContext<'a> {
     fn eval_label(&self, l: &CslLabel, plural_override: Option<bool>) -> EvalOutcome {
         let var = l.variable.as_deref().unwrap_or("page");
         let term_name = if var == "locator" {
-            self.meta
-                .item
+            self.item
                 .get("label")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
@@ -4767,10 +4767,9 @@ impl<'a> EvalContext<'a> {
 
     fn eval_condition(&self, cond: &CslCondition) -> bool {
         let mut results: Vec<bool> = Vec::new();
-        let data = self.meta.item.get("itemData").unwrap_or(&self.meta.item);
+        let data = self.item.get("itemData").unwrap_or(self.item);
         let item_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let loc_label = self
-            .meta
             .item
             .get("label")
             .and_then(|v| v.as_str())
@@ -4789,7 +4788,7 @@ impl<'a> EvalContext<'a> {
             results.push(is_num);
         }
         for var in &cond.is_uncertain_date {
-            let uncertain = parse_csl_date(&self.meta.item, var).circa;
+            let uncertain = parse_csl_date(self.item, var).circa;
             results.push(uncertain);
         }
         for pos in &cond.positions {
@@ -4966,31 +4965,47 @@ fn layout_locale<'a>(
     default_loc
 }
 
+#[derive(Debug, Clone)]
+enum PrecomputedSortKeyValue {
+    CitationNumber(usize),
+    Date(ParsedCslDate),
+    Text(String),
+}
+
+struct PrecomputedSortTuple {
+    values: Vec<PrecomputedSortKeyValue>,
+    citation_number: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SORT_KEY_EVAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn eval_sort_key_value(
     style: &CompiledCslStyle,
     locale: &ResolvedLocale,
-    meta: &ItemDerivedMeta,
+    item: &Value,
+    meta: &ItemDerivedMeta<'_>,
     key: &CslSortKey,
     warnings: &mut Vec<String>,
-) -> String {
+) -> PrecomputedSortKeyValue {
+    #[cfg(test)]
+    SORT_KEY_EVAL_COUNT.with(|c| c.set(c.get() + 1));
+
     if key.variable.as_deref() == Some("citation-number") {
-        return format!("{:09}", meta.citation_number);
+        return PrecomputedSortKeyValue::CitationNumber(meta.citation_number);
     }
     if let Some(var) = key.variable.as_deref()
         && is_csl_date_variable(var)
     {
-        let d = parse_csl_date(&meta.item, var);
-        return match d.sort_tuple() {
-            Some((y, m, day, lit)) => format!("{y:05}-{m:02}-{day:02}-{lit}"),
-            None => d.literal.unwrap_or_default().to_lowercase(),
-        };
+        return PrecomputedSortKeyValue::Date(parse_csl_date(item, var));
     }
-    let mut meta_for_sort = meta.clone();
-    meta_for_sort.et_al_use_first_override = None;
     let mut ctx = EvalContext {
         style,
         locale,
-        meta: &meta_for_sort,
+        item,
+        meta,
         is_citation: false,
         is_subsequent: false,
         position: "first",
@@ -5035,45 +5050,62 @@ fn eval_sort_key_value(
     } else {
         String::new()
     };
-    strip_csl_inline_html(&raw).trim().to_lowercase()
+    PrecomputedSortKeyValue::Text(strip_csl_inline_html(&raw).trim().to_lowercase())
 }
 
-fn compare_sort_keys(
+fn precompute_sort_keys(
     style: &CompiledCslStyle,
     locale: &ResolvedLocale,
-    a: &ItemDerivedMeta,
-    b: &ItemDerivedMeta,
+    item: &Value,
+    meta: &ItemDerivedMeta<'_>,
     keys: &[CslSortKey],
     warnings: &mut Vec<String>,
+) -> PrecomputedSortTuple {
+    let values = keys
+        .iter()
+        .map(|k| eval_sort_key_value(style, locale, item, meta, k, warnings))
+        .collect();
+    PrecomputedSortTuple {
+        values,
+        citation_number: meta.citation_number,
+    }
+}
+
+fn compare_precomputed_sort_keys(
+    a: &PrecomputedSortTuple,
+    b: &PrecomputedSortTuple,
+    keys: &[CslSortKey],
 ) -> std::cmp::Ordering {
-    for k in keys {
-        let ord = if k.variable.as_deref() == Some("citation-number") {
-            if k.descending {
-                b.citation_number.cmp(&a.citation_number)
-            } else {
-                a.citation_number.cmp(&b.citation_number)
+    for ((va, vb), k) in a.values.iter().zip(&b.values).zip(keys) {
+        let ord = match (va, vb) {
+            (
+                PrecomputedSortKeyValue::CitationNumber(na),
+                PrecomputedSortKeyValue::CitationNumber(nb),
+            ) => {
+                if k.descending {
+                    nb.cmp(na)
+                } else {
+                    na.cmp(nb)
+                }
             }
-        } else if let Some(var) = k.variable.as_deref()
-            && is_csl_date_variable(var)
-        {
-            let da = parse_csl_date(&a.item, var);
-            let db = parse_csl_date(&b.item, var);
-            compare_csl_dates_for_sort(&da, &db, k.descending)
-        } else {
-            let va = eval_sort_key_value(style, locale, a, k, warnings);
-            let vb = eval_sort_key_value(style, locale, b, k, warnings);
-            match (va.is_empty(), vb.is_empty()) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) => {
-                    if k.descending {
-                        vb.cmp(&va)
-                    } else {
-                        va.cmp(&vb)
+            (PrecomputedSortKeyValue::Date(da), PrecomputedSortKeyValue::Date(db)) => {
+                compare_csl_dates_for_sort(da, db, k.descending)
+            }
+            (PrecomputedSortKeyValue::Text(sa), PrecomputedSortKeyValue::Text(sb)) => {
+                match (sa.is_empty(), sb.is_empty()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => {
+                        if k.descending {
+                            sb.cmp(sa)
+                        } else {
+                            sa.cmp(sb)
+                        }
                     }
                 }
             }
+            _ => std::cmp::Ordering::Equal,
         };
         if ord != std::cmp::Ordering::Equal {
             return ord;
@@ -5100,18 +5132,14 @@ impl CompiledCslStyle {
 
         // 1. Collect unique references in first-cited appearance order.
         let mut key_to_idx: HashMap<String, usize> = HashMap::new();
-        let mut unique_metas: Vec<ItemDerivedMeta> = Vec::new();
+        let mut unique_metas: Vec<ItemDerivedMeta<'_>> = Vec::new();
         for cit in citations {
             for item in &cit.items {
                 let key = canonical_key_fn(item);
-                if !key_to_idx.contains_key(&key) {
+                if let std::collections::hash_map::Entry::Vacant(e) = key_to_idx.entry(key) {
                     let num = unique_metas.len() + 1;
-                    key_to_idx.insert(key.clone(), num - 1);
-                    unique_metas.push(ItemDerivedMeta {
-                        item: item.clone(),
-                        citation_number: num,
-                        ..Default::default()
-                    });
+                    e.insert(num - 1);
+                    unique_metas.push(ItemDerivedMeta::new(item, num));
                 }
             }
         }
@@ -5120,15 +5148,26 @@ impl CompiledCslStyle {
         let mut bib_order: Vec<usize> = (0..unique_metas.len()).collect();
         if let Some(ref bib) = self.bibliography
             && !bib.sort_keys.is_empty()
+            && unique_metas.len() > 1
         {
+            let bib_sort_keys: Vec<PrecomputedSortTuple> = unique_metas
+                .iter()
+                .map(|meta| {
+                    precompute_sort_keys(
+                        self,
+                        &default_loc,
+                        meta.item,
+                        meta,
+                        &bib.sort_keys,
+                        &mut warnings,
+                    )
+                })
+                .collect();
             bib_order.sort_by(|&ia, &ib| {
-                compare_sort_keys(
-                    self,
-                    &default_loc,
-                    &unique_metas[ia],
-                    &unique_metas[ib],
+                compare_precomputed_sort_keys(
+                    &bib_sort_keys[ia],
+                    &bib_sort_keys[ib],
                     &bib.sort_keys,
-                    &mut warnings,
                 )
             });
             for (pos, &idx) in bib_order.iter().enumerate() {
@@ -5154,35 +5193,40 @@ impl CompiledCslStyle {
 
         for cit in citations {
             // Prepare item metas in citation order (and sort via <citation><sort> if defined).
-            let mut cit_items: Vec<(Value, usize, String)> = cit
+            let mut cit_items: Vec<(&Value, usize, String)> = cit
                 .items
                 .iter()
                 .filter_map(|item| {
                     let key = canonical_key_fn(item);
                     let meta_idx = *key_to_idx.get(&key)?;
-                    Some((item.clone(), meta_idx, key))
+                    Some((item, meta_idx, key))
                 })
                 .collect();
 
-            if !self.citation.sort_keys.is_empty() {
-                cit_items.sort_by(|(ia, ma, _), (ib, mb, _)| {
-                    let mut meta_a = unique_metas[*ma].clone();
-                    meta_a.item = ia.clone();
-                    let mut meta_b = unique_metas[*mb].clone();
-                    meta_b.item = ib.clone();
-                    compare_sort_keys(
-                        self,
-                        &default_loc,
-                        &meta_a,
-                        &meta_b,
-                        &self.citation.sort_keys,
-                        &mut warnings,
-                    )
+            if !self.citation.sort_keys.is_empty() && cit_items.len() > 1 {
+                let mut keyed_items: Vec<(PrecomputedSortTuple, (&Value, usize, String))> =
+                    cit_items
+                        .into_iter()
+                        .map(|entry| {
+                            let sort_key = precompute_sort_keys(
+                                self,
+                                &default_loc,
+                                entry.0,
+                                &unique_metas[entry.1],
+                                &self.citation.sort_keys,
+                                &mut warnings,
+                            );
+                            (sort_key, entry)
+                        })
+                        .collect();
+                keyed_items.sort_by(|(ka, _), (kb, _)| {
+                    compare_precomputed_sort_keys(ka, kb, &self.citation.sort_keys)
                 });
+                cit_items = keyed_items.into_iter().map(|(_, entry)| entry).collect();
             }
 
             let mut rendered_entries: Vec<RenderedCitEntry> = Vec::with_capacity(cit_items.len());
-            for (item, meta_idx, key) in &cit_items {
+            for &(item, meta_idx, ref key) in &cit_items {
                 let is_ibid =
                     cit_items.len() == 1 && prev_single_key.as_deref() == Some(key.as_str());
                 let has_loc = item
@@ -5202,8 +5246,7 @@ impl CompiledCslStyle {
                     "first"
                 };
 
-                let mut item_meta = unique_metas[*meta_idx].clone();
-                item_meta.item = item.clone();
+                let item_meta = &unique_metas[meta_idx];
 
                 let suppress_author = item
                     .get("suppress-author")
@@ -5217,7 +5260,8 @@ impl CompiledCslStyle {
                     let mut ctx = EvalContext {
                         style: self,
                         locale: item_loc,
-                        meta: &item_meta,
+                        item,
+                        meta: item_meta,
                         is_citation: true,
                         is_subsequent,
                         position,
@@ -5251,7 +5295,7 @@ impl CompiledCslStyle {
                                 | CollapseMode::YearSuffixRanged
                         )
                     ) {
-                    self.extract_primary_author_key(item, item_loc, &item_meta, &mut warnings)
+                    self.extract_primary_author_key(item, item_loc, item_meta, &mut warnings)
                 } else {
                     None
                 };
@@ -5358,7 +5402,7 @@ impl CompiledCslStyle {
             let mut prev_author_str: Option<String> = None;
             for &meta_idx in &bib_order {
                 let meta = &unique_metas[meta_idx];
-                let layout = select_layout(&bib.layouts, &meta.item);
+                let layout = select_layout(&bib.layouts, meta.item);
                 let item_loc = if let Some(lay) = layout
                     && let Some(ref ll) = lay.locale
                 {
@@ -5379,6 +5423,7 @@ impl CompiledCslStyle {
                 let mut ctx = EvalContext {
                     style: self,
                     locale: item_loc,
+                    item: meta.item,
                     meta,
                     is_citation: false,
                     is_subsequent: false,
@@ -5442,18 +5487,17 @@ impl CompiledCslStyle {
         &self,
         item: &Value,
         locale: &ResolvedLocale,
-        meta: &ItemDerivedMeta,
+        meta: &ItemDerivedMeta<'_>,
         warnings: &mut Vec<String>,
     ) -> Option<String> {
         if let Some(layout) = select_layout(&self.citation.layouts, item)
             && let Some(names_node) = find_first_names_node(&layout.nodes, &self.macros, 0)
         {
-            let mut item_meta = meta.clone();
-            item_meta.item = item.clone();
             let mut ctx = EvalContext {
                 style: self,
                 locale,
-                meta: &item_meta,
+                item,
+                meta,
                 is_citation: true,
                 is_subsequent: false,
                 position: "first",
@@ -5511,7 +5555,7 @@ impl CompiledCslStyle {
 
     fn compute_disambiguation(
         &self,
-        unique_metas: &mut [ItemDerivedMeta],
+        unique_metas: &mut [ItemDerivedMeta<'_>],
         bib_order: &[usize],
         locale: &ResolvedLocale,
         warnings: &mut Vec<String>,
@@ -5525,9 +5569,9 @@ impl CompiledCslStyle {
         let mut exact_groups: HashMap<(Vec<String>, String), Vec<usize>> = HashMap::new();
 
         for (idx, meta) in unique_metas.iter().enumerate() {
-            let persons = parse_persons_from_item(&meta.item, "author");
+            let persons = parse_persons_from_item(meta.item, "author");
             let full_k: Vec<String> = if persons.is_empty() {
-                let data = meta.item.get("itemData").unwrap_or(&meta.item);
+                let data = meta.item.get("itemData").unwrap_or(meta.item);
                 vec![
                     data.get("title")
                         .and_then(|v| v.as_str())
@@ -5540,13 +5584,13 @@ impl CompiledCslStyle {
                     .map(|p| p.short_display().to_ascii_lowercase())
                     .collect()
             };
-            let year = parse_csl_date(&meta.item, "issued")
+            let year = parse_csl_date(meta.item, "issued")
                 .start
                 .first()
                 .map(|y| y.to_string())
                 .unwrap_or_else(|| "n.d.".to_string());
             let disp_author = self
-                .extract_primary_author_key(&meta.item, locale, meta, warnings)
+                .extract_primary_author_key(meta.item, locale, meta, warnings)
                 .unwrap_or_else(|| full_k[0].clone());
 
             display_groups
@@ -5558,7 +5602,7 @@ impl CompiledCslStyle {
                 .or_default()
                 .push(idx);
             full_keys.push(full_k);
-            name_opts.push(self.citation_name_options_for_item(&meta.item));
+            name_opts.push(self.citation_name_options_for_item(meta.item));
         }
 
         // Pass 1: disambiguate-add-names when distinct teams collide on abbreviated display label + year.
@@ -6686,5 +6730,287 @@ mod tests {
                 "expected symlink escape error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn precomputed_sort_keys_preserve_csl_order_and_scale_linearly() {
+        let make_custom = |key: &str,
+                           authors: Option<Vec<(&str, &str)>>,
+                           year: Option<i64>,
+                           title: Option<&str>,
+                           locator: Option<&str>,
+                           prefix: Option<&str>,
+                           suffix: Option<&str>,
+                           suppress_author: bool| {
+            let mut item_data = serde_json::Map::new();
+            item_data.insert("id".to_string(), json!(key));
+            item_data.insert("type".to_string(), json!("article-journal"));
+            if let Some(t) = title {
+                item_data.insert("title".to_string(), json!(t));
+            }
+            if let Some(auths) = authors {
+                let arr: Vec<Value> = auths
+                    .into_iter()
+                    .map(|(f, g)| json!({"family": f, "given": g}))
+                    .collect();
+                item_data.insert("author".to_string(), Value::Array(arr));
+            }
+            if let Some(y) = year {
+                item_data.insert("issued".to_string(), json!({"date-parts": [[y]]}));
+            }
+            let mut root = serde_json::Map::new();
+            root.insert("id".to_string(), json!(key));
+            root.insert(
+                "uris".to_string(),
+                json!([format!("http://zotero.org/users/1/items/{key}")]),
+            );
+            if let Some(loc) = locator {
+                root.insert("locator".to_string(), json!(loc));
+            }
+            if let Some(pfx) = prefix {
+                root.insert("prefix".to_string(), json!(pfx));
+            }
+            if let Some(sfx) = suffix {
+                root.insert("suffix".to_string(), json!(sfx));
+            }
+            if suppress_author {
+                root.insert("suppress-author".to_string(), json!(true));
+            }
+            root.insert("itemData".to_string(), Value::Object(item_data));
+            Value::Object(root)
+        };
+
+        // 1. Verify ascending and descending sort across macro, name, date, and missing values,
+        //    plus preservation of citation-specific locator/prefix/suffix/suppress-author.
+        let asc_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>Precomputed Sort Semantics</title><id>http://www.zotero.org/styles/precomputed-sort-semantics</id></info>
+  <macro name="author-sort">
+    <names variable="author">
+      <name name-as-sort-order="all" sort-separator=", " delimiter=", "/>
+    </names>
+  </macro>
+  <macro name="author-short">
+    <names variable="author">
+      <name form="short" delimiter=", "/>
+    </names>
+  </macro>
+  <citation>
+    <sort>
+      <key variable="author"/>
+      <key variable="issued" sort="ascending"/>
+      <key variable="title"/>
+    </sort>
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <text macro="author-short"/>
+        <date variable="issued"><date-part name="year"/></date>
+        <text variable="locator"/>
+      </group>
+    </layout>
+  </citation>
+  <bibliography>
+    <sort>
+      <key macro="author-sort" sort="ascending"/>
+      <key variable="issued" sort="ascending"/>
+      <key variable="title" sort="ascending"/>
+    </sort>
+    <layout suffix=".">
+      <text variable="title"/>
+    </layout>
+  </bibliography>
+</style>"#;
+
+        let desc_csl = asc_csl
+            .replace(
+                r#"<key macro="author-sort" sort="ascending"/>"#,
+                r#"<key macro="author-sort" sort="descending"/>"#,
+            )
+            .replace(
+                r#"<key variable="issued" sort="ascending"/>"#,
+                r#"<key variable="issued" sort="descending"/>"#,
+            )
+            .replace(
+                r#"<key variable="title" sort="ascending"/>"#,
+                r#"<key variable="title" sort="descending"/>"#,
+            );
+
+        let alpha_2022 = make_custom(
+            "K1",
+            Some(vec![("Alpha", "Ann")]),
+            Some(2022),
+            Some("Alpha 2022"),
+            Some("p. 5"),
+            Some("cf."),
+            None,
+            false,
+        );
+        let alpha_2019 = make_custom(
+            "K2",
+            Some(vec![("Alpha", "Ann")]),
+            Some(2019),
+            Some("Alpha 2019"),
+            None,
+            None,
+            Some("for details"),
+            true,
+        );
+        let alpha_nd = make_custom(
+            "K3",
+            Some(vec![("Alpha", "Ann")]),
+            None,
+            Some("Alpha Undated"),
+            None,
+            None,
+            None,
+            false,
+        );
+        let beta_2020 = make_custom(
+            "K4",
+            Some(vec![("Beta", "Bob")]),
+            Some(2020),
+            Some("Beta 2020"),
+            Some("p. 12"),
+            None,
+            None,
+            false,
+        );
+        let no_author = make_custom(
+            "K5",
+            None,
+            Some(2021),
+            Some("No Author 2021"),
+            None,
+            None,
+            None,
+            false,
+        );
+
+        let inputs = vec![CslCitationInput {
+            items: vec![
+                no_author.clone(),
+                beta_2020.clone(),
+                alpha_nd.clone(),
+                alpha_2022.clone(),
+                alpha_2019.clone(),
+            ],
+            note_index: 0,
+        }];
+
+        let asc_style = CompiledCslStyle::parse_xml(asc_csl).unwrap();
+        let asc_doc = asc_style.render_document(&inputs, key_fn);
+        // Ascending: Alpha (2019 < 2022 < undated), then Beta (2020), then missing author last.
+        assert_eq!(
+            asc_doc.bibliography,
+            vec![
+                "Alpha 2019.",
+                "Alpha 2022.",
+                "Alpha Undated.",
+                "Beta 2020.",
+                "No Author 2021.",
+            ]
+        );
+        // Citation preserves suppress-author, suffix, prefix, and locator after sorting.
+        assert_eq!(
+            asc_doc.citations[0].html,
+            "(2019 for details; cf. Alpha, 2022, p. 5; Alpha; Beta, 2020, p. 12; 2021)"
+        );
+
+        let desc_style = CompiledCslStyle::parse_xml(&desc_csl).unwrap();
+        let desc_doc = desc_style.render_document(&inputs, key_fn);
+        // Descending: Beta (2020) before Alpha (2022 > 2019 > undated), and missing author still last.
+        assert_eq!(
+            desc_doc.bibliography,
+            vec![
+                "Beta 2020.",
+                "Alpha 2022.",
+                "Alpha 2019.",
+                "Alpha Undated.",
+                "No Author 2021.",
+            ]
+        );
+
+        // 2. Verify exact linear O(N) / O(M) sort-key evaluation scaling (not O(N log N)).
+        let bib_only_csl = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info><title>Linear Scaling</title><id>http://www.zotero.org/styles/linear-scaling</id></info>
+  <macro name="author-sort">
+    <names variable="author">
+      <name name-as-sort-order="all" sort-separator=", " delimiter=", "/>
+    </names>
+  </macro>
+  <citation>
+    <sort>
+      <key variable="author"/>
+      <key variable="issued"/>
+    </sort>
+    <layout prefix="(" suffix=")" delimiter="; "><text variable="title"/></layout>
+  </citation>
+  <bibliography>
+    <sort>
+      <key macro="author-sort"/>
+      <key variable="issued"/>
+      <key variable="title"/>
+    </sort>
+    <layout suffix="."><text variable="title"/></layout>
+  </bibliography>
+</style>"#;
+        let scale_style = CompiledCslStyle::parse_xml(bib_only_csl).unwrap();
+
+        let make_batch = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| {
+                    let rev = n - i;
+                    make_article(
+                        &format!("LIN{i:03}"),
+                        vec![(&format!("Author{rev:03}"), "Ada")],
+                        2000 + (i % 20) as i32,
+                        &format!("Title {rev:03}"),
+                        "Journal",
+                        "1",
+                        "1-5",
+                        None,
+                    )
+                })
+                .collect()
+        };
+
+        // Single-item citations skip citation sort, so only bibliography sort evaluates 3 keys * N items.
+        let batch_10: Vec<CslCitationInput> = make_batch(10)
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| CslCitationInput {
+                items: vec![item],
+                note_index: i as u64,
+            })
+            .collect();
+        SORT_KEY_EVAL_COUNT.with(|c| c.set(0));
+        let _ = scale_style.render_document(&batch_10, key_fn);
+        let evals_10 = SORT_KEY_EVAL_COUNT.with(|c| c.get());
+        assert_eq!(evals_10, 10 * 3);
+
+        let batch_40: Vec<CslCitationInput> = make_batch(40)
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| CslCitationInput {
+                items: vec![item],
+                note_index: i as u64,
+            })
+            .collect();
+        SORT_KEY_EVAL_COUNT.with(|c| c.set(0));
+        let _ = scale_style.render_document(&batch_40, key_fn);
+        let evals_40 = SORT_KEY_EVAL_COUNT.with(|c| c.get());
+        assert_eq!(evals_40, 40 * 3);
+        assert_eq!(evals_40, evals_10 * 4);
+
+        // Multi-citation cluster of 12 items: 12 * 3 bib keys + 12 * 2 citation keys = 60.
+        let cluster_12 = vec![CslCitationInput {
+            items: make_batch(12),
+            note_index: 0,
+        }];
+        SORT_KEY_EVAL_COUNT.with(|c| c.set(0));
+        let _ = scale_style.render_document(&cluster_12, key_fn);
+        let evals_cluster_12 = SORT_KEY_EVAL_COUNT.with(|c| c.get());
+        assert_eq!(evals_cluster_12, 12 * 3 + 12 * 2);
     }
 }

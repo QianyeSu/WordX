@@ -3,10 +3,10 @@ use wordx_cite::custom_props::ensure_zotero_prefs;
 use wordx_cite::detect::extract_zotero_json_slice;
 use wordx_cite::{
     BibEntry, RepairOptions, SyncItemDataOptions, UnlinkScope, parse_endnote_en_cite_xml,
-    relink_plain_citations, relink_plain_citations_in_parts, repair_citations_in_parts,
+    relink_plain_citations, relink_plain_citations_in_parts,
     repair_citations_in_parts_with_options, sync_zotero_itemdata_in_parts,
-    unformat_endnote_citations, unlink_citations, unlink_citations_full,
-    unwrap_zotero_track_hazards, upgrade_temp_citations, validate_citations,
+    unformat_endnote_citations, unlink_citations, unlink_citations_full, upgrade_temp_citations,
+    validate_citations,
 };
 use wordx_span::{DocumentIndex, RunStyle, verify_well_formed_xml};
 
@@ -162,10 +162,22 @@ fn repair_unwrap_guards_container_boundaries_in_cases_2_and_3() {
         f4 = f4,
     ));
 
-    let res = unwrap_zotero_track_hazards(&doc).unwrap();
-    verify_well_formed_xml(&res.updated_doc_xml).unwrap();
-    assert!(!res.modified);
-    assert!(res.report.unwrapped.is_empty());
+    let res = repair_citations_in_parts_with_options(
+        &[("word/document.xml", &doc)],
+        None,
+        RepairOptions {
+            unwrap_track_hazards: true,
+        },
+    )
+    .unwrap();
+    let updated = res
+        .updated_parts
+        .first()
+        .map(|(_, xml)| xml.as_str())
+        .unwrap_or(&doc);
+    verify_well_formed_xml(updated).unwrap();
+    assert!(res.updated_parts.is_empty());
+    assert!(res.report.unwrapped_track_hazards.is_empty());
     assert!(!res.report.warnings.is_empty());
 }
 
@@ -180,7 +192,12 @@ fn repair_endnote_container_boundaries_and_marker_preservation() {
         "</w:body>",
     ));
 
-    let res = repair_citations_in_parts(&[("word/document.xml", &doc)], None).unwrap();
+    let res = repair_citations_in_parts_with_options(
+        &[("word/document.xml", &doc)],
+        None,
+        RepairOptions::default(),
+    )
+    .unwrap();
     assert_eq!(res.report.endnote_fields_repaired.len(), 2);
     let updated = &res.updated_parts[0].1;
     verify_well_formed_xml(updated).unwrap();
@@ -595,18 +612,30 @@ fn repair_guards_move_from_and_move_to_inside_field_instr_and_disp() {
         "<w:body><w:p>{f_move_disp}</w:p><w:p>{f_move_to_disp}</w:p><w:p>{f_move_instr}</w:p><w:p>{en_move_disp}</w:p></w:body>"
     ));
 
-    // unwrap_zotero_track_hazards must detect <w:moveFrom> inside f_move_disp, f_move_instr, and en_move_disp as unrecoverable
-    let unwrap_res = unwrap_zotero_track_hazards(&doc).unwrap();
+    // unwrap_track_hazards must detect <w:moveFrom> inside f_move_disp, f_move_instr, and en_move_disp as unrecoverable
+    let unwrap_res = repair_citations_in_parts_with_options(
+        &[("word/document.xml", &doc)],
+        None,
+        RepairOptions {
+            unwrap_track_hazards: true,
+        },
+    )
+    .unwrap();
     assert_eq!(
-        unwrap_res.report.unrecoverable.len(),
+        unwrap_res.report.unrecoverable_track_hazards.len(),
         3,
         "expected all three fields containing <w:moveFrom> to be reported unrecoverable: {:?}",
         unwrap_res.report
     );
 
-    // repair_citations_in_parts must NOT delete <w:moveFrom> or <w:moveTo>
+    // repair_citations_in_parts_with_options must NOT delete <w:moveFrom> or <w:moveTo>
     let (custom, _) = ensure_zotero_prefs(None, None, "sess_move").unwrap();
-    let rep_res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+    let rep_res = repair_citations_in_parts_with_options(
+        &[("word/document.xml", &doc)],
+        Some(&custom),
+        RepairOptions::default(),
+    )
+    .unwrap();
     let updated = &rep_res.updated_parts[0].1;
     verify_well_formed_xml(updated).unwrap();
     assert!(updated.contains(r#"<w:moveFrom w:id="50""#));

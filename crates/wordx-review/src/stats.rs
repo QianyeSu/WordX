@@ -510,6 +510,8 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
     parse_styles_meta(styles_xml).heading_levels
 }
 
+/// Returns `Some(Some(1..=9))` if `<w:outlineLvl w:val="0..=8"/>` is set on `<w:pPr>`,
+/// `Some(None)` if explicitly suppressed (`w:val="9"` or higher), or `None` if absent.
 pub(crate) fn extract_inline_outline_lvl_override(para_xml: &str) -> Option<Option<u8>> {
     if !para_xml.contains("outlineLvl") {
         return None;
@@ -517,13 +519,15 @@ pub(crate) fn extract_inline_outline_lvl_override(para_xml: &str) -> Option<Opti
     let mut reader = Reader::from_str(para_xml);
     let mut fallback_depth = 0usize;
     let mut txbx_depth = 0usize;
+    let mut del_depth = 0usize;
     let mut p_depth = 0usize;
     let mut ppr_depth = 0usize;
     let mut ppr_change_depth = 0usize;
+    let mut sect_pr_change_depth = 0usize;
 
     let parse_lvl = |e: &quick_xml::events::BytesStart<'_>| -> Option<Option<u8>> {
         for a in e.attributes().flatten() {
-            if a.key.as_ref() == "w:val"
+            if matches!(a.key.as_ref(), "w:val" | "val")
                 && let Ok(v) = decode_stats_attr(&a).trim().parse::<u8>()
             {
                 return if v <= 8 {
@@ -539,76 +543,72 @@ pub(crate) fn extract_inline_outline_lvl_override(para_xml: &str) -> Option<Opti
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth += 1,
+                "w:txbxContent" if fallback_depth == 0 => txbx_depth += 1,
+                "w:del" | "w:moveFrom" if fallback_depth == 0 && txbx_depth == 0 => del_depth += 1,
+                "w:pPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
+                    ppr_change_depth += 1;
                 }
-                if fallback_depth > 0 {
-                    continue;
+                "w:sectPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
+                    sect_pr_change_depth += 1;
                 }
-                if qn.as_ref() == "w:txbxContent" {
-                    txbx_depth += 1;
-                    continue;
-                }
-                if txbx_depth > 0 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:p" => p_depth += 1,
-                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
-                    "w:pPrChange" if p_depth == 1 && ppr_depth > 0 => ppr_change_depth += 1,
-                    "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
-                        if let Some(res) = parse_lvl(e) {
-                            return Some(res);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 || txbx_depth > 0 {
-                    continue;
-                }
-                if p_depth == 1
-                    && ppr_depth == 1
-                    && ppr_change_depth == 0
-                    && e.name().as_ref() == "w:outlineLvl"
-                {
+                _ if fallback_depth > 0
+                    || txbx_depth > 0
+                    || del_depth > 0
+                    || ppr_change_depth > 0
+                    || sect_pr_change_depth > 0 => {}
+                "w:p" => p_depth += 1,
+                "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 => {
                     if let Some(res) = parse_lvl(e) {
                         return Some(res);
                     }
                 }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0
+                    && txbx_depth == 0
+                    && del_depth == 0
+                    && ppr_change_depth == 0
+                    && sect_pr_change_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 1
+                    && e.name().as_ref() == "w:outlineLvl" =>
+            {
+                if let Some(res) = parse_lvl(e) {
+                    return Some(res);
+                }
             }
-            Ok(Event::End(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if qn.as_ref() == "w:txbxContent" {
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                "w:txbxContent" if fallback_depth == 0 => {
                     txbx_depth = txbx_depth.saturating_sub(1);
-                    continue;
                 }
-                if txbx_depth > 0 {
-                    continue;
+                "w:del" | "w:moveFrom" if fallback_depth == 0 && txbx_depth == 0 => {
+                    del_depth = del_depth.saturating_sub(1);
                 }
-                match qn.as_ref() {
-                    "w:pPrChange" if p_depth == 1 && ppr_change_depth > 0 => ppr_change_depth -= 1,
-                    "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
-                        ppr_depth -= 1;
-                        if ppr_depth == 0 {
-                            break;
-                        }
+                "w:pPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
+                    ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                }
+                "w:sectPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
+                    sect_pr_change_depth = sect_pr_change_depth.saturating_sub(1);
+                }
+                _ if fallback_depth > 0
+                    || txbx_depth > 0
+                    || del_depth > 0
+                    || ppr_change_depth > 0
+                    || sect_pr_change_depth > 0 => {}
+                "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
+                    ppr_depth -= 1;
+                    if ppr_depth == 0 {
+                        break;
                     }
-                    "w:p" => p_depth = p_depth.saturating_sub(1),
-                    _ => {}
                 }
-            }
+                "w:p" => p_depth = p_depth.saturating_sub(1),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -2015,5 +2015,122 @@ mod tests {
         ));
         assert!(!is_non_main_body_section_title("Results and Discussion"));
         assert!(!is_non_main_body_section_title("Data Analysis Overview"));
+    }
+
+    #[test]
+    fn inline_outline_lvl_override_handles_values_suppression_and_attr_decoding() {
+        // Standard 0-based w:val converted to 1-based level (empty and start/end forms)
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>H1</w:t></w:r></w:p>"#
+            ),
+            Some(Some(1))
+        );
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl w:val="8"></w:outlineLvl></w:pPr></w:p>"#
+            ),
+            Some(Some(9))
+        );
+
+        // Explicit suppression (w:val="9" or higher) returns Some(None)
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>"#
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl w:val="12"/></w:pPr></w:p>"#
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            extract_inline_outline_lvl(r#"<w:p><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:p>"#),
+            None
+        );
+
+        // Unprefixed val attribute
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl val="2"/></w:pPr></w:p>"#
+            ),
+            Some(Some(3))
+        );
+
+        // XML-escaped attribute values (decimal & hex character references)
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl w:val="&#48;"/></w:pPr></w:p>"#
+            ),
+            Some(Some(1))
+        );
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl val="&#x33;"/></w:pPr></w:p>"#
+            ),
+            Some(Some(4))
+        );
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:outlineLvl w:val=" &#57; "/></w:pPr></w:p>"#
+            ),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn inline_outline_lvl_override_ignores_guarded_revision_and_fallback_containers() {
+        // w:del
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:del><w:outlineLvl w:val="0"/></w:del></w:pPr></w:p>"#
+            ),
+            None
+        );
+        // w:moveFrom
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:moveFrom><w:outlineLvl w:val="1"/></w:moveFrom></w:pPr></w:p>"#
+            ),
+            None
+        );
+        // w:sectPrChange
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:sectPr><w:sectPrChange><w:outlineLvl w:val="0"/></w:sectPrChange></w:sectPr></w:pPr></w:p>"#
+            ),
+            None
+        );
+        // w:pPrChange
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:pPrChange><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:pPrChange></w:pPr></w:p>"#
+            ),
+            None
+        );
+        // mc:Fallback
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><mc:AlternateContent><mc:Fallback><w:outlineLvl w:val="0"/></mc:Fallback></mc:AlternateContent></w:pPr></w:p>"#
+            ),
+            None
+        );
+        // w:txbxContent
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><w:txbxContent><w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:p></w:txbxContent></w:drawing></mc:Choice></mc:AlternateContent></w:r></w:p>"#
+            ),
+            None
+        );
+
+        // Guarded container followed by a live outlineLvl still resolves the live override
+        assert_eq!(
+            extract_inline_outline_lvl_override(
+                r#"<w:p><w:pPr><w:pPrChange><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:pPrChange><w:del><w:outlineLvl w:val="1"/></w:del><w:outlineLvl w:val="2"/></w:pPr></w:p>"#
+            ),
+            Some(Some(3))
+        );
     }
 }

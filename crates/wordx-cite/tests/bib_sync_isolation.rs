@@ -1,11 +1,11 @@
 use serde_json::{Value, json};
 use wordx_cite::{
-    AuthorCase, BibEntry, CiteMergeOptions, CiteRemoveOptions, PreviewCiteStyle,
-    SyncPreviewOptions, ZoteroLiveBuilder, detect_zotero_track_changes_hazards,
-    merge_zotero_citation_fields, merge_zotero_citation_fields_in_parts,
-    mutate_zotero_citation_items, remove_zotero_citation_fields, sync_zotero_citation_previews,
-    sync_zotero_citation_previews_in_parts, sync_zotero_citation_previews_with_options,
-    validate_citations,
+    AuthorCase, BibEntry, CitationItemSpec, CiteMergeOptions, CiteRemoveOptions, PreviewCiteStyle,
+    ResolvedCitationItem, SyncPreviewOptions, ZoteroLiveBuilder,
+    detect_zotero_track_changes_hazards, merge_zotero_citation_fields_in_parts,
+    mutate_zotero_citation_items_with_opts, remove_zotero_citation_fields,
+    sync_zotero_citation_previews_in_parts_with_options,
+    sync_zotero_citation_previews_in_parts_with_opts, validate_citations,
 };
 use wordx_span::{DocumentIndex, RunBuilder, RunStyle, verify_well_formed_xml};
 
@@ -271,9 +271,10 @@ fn revision_history_and_fallback_do_not_revert_live_formatting_or_super_and_dete
     assert!(hazards0.is_empty(), "unexpected hazards: {hazards0:?}");
 
     // Syncing IEEE numeric must keep live Times New Roman 24 half-pt (and NOT change to Calibri/18/FF0000 or treat cur_has_super=true).
-    let (synced_parts, sync_rep) = sync_zotero_citation_previews_in_parts(
+    let (synced_parts, sync_rep) = sync_zotero_citation_previews_in_parts_with_opts(
         &[("word/document.xml", &doc)],
         PreviewCiteStyle::IeeeNumeric,
+        false,
     )
     .unwrap();
     // Already "[1]" with plainCitation="[1]" and non-superscript -> 0 updates!
@@ -300,8 +301,13 @@ fn revision_history_and_fallback_do_not_revert_live_formatting_or_super_and_dete
     assert_eq!(rem_rep.style, Some(PreviewCiteStyle::IeeeNumeric));
 
     // Also when syncing NatureNumeric (superscript) on f1_with_hist, extract_field_run_style must preserve Times New Roman 24, NOT Calibri 18 FF0000!
-    let (nat_doc, nat_rep) =
-        sync_zotero_citation_previews(&doc, PreviewCiteStyle::NatureNumeric).unwrap();
+    let (mut nat_parts, nat_rep) = sync_zotero_citation_previews_in_parts_with_opts(
+        &[("word/document.xml", &doc)],
+        PreviewCiteStyle::NatureNumeric,
+        false,
+    )
+    .unwrap();
+    let nat_doc = nat_parts.pop().unwrap().1;
     assert_eq!(nat_rep.fields_updated, 2);
     assert!(nat_doc.contains(r#"w:ascii="Times New Roman""#));
     assert!(!nat_doc.contains(r#"w:ascii="Calibri""#));
@@ -365,18 +371,40 @@ fn revision_history_and_fallback_do_not_revert_live_formatting_or_super_and_dete
         "w:moveFrom and w:moveTo must be detected as hazards"
     );
     assert!(
-        mutate_zotero_citation_items(
+        mutate_zotero_citation_items_with_opts(
             &move_doc,
             "cidHist1",
-            &[e2.clone()],
+            &[ResolvedCitationItem {
+                spec: CitationItemSpec {
+                    key: e2.key.clone(),
+                    ..Default::default()
+                },
+                entry: e2.clone(),
+            }],
+            &[],
             &[],
             &RunStyle::default(),
+            false,
         )
         .is_err()
     );
     assert!(
-        mutate_zotero_citation_items(&move_doc, "cidMoveTo", &[e2], &[], &RunStyle::default())
-            .is_err()
+        mutate_zotero_citation_items_with_opts(
+            &move_doc,
+            "cidMoveTo",
+            &[ResolvedCitationItem {
+                spec: CitationItemSpec {
+                    key: e2.key.clone(),
+                    ..Default::default()
+                },
+                entry: e2,
+            }],
+            &[],
+            &[],
+            &RunStyle::default(),
+            false,
+        )
+        .is_err()
     );
 }
 
@@ -411,12 +439,20 @@ fn preserves_comment_and_bookmark_markers_in_remove_mutate_merge_and_guards_expl
         "_RefMut",
     );
     let mut_doc = wrap_doc(&format!("<w:p>{f_mut}</w:p>"));
-    let mut_res = mutate_zotero_citation_items(
+    let mut_res = mutate_zotero_citation_items_with_opts(
         &mut_doc,
         "cidMut",
-        std::slice::from_ref(&e2),
+        &[ResolvedCitationItem {
+            spec: CitationItemSpec {
+                key: e2.key.clone(),
+                ..Default::default()
+            },
+            entry: e2.clone(),
+        }],
+        &[],
         &[],
         &RunStyle::default(),
+        false,
     )
     .unwrap();
     verify_well_formed_xml(&mut_res.updated_doc_xml).unwrap();
@@ -596,8 +632,8 @@ fn preserves_comment_and_bookmark_markers_in_remove_mutate_merge_and_guards_expl
         ),
     ] {
         let tc_doc = wrap_doc(&format!(r#"<w:p>{f_clean}{wrapper}</w:p>"#));
-        let tc_err = merge_zotero_citation_fields(
-            &tc_doc,
+        let tc_err = merge_zotero_citation_fields_in_parts(
+            &[("word/document.xml", &tc_doc)],
             &CiteMergeOptions {
                 field_ids: vec!["cidOk".to_string(), "cidTc".to_string()],
                 adjacent: false,
@@ -621,12 +657,20 @@ fn preserves_comment_and_bookmark_markers_in_remove_mutate_merge_and_guards_expl
         r#"<w:fldSimple w:instr="{simple_instr_2}"><w:commentRangeStart w:id="92"/><w:bookmarkStart w:id="32" w:name="_RefS2"/><w:r><w:t>2</w:t></w:r><w:bookmarkEnd w:id="32"/><w:commentRangeEnd w:id="92"/><w:r><w:commentReference w:id="92"/></w:r></w:fldSimple>"#
     );
     let simple_mut_doc = wrap_doc(&format!("<w:p>{fld_s1}</w:p>"));
-    let simple_mut_res = mutate_zotero_citation_items(
+    let simple_mut_res = mutate_zotero_citation_items_with_opts(
         &simple_mut_doc,
         "cidS1",
-        std::slice::from_ref(&e3),
+        &[ResolvedCitationItem {
+            spec: CitationItemSpec {
+                key: e3.key.clone(),
+                ..Default::default()
+            },
+            entry: e3.clone(),
+        }],
+        &[],
         &[],
         &RunStyle::default(),
+        false,
     )
     .unwrap();
     for expected in [
@@ -684,8 +728,8 @@ fn unicode_uppercase_preserves_diacritics_in_gbt7714_surnames_and_initials() {
     let bibl = wordx_cite::build_zotero_bib_field_xml(&RunStyle::default());
     let doc = wrap_doc(&format!("<w:p>{f_eu}</w:p><w:p>{bibl}</w:p>"));
 
-    let (upper_doc, _) = sync_zotero_citation_previews_with_options(
-        &doc,
+    let (mut upper_parts, _) = sync_zotero_citation_previews_in_parts_with_options(
+        &[("word/document.xml", &doc)],
         PreviewCiteStyle::Gbt7714Numeric,
         SyncPreviewOptions {
             with_bib: true,
@@ -694,6 +738,7 @@ fn unicode_uppercase_preserves_diacritics_in_gbt7714_surnames_and_initials() {
         },
     )
     .unwrap();
+    let upper_doc = upper_parts.pop().unwrap().1;
     let upper_idx = DocumentIndex::parse(&upper_doc).unwrap();
     assert!(validate_citations(&upper_doc, &upper_idx).is_ok());
     let bib_text = &upper_idx.fields[1].display_text;
@@ -702,8 +747,8 @@ fn unicode_uppercase_preserves_diacritics_in_gbt7714_surnames_and_initials() {
         "expected Unicode uppercase in GBT7714 bib, got: {bib_text}"
     );
 
-    let (apa_doc, _) = sync_zotero_citation_previews_with_options(
-        &doc,
+    let (mut apa_parts, _) = sync_zotero_citation_previews_in_parts_with_options(
+        &[("word/document.xml", &doc)],
         PreviewCiteStyle::Apa7,
         SyncPreviewOptions {
             with_bib: true,
@@ -712,6 +757,7 @@ fn unicode_uppercase_preserves_diacritics_in_gbt7714_surnames_and_initials() {
         },
     )
     .unwrap();
+    let apa_doc = apa_parts.pop().unwrap().1;
     let apa_idx = DocumentIndex::parse(&apa_doc).unwrap();
     let apa_bib = &apa_idx.fields[1].display_text;
     assert!(
@@ -750,8 +796,22 @@ fn detects_revision_after_unmatched_closing_tag_and_cleans_self_closing_rpr_and_
         "revision tag after unmatched closing tag inside field must be detected"
     );
     assert!(
-        mutate_zotero_citation_items(&hyp_doc, "cidHyp", &[e2.clone()], &[], &RunStyle::default())
-            .is_err()
+        mutate_zotero_citation_items_with_opts(
+            &hyp_doc,
+            "cidHyp",
+            &[ResolvedCitationItem {
+                spec: CitationItemSpec {
+                    key: e2.key.clone(),
+                    ..Default::default()
+                },
+                entry: e2.clone(),
+            }],
+            &[],
+            &[],
+            &RunStyle::default(),
+            false,
+        )
+        .is_err()
     );
 
     // 2. merge_zotero_citation_fields_in_parts absorbing field with ZOTERO_BREF_* crossing field boundary
@@ -882,9 +942,10 @@ fn remove_track_same_author_ins_in_textbox_and_mixed_multi_run_style() {
         1,
     );
     let multi_doc = wrap_doc(&format!("<w:p>{f_multi_runs}</w:p>"));
-    let (multi_parts, multi_rep) = sync_zotero_citation_previews_in_parts(
+    let (multi_parts, multi_rep) = sync_zotero_citation_previews_in_parts_with_opts(
         &[("word/document.xml", &multi_doc)],
         PreviewCiteStyle::NatureNumeric,
+        false,
     )
     .unwrap();
     assert_eq!(multi_rep.fields_updated, 1);

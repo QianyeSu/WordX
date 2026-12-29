@@ -130,7 +130,7 @@ pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
 pub fn redact_home_path(raw: &str) -> String {
     let mut candidates: Vec<String> = ["HOME", "USERPROFILE"]
         .into_iter()
-        .filter_map(|var| std::env::var_os(var))
+        .filter_map(std::env::var_os)
         .map(|val| val.to_string_lossy().into_owned())
         .filter(|s| !s.trim().is_empty())
         .collect();
@@ -1395,8 +1395,10 @@ fn write_csl_bytes_atomic(
             f.write_all(bytes)?;
             f.sync_all()?;
         }
-        // Same-directory atomic POSIX rename after temp .csl write + sync_all().
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "same-directory atomic POSIX rename after temp .csl write + sync_all()"
+        )]
         let rename_res = fs::rename(&tmp_path, &dest_path);
         if let Err(err) = rename_res {
             let _ = fs::remove_file(&tmp_path);

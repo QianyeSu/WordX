@@ -129,7 +129,7 @@ jobs:
 
       - name: Check formatting, rustdoc, and Clippy Tier 1 & Tier 2
         shell: bash
-        run: bash tools/run_ci_checks.sh --rust-quality
+        run: bash tools/run_ci_checks.sh --rust-quality --locked
 
   rust-clippy-cross-os:
     name: Cross-OS Clippy Tier 1 & Tier 2 (${{ matrix.os }})
@@ -157,7 +157,7 @@ jobs:
 
       - name: Check Clippy Tier 1 & Tier 2 across OS targets
         shell: bash
-        run: bash tools/run_ci_checks.sh --cross-os-clippy
+        run: bash tools/run_ci_checks.sh --cross-os-clippy --locked
 
   test-and-smoke:
     needs: changes
@@ -180,12 +180,12 @@ jobs:
       - name: Run workspace tests (fast-test)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --profile fast-test --workspace
+        run: cargo test --locked --profile fast-test --workspace
 
       - name: Build wordx binary (fast-test)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --profile fast-test --bin wordx
+        run: cargo build --locked --profile fast-test --bin wordx
 
       - name: CLI & MCP smoke test
         shell: bash
@@ -314,7 +314,7 @@ jobs:
           key: msrv-${{ steps.msrv.outputs.version }}
 
       - name: Check MSRV compatibility
-        run: cargo check --workspace
+        run: cargo check --locked --workspace
 
   docs-check:
     runs-on: ubuntu-24.04

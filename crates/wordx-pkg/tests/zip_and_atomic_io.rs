@@ -504,3 +504,126 @@ fn slashless_dir_entry_does_not_shadow_modified_part() {
     assert_eq!(reopened.read_part_bytes("sub").unwrap(), b"file-payload");
     assert!(reopened.duplicate_zip_entries().is_empty());
 }
+
+#[test]
+#[ignore = "manual performance benchmark; run with cargo test --release -p wordx-pkg -- --ignored --nocapture"]
+fn bench_multipart_media_package_lifecycle() {
+    use std::time::Instant;
+    use wordx_pkg::SaveOptions;
+
+    let tmp_dir = std::env::temp_dir().join(format!("wordx_pkg_bench_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let docx_path = tmp_dir.join("synthetic_200part_20mib.docx");
+
+    // Build synthetic 200-part, 20 MiB media .docx (1 document.xml + 179 XML parts + 20 x 1 MiB media).
+    {
+        let file = std::fs::File::create(&docx_path).unwrap();
+        let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "manual benchmark fixture builds a 200-part .docx on disk"
+        )]
+        let mut w = ZipWriter::new(buf);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        w.start_file("word/document.xml", deflated).unwrap();
+        w.write_all(b"<w:document><w:body><w:p><w:r><w:t>Benchmark body</w:t></w:r></w:p></w:body></w:document>")
+            .unwrap();
+
+        for i in 1..=179 {
+            let name = format!("word/part{i:03}.xml");
+            let xml =
+                format!("<w:part id=\"{i}\"><w:t>Synthetic XML part payload {i}</w:t></w:part>");
+            w.start_file(name, deflated).unwrap();
+            w.write_all(xml.as_bytes()).unwrap();
+        }
+
+        let mut media_blob = vec![0u8; 1024 * 1024];
+        for (idx, b) in media_blob.iter_mut().enumerate() {
+            *b = (idx.wrapping_mul(31) & 0xFF) as u8;
+        }
+        for i in 1..=20 {
+            let name = format!("word/media/image{i:02}.png");
+            media_blob[0] = i as u8;
+            w.start_file(name, stored).unwrap();
+            w.write_all(&media_blob).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    let xml_parts: Vec<String> = std::iter::once("word/document.xml".to_string())
+        .chain((1..=179).map(|i| format!("word/part{i:03}.xml")))
+        .collect();
+    let all_parts: Vec<String> = xml_parts
+        .iter()
+        .cloned()
+        .chain((1..=20).map(|i| format!("word/media/image{i:02}.png")))
+        .collect();
+
+    // Warmup
+    {
+        let pkg = DocxPackage::open(&docx_path).unwrap();
+        let _ = pkg.read_part_string("word/document.xml").unwrap();
+    }
+
+    // 1. Multi-part reads (180 XML parts)
+    let read_iters = 10u32;
+    let t0 = Instant::now();
+    for _ in 0..read_iters {
+        let pkg = DocxPackage::open(&docx_path).unwrap();
+        let mut total_len = 0usize;
+        for name in &xml_parts {
+            total_len += pkg.read_part_string(name).unwrap().len();
+        }
+        assert!(total_len > 0);
+    }
+    let read_elapsed = t0.elapsed() / read_iters;
+
+    // 2. part_size loop (200 parts)
+    let size_iters = 10u32;
+    let t1 = Instant::now();
+    for _ in 0..size_iters {
+        let pkg = DocxPackage::open(&docx_path).unwrap();
+        let mut total_bytes = 0u64;
+        for name in &all_parts {
+            total_bytes += pkg.part_size(name).unwrap();
+        }
+        assert!(total_bytes > 20 * 1024 * 1024);
+    }
+    let size_elapsed = t1.elapsed() / size_iters;
+
+    // 3. In-place save_atomic (modify word/document.xml and save in-place)
+    let save_iters = 5u32;
+    let t2 = Instant::now();
+    for iter in 0..save_iters {
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        let updated = format!(
+            "<w:document><w:body><w:p><w:r><w:t>Benchmark body iter {iter}</w:t></w:r></w:p></w:body></w:document>"
+        );
+        pkg.set_part_string("word/document.xml", &updated);
+        let rep = pkg
+            .save_atomic(
+                &docx_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.raw_copied_entries, 199);
+        assert_eq!(rep.rewritten_entries, 1);
+    }
+    let save_elapsed = t2.elapsed() / save_iters;
+
+    eprintln!(
+        "BENCH_RESULT multi_part_read_180={:.3}ms part_size_loop_200={:.3}ms save_atomic_inplace_20mib={:.3}ms",
+        read_elapsed.as_secs_f64() * 1000.0,
+        size_elapsed.as_secs_f64() * 1000.0,
+        save_elapsed.as_secs_f64() * 1000.0,
+    );
+
+    let _ = std::fs::remove_file(&docx_path);
+    let _ = std::fs::remove_dir(&tmp_dir);
+}
