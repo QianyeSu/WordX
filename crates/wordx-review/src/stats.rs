@@ -10,6 +10,7 @@ use wordx_span::{ByteSpan, DocumentIndex, ParagraphSpan, PatchSet};
 
 use crate::ReviewError;
 use crate::footnotes::{NoteKind, list_notes};
+use crate::xml_util::decode_attr_lossy;
 
 /// Which tracked-changes text projection to measure.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,12 +223,6 @@ pub(crate) struct StylesMeta {
     pub(crate) bib_styles: HashSet<String>,
 }
 
-fn decode_stats_attr(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    wordx_span::decode_attr_value(a)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| a.value.to_string())
-}
-
 fn is_caption_style_name(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -258,7 +253,7 @@ pub(crate) fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
     let parse_outline_attr = |e: &quick_xml::events::BytesStart<'_>| -> Option<Option<u8>> {
         for a in e.attributes().flatten() {
             if a.key.as_ref() == "w:val"
-                && let Ok(v) = decode_stats_attr(&a).trim().parse::<u8>()
+                && let Ok(v) = decode_attr_lossy(&a).trim().parse::<u8>()
             {
                 return if v <= 8 {
                     Some(Some(v + 1))
@@ -288,8 +283,8 @@ pub(crate) fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
                         let mut style_id = None;
                         for a in e.attributes().flatten() {
                             match a.key.as_ref() {
-                                "w:type" => is_para = decode_stats_attr(&a) == "paragraph",
-                                "w:styleId" => style_id = Some(decode_stats_attr(&a)),
+                                "w:type" => is_para = decode_attr_lossy(&a) == "paragraph",
+                                "w:styleId" => style_id = Some(decode_attr_lossy(&a)),
                                 _ => {}
                             }
                         }
@@ -315,14 +310,14 @@ pub(crate) fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
                             "w:name" if style_depth == 2 => {
                                 for a in e.attributes().flatten() {
                                     if a.key.as_ref() == "w:val" {
-                                        cur_entry.name = Some(decode_stats_attr(&a));
+                                        cur_entry.name = Some(decode_attr_lossy(&a));
                                     }
                                 }
                             }
                             "w:basedOn" if style_depth == 2 => {
                                 for a in e.attributes().flatten() {
                                     if a.key.as_ref() == "w:val" {
-                                        cur_entry.based_on = Some(decode_stats_attr(&a));
+                                        cur_entry.based_on = Some(decode_attr_lossy(&a));
                                     }
                                 }
                             }
@@ -349,8 +344,8 @@ pub(crate) fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
                     let mut style_id = None;
                     for a in e.attributes().flatten() {
                         match a.key.as_ref() {
-                            "w:type" => is_para = decode_stats_attr(&a) == "paragraph",
-                            "w:styleId" => style_id = Some(decode_stats_attr(&a)),
+                            "w:type" => is_para = decode_attr_lossy(&a) == "paragraph",
+                            "w:styleId" => style_id = Some(decode_attr_lossy(&a)),
                             _ => {}
                         }
                     }
@@ -362,14 +357,14 @@ pub(crate) fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
                         "w:name" if style_depth == 1 => {
                             for a in e.attributes().flatten() {
                                 if a.key.as_ref() == "w:val" {
-                                    cur_entry.name = Some(decode_stats_attr(&a));
+                                    cur_entry.name = Some(decode_attr_lossy(&a));
                                 }
                             }
                         }
                         "w:basedOn" if style_depth == 1 => {
                             for a in e.attributes().flatten() {
                                 if a.key.as_ref() == "w:val" {
-                                    cur_entry.based_on = Some(decode_stats_attr(&a));
+                                    cur_entry.based_on = Some(decode_attr_lossy(&a));
                                 }
                             }
                         }
@@ -524,7 +519,7 @@ pub(crate) fn extract_inline_outline_lvl_override(para_xml: &str) -> Option<Opti
     let parse_lvl = |e: &quick_xml::events::BytesStart<'_>| -> Option<Option<u8>> {
         for a in e.attributes().flatten() {
             if a.key.as_ref() == "w:val"
-                && let Ok(v) = decode_stats_attr(&a).trim().parse::<u8>()
+                && let Ok(v) = decode_attr_lossy(&a).trim().parse::<u8>()
             {
                 return if v <= 8 {
                     Some(Some(v + 1))

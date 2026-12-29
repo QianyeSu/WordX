@@ -14,6 +14,7 @@ use crate::rich::{
     InlinePiece, RichMode, compile_inline_xml, compile_omml_piece, parse_inline_markup,
 };
 use crate::track::{build_run_with_rpr_xml as build_run_with_rpr, emit_cluster_slice};
+use crate::xml_util::parse_on_off_raw;
 use crate::{ReviewError, TrackChangeBuilder};
 
 /// Selects a target paragraph by index (`p12` or `12`), stable `w14:paraId` (`id:HEX`),
@@ -276,15 +277,6 @@ fn is_rpr_local_toggle_or_vert_align(name: &str) -> bool {
     )
 }
 
-fn parse_w_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    for a in e.attributes().flatten() {
-        if a.key.as_ref() == "w:val" {
-            return !crate::is_bytes_disabled_on_off(a.value.as_ref().as_bytes());
-        }
-    }
-    true
-}
-
 fn parse_rpr_local_props(rpr_xml: Option<&str>) -> RprLocalProps {
     use quick_xml::Reader;
     use quick_xml::events::Event;
@@ -333,12 +325,12 @@ fn parse_rpr_local_props(rpr_xml: Option<&str>) -> RprLocalProps {
 
 fn apply_rpr_element_to_props(e: &quick_xml::events::BytesStart<'_>, props: &mut RprLocalProps) {
     match e.name().as_ref() {
-        "w:b" => props.bold = parse_w_on_off(e),
-        "w:bCs" => props.bold_cs = parse_w_on_off(e),
-        "w:i" => props.italic = parse_w_on_off(e),
-        "w:iCs" => props.italic_cs = parse_w_on_off(e),
-        "w:strike" => props.strike = parse_w_on_off(e),
-        "w:dstrike" => props.dstrike = parse_w_on_off(e),
+        "w:b" => props.bold = parse_on_off_raw(e),
+        "w:bCs" => props.bold_cs = parse_on_off_raw(e),
+        "w:i" => props.italic = parse_on_off_raw(e),
+        "w:iCs" => props.italic_cs = parse_on_off_raw(e),
+        "w:strike" => props.strike = parse_on_off_raw(e),
+        "w:dstrike" => props.dstrike = parse_on_off_raw(e),
         "w:u" => {
             let mut val: Option<String> = Some(String::new());
             for a in e.attributes().flatten() {

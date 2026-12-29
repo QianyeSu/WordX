@@ -2,7 +2,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::SpanError;
+use crate::{SpanError, attr_str};
 
 /// Exact UTF-8 byte interval `[start, end)` inside `word/document.xml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -810,13 +810,6 @@ fn attach_fallback_textbox_content(
         host_para_idx: None,
     });
     tb_idx
-}
-
-#[inline]
-pub(crate) fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    crate::decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
 }
 
 #[inline]

@@ -28,6 +28,7 @@ pub mod template;
 pub mod textbox;
 pub mod time_util;
 pub mod track;
+pub(crate) mod xml_util;
 pub mod xref;
 
 use thiserror::Error;

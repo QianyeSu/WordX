@@ -3,12 +3,11 @@ use std::collections::BTreeMap;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_span::{
-    ByteSpan, PatchSet, decode_attr_value, escape_xml_attr, escape_xml_text, verify_well_formed_xml,
-};
+use wordx_span::{ByteSpan, PatchSet, escape_xml_attr, escape_xml_text, verify_well_formed_xml};
 
 use crate::ReviewError;
 use crate::sanitize::{MetadataReport, inspect_metadata};
+use crate::xml_util::decode_attr_lossy;
 
 const CUSTOM_PROPS_FMTID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
 const CORE_PROPS_NS: &str =
@@ -106,12 +105,6 @@ pub struct MetaSetResult {
     pub zotero_prefs_preserved: usize,
 }
 
-fn decode_attr(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
-}
-
 fn is_zotero_pref_name(name: &str) -> bool {
     name == "ZOTERO_PREF" || name.starts_with("ZOTERO_PREF_")
 }
@@ -143,7 +136,7 @@ pub fn parse_custom_properties(
                             .attributes()
                             .flatten()
                             .find(|a| a.key.as_ref() == "name")
-                            .map(|a| decode_attr(&a))
+                            .map(|a| decode_attr_lossy(&a))
                             .unwrap_or_default();
                         let is_zot = is_zotero_pref_name(name.trim());
                         if is_zot {
@@ -164,7 +157,7 @@ pub fn parse_custom_properties(
                         .attributes()
                         .flatten()
                         .find(|a| a.key.as_ref() == "name")
-                        .map(|a| decode_attr(&a))
+                        .map(|a| decode_attr_lossy(&a))
                         .unwrap_or_default();
                     if is_zotero_pref_name(name.trim()) {
                         zotero_pref_count += 1;
@@ -278,7 +271,7 @@ fn inspect_root_ns(xml: &str) -> Result<RootNsInfo, ReviewError> {
                 let mut prefixes = BTreeMap::new();
                 for attr in e.attributes().flatten() {
                     let k = attr.key.as_ref();
-                    let val = decode_attr(&attr);
+                    let val = decode_attr_lossy(&attr);
                     if k == "xmlns" {
                         default_ns = Some(val);
                     } else if let Some(p) = k.strip_prefix("xmlns:") {
@@ -503,9 +496,9 @@ fn upsert_custom_xml(
                     let mut name = String::new();
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            "name" => name = decode_attr(&attr),
+                            "name" => name = decode_attr_lossy(&attr),
                             "pid" => {
-                                if let Ok(v) = decode_attr(&attr).trim().parse::<i64>() {
+                                if let Ok(v) = decode_attr_lossy(&attr).trim().parse::<i64>() {
                                     max_pid = max_pid.max(v);
                                 }
                             }
@@ -530,9 +523,9 @@ fn upsert_custom_xml(
                     let mut name = String::new();
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            "name" => name = decode_attr(&attr),
+                            "name" => name = decode_attr_lossy(&attr),
                             "pid" => {
-                                if let Ok(v) = decode_attr(&attr).trim().parse::<i64>() {
+                                if let Ok(v) = decode_attr_lossy(&attr).trim().parse::<i64>() {
                                     max_pid = max_pid.max(v);
                                 }
                             }
@@ -678,7 +671,8 @@ pub(crate) fn ensure_override_in_ct(
                     root_qname = e.name().as_ref().to_string();
                 } else if e.local_name().as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "PartName" && decode_attr(&attr) == part_name {
+                        if attr.key.as_ref() == "PartName" && decode_attr_lossy(&attr) == part_name
+                        {
                             return Ok((ct_xml.to_string(), false));
                         }
                     }
@@ -694,7 +688,8 @@ pub(crate) fn ensure_override_in_ct(
                     });
                 } else if e.local_name().as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "PartName" && decode_attr(&attr) == part_name {
+                        if attr.key.as_ref() == "PartName" && decode_attr_lossy(&attr) == part_name
+                        {
                             return Ok((ct_xml.to_string(), false));
                         }
                     }
@@ -769,7 +764,7 @@ pub(crate) fn ensure_rel_in_rels(
                 } else if e.local_name().as_ref() == "Relationship" {
                     let mut is_match = false;
                     for attr in e.attributes().flatten() {
-                        let val = decode_attr(&attr);
+                        let val = decode_attr_lossy(&attr);
                         match attr.key.as_ref() {
                             "Id" => {
                                 if let Some(n) =

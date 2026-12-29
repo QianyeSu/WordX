@@ -74,6 +74,13 @@ pub fn decode_attr_value<'a>(
     attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
 }
 
+#[inline]
+pub(crate) fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    decode_attr_value(attr)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
 /// Decodes raw text bytes (UTF-8, UTF-8 BOM, UTF-16LE BOM, or UTF-16BE BOM)
 /// into a UTF-8 `String` without retaining leading BOM characters.
 pub fn decode_text_bytes_to_string(bytes: &[u8]) -> Result<String, String> {
@@ -406,5 +413,18 @@ mod tests {
         std::fs::write(&path_u8, &utf8_bom).unwrap();
         assert_eq!(read_text_file_bom_aware(&path_le).unwrap(), sample);
         assert_eq!(read_text_file_bom_aware(&path_u8).unwrap(), sample);
+    }
+
+    #[test]
+    fn attr_str_decodes_entities_and_falls_back_on_malformed_entity() {
+        let mut reader =
+            quick_xml::Reader::from_str(r#"<w:t a="hello &amp; world" b="bad &bogus; val"/>"#);
+        let quick_xml::events::Event::Empty(e) = reader.read_event().unwrap() else {
+            panic!("expected empty element");
+        };
+        let attrs: Vec<_> = e.attributes().flatten().collect();
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attr_str(&attrs[0]), "hello & world");
+        assert_eq!(attr_str(&attrs[1]), "bad &bogus; val");
     }
 }

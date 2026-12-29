@@ -1,7 +1,7 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::{ByteSpan, PatchSet, SpanError, escape_xml_attr};
+use crate::{ByteSpan, PatchSet, SpanError, attr_str, escape_xml_attr};
 
 /// Character-level style attributes extracted from a paragraph's runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,12 +28,6 @@ impl Default for RunStyle {
 pub struct ParaStyleTemplate {
     pub p_pr_xml: String,
     pub run_style: RunStyle,
-}
-
-fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    crate::decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
 }
 
 /// Strips `<w:ins>`/`<w:del>`/`<w:moveFrom>`/`<w:moveTo>` and optionally `<w:pPrChange>`/`<w:sectPr>`

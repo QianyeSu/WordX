@@ -4,8 +4,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, decode_attr_value, escape_xml_attr, escape_xml_text,
-    verify_well_formed_xml,
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, verify_well_formed_xml,
 };
 
 use crate::ReviewError;
@@ -14,6 +13,7 @@ use crate::format::{
     AlignKind, LineNumberStyleSpec, LineSpacingSpec, normalize_color, pt_to_half_pt,
 };
 use crate::meta::{ensure_override_in_ct, ensure_rel_in_rels};
+use crate::xml_util::{attr_value_strict, decode_attr_lossy};
 
 /// Style definition parsed from `word/styles.xml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,17 +243,6 @@ fn normalize_style_key(s: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
-fn read_attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(v.into_owned());
-            }
-        }
-    }
-    None
-}
-
 /// Parses all `<w:style>` entries from `word/styles.xml`.
 pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
     let mut reader = Reader::from_str(styles_xml);
@@ -276,9 +265,9 @@ pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
                 if qn.as_ref() == "w:style" && !in_style {
                     in_style = true;
                     style_depth = 1;
-                    cur_id = read_attr(e, "w:styleId").unwrap_or_default();
-                    cur_type = read_attr(e, "w:type").unwrap_or_default();
-                    cur_default = read_attr(e, "w:default")
+                    cur_id = attr_value_strict(e, "w:styleId").unwrap_or_default();
+                    cur_type = attr_value_strict(e, "w:type").unwrap_or_default();
+                    cur_default = attr_value_strict(e, "w:default")
                         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
                     cur_name = None;
                     cur_based_on = None;
@@ -286,8 +275,8 @@ pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
                     style_depth += 1;
                     if style_depth == 2 {
                         match qn.as_ref() {
-                            "w:name" => cur_name = read_attr(e, "w:val"),
-                            "w:basedOn" => cur_based_on = read_attr(e, "w:val"),
+                            "w:name" => cur_name = attr_value_strict(e, "w:val"),
+                            "w:basedOn" => cur_based_on = attr_value_strict(e, "w:val"),
                             _ => {}
                         }
                     }
@@ -296,21 +285,21 @@ pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
             Ok(Event::Empty(ref e)) => {
                 let qn = e.name();
                 if qn.as_ref() == "w:style" && !in_style {
-                    let id = read_attr(e, "w:styleId").unwrap_or_default();
+                    let id = attr_value_strict(e, "w:styleId").unwrap_or_default();
                     if !id.is_empty() {
                         styles.push(StyleDef {
                             style_id: id,
-                            style_type: read_attr(e, "w:type").unwrap_or_default(),
+                            style_type: attr_value_strict(e, "w:type").unwrap_or_default(),
                             name: None,
                             based_on: None,
-                            is_default: read_attr(e, "w:default")
+                            is_default: attr_value_strict(e, "w:default")
                                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
                         });
                     }
                 } else if in_style && style_depth == 1 {
                     match qn.as_ref() {
-                        "w:name" => cur_name = read_attr(e, "w:val"),
-                        "w:basedOn" => cur_based_on = read_attr(e, "w:val"),
+                        "w:name" => cur_name = attr_value_strict(e, "w:val"),
+                        "w:basedOn" => cur_based_on = attr_value_strict(e, "w:val"),
                         _ => {}
                     }
                 }
@@ -413,7 +402,7 @@ fn find_style_span(styles_xml: &str, style_id: &str) -> Result<Option<ByteSpan>,
             Event::Eof => break,
             Event::Start(ref e) => {
                 if depth == 1 && e.name().as_ref() == "w:style" {
-                    if read_attr(e, "w:styleId").as_deref() == Some(style_id) {
+                    if attr_value_strict(e, "w:styleId").as_deref() == Some(style_id) {
                         target_start = Some(ev_start);
                     }
                 }
@@ -421,7 +410,7 @@ fn find_style_span(styles_xml: &str, style_id: &str) -> Result<Option<ByteSpan>,
             }
             Event::Empty(ref e) => {
                 if depth == 1 && e.name().as_ref() == "w:style" {
-                    if read_attr(e, "w:styleId").as_deref() == Some(style_id) {
+                    if attr_value_strict(e, "w:styleId").as_deref() == Some(style_id) {
                         return Ok(Some(ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -445,12 +434,6 @@ fn find_style_span(styles_xml: &str, style_id: &str) -> Result<Option<ByteSpan>,
     }
 
     Ok(None)
-}
-
-fn decode_style_attr(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
 }
 
 fn validate_style_font_size_pt(pt: f32) -> Result<u16, ReviewError> {
@@ -560,7 +543,7 @@ fn parse_elem_attrs(raw: Option<&str>) -> Vec<(String, String)> {
         let mut reader = Reader::from_str(xml);
         if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
             for attr in e.attributes().flatten() {
-                attrs.push((attr.key.as_ref().to_string(), decode_style_attr(&attr)));
+                attrs.push((attr.key.as_ref().to_string(), decode_attr_lossy(&attr)));
             }
         }
     }
@@ -1131,7 +1114,7 @@ pub fn clear_direct_formatting(
 
         let handle_fld_char_event =
             |e: &quick_xml::events::BytesStart<'_>, fld_d: &mut usize, prot: &mut bool| {
-                if let Some(ft) = read_attr(e, "w:fldCharType") {
+                if let Some(ft) = attr_value_strict(e, "w:fldCharType") {
                     if ft == "begin" {
                         *fld_d += 1;
                         *prot = true;
@@ -1554,8 +1537,8 @@ fn next_sdt_id(doc_xml: &str, index: &DocumentIndex) -> u64 {
                     match qn.as_ref() {
                         "w:sdtPr" => sdt_pr_depth += 1,
                         "w:id" if sdt_pr_depth > 0 => {
-                            if let Some(id) =
-                                read_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok())
+                            if let Some(id) = attr_value_strict(e, "w:val")
+                                .and_then(|v| v.trim().parse::<u64>().ok())
                             {
                                 used.insert(id);
                             }
@@ -1567,7 +1550,9 @@ fn next_sdt_id(doc_xml: &str, index: &DocumentIndex) -> u64 {
             Ok(Event::Empty(ref e))
                 if fallback_depth == 0 && sdt_pr_depth > 0 && e.name().as_ref() == "w:id" =>
             {
-                if let Some(id) = read_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()) {
+                if let Some(id) =
+                    attr_value_strict(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok())
+                {
                     used.insert(id);
                 }
             }
@@ -1670,7 +1655,7 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                         "w:style" => {
                             active_kind = Some("style");
                             active_start = ev_start;
-                            active_style_id = read_attr(e, "w:styleId").unwrap_or_default();
+                            active_style_id = attr_value_strict(e, "w:styleId").unwrap_or_default();
                             active_deps.clear();
                         }
                         _ => {}
@@ -1679,7 +1664,7 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                     && active_kind == Some("style")
                     && matches!(qn.as_ref(), "w:basedOn" | "w:link" | "w:next")
                 {
-                    if let Some(dep) = read_attr(e, "w:val") {
+                    if let Some(dep) = attr_value_strict(e, "w:val") {
                         if !dep.is_empty() && !active_deps.contains(&dep) {
                             active_deps.push(dep);
                         }
@@ -1703,7 +1688,7 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                         "w:docDefaults" => doc_defaults = Some(raw),
                         "w:latentStyles" => latent_styles = Some(raw),
                         "w:style" => {
-                            let id = read_attr(e, "w:styleId").unwrap_or_default();
+                            let id = attr_value_strict(e, "w:styleId").unwrap_or_default();
                             if !id.is_empty() {
                                 styles.push(ParsedStyleItem {
                                     style_id: id,
@@ -1718,7 +1703,7 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                     && active_kind == Some("style")
                     && matches!(qn.as_ref(), "w:basedOn" | "w:link" | "w:next")
                 {
-                    if let Some(dep) = read_attr(e, "w:val") {
+                    if let Some(dep) = attr_value_strict(e, "w:val") {
                         if !dep.is_empty() && !active_deps.contains(&dep) {
                             active_deps.push(dep);
                         }
@@ -1783,7 +1768,7 @@ fn merge_styles_open_tag_xmlns(target_open_tag: &str, ref_open_tag: &str) -> Str
             if (key == "xmlns" || key.starts_with("xmlns:")) && !existing_keys.contains(key) {
                 extra_attrs.push_str(&format!(
                     r#" {key}="{}""#,
-                    escape_xml_attr(&decode_style_attr(&attr))
+                    escape_xml_attr(&decode_attr_lossy(&attr))
                 ));
             }
         }
@@ -2235,7 +2220,7 @@ fn merge_rfonts_explicit(existing: Option<&str>, latin: &str, east_asia: &str) -
                 ) {
                     continue;
                 }
-                attrs.insert(k.to_string(), decode_style_attr(&attr));
+                attrs.insert(k.to_string(), decode_attr_lossy(&attr));
             }
         }
     }
@@ -2260,11 +2245,11 @@ fn build_toc_tabs_xml(existing_tabs: Option<&str>, tab_pos: u32) -> Result<Strin
             }
             let mut reader = Reader::from_str(&child_raw);
             if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
-                let val = read_attr(&e, "w:val").unwrap_or_default();
+                let val = attr_value_strict(&e, "w:val").unwrap_or_default();
                 if val.eq_ignore_ascii_case("right") || val.eq_ignore_ascii_case("clear") {
                     continue;
                 }
-                let pos_ok = read_attr(&e, "w:pos")
+                let pos_ok = attr_value_strict(&e, "w:pos")
                     .and_then(|p| p.trim().parse::<u32>().ok())
                     .is_some_and(|p| p < tab_pos);
                 if pos_ok {
@@ -2649,7 +2634,7 @@ fn rfonts_already_hardened(existing: Option<&str>, latin: &str, east_asia: &str)
         ) {
             return false;
         }
-        let val = decode_style_attr(&attr);
+        let val = decode_attr_lossy(&attr);
         match k {
             "w:ascii" => ascii = Some(val),
             "w:hAnsi" => h_ansi = Some(val),
@@ -2670,7 +2655,7 @@ fn snap_to_grid_already_zero(existing: Option<&str>) -> bool {
     };
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
-        return read_attr(&e, "w:val").is_some_and(|v| v.trim() == "0");
+        return attr_value_strict(&e, "w:val").is_some_and(|v| v.trim() == "0");
     }
     false
 }
@@ -2687,7 +2672,7 @@ fn build_bib_ind_xml(existing: Option<&str>, hanging_twips: u32) -> (String, boo
             let mut has_stale_attr = false;
             for attr in e.attributes().flatten() {
                 let k = attr.key.as_ref().to_string();
-                let v = decode_style_attr(&attr);
+                let v = decode_attr_lossy(&attr);
                 match k.as_str() {
                     "w:left" => left = Some(v.clone()),
                     "w:hanging" => hanging = Some(v.clone()),
@@ -2735,7 +2720,7 @@ fn build_bib_spacing_xml(
         let mut reader = Reader::from_str(raw);
         if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
             for attr in e.attributes().flatten() {
-                attrs.insert(attr.key.as_ref().to_string(), decode_style_attr(&attr));
+                attrs.insert(attr.key.as_ref().to_string(), decode_attr_lossy(&attr));
             }
         }
         let mut changed = false;
@@ -2810,7 +2795,7 @@ fn sz_elem_already_matches(existing: Option<&str>, expected_half_pt: u32) -> boo
     let expected = expected_half_pt.to_string();
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
-        return read_attr(&e, "w:val").is_some_and(|v| v.trim() == expected);
+        return attr_value_strict(&e, "w:val").is_some_and(|v| v.trim() == expected);
     }
     false
 }
@@ -3256,7 +3241,7 @@ fn para_ppr_flags(para_xml: &str) -> (bool, bool) {
                     has_num_pr = true;
                 }
                 "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
-                    if read_attr(e, "w:val")
+                    if attr_value_strict(e, "w:val")
                         .and_then(|v| v.trim().parse::<u8>().ok())
                         .is_some_and(|lvl| lvl <= 8)
                     {
@@ -3269,7 +3254,7 @@ fn para_ppr_flags(para_xml: &str) -> (bool, bool) {
                 match e.name().as_ref() {
                     "w:numPr" => has_num_pr = true,
                     "w:outlineLvl" => {
-                        if read_attr(e, "w:val")
+                        if attr_value_strict(e, "w:val")
                             .and_then(|v| v.trim().parse::<u8>().ok())
                             .is_some_and(|lvl| lvl <= 8)
                         {
@@ -3617,7 +3602,7 @@ fn normalize_bib_para_ind(
     if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
         for attr in e.attributes().flatten() {
             let k = attr.key.as_ref().to_string();
-            let v = decode_style_attr(&attr);
+            let v = decode_attr_lossy(&attr);
             match k.as_str() {
                 "w:firstLine" | "w:firstLineChars" | "w:leftChars" | "w:hangingChars" => {
                     has_stale_indent = true;
@@ -3689,7 +3674,7 @@ fn rfonts_matches_opts(
         if east_asia.is_some() && k == "w:eastAsiaTheme" {
             return false;
         }
-        let val = decode_style_attr(&attr);
+        let val = decode_attr_lossy(&attr);
         match k {
             "w:ascii" => ascii = Some(val),
             "w:hAnsi" => h_ansi = Some(val),
@@ -3730,7 +3715,7 @@ fn merge_rfonts_opts(
                 if east_asia.is_some() && k == "w:eastAsiaTheme" {
                     continue;
                 }
-                attrs.insert(k.to_string(), decode_style_attr(&attr));
+                attrs.insert(k.to_string(), decode_attr_lossy(&attr));
             }
         }
     }
@@ -4473,7 +4458,7 @@ pub struct StylesRuntimeCatalog {
 }
 
 fn parse_style_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    match read_attr(e, "w:val") {
+    match attr_value_strict(e, "w:val") {
         None => true,
         Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -4503,43 +4488,46 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
     let mut in_style_numpr = false;
     let mut in_style_rpr = false;
 
-    let record_rpr_elem = |name: &str,
-                           e: &quick_xml::events::BytesStart<'_>,
-                           target: &mut StyleRuntimeInfo| {
-        match name {
-            "w:rFonts" => {
-                if let Some(f) = read_attr(e, "w:ascii").or_else(|| read_attr(e, "w:hAnsi")) {
-                    let t = f.trim();
-                    if !t.is_empty() {
-                        target.font_ascii = Some(t.to_string());
+    let record_rpr_elem =
+        |name: &str, e: &quick_xml::events::BytesStart<'_>, target: &mut StyleRuntimeInfo| {
+            match name {
+                "w:rFonts" => {
+                    if let Some(f) =
+                        attr_value_strict(e, "w:ascii").or_else(|| attr_value_strict(e, "w:hAnsi"))
+                    {
+                        let t = f.trim();
+                        if !t.is_empty() {
+                            target.font_ascii = Some(t.to_string());
+                        }
+                    }
+                    if let Some(ea) = attr_value_strict(e, "w:eastAsia") {
+                        let t = ea.trim();
+                        if !t.is_empty() {
+                            target.font_east_asia = Some(t.to_string());
+                        }
                     }
                 }
-                if let Some(ea) = read_attr(e, "w:eastAsia") {
-                    let t = ea.trim();
-                    if !t.is_empty() {
-                        target.font_east_asia = Some(t.to_string());
+                "w:sz" => {
+                    if let Some(hp) =
+                        attr_value_strict(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok())
+                    {
+                        target.size_half_pt = Some(hp);
                     }
                 }
-            }
-            "w:sz" => {
-                if let Some(hp) = read_attr(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok()) {
-                    target.size_half_pt = Some(hp);
-                }
-            }
-            "w:color" => {
-                if let Some(c) = read_attr(e, "w:val") {
-                    let t = c.trim();
-                    if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
-                        target.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                "w:color" => {
+                    if let Some(c) = attr_value_strict(e, "w:val") {
+                        let t = c.trim();
+                        if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+                            target.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                        }
                     }
                 }
+                "w:b" => target.bold = Some(parse_style_on_off(e)),
+                "w:i" => target.italic = Some(parse_style_on_off(e)),
+                "w:caps" => target.caps = Some(parse_style_on_off(e)),
+                _ => {}
             }
-            "w:b" => target.bold = Some(parse_style_on_off(e)),
-            "w:i" => target.italic = Some(parse_style_on_off(e)),
-            "w:caps" => target.caps = Some(parse_style_on_off(e)),
-            _ => {}
-        }
-    };
+        };
 
     let record_ppr_elem = |name: &str,
                            e: &quick_xml::events::BytesStart<'_>,
@@ -4547,18 +4535,24 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                            target: &mut StyleRuntimeInfo| {
         match name {
             "w:outlineLvl" => {
-                if let Some(v) = read_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
+                if let Some(v) =
+                    attr_value_strict(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                {
                     target.outline_lvl = Some(v);
                 }
             }
             "w:snapToGrid" => target.snap_to_grid = Some(parse_style_on_off(e)),
             "w:numId" if in_numpr => {
-                if let Some(v) = read_attr(e, "w:val").and_then(|s| s.trim().parse::<u64>().ok()) {
+                if let Some(v) =
+                    attr_value_strict(e, "w:val").and_then(|s| s.trim().parse::<u64>().ok())
+                {
                     target.num_id = Some(v);
                 }
             }
             "w:ilvl" if in_numpr => {
-                if let Some(v) = read_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
+                if let Some(v) =
+                    attr_value_strict(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                {
                     target.ilvl = Some(v);
                 }
             }
@@ -4610,9 +4604,9 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                     in_style = true;
                     style_depth = 1;
                     cur_style = StyleRuntimeInfo {
-                        style_id: read_attr(e, "w:styleId").unwrap_or_default(),
-                        style_type: read_attr(e, "w:type").unwrap_or_default(),
-                        is_default: read_attr(e, "w:default")
+                        style_id: attr_value_strict(e, "w:styleId").unwrap_or_default(),
+                        style_type: attr_value_strict(e, "w:type").unwrap_or_default(),
+                        is_default: attr_value_strict(e, "w:default")
                             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
                         ..Default::default()
                     };
@@ -4623,8 +4617,8 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                     style_depth += 1;
                     if style_depth == 2 {
                         match qn.as_ref() {
-                            "w:name" => cur_style.name = read_attr(e, "w:val"),
-                            "w:basedOn" => cur_style.based_on = read_attr(e, "w:val"),
+                            "w:name" => cur_style.name = attr_value_strict(e, "w:val"),
+                            "w:basedOn" => cur_style.based_on = attr_value_strict(e, "w:val"),
                             "w:pPr" => in_style_ppr = true,
                             "w:rPr" => in_style_rpr = true,
                             _ => {}
@@ -4653,9 +4647,9 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                     }
                 } else if qn.as_ref() == "w:style" && !in_style {
                     let info = StyleRuntimeInfo {
-                        style_id: read_attr(e, "w:styleId").unwrap_or_default(),
-                        style_type: read_attr(e, "w:type").unwrap_or_default(),
-                        is_default: read_attr(e, "w:default")
+                        style_id: attr_value_strict(e, "w:styleId").unwrap_or_default(),
+                        style_type: attr_value_strict(e, "w:type").unwrap_or_default(),
+                        is_default: attr_value_strict(e, "w:default")
                             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
                         ..Default::default()
                     };
@@ -4671,8 +4665,8 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                 } else if in_style {
                     if style_depth == 1 {
                         match qn.as_ref() {
-                            "w:name" => cur_style.name = read_attr(e, "w:val"),
-                            "w:basedOn" => cur_style.based_on = read_attr(e, "w:val"),
+                            "w:name" => cur_style.name = attr_value_strict(e, "w:val"),
+                            "w:basedOn" => cur_style.based_on = attr_value_strict(e, "w:val"),
                             _ => {}
                         }
                     } else if in_style_ppr && (style_depth == 2 || in_style_numpr) {

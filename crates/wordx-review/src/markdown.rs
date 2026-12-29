@@ -24,6 +24,7 @@ use crate::sanitize::{inspect_metadata, resolve_rel_target};
 use crate::stats::infer_heading_level_from_name;
 use crate::styles::resolve_style_id;
 use crate::track::TrackChangeBuilder;
+use crate::xml_util::{attr_value_strict, parse_on_off_strict};
 
 const HYPERLINK_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
@@ -234,27 +235,6 @@ struct RunProps {
     code: bool,
 }
 
-fn read_attr_val(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(v.into_owned());
-            }
-        }
-    }
-    None
-}
-
-fn attr_is_truthy(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    match read_attr_val(e, "w:val") {
-        Some(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-        None => true,
-    }
-}
-
 fn is_monospace_font(font: &str) -> bool {
     let f = font.trim().to_ascii_lowercase();
     matches!(
@@ -353,8 +333,8 @@ fn parse_styles_info(
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
                 "w:style" => {
-                    cur_id = read_attr_val(e, "w:styleId");
-                    cur_type = read_attr_val(e, "w:type").unwrap_or_default();
+                    cur_id = attr_value_strict(e, "w:styleId");
+                    cur_type = attr_value_strict(e, "w:type").unwrap_or_default();
                     cur_name = None;
                     cur_outline = None;
                     ppr_change_depth = 0;
@@ -363,11 +343,11 @@ fn parse_styles_info(
                     ppr_change_depth += 1;
                 }
                 "w:name" if cur_id.is_some() && ppr_change_depth == 0 => {
-                    cur_name = read_attr_val(e, "w:val");
+                    cur_name = attr_value_strict(e, "w:val");
                 }
                 "w:outlineLvl" if cur_id.is_some() && ppr_change_depth == 0 => {
                     if let Some(v) =
-                        read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                        attr_value_strict(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
                     {
                         cur_outline = Some((v <= 8).then_some(v + 1));
                     }
@@ -376,11 +356,11 @@ fn parse_styles_info(
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
                 "w:name" if cur_id.is_some() && ppr_change_depth == 0 => {
-                    cur_name = read_attr_val(e, "w:val");
+                    cur_name = attr_value_strict(e, "w:val");
                 }
                 "w:outlineLvl" if cur_id.is_some() && ppr_change_depth == 0 => {
                     if let Some(v) =
-                        read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                        attr_value_strict(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
                     {
                         cur_outline = Some((v <= 8).then_some(v + 1));
                     }
@@ -662,7 +642,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
         hyperlink_buf: &mut String,
         in_hyperlink: bool,
     ) -> bool {
-        let Some(id) = read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(id) = attr_value_strict(e, "w:id").and_then(|s| s.parse::<u64>().ok()) else {
             return false;
         };
         if id == 0 {
@@ -693,7 +673,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
     ) {
         match tag_name {
             "w:rStyle" => {
-                if let Some(rs) = read_attr_val(e, "w:val")
+                if let Some(rs) = attr_value_strict(e, "w:val")
                     && (self.style_roles.get(&rs) == Some(&StyleBlockRole::CodeChar)
                         || self.style_roles.get(&rs) == Some(&StyleBlockRole::Code)
                         || classify_style_role("character", &rs) == Some(StyleBlockRole::CodeChar))
@@ -701,22 +681,23 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                     cur_rpr.code = true;
                 }
             }
-            "w:b" => cur_rpr.bold = attr_is_truthy(e),
-            "w:i" => cur_rpr.italic = attr_is_truthy(e),
+            "w:b" => cur_rpr.bold = parse_on_off_strict(e),
+            "w:i" => cur_rpr.italic = parse_on_off_strict(e),
             "w:strike" => {
                 if del_depth == 0 || self.opts.view != MarkdownView::Markup {
-                    cur_rpr.strike = attr_is_truthy(e);
+                    cur_rpr.strike = parse_on_off_strict(e);
                 }
             }
             "w:rFonts" => {
-                if let Some(f) = read_attr_val(e, "w:ascii").or_else(|| read_attr_val(e, "w:hAnsi"))
+                if let Some(f) =
+                    attr_value_strict(e, "w:ascii").or_else(|| attr_value_strict(e, "w:hAnsi"))
                     && is_monospace_font(&f)
                 {
                     cur_rpr.code = true;
                 }
             }
             "w:vertAlign" => {
-                if let Some(v) = read_attr_val(e, "w:val") {
+                if let Some(v) = attr_value_strict(e, "w:val") {
                     match v.as_str() {
                         "superscript" => cur_rpr.sup = true,
                         "subscript" => cur_rpr.sub = true,
@@ -847,18 +828,18 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         "w:pPr" if !in_run => ppr_depth += 1,
                         "w:pPrChange" if ppr_depth > 0 => ppr_change_depth += 1,
                         "w:pStyle" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            style_id = read_attr_val(e, "w:val");
+                            style_id = attr_value_strict(e, "w:val");
                         }
                         "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            if let Some(v) =
-                                read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                            if let Some(v) = attr_value_strict(e, "w:val")
+                                .and_then(|v| v.trim().parse::<u8>().ok())
                             {
                                 inline_outline_lvl = Some((v <= 8).then_some(v + 1));
                             }
                         }
                         "w:pBdr" if ppr_depth == 1 && ppr_change_depth == 0 => in_pbdr = true,
                         "w:left" if in_pbdr && ppr_change_depth == 0 => {
-                            if read_attr_val(e, "w:val").is_none_or(|v| {
+                            if attr_value_strict(e, "w:val").is_none_or(|v| {
                                 !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("nil")
                             }) {
                                 p_bdr_left = true;
@@ -866,17 +847,17 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         }
                         "w:ind" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             ind_left_twips =
-                                read_attr_val(e, "w:left").and_then(|s| s.parse().ok());
+                                attr_value_strict(e, "w:left").and_then(|s| s.parse().ok());
                         }
                         "w:jc" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            jc_val = read_attr_val(e, "w:val");
+                            jc_val = attr_value_strict(e, "w:val");
                         }
                         "w:numPr" if ppr_depth == 1 && ppr_change_depth == 0 => in_num_pr = true,
                         "w:numId" if in_num_pr && ppr_change_depth == 0 => {
-                            num_id = read_attr_val(e, "w:val").and_then(|s| s.parse().ok());
+                            num_id = attr_value_strict(e, "w:val").and_then(|s| s.parse().ok());
                         }
                         "w:ilvl" if in_num_pr && ppr_change_depth == 0 => {
-                            ilvl = read_attr_val(e, "w:val")
+                            ilvl = attr_value_strict(e, "w:val")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
                         }
@@ -908,15 +889,15 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 has_non_code_rich_elems = true;
                             }
                             hyperlink_buf.clear();
-                            let rid = read_attr_val(e, "r:id");
-                            let anchor = read_attr_val(e, "w:anchor");
+                            let rid = attr_value_strict(e, "r:id");
+                            let anchor = attr_value_strict(e, "w:anchor");
                             hyperlink_target = rid
                                 .and_then(|id| self.rels_map.get(&id).map(|m| m.target.clone()))
                                 .or_else(|| anchor.map(|a| format!("#{a}")));
                         }
                         "w:commentReference" if ppr_depth == 0 => {
                             if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
-                                if let Some(cid) = read_attr_val(e, "w:id") {
+                                if let Some(cid) = attr_value_strict(e, "w:id") {
                                     if self.emit_comment_ref(
                                         &cid,
                                         &mut out,
@@ -954,23 +935,23 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             pending_img_rid = None;
                         }
                         "wp:docPr" if drawing_depth > 0 => {
-                            pending_alt = read_attr_val(e, "descr")
+                            pending_alt = attr_value_strict(e, "descr")
                                 .filter(|s| !s.trim().is_empty())
-                                .or_else(|| read_attr_val(e, "name"))
+                                .or_else(|| attr_value_strict(e, "name"))
                                 .unwrap_or_default();
                         }
                         "a:blip" if drawing_depth > 0 => {
-                            pending_img_rid =
-                                read_attr_val(e, "r:embed").or_else(|| read_attr_val(e, "r:link"));
+                            pending_img_rid = attr_value_strict(e, "r:embed")
+                                .or_else(|| attr_value_strict(e, "r:link"));
                         }
                         "v:imagedata" if drawing_depth > 0 => {
-                            pending_img_rid = read_attr_val(e, "r:id");
+                            pending_img_rid = attr_value_strict(e, "r:id");
                         }
                         "w:t" if in_run && drawing_depth == 0 => in_wt = true,
                         "w:delText" if in_run && drawing_depth == 0 => in_del_text = true,
                         "w:instrText" if in_run => in_instr = true,
                         "w:fldChar" if in_run => {
-                            if let Some(ft) = read_attr_val(e, "w:fldCharType") {
+                            if let Some(ft) = attr_value_strict(e, "w:fldCharType") {
                                 match ft.as_str() {
                                     "begin" => run_fld_begin = true,
                                     "separate" => run_fld_sep = true,
@@ -1002,17 +983,17 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                     }
                     match e.name().as_ref() {
                         "w:pStyle" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            style_id = read_attr_val(e, "w:val");
+                            style_id = attr_value_strict(e, "w:val");
                         }
                         "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            if let Some(v) =
-                                read_attr_val(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok())
+                            if let Some(v) = attr_value_strict(e, "w:val")
+                                .and_then(|v| v.trim().parse::<u8>().ok())
                             {
                                 inline_outline_lvl = Some((v <= 8).then_some(v + 1));
                             }
                         }
                         "w:left" if in_pbdr && ppr_change_depth == 0 => {
-                            if read_attr_val(e, "w:val").is_none_or(|v| {
+                            if attr_value_strict(e, "w:val").is_none_or(|v| {
                                 !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("nil")
                             }) {
                                 p_bdr_left = true;
@@ -1020,16 +1001,16 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         }
                         "w:ind" if ppr_depth == 1 && ppr_change_depth == 0 => {
                             ind_left_twips =
-                                read_attr_val(e, "w:left").and_then(|s| s.parse().ok());
+                                attr_value_strict(e, "w:left").and_then(|s| s.parse().ok());
                         }
                         "w:jc" if ppr_depth == 1 && ppr_change_depth == 0 => {
-                            jc_val = read_attr_val(e, "w:val");
+                            jc_val = attr_value_strict(e, "w:val");
                         }
                         "w:numId" if in_num_pr && ppr_change_depth == 0 => {
-                            num_id = read_attr_val(e, "w:val").and_then(|s| s.parse().ok());
+                            num_id = attr_value_strict(e, "w:val").and_then(|s| s.parse().ok());
                         }
                         "w:ilvl" if in_num_pr && ppr_change_depth == 0 => {
-                            ilvl = read_attr_val(e, "w:val")
+                            ilvl = attr_value_strict(e, "w:val")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
                         }
@@ -1039,20 +1020,20 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             self.apply_rpr_tag_props(e.name().as_ref(), e, del_depth, &mut cur_rpr);
                         }
                         "wp:docPr" if drawing_depth > 0 => {
-                            pending_alt = read_attr_val(e, "descr")
+                            pending_alt = attr_value_strict(e, "descr")
                                 .filter(|s| !s.trim().is_empty())
-                                .or_else(|| read_attr_val(e, "name"))
+                                .or_else(|| attr_value_strict(e, "name"))
                                 .unwrap_or_default();
                         }
                         "a:blip" if drawing_depth > 0 => {
-                            pending_img_rid =
-                                read_attr_val(e, "r:embed").or_else(|| read_attr_val(e, "r:link"));
+                            pending_img_rid = attr_value_strict(e, "r:embed")
+                                .or_else(|| attr_value_strict(e, "r:link"));
                         }
                         "v:imagedata" if drawing_depth > 0 => {
-                            pending_img_rid = read_attr_val(e, "r:id");
+                            pending_img_rid = attr_value_strict(e, "r:id");
                         }
                         "w:fldChar" if in_run => {
-                            if let Some(ft) = read_attr_val(e, "w:fldCharType") {
+                            if let Some(ft) = attr_value_strict(e, "w:fldCharType") {
                                 match ft.as_str() {
                                     "begin" => run_fld_begin = true,
                                     "separate" => run_fld_sep = true,
@@ -1063,7 +1044,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         }
                         "w:commentReference" if ppr_depth == 0 => {
                             if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
-                                if let Some(cid) = read_attr_val(e, "w:id") {
+                                if let Some(cid) = attr_value_strict(e, "w:id") {
                                     if self.emit_comment_ref(
                                         &cid,
                                         &mut out,
@@ -1101,7 +1082,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         "w:br" | "w:cr" if in_run => {
-                            let is_page = read_attr_val(e, "w:type")
+                            let is_page = attr_value_strict(e, "w:type")
                                 .is_some_and(|t| t.eq_ignore_ascii_case("page"));
                             if !is_page && is_visible_in_view(self.opts.view, del_depth, ins_depth)
                             {
@@ -3371,7 +3352,9 @@ fn max_footnote_id_in_xml(xml: &str, tag_name: &str) -> u64 {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.name().as_ref() == tag_name {
-                    if let Some(id) = read_attr_val(e, "w:id").and_then(|s| s.parse::<u64>().ok()) {
+                    if let Some(id) =
+                        attr_value_strict(e, "w:id").and_then(|s| s.parse::<u64>().ok())
+                    {
                         max_id = max_id.max(id);
                     }
                 }

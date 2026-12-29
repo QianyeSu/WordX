@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::CiteError;
 use crate::bib_sync::{PreviewCiteStyle, strip_csl_inline_html};
 use crate::csl_styles::infer_preview_style;
+use crate::xml_util::local_name;
 use crate::zotero_db::{discover_zotero_styles_dir, parse_zotero_firstname_suffix};
 
 const MAX_MACRO_DEPTH: usize = 32;
@@ -435,13 +436,6 @@ pub struct CslRenderedDocument {
 // ---------------------------------------------------------------------------
 // CSL Parser Implementation
 // ---------------------------------------------------------------------------
-
-fn local_name(raw: &str) -> &str {
-    match raw.rfind(':') {
-        Some(pos) => &raw[pos + 1..],
-        None => raw,
-    }
-}
 
 fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> Option<String> {
     a.normalized_value(quick_xml::XmlVersion::Implicit1_0)

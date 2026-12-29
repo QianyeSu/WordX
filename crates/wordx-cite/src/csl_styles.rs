@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::CiteError;
 use crate::bib_sync::PreviewCiteStyle;
+use crate::xml_util::local_name;
 use crate::zotero_db::{candidate_csl_styles_dirs, discover_zotero_styles_dir};
 
 const MAX_REMOTE_CSL_BYTES: usize = 2 * 1024 * 1024;
@@ -529,13 +530,6 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
             ),
         ]
     })
-}
-
-fn local_name(raw: &str) -> &str {
-    match raw.rfind(':') {
-        Some(pos) => &raw[pos + 1..],
-        None => raw,
-    }
 }
 
 pub(crate) fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String {

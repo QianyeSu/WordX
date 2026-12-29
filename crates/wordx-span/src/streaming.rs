@@ -2,11 +2,10 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::SpanError;
 use crate::index::{
-    FldCharKind, attr_str, decode_text_event, is_citation_tag_val, is_root_part_tag,
-    parse_fld_char_kind,
+    FldCharKind, decode_text_event, is_citation_tag_val, is_root_part_tag, parse_fld_char_kind,
 };
+use crate::{SpanError, attr_str};
 
 /// Lightweight single-pass structural counters parsed without building a full `DocumentIndex`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

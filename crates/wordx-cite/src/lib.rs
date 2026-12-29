@@ -15,6 +15,7 @@ pub mod unlink;
 pub mod upgrade;
 pub mod validate;
 pub mod word_sources;
+pub(crate) mod xml_util;
 pub mod zotero_db;
 pub mod zotero_import;
 
