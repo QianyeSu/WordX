@@ -588,15 +588,14 @@ impl FallbackTextboxTracker {
             return;
         }
         if qname == "v:textbox" {
-            if let Some(tb_idx) = self.last_matched_tb_idx.take() {
-                if let Some(tb) = textboxes.get_mut(tb_idx) {
-                    if let Some(existing) = tb.fallback_textbox_span {
-                        tb.fallback_textbox_span = Some(ByteSpan {
-                            start: existing.start,
-                            end: ev_end,
-                        });
-                    }
-                }
+            if let Some(tb_idx) = self.last_matched_tb_idx.take()
+                && let Some(tb) = textboxes.get_mut(tb_idx)
+                && let Some(existing) = tb.fallback_textbox_span
+            {
+                tb.fallback_textbox_span = Some(ByteSpan {
+                    start: existing.start,
+                    end: ev_end,
+                });
             }
             self.pending_v_textbox = None;
             return;
@@ -732,10 +731,10 @@ fn merge_shape_meta(
             meta.id = Some(id);
         }
     }
-    if let Some(name) = cand_name {
-        if meta.name.is_none() {
-            meta.name = Some(name);
-        }
+    if let Some(name) = cand_name
+        && meta.name.is_none()
+    {
+        meta.name = Some(name);
     }
 }
 
@@ -1189,12 +1188,12 @@ impl RevisionTracker {
                 true
             }
             "w:moveFromRangeEnd" => {
-                if let Some(id) = extract_w_id(e) {
-                    if !self.open_move_from_ranges.remove(&id) {
-                        self.stats
-                            .unpaired_move_markers
-                            .push(format!("moveFromRangeEnd:{id}"));
-                    }
+                if let Some(id) = extract_w_id(e)
+                    && !self.open_move_from_ranges.remove(&id)
+                {
+                    self.stats
+                        .unpaired_move_markers
+                        .push(format!("moveFromRangeEnd:{id}"));
                 }
                 true
             }
@@ -1208,12 +1207,12 @@ impl RevisionTracker {
                 true
             }
             "w:moveToRangeEnd" => {
-                if let Some(id) = extract_w_id(e) {
-                    if !self.open_move_to_ranges.remove(&id) {
-                        self.stats
-                            .unpaired_move_markers
-                            .push(format!("moveToRangeEnd:{id}"));
-                    }
+                if let Some(id) = extract_w_id(e)
+                    && !self.open_move_to_ranges.remove(&id)
+                {
+                    self.stats
+                        .unpaired_move_markers
+                        .push(format!("moveToRangeEnd:{id}"));
                 }
                 true
             }
@@ -1240,10 +1239,9 @@ impl RevisionTracker {
                     && !in_ppr
                     && self.pr_change_depth == 0
                     && is_on_off_enabled(e)
+                    && let Some(p) = p_stack.last_mut()
                 {
-                    if let Some(p) = p_stack.last_mut() {
-                        p.has_hidden_text = true;
-                    }
+                    p.has_hidden_text = true;
                 }
                 true
             }
@@ -1354,15 +1352,13 @@ fn push_doc_text(
     simple_field_stack: &mut [ActiveSimpleField],
 ) {
     let in_field_instr = is_in_field_instruction(field_stack, txbx_depth);
-    if !in_field_instr {
-        if let Some(p) = p_stack.last_mut() {
-            if del_depth == 0 {
-                p.plain_text.push_str(txt);
-                p.final_text.push_str(txt);
-            }
-            if ins_depth == 0 {
-                p.original_text.push_str(txt);
-            }
+    if !in_field_instr && let Some(p) = p_stack.last_mut() {
+        if del_depth == 0 {
+            p.plain_text.push_str(txt);
+            p.final_text.push_str(txt);
+        }
+        if ins_depth == 0 {
+            p.original_text.push_str(txt);
         }
     }
     if del_depth == 0 {
@@ -1475,12 +1471,13 @@ fn record_root_open_tag(
 
 #[inline]
 fn handle_p_style_tag(e: &quick_xml::events::BytesStart<'_>, p_stack: &mut [ActivePara]) {
-    if let Some(p) = p_stack.last_mut() {
-        if p.ppr_depth == 1 && p.style.is_none() {
-            for attr in e.attributes().flatten() {
-                if attr.key.as_ref() == "w:val" {
-                    p.style = Some(attr_str(&attr));
-                }
+    if let Some(p) = p_stack.last_mut()
+        && p.ppr_depth == 1
+        && p.style.is_none()
+    {
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == "w:val" {
+                p.style = Some(attr_str(&attr));
             }
         }
     }
@@ -1488,12 +1485,12 @@ fn handle_p_style_tag(e: &quick_xml::events::BytesStart<'_>, p_stack: &mut [Acti
 
 #[inline]
 fn handle_sdt_tag_elem(e: &quick_xml::events::BytesStart<'_>, sdt_stack: &mut [ActiveSdt]) {
-    if let Some(sdt) = sdt_stack.last_mut() {
-        if sdt.sdt_pr_depth > 0 {
-            for attr in e.attributes().flatten() {
-                if attr.key.as_ref() == "w:val" && is_citation_tag_val(&attr_str(&attr)) {
-                    sdt.is_citation = true;
-                }
+    if let Some(sdt) = sdt_stack.last_mut()
+        && sdt.sdt_pr_depth > 0
+    {
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == "w:val" && is_citation_tag_val(&attr_str(&attr)) {
+                sdt.is_citation = true;
             }
         }
     }
@@ -1807,10 +1804,10 @@ impl DocumentIndex {
 
                     if qname == "mc:Fallback" {
                         fallback_depth += 1;
-                        if fallback_depth == 1 {
-                            if let Some(ac) = ac_stack.last_mut() {
-                                ac.in_fallback = true;
-                            }
+                        if fallback_depth == 1
+                            && let Some(ac) = ac_stack.last_mut()
+                        {
+                            ac.in_fallback = true;
                         }
                         continue;
                     }
@@ -1911,10 +1908,10 @@ impl DocumentIndex {
                                 fallback_text: None,
                                 host_para_idx,
                             });
-                            if let Some(ac) = ac_stack.last_mut() {
-                                if !ac.in_fallback {
-                                    ac.textbox_indices.push(tb_idx);
-                                }
+                            if let Some(ac) = ac_stack.last_mut()
+                                && !ac.in_fallback
+                            {
+                                ac.textbox_indices.push(tb_idx);
                             }
                             choice_txbx_stack.push(ActiveChoiceTextbox {
                                 tb_idx,
@@ -2290,10 +2287,10 @@ impl DocumentIndex {
                                 },
                                 host_para_idx,
                             });
-                            if let Some(ac) = ac_stack.last_mut() {
-                                if !ac.in_fallback {
-                                    ac.textbox_indices.push(tb_idx);
-                                }
+                            if let Some(ac) = ac_stack.last_mut()
+                                && !ac.in_fallback
+                            {
+                                ac.textbox_indices.push(tb_idx);
                             }
                             last_choice_tb_idx = Some(tb_idx);
                         }
@@ -2344,20 +2341,18 @@ impl DocumentIndex {
                                 has_drawings: false,
                                 has_hidden_text: false,
                             });
-                            if in_textbox {
-                                if let Some(tb) = choice_txbx_stack.last_mut() {
-                                    let local_idx = tb.paragraphs.len();
-                                    tb.paragraphs.push(TextboxParagraphSpan {
-                                        local_index: local_idx,
-                                        para_idx: Some(idx),
-                                        span: p_span,
-                                        text: String::new(),
-                                        original_text: String::new(),
-                                        final_text: String::new(),
-                                    });
-                                    if tb.is_vml_standalone {
-                                        tb.fallback_para_spans.push(p_span);
-                                    }
+                            if in_textbox && let Some(tb) = choice_txbx_stack.last_mut() {
+                                let local_idx = tb.paragraphs.len();
+                                tb.paragraphs.push(TextboxParagraphSpan {
+                                    local_index: local_idx,
+                                    para_idx: Some(idx),
+                                    span: p_span,
+                                    text: String::new(),
+                                    original_text: String::new(),
+                                    final_text: String::new(),
+                                });
+                                if tb.is_vml_standalone {
+                                    tb.fallback_para_spans.push(p_span);
                                 }
                             }
                         }
@@ -2457,10 +2452,11 @@ impl DocumentIndex {
                             handle_comment_marker_elem(qname, e, &mut p_stack, &mut comment_refs);
                         }
                         "w:pPr" => {
-                            if let Some(p) = p_stack.last_mut() {
-                                if p.ppr_depth == 0 && p.p_pr_end.is_none() {
-                                    p.p_pr_end = Some(ev_end);
-                                }
+                            if let Some(p) = p_stack.last_mut()
+                                && p.ppr_depth == 0
+                                && p.p_pr_end.is_none()
+                            {
+                                p.p_pr_end = Some(ev_end);
                             }
                         }
                         "w:br" | "w:cr" => {
@@ -2572,10 +2568,10 @@ impl DocumentIndex {
                             r.fld_data.get_or_insert_with(String::new).push_str(txt);
                         }
                     } else if in_del_text {
-                        if !is_in_field_instruction(&field_state.field_stack, txbx_depth) {
-                            if let Some(p) = p_stack.last_mut() {
-                                p.original_text.push_str(txt);
-                            }
+                        if !is_in_field_instruction(&field_state.field_stack, txbx_depth)
+                            && let Some(p) = p_stack.last_mut()
+                        {
+                            p.original_text.push_str(txt);
                         }
                     } else if in_text {
                         push_doc_text(
@@ -2587,12 +2583,11 @@ impl DocumentIndex {
                             &mut field_state.field_stack,
                             &mut field_state.simple_field_stack,
                         );
-                    } else if in_math_text {
-                        if txt.contains('/') {
-                            if let Some(m) = math_stack.last_mut() {
-                                m.contains_slash_text = true;
-                            }
-                        }
+                    } else if in_math_text
+                        && txt.contains('/')
+                        && let Some(m) = math_stack.last_mut()
+                    {
+                        m.contains_slash_text = true;
                     }
                 }
                 Event::End(ref e) => {
@@ -2600,10 +2595,10 @@ impl DocumentIndex {
                     let qname = qn.as_ref();
                     if qname == "mc:Fallback" {
                         fallback_depth = fallback_depth.saturating_sub(1);
-                        if fallback_depth == 0 {
-                            if let Some(ac) = ac_stack.last_mut() {
-                                ac.in_fallback = false;
-                            }
+                        if fallback_depth == 0
+                            && let Some(ac) = ac_stack.last_mut()
+                        {
+                            ac.in_fallback = false;
                         }
                         continue;
                     }
@@ -2634,28 +2629,26 @@ impl DocumentIndex {
                             last_choice_tb_idx = None;
                         }
                         "wps:txbx" => {
-                            if let Some(tb_idx) = last_choice_tb_idx.take() {
-                                if let Some(tb) = textboxes.get_mut(tb_idx) {
-                                    if let Some(existing) = tb.choice_txbx_span {
-                                        tb.choice_txbx_span = Some(ByteSpan {
-                                            start: existing.start,
-                                            end: ev_end,
-                                        });
-                                    }
-                                }
+                            if let Some(tb_idx) = last_choice_tb_idx.take()
+                                && let Some(tb) = textboxes.get_mut(tb_idx)
+                                && let Some(existing) = tb.choice_txbx_span
+                            {
+                                tb.choice_txbx_span = Some(ByteSpan {
+                                    start: existing.start,
+                                    end: ev_end,
+                                });
                             }
                             pending_wps_txbx = None;
                         }
                         "v:textbox" => {
-                            if let Some(tb_idx) = last_choice_tb_idx.take() {
-                                if let Some(tb) = textboxes.get_mut(tb_idx) {
-                                    if let Some(existing) = tb.fallback_textbox_span {
-                                        tb.fallback_textbox_span = Some(ByteSpan {
-                                            start: existing.start,
-                                            end: ev_end,
-                                        });
-                                    }
-                                }
+                            if let Some(tb_idx) = last_choice_tb_idx.take()
+                                && let Some(tb) = textboxes.get_mut(tb_idx)
+                                && let Some(existing) = tb.fallback_textbox_span
+                            {
+                                tb.fallback_textbox_span = Some(ByteSpan {
+                                    start: existing.start,
+                                    end: ev_end,
+                                });
                             }
                             pending_v_textbox_choice = None;
                         }
@@ -2696,11 +2689,11 @@ impl DocumentIndex {
                         "w:instrText" => in_instr_text = false,
                         "w:fldData" => {
                             in_fld_data = false;
-                            if let Some(r) = run_stack.last_mut() {
-                                if let Some(raw) = r.fld_data.take() {
-                                    let target_idx = r.open_begin_field_idx;
-                                    field_state.attach_fld_data(&raw, target_idx);
-                                }
+                            if let Some(r) = run_stack.last_mut()
+                                && let Some(raw) = r.fld_data.take()
+                            {
+                                let target_idx = r.open_begin_field_idx;
+                                field_state.attach_fld_data(&raw, target_idx);
                             }
                         }
                         "w:fldChar" => {
@@ -2770,15 +2763,15 @@ impl DocumentIndex {
                             }
                         }
                         "w:sdt" => {
-                            if let Some(sdt) = sdt_stack.pop() {
-                                if sdt.is_citation {
-                                    sdt_citation_spans.push(ByteSpan {
-                                        start: sdt.start,
-                                        end: ev_end,
-                                    });
-                                    if let Some(p) = p_stack.last_mut() {
-                                        p.has_citations = true;
-                                    }
+                            if let Some(sdt) = sdt_stack.pop()
+                                && sdt.is_citation
+                            {
+                                sdt_citation_spans.push(ByteSpan {
+                                    start: sdt.start,
+                                    end: ev_end,
+                                });
+                                if let Some(p) = p_stack.last_mut() {
+                                    p.has_citations = true;
                                 }
                             }
                         }
@@ -2820,20 +2813,20 @@ impl DocumentIndex {
                                     start: p.start,
                                     end: ev_end,
                                 };
-                                if p.in_textbox {
-                                    if let Some(tb) = choice_txbx_stack.last_mut() {
-                                        let local_idx = tb.paragraphs.len();
-                                        tb.paragraphs.push(TextboxParagraphSpan {
-                                            local_index: local_idx,
-                                            para_idx: Some(p.index),
-                                            span: p_span,
-                                            text: p.plain_text.clone(),
-                                            original_text: p.original_text.clone(),
-                                            final_text: p.final_text.clone(),
-                                        });
-                                        if tb.is_vml_standalone {
-                                            tb.fallback_para_spans.push(p_span);
-                                        }
+                                if p.in_textbox
+                                    && let Some(tb) = choice_txbx_stack.last_mut()
+                                {
+                                    let local_idx = tb.paragraphs.len();
+                                    tb.paragraphs.push(TextboxParagraphSpan {
+                                        local_index: local_idx,
+                                        para_idx: Some(p.index),
+                                        span: p_span,
+                                        text: p.plain_text.clone(),
+                                        original_text: p.original_text.clone(),
+                                        final_text: p.final_text.clone(),
+                                    });
+                                    if tb.is_vml_standalone {
+                                        tb.fallback_para_spans.push(p_span);
                                     }
                                 }
                                 paragraphs.push(ParagraphSpan {
