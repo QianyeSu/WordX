@@ -757,17 +757,6 @@
 
     if (stageTablist) {
       stageTablist.sync(idx);
-    } else {
-      var buttons = document.querySelectorAll('.stage-preset-btn');
-      for (var i = 0; i < buttons.length; i++) {
-        var active = buttons[i].getAttribute('data-stage') === key;
-        buttons[i].classList.toggle('is-active', active);
-        buttons[i].setAttribute('aria-selected', active ? 'true' : 'false');
-        buttons[i].setAttribute('tabindex', active ? '0' : '-1');
-        if (active && buttons[i].id) {
-          split.setAttribute('aria-labelledby', buttons[i].id);
-        }
-      }
     }
 
     if (restartProgress) {
@@ -794,10 +783,13 @@
     }
   }
 
+  function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
   function startStageCycle() {
     stopStageCycle();
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || state.stagePaused) {
+    if (prefersReducedMotion() || state.stagePaused) {
       return;
     }
     state.stageTimer = window.setInterval(function () {
@@ -809,30 +801,33 @@
 
   function setStagePaused(paused, announce) {
     var prevPaused = state.stagePaused;
-    state.stagePaused = paused;
+    var reduced = prefersReducedMotion();
+    var effectivePaused = reduced || paused;
+    state.stagePaused = effectivePaused;
     var bar = document.getElementById('stage-progress');
     var status = document.getElementById('stage-status');
     var dict = I18N[state.lang] || I18N.en;
     if (bar) {
-      bar.classList.toggle('is-paused', paused);
+      bar.classList.toggle('is-paused', effectivePaused);
     }
     if (status) {
-      status.textContent = dict[paused ? 'stage.paused' : 'stage.auto'];
-      syncToggleState(status, state.stageManualPaused, dict['a11y.stagePauseBtn']);
+      status.textContent = dict[effectivePaused ? 'stage.paused' : 'stage.auto'];
+      status.disabled = reduced;
+      syncToggleState(status, effectivePaused, dict['a11y.stagePauseBtn']);
     }
-    if (paused) {
+    if (effectivePaused) {
       stopStageCycle();
     } else {
       resetProgressBar();
       startStageCycle();
     }
-    if (announce && prevPaused !== paused) {
-      announceStatus(dict[paused ? 'a11y.stagePaused' : 'a11y.stageResumed']);
+    if (announce && prevPaused !== effectivePaused) {
+      announceStatus(dict[effectivePaused ? 'a11y.stagePaused' : 'a11y.stageResumed']);
     }
   }
 
   function syncStagePauseFromSignals() {
-    var effectivePaused = state.stageManualPaused || state.stageHoverPaused || state.stageFocusPaused;
+    var effectivePaused = prefersReducedMotion() || state.stageManualPaused || state.stageHoverPaused || state.stageFocusPaused;
     setStagePaused(effectivePaused, false);
   }
 
@@ -873,17 +868,6 @@
 
     if (codeTablist) {
       codeTablist.sync(activeIdx);
-    } else {
-      var codePanel = document.getElementById('code-panel');
-      for (var j = 0; j < tabs.length; j++) {
-        var active = j === activeIdx;
-        tabs[j].classList.toggle('is-active', active);
-        tabs[j].setAttribute('aria-selected', active ? 'true' : 'false');
-        tabs[j].setAttribute('tabindex', active ? '0' : '-1');
-        if (active && codePanel && tabs[j].id) {
-          codePanel.setAttribute('aria-labelledby', tabs[j].id);
-        }
-      }
     }
 
     var snippet = CODE_SNIPPETS[tabName];
@@ -923,8 +907,11 @@
 
     var status = document.getElementById('stage-status');
     if (status) {
-      status.textContent = dict[state.stagePaused ? 'stage.paused' : 'stage.auto'];
-      syncToggleState(status, state.stageManualPaused, dict['a11y.stagePauseBtn']);
+      var reduced = prefersReducedMotion();
+      var effectivePaused = reduced || state.stagePaused;
+      status.textContent = dict[effectivePaused ? 'stage.paused' : 'stage.auto'];
+      status.disabled = reduced;
+      syncToggleState(status, effectivePaused, dict['a11y.stagePauseBtn']);
     }
 
     var themeBtn = document.getElementById('theme-toggle');
@@ -1424,6 +1411,7 @@
       tabs: document.querySelectorAll('.stage-preset-btn[data-stage]'),
       panel: document.getElementById('stage-split'),
       onSelect: function (btn, idx) {
+        state.stageManualPaused = true;
         setStagePaused(true, false);
         renderStage(idx, false);
       }
@@ -1487,14 +1475,31 @@
     var stageStatusBtn = document.getElementById('stage-status');
     if (stageStatusBtn) {
       stageStatusBtn.addEventListener('click', function () {
+        if (prefersReducedMotion()) {
+          syncStagePauseFromSignals();
+          return;
+        }
         state.stageManualPaused = !state.stageManualPaused;
+        if (!state.stageManualPaused) {
+          state.stageHoverPaused = false;
+          state.stageFocusPaused = false;
+        }
         syncStagePauseFromSignals();
         var dict = I18N[state.lang] || I18N.en;
-        announceStatus(dict[state.stageManualPaused ? 'a11y.stagePaused' : 'a11y.stageResumed']);
+        announceStatus(dict[state.stagePaused ? 'a11y.stagePaused' : 'a11y.stageResumed']);
       });
     }
 
-    startStageCycle();
+    var reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    if (reducedMotionMQ) {
+      if (reducedMotionMQ.addEventListener) {
+        reducedMotionMQ.addEventListener('change', syncStagePauseFromSignals);
+      } else if (reducedMotionMQ.addListener) {
+        reducedMotionMQ.addListener(syncStagePauseFromSignals);
+      }
+    }
+
+    syncStagePauseFromSignals();
 
     var copyCodeBtn = document.getElementById('copy-code-btn');
     if (copyCodeBtn) {
