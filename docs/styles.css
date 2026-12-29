@@ -243,6 +243,38 @@ pre {
 }
 
 /* ==========================================================================
+   Skip Link & Main Focus Target
+   ========================================================================== */
+
+.skip-link {
+  position: fixed;
+  top: 4px;
+  left: 4px;
+  z-index: 70;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 18px;
+  background: var(--invert-bg);
+  color: var(--invert-fg);
+  white-space: nowrap;
+  transform: translateY(-140%);
+  clip-path: inset(50%);
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  transform: translateY(0);
+  clip-path: none;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#main-content:focus {
+  outline: none;
+}
+
+/* ==========================================================================
    Sticky Topbar (48px Liquid Glass)
    ========================================================================== */
 
@@ -266,6 +298,7 @@ pre {
 }
 
 .topbar-left {
+  order: 1;
   display: flex;
   align-items: stretch;
   min-width: 0;
@@ -300,6 +333,12 @@ pre {
   scrollbar-width: none;
 }
 
+.topbar-inner > .topbar-nav {
+  order: 2;
+  margin-right: auto;
+  min-width: 0;
+}
+
 .topbar-nav::-webkit-scrollbar {
   display: none;
 }
@@ -324,6 +363,7 @@ pre {
 }
 
 .topbar-right {
+  order: 3;
   display: flex;
   align-items: stretch;
   flex-shrink: 0;
@@ -341,6 +381,7 @@ pre {
   justify-content: center;
   padding: 0 10px;
   color: var(--muted);
+  white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
 }
 
@@ -369,6 +410,39 @@ pre {
   background: var(--bg-raised);
 }
 
+.nav-toggle {
+  display: none;
+}
+
+.nav-toggle__bars {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  width: 18px;
+  height: 18px;
+}
+
+.nav-toggle__bars span {
+  display: block;
+  width: 100%;
+  height: 1.5px;
+  background: currentColor;
+  transition: transform 160ms ease, opacity 140ms ease;
+}
+
+.nav-toggle[aria-expanded="true"] .nav-toggle__bars span:nth-child(1) {
+  transform: translateY(5.5px) rotate(45deg);
+}
+
+.nav-toggle[aria-expanded="true"] .nav-toggle__bars span:nth-child(2) {
+  opacity: 0;
+}
+
+.nav-toggle[aria-expanded="true"] .nav-toggle__bars span:nth-child(3) {
+  transform: translateY(-5.5px) rotate(-45deg);
+}
+
 .github-cta {
   display: inline-flex;
   align-items: center;
@@ -378,6 +452,7 @@ pre {
   border-left: 1px solid var(--line);
   background: var(--invert-bg);
   color: var(--invert-fg);
+  white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
 }
 
@@ -1721,11 +1796,55 @@ html[data-ruler-scrub="on"] {
   }
 }
 
-@media (max-width: 680px) {
+@media (max-width: 820px) {
+  .nav-toggle {
+    display: inline-flex;
+    min-width: 48px;
+    min-height: 48px;
+    width: var(--topbar-h);
+    height: 100%;
+  }
+
   .topbar-nav {
     display: none;
   }
 
+  .topbar-nav.is-open {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    z-index: 59;
+    padding: 0;
+    max-height: calc(100vh - var(--topbar-h));
+    max-height: calc(100dvh - var(--topbar-h));
+    overflow-y: auto;
+    overflow-x: hidden;
+    background: var(--bg-raised);
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line-strong);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+  }
+
+  .topbar-nav .nav-link {
+    width: 100%;
+    min-height: 44px;
+    height: auto;
+    padding: 10px 18px;
+    border-top: 1px solid var(--line);
+    white-space: normal;
+  }
+
+  .topbar-nav .nav-link:first-child {
+    border-top: none;
+  }
+}
+
+@media (max-width: 680px) {
   .hero-emblem {
     width: 96px;
     height: 96px;
@@ -1760,6 +1879,31 @@ html[data-ruler-scrub="on"] {
   }
 }
 
+@media (max-width: 420px) {
+  .brand-cell {
+    width: 42px;
+  }
+
+  .seg-btn {
+    padding: 0 7px;
+  }
+
+  .tool-btn {
+    width: 42px;
+  }
+
+  .nav-toggle {
+    min-width: 48px;
+    width: var(--topbar-h);
+  }
+
+  .github-cta {
+    padding: 0 9px;
+    gap: 4px;
+    letter-spacing: 0.08em;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -1771,6 +1915,7 @@ html[data-ruler-scrub="on"] {
     animation: none !important;
   }
 
+  .nav-toggle__bars span,
   .odo-strip,
   .ruler-anchor,
   .ruler-anchor__label,
