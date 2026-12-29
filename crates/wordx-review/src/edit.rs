@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use wordx_cite::detect_citations;
 use wordx_span::{
     BarrierKind, ByteSpan, DocumentIndex, EditableCluster, EditableRun, InsWrapperInfo,
-    ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle, extract_editable_clusters,
-    extract_editable_clusters_with_opts, extract_para_style_template,
+    ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle,
+    extract_editable_clusters_with_context, extract_editable_clusters_with_opts,
+    extract_para_style_template, extract_protected_barriers_with_context,
     extract_protected_barriers_with_opts, inject_ppr_revision_marker,
 };
 
@@ -2230,6 +2231,7 @@ pub fn edit_replace_text_into_patches(
     let count = replace_in_para_span_detailed(
         doc_xml,
         para.span,
+        Some(index.incoming_complex_fields(para.span.start)),
         old_text,
         new_text,
         replace_all,
@@ -2328,6 +2330,7 @@ pub(crate) fn replace_in_para_span(
     replace_in_para_span_detailed(
         doc_xml,
         para_span,
+        None,
         old_text,
         new_text,
         replace_all,
@@ -2345,6 +2348,7 @@ pub(crate) fn replace_in_para_span(
 pub(crate) fn replace_in_para_span_detailed(
     doc_xml: &str,
     para_span: ByteSpan,
+    incoming_cf: Option<&[bool]>,
     old_text: &str,
     new_text: &str,
     replace_all: bool,
@@ -2357,7 +2361,10 @@ pub(crate) fn replace_in_para_span_detailed(
     tracker: &mut VertAlignTracker,
 ) -> Result<usize, ReviewError> {
     let para_xml = para_span.slice(doc_xml);
-    let clusters = extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?;
+    let clusters = match incoming_cf {
+        Some(cf) => extract_editable_clusters_with_context(doc_xml, para_span, include_sdt, cf)?,
+        None => extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?,
+    };
     let tpl = extract_para_style_template(para_xml);
     let mut count = 0usize;
     let has_barrier_token = contains_barrier_token(old_text);
@@ -2555,6 +2562,7 @@ pub(crate) fn replace_in_para_span_detailed(
         count = apply_barrier_aware_replace(
             doc_xml,
             para_span,
+            incoming_cf,
             &clusters,
             old_text,
             new_text,
@@ -3524,6 +3532,7 @@ impl BarrierReplacePlan {
 fn apply_barrier_aware_replace(
     doc_xml: &str,
     para_span: ByteSpan,
+    incoming_cf: Option<&[bool]>,
     clusters: &[EditableCluster],
     old_text: &str,
     new_text: &str,
@@ -3538,7 +3547,10 @@ fn apply_barrier_aware_replace(
     patches: &mut PatchSet,
     tracker: &mut VertAlignTracker,
 ) -> Result<usize, ReviewError> {
-    let barriers = extract_protected_barriers_with_opts(doc_xml, para_span, include_sdt)?;
+    let barriers = match incoming_cf {
+        Some(cf) => extract_protected_barriers_with_context(doc_xml, para_span, include_sdt, cf)?,
+        None => extract_protected_barriers_with_opts(doc_xml, para_span, include_sdt)?,
+    };
     if barriers.is_empty() {
         return Ok(0);
     }
@@ -4685,7 +4697,12 @@ pub fn edit_delete_paragraph(
     }
 
     let ins_spans = find_top_level_ins_spans_in_para(doc_xml, para.span)?;
-    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+    let clusters = extract_editable_clusters_with_context(
+        doc_xml,
+        para.span,
+        false,
+        index.incoming_complex_fields(para.span.start),
+    )?;
 
     // Remove bare math outside revision wrappers so no orphan <m:oMath> remains.
     for m in &index.math_spans {

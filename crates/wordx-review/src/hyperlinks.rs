@@ -5,7 +5,7 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, decode_attr_value, escape_xml_attr, escape_xml_text,
-    extract_editable_clusters, space_preserve_attr, verify_well_formed_xml,
+    extract_editable_clusters_with_context, space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::ReviewError;
@@ -311,7 +311,12 @@ pub fn add_hyperlink(
     let para = resolve_paragraph(&index, selector)?;
     let existing_links = collect_hyperlink_spans(doc_xml, para.span)?;
 
-    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+    let clusters = extract_editable_clusters_with_context(
+        doc_xml,
+        para.span,
+        false,
+        index.incoming_complex_fields(para.span.start),
+    )?;
     let mut matched = None;
     let mut saw_nested_match = false;
     for c in &clusters {
