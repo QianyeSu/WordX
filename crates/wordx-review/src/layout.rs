@@ -265,6 +265,7 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
 }
 
 pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, ReviewError> {
+    crate::lint::record_doc_xml_scan();
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
 
@@ -3320,10 +3321,10 @@ fn has_inheritable_hf_ref(sec: &SectionContinuityInfo) -> bool {
             .any(|k| *k != HeaderFooterKind::First)
 }
 
-fn collect_section_continuity_with_snippets(
+fn collect_section_continuity_from_slots(
     doc_xml: &str,
+    slots: &[SectPrSlot],
 ) -> Result<Vec<(SectionContinuityInfo, String)>, ReviewError> {
-    let slots = find_body_section_slots(doc_xml)?;
     let mut out = Vec::with_capacity(slots.len());
     let mut prev_effective_fmt = "decimal".to_string();
 
@@ -3431,7 +3432,8 @@ fn collect_section_continuity_with_snippets(
 pub fn inspect_section_continuity(
     doc_xml: &str,
 ) -> Result<Vec<SectionContinuityInfo>, ReviewError> {
-    Ok(collect_section_continuity_with_snippets(doc_xml)?
+    let slots = find_body_section_slots(doc_xml)?;
+    Ok(collect_section_continuity_from_slots(doc_xml, &slots)?
         .into_iter()
         .map(|(info, _)| info)
         .collect())
@@ -3456,7 +3458,15 @@ pub fn inspect_section_continuity(
 pub fn audit_section_page_numbering(
     doc_xml: &str,
 ) -> Result<Vec<PageNumberContinuityIssue>, ReviewError> {
-    let entries = collect_section_continuity_with_snippets(doc_xml)?;
+    let slots = find_body_section_slots(doc_xml)?;
+    audit_section_page_numbering_with_slots(doc_xml, &slots)
+}
+
+pub(crate) fn audit_section_page_numbering_with_slots(
+    doc_xml: &str,
+    slots: &[SectPrSlot],
+) -> Result<Vec<PageNumberContinuityIssue>, ReviewError> {
+    let entries = collect_section_continuity_from_slots(doc_xml, slots)?;
     if entries.len() <= 1 {
         return Ok(Vec::new());
     }

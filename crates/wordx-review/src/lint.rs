@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -6,8 +7,58 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use wordx_cite::{SuperscriptIssueKind, scan_superscript_findings_in_part, validate_citations};
-use wordx_span::DocumentIndex;
+use wordx_cite::{
+    BalancedFieldSpanIndex, RunPiece, ScannedSupParagraph, SuperscriptIssueKind,
+    evaluate_superscript_findings_from_runs, validate_citations,
+};
+use wordx_span::{ByteSpan, DocumentIndex};
+
+/// Thread-local counters tracking full-document, styles, and per-paragraph `<w:pPr>` XML scans
+/// performed during lint runs (used by regression tests).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LintScanCounts {
+    pub doc_xml_scans: usize,
+    pub styles_xml_scans: usize,
+    pub inline_para_ppr_scans: usize,
+}
+
+thread_local! {
+    static LINT_DOC_XML_SCANS: Cell<usize> = const { Cell::new(0) };
+    static LINT_STYLES_XML_SCANS: Cell<usize> = const { Cell::new(0) };
+    static LINT_INLINE_PARA_PPR_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn record_doc_xml_scan() {
+    LINT_DOC_XML_SCANS.with(|c| c.set(c.get() + 1));
+}
+
+pub(crate) fn record_styles_xml_scan() {
+    LINT_STYLES_XML_SCANS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn record_inline_para_ppr_scan() {
+    LINT_INLINE_PARA_PPR_SCANS.with(|c| c.set(c.get() + 1));
+}
+
+/// Resets the thread-local lint XML scan counters to zero.
+#[doc(hidden)]
+pub fn reset_lint_scan_counters() {
+    LINT_DOC_XML_SCANS.with(|c| c.set(0));
+    LINT_STYLES_XML_SCANS.with(|c| c.set(0));
+    LINT_INLINE_PARA_PPR_SCANS.with(|c| c.set(0));
+}
+
+/// Returns the current thread-local lint XML scan counts.
+#[doc(hidden)]
+pub fn lint_scan_counters() -> LintScanCounts {
+    LintScanCounts {
+        doc_xml_scans: LINT_DOC_XML_SCANS.with(Cell::get),
+        styles_xml_scans: LINT_STYLES_XML_SCANS.with(Cell::get),
+        inline_para_ppr_scans: LINT_INLINE_PARA_PPR_SCANS.with(Cell::get),
+    }
+}
 
 /// Linting strictness profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +106,7 @@ pub struct FontAuditReport {
     pub portable_only: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FontAccum {
     slots: BTreeSet<String>,
     occurrences: usize,
@@ -127,7 +178,7 @@ fn classify_os_specific_font(name: &str) -> Option<&'static str> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CjkLayoutStats {
     total_cjk_chars: usize,
     has_doc_grid: bool,
@@ -210,6 +261,11 @@ fn scan_xml_spacing_and_rfonts(
     acc: &mut BTreeMap<String, FontAccum>,
     mut cjk: Option<&mut CjkLayoutStats>,
 ) {
+    if is_doc {
+        record_doc_xml_scan();
+    } else {
+        record_styles_xml_scan();
+    }
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -891,6 +947,7 @@ fn is_update_fields_truthy(e: &quick_xml::events::BytesStart<'_>) -> bool {
     true
 }
 
+#[cfg(test)]
 fn check_dirty_fields_on_open(xml: &str, issues: &mut Vec<LintIssue>) {
     if !xml.contains("w:dirty") {
         return;
@@ -970,6 +1027,15 @@ fn check_dirty_fields_on_open(xml: &str, issues: &mut Vec<LintIssue>) {
         }
     }
 
+    emit_dirty_fields_on_open(dirty_count, first_para, &first_snippet, issues);
+}
+
+fn emit_dirty_fields_on_open(
+    dirty_count: usize,
+    first_para: Option<usize>,
+    first_snippet: &str,
+    issues: &mut Vec<LintIssue>,
+) {
     if dirty_count > 0 {
         issues.push(LintIssue {
             code: "FIELD_UPDATE_ON_OPEN".to_string(),
@@ -978,8 +1044,2129 @@ fn check_dirty_fields_on_open(xml: &str, issues: &mut Vec<LintIssue>) {
             message: format!(
                 "word/document.xml has {dirty_count} field(s) with w:dirty=\"true\"/\"1\", causing Word to prompt or recalculate fields on open; run `wordx sanitize --clear-update-fields`"
             ),
-            snippet: first_snippet,
+            snippet: first_snippet.to_string(),
         });
+    }
+}
+
+fn has_truthy_dirty_attr(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    e.attributes().flatten().any(|a| {
+        a.key.as_ref() == "w:dirty" && {
+            let v = a.value.trim();
+            v.eq_ignore_ascii_case("true") || v == "1"
+        }
+    })
+}
+
+fn merge_font_acc(
+    doc_acc: &BTreeMap<String, FontAccum>,
+    styles_acc: &BTreeMap<String, FontAccum>,
+) -> BTreeMap<String, FontAccum> {
+    let mut merged = doc_acc.clone();
+    for (name, sdata) in styles_acc {
+        let entry = merged.entry(name.clone()).or_default();
+        entry.slots.extend(sdata.slots.iter().cloned());
+        entry.occurrences += sdata.occurrences;
+        if entry.first_snippet.is_empty() {
+            entry.first_para_idx = sdata.first_para_idx;
+            entry.first_snippet = sdata.first_snippet.clone();
+        }
+    }
+    merged
+}
+
+/// Single-pass parsed cache of `word/styles.xml` shared across all lint rules
+/// (`FONT_PLATFORM_DRIFT`, `FONT_MOJIBAKE`, `FONT001`/`FONT002`, `W005`, `ACR001`/`ACR002`,
+/// `PAG001`/`PAG002`, format/numbering/layout rules, and `TOC_STYLE_DRIFT`).
+#[derive(Default)]
+pub struct StylesLintCache {
+    font_acc: BTreeMap<String, FontAccum>,
+    used_rfonts: BTreeSet<String>,
+    mojibake: BTreeMap<String, MojibakeAccum>,
+    pagination: StylesPaginationInfo,
+    runtime_catalog: Option<crate::styles::StylesRuntimeCatalog>,
+    bordered_table_styles: BTreeSet<String>,
+    toc_catalog: TocStylesCatalog,
+    has_styles_xml: bool,
+}
+
+impl StylesLintCache {
+    /// Parses optional `word/styles.xml` in a single `quick_xml::Reader` pass.
+    pub fn parse(styles_xml: Option<&str>) -> Self {
+        let Some(sxml) = styles_xml else {
+            return Self::default();
+        };
+        record_styles_xml_scan();
+
+        let mut cache = Self {
+            has_styles_xml: true,
+            ..Self::default()
+        };
+        let mut rt_cat = crate::styles::StylesRuntimeCatalog::default();
+        let mut rt_xml_ok = true;
+
+        let mut reader = Reader::from_str(sxml);
+        reader.config_mut().trim_text(false);
+
+        let mut fallback_depth = 0usize;
+        let mut ppr_change_depth = 0usize;
+        let mut rpr_change_depth = 0usize;
+
+        let mut in_doc_defaults = false;
+        let mut in_ppr_default = false;
+        let mut in_rpr_default = false;
+        let mut default_ppr = false;
+        let mut default_rpr = false;
+
+        let mut in_style = false;
+        let mut style_depth = 0usize;
+
+        // StylesRuntimeCatalog per-style state
+        let mut cur_rt_style = crate::styles::StyleRuntimeInfo::default();
+        let mut in_rt_ppr = false;
+        let mut in_rt_numpr = false;
+        let mut in_rt_rpr = false;
+
+        // StylesPaginationInfo per-style state
+        let mut cur_pag_id: Option<String> = None;
+        let mut cur_pag_node = StylePaginationNode::default();
+        let mut in_pag_ppr = false;
+
+        // Bordered table style state
+        let mut cur_tbl_id: Option<String> = None;
+        let mut in_tbl_borders = false;
+        let mut tbl_has_real_border = false;
+
+        // TocStylesCatalog per-style state
+        let mut cur_toc_id = String::new();
+        let mut cur_toc_is_para = true;
+        let mut cur_toc_node = TocStyleNode::default();
+        let mut in_toc_ppr = false;
+        let mut in_toc_tabs = false;
+        let mut in_toc_rpr = false;
+
+        let record_rfonts_all =
+            |e: &quick_xml::events::BytesStart<'_>,
+             is_w_rfonts: bool,
+             font_acc: &mut BTreeMap<String, FontAccum>,
+             used_rfonts: &mut BTreeSet<String>,
+             mojibake: &mut BTreeMap<String, MojibakeAccum>| {
+                let slots = extract_rfonts_slots(e);
+                if slots.is_empty() {
+                    return;
+                }
+                for (slot_name, val) in &slots {
+                    used_rfonts.insert(val.clone());
+                    if is_w_rfonts && let Some(suggested) = detect_mojibake_font(val) {
+                        let entry = mojibake
+                            .entry(val.clone())
+                            .or_insert_with(|| MojibakeAccum {
+                                suggested,
+                                occurrences: 0,
+                                first_para_idx: None,
+                                first_snippet: format!(r#"w:{slot_name}="{val}""#),
+                            });
+                        entry.occurrences += 1;
+                    }
+                }
+                if is_w_rfonts {
+                    commit_rfonts_slots(slots, None, font_acc);
+                }
+            };
+
+        let record_rt_rpr_elem =
+            |name: &str,
+             e: &quick_xml::events::BytesStart<'_>,
+             target: &mut crate::styles::StyleRuntimeInfo| match name {
+                "w:rFonts" => {
+                    if let Some(f) =
+                        read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
+                    {
+                        let t = f.trim();
+                        if !t.is_empty() {
+                            target.font_ascii = Some(t.to_string());
+                        }
+                    }
+                    if let Some(ea) = read_xml_attr(e, "w:eastAsia") {
+                        let t = ea.trim();
+                        if !t.is_empty() {
+                            target.font_east_asia = Some(t.to_string());
+                        }
+                    }
+                }
+                "w:sz" => {
+                    if let Some(hp) =
+                        read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok())
+                    {
+                        target.size_half_pt = Some(hp);
+                    }
+                }
+                "w:color" => {
+                    if let Some(c) = read_xml_attr(e, "w:val") {
+                        let t = c.trim();
+                        if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+                            target.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                        }
+                    }
+                }
+                "w:b" => target.bold = Some(parse_w_on_off(e)),
+                "w:i" => target.italic = Some(parse_w_on_off(e)),
+                "w:caps" => target.caps = Some(parse_w_on_off(e)),
+                _ => {}
+            };
+
+        let record_rt_ppr_elem =
+            |name: &str,
+             e: &quick_xml::events::BytesStart<'_>,
+             in_numpr: bool,
+             target: &mut crate::styles::StyleRuntimeInfo| {
+                match name {
+                    "w:outlineLvl" => {
+                        if let Some(v) =
+                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                        {
+                            target.outline_lvl = Some(v);
+                        }
+                    }
+                    "w:snapToGrid" => target.snap_to_grid = Some(parse_w_on_off(e)),
+                    "w:numId" if in_numpr => {
+                        if let Some(v) =
+                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u64>().ok())
+                        {
+                            target.num_id = Some(v);
+                        }
+                    }
+                    "w:ilvl" if in_numpr => {
+                        if let Some(v) =
+                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                        {
+                            target.ilvl = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+            };
+
+        let record_toc_rfonts = |e: &quick_xml::events::BytesStart<'_>,
+                                 ascii: &mut Option<String>,
+                                 hansi: &mut Option<String>,
+                                 east_asia: &mut Option<String>,
+                                 cs: &mut Option<String>| {
+            if let Some(v) = read_xml_attr(e, "w:ascii") {
+                let t = v.trim();
+                if !t.is_empty() && ascii.is_none() {
+                    *ascii = Some(t.to_string());
+                }
+            }
+            if let Some(v) = read_xml_attr(e, "w:hAnsi") {
+                let t = v.trim();
+                if !t.is_empty() && hansi.is_none() {
+                    *hansi = Some(t.to_string());
+                }
+            }
+            if let Some(v) = read_xml_attr(e, "w:eastAsia") {
+                let t = v.trim();
+                if !t.is_empty() && east_asia.is_none() {
+                    *east_asia = Some(t.to_string());
+                }
+            }
+            if let Some(v) = read_xml_attr(e, "w:cs") {
+                let t = v.trim();
+                if !t.is_empty() && cs.is_none() {
+                    *cs = Some(t.to_string());
+                }
+            }
+        };
+
+        let record_toc_tab = |e: &quick_xml::events::BytesStart<'_>, node: &mut TocStyleNode| {
+            let val = read_xml_attr(e, "w:val")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if val == "clear" {
+                node.clears_tabs = true;
+                return;
+            }
+            let leader = read_xml_attr(e, "w:leader")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let pos_ok = read_xml_attr(e, "w:pos")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .is_some_and(|p| p > 0);
+            if val == "right" && leader == "dot" && pos_ok {
+                node.has_right_dot_leader_tab = true;
+            }
+        };
+
+        let check_real_border = |e: &quick_xml::events::BytesStart<'_>| -> bool {
+            read_xml_attr(e, "w:val").is_some_and(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                !low.is_empty() && low != "none" && low != "nil"
+            })
+        };
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => break,
+                Err(_) => {
+                    rt_xml_ok = false;
+                    break;
+                }
+                Ok(Event::Start(ref e)) => {
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    if qname == "mc:Fallback" {
+                        fallback_depth += 1;
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    let ln = qname.rsplit_once(':').map_or(qname, |(_, tail)| tail);
+                    if ln == "pPrChange" {
+                        ppr_change_depth += 1;
+                        if in_style {
+                            style_depth += 1;
+                        }
+                        continue;
+                    }
+                    if ln == "rPrChange" {
+                        rpr_change_depth += 1;
+                        if in_style {
+                            style_depth += 1;
+                        }
+                        continue;
+                    }
+                    let pr_change = ppr_change_depth > 0 || rpr_change_depth > 0;
+                    if pr_change {
+                        if in_style {
+                            style_depth += 1;
+                        }
+                        // Bordered table styles did not skip rPrChange, only relevant inside w:tblBorders
+                        if in_tbl_borders
+                            && matches!(
+                                qname,
+                                "w:top"
+                                    | "w:left"
+                                    | "w:bottom"
+                                    | "w:right"
+                                    | "w:insideH"
+                                    | "w:insideV"
+                            )
+                            && check_real_border(e)
+                        {
+                            tbl_has_real_border = true;
+                        }
+                        continue;
+                    }
+
+                    if ln == "rFonts" {
+                        record_rfonts_all(
+                            e,
+                            qname == "w:rFonts",
+                            &mut cache.font_acc,
+                            &mut cache.used_rfonts,
+                            &mut cache.mojibake,
+                        );
+                    }
+
+                    if qname == "w:docDefaults" {
+                        in_doc_defaults = true;
+                    } else if in_doc_defaults {
+                        match qname {
+                            "w:pPrDefault" => in_ppr_default = true,
+                            "w:rPrDefault" => in_rpr_default = true,
+                            "w:pPr" if in_ppr_default => default_ppr = true,
+                            "w:rPr" if in_rpr_default => default_rpr = true,
+                            _ => {
+                                if default_rpr {
+                                    record_rt_rpr_elem(qname, e, &mut rt_cat.defaults);
+                                    if qname == "w:rFonts" {
+                                        record_toc_rfonts(
+                                            e,
+                                            &mut cache.toc_catalog.default_ascii,
+                                            &mut cache.toc_catalog.default_hansi,
+                                            &mut cache.toc_catalog.default_east_asia,
+                                            &mut cache.toc_catalog.default_cs,
+                                        );
+                                    }
+                                } else if default_ppr {
+                                    record_rt_ppr_elem(qname, e, false, &mut rt_cat.defaults);
+                                    match qname {
+                                        "w:keepNext" => {
+                                            cache.pagination.default_keep_next =
+                                                Some(parse_w_on_off(e));
+                                        }
+                                        "w:widowControl" => {
+                                            cache.pagination.default_widow_control =
+                                                Some(parse_w_on_off(e));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if qname == "w:style" && !in_style {
+                        in_style = true;
+                        style_depth = 1;
+                        let style_id = read_xml_attr(e, "w:styleId");
+                        let style_type = read_xml_attr(e, "w:type");
+                        let is_default = read_xml_attr(e, "w:default")
+                            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+
+                        // Runtime catalog
+                        cur_rt_style = crate::styles::StyleRuntimeInfo {
+                            style_id: style_id.clone().unwrap_or_default(),
+                            style_type: style_type.clone().unwrap_or_default(),
+                            is_default,
+                            ..Default::default()
+                        };
+                        in_rt_ppr = false;
+                        in_rt_numpr = false;
+                        in_rt_rpr = false;
+
+                        // Pagination info
+                        let is_pag_para = style_type
+                            .as_deref()
+                            .is_none_or(|t| t.trim() == "paragraph");
+                        cur_pag_id = if is_pag_para { style_id.clone() } else { None };
+                        cur_pag_node = StylePaginationNode::default();
+                        in_pag_ppr = false;
+
+                        // Bordered table styles
+                        let is_tbl = style_type.as_deref() == Some("table");
+                        cur_tbl_id = if is_tbl { style_id.clone() } else { None };
+                        in_tbl_borders = false;
+                        tbl_has_real_border = false;
+
+                        // TOC styles catalog
+                        cur_toc_id = style_id.unwrap_or_default();
+                        cur_toc_is_para = style_type
+                            .as_deref()
+                            .is_none_or(|t| t.trim().eq_ignore_ascii_case("paragraph"));
+                        cur_toc_node = TocStyleNode::default();
+                        in_toc_ppr = false;
+                        in_toc_tabs = false;
+                        in_toc_rpr = false;
+                    } else if in_style {
+                        style_depth += 1;
+
+                        // Bordered table styles
+                        if qname == "w:tblBorders" && cur_tbl_id.is_some() {
+                            in_tbl_borders = true;
+                        } else if in_tbl_borders
+                            && matches!(
+                                qname,
+                                "w:top"
+                                    | "w:left"
+                                    | "w:bottom"
+                                    | "w:right"
+                                    | "w:insideH"
+                                    | "w:insideV"
+                            )
+                            && check_real_border(e)
+                        {
+                            tbl_has_real_border = true;
+                        }
+
+                        // Pagination info
+                        match qname {
+                            "w:name" if cur_pag_id.is_some() && !in_pag_ppr => {
+                                if let Some(v) = read_xml_attr(e, "w:val") {
+                                    cur_pag_node.name = Some(v);
+                                }
+                            }
+                            "w:basedOn" if cur_pag_id.is_some() && !in_pag_ppr => {
+                                if let Some(v) = read_xml_attr(e, "w:val") {
+                                    cur_pag_node.based_on = Some(v);
+                                }
+                            }
+                            "w:pPr" if cur_pag_id.is_some() => in_pag_ppr = true,
+                            "w:outlineLvl" if in_pag_ppr => {
+                                if let Some(v) = read_xml_attr(e, "w:val")
+                                    .and_then(|s| s.trim().parse::<u8>().ok())
+                                {
+                                    cur_pag_node.outline_lvl = Some(v);
+                                }
+                            }
+                            "w:keepNext" if in_pag_ppr => {
+                                cur_pag_node.keep_next = Some(parse_w_on_off(e));
+                            }
+                            "w:widowControl" if in_pag_ppr => {
+                                cur_pag_node.widow_control = Some(parse_w_on_off(e));
+                            }
+                            _ => {}
+                        }
+
+                        // Runtime catalog & TOC catalog
+                        if style_depth == 2 {
+                            match qname {
+                                "w:name" => {
+                                    let v = read_xml_attr(e, "w:val");
+                                    cur_rt_style.name = v.clone();
+                                    cur_toc_node.name = v;
+                                }
+                                "w:basedOn" => {
+                                    let v = read_xml_attr(e, "w:val");
+                                    cur_rt_style.based_on = v.clone();
+                                    cur_toc_node.based_on = v;
+                                }
+                                "w:pPr" => {
+                                    in_rt_ppr = true;
+                                    in_toc_ppr = true;
+                                }
+                                "w:rPr" => {
+                                    in_rt_rpr = true;
+                                    in_toc_rpr = true;
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            if in_rt_ppr {
+                                if style_depth == 3 && qname == "w:numPr" {
+                                    in_rt_numpr = true;
+                                } else if style_depth == 3 || in_rt_numpr {
+                                    record_rt_ppr_elem(qname, e, in_rt_numpr, &mut cur_rt_style);
+                                }
+                            } else if in_rt_rpr && style_depth == 3 {
+                                record_rt_rpr_elem(qname, e, &mut cur_rt_style);
+                            }
+
+                            if in_toc_ppr && style_depth == 3 && qname == "w:tabs" {
+                                in_toc_tabs = true;
+                            } else if in_toc_tabs && style_depth == 4 && qname == "w:tab" {
+                                record_toc_tab(e, &mut cur_toc_node);
+                            } else if in_toc_rpr && style_depth == 3 && qname == "w:rFonts" {
+                                record_toc_rfonts(
+                                    e,
+                                    &mut cur_toc_node.font_ascii,
+                                    &mut cur_toc_node.font_hansi,
+                                    &mut cur_toc_node.font_east_asia,
+                                    &mut cur_toc_node.font_cs,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Empty(ref e)) => {
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    let pr_change = ppr_change_depth > 0 || rpr_change_depth > 0;
+                    if in_tbl_borders
+                        && matches!(
+                            qname,
+                            "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH" | "w:insideV"
+                        )
+                        && check_real_border(e)
+                    {
+                        tbl_has_real_border = true;
+                    }
+                    if pr_change {
+                        continue;
+                    }
+                    let ln = qname.rsplit_once(':').map_or(qname, |(_, tail)| tail);
+                    if ln == "rFonts" {
+                        record_rfonts_all(
+                            e,
+                            qname == "w:rFonts",
+                            &mut cache.font_acc,
+                            &mut cache.used_rfonts,
+                            &mut cache.mojibake,
+                        );
+                    }
+
+                    if in_doc_defaults {
+                        if default_rpr {
+                            record_rt_rpr_elem(qname, e, &mut rt_cat.defaults);
+                            if qname == "w:rFonts" {
+                                record_toc_rfonts(
+                                    e,
+                                    &mut cache.toc_catalog.default_ascii,
+                                    &mut cache.toc_catalog.default_hansi,
+                                    &mut cache.toc_catalog.default_east_asia,
+                                    &mut cache.toc_catalog.default_cs,
+                                );
+                            }
+                        } else if default_ppr {
+                            record_rt_ppr_elem(qname, e, false, &mut rt_cat.defaults);
+                            match qname {
+                                "w:keepNext" => {
+                                    cache.pagination.default_keep_next = Some(parse_w_on_off(e));
+                                }
+                                "w:widowControl" => {
+                                    cache.pagination.default_widow_control =
+                                        Some(parse_w_on_off(e));
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if qname == "w:style" && !in_style {
+                        let style_id = read_xml_attr(e, "w:styleId");
+                        let style_type = read_xml_attr(e, "w:type");
+                        let info = crate::styles::StyleRuntimeInfo {
+                            style_id: style_id.clone().unwrap_or_default(),
+                            style_type: style_type.clone().unwrap_or_default(),
+                            is_default: read_xml_attr(e, "w:default")
+                                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
+                            ..Default::default()
+                        };
+                        if !info.style_id.is_empty() {
+                            if info.is_default
+                                && info.style_type == "paragraph"
+                                && rt_cat.default_paragraph_style_id.is_none()
+                            {
+                                rt_cat.default_paragraph_style_id = Some(info.style_id.clone());
+                            }
+                            rt_cat.styles.insert(info.style_id.clone(), info);
+                        }
+                        let is_pag_para = style_type
+                            .as_deref()
+                            .is_none_or(|t| t.trim() == "paragraph");
+                        if is_pag_para && let Some(id) = style_id {
+                            cache
+                                .pagination
+                                .styles
+                                .insert(id, StylePaginationNode::default());
+                        }
+                    } else if in_style {
+                        // Pagination info
+                        match qname {
+                            "w:name" if cur_pag_id.is_some() && !in_pag_ppr => {
+                                if let Some(v) = read_xml_attr(e, "w:val") {
+                                    cur_pag_node.name = Some(v);
+                                }
+                            }
+                            "w:basedOn" if cur_pag_id.is_some() && !in_pag_ppr => {
+                                if let Some(v) = read_xml_attr(e, "w:val") {
+                                    cur_pag_node.based_on = Some(v);
+                                }
+                            }
+                            "w:outlineLvl" if in_pag_ppr => {
+                                if let Some(v) = read_xml_attr(e, "w:val")
+                                    .and_then(|s| s.trim().parse::<u8>().ok())
+                                {
+                                    cur_pag_node.outline_lvl = Some(v);
+                                }
+                            }
+                            "w:keepNext" if in_pag_ppr => {
+                                cur_pag_node.keep_next = Some(parse_w_on_off(e));
+                            }
+                            "w:widowControl" if in_pag_ppr => {
+                                cur_pag_node.widow_control = Some(parse_w_on_off(e));
+                            }
+                            _ => {}
+                        }
+
+                        // Runtime catalog & TOC catalog
+                        if style_depth == 1 {
+                            match qname {
+                                "w:name" => {
+                                    let v = read_xml_attr(e, "w:val");
+                                    cur_rt_style.name = v.clone();
+                                    cur_toc_node.name = v;
+                                }
+                                "w:basedOn" => {
+                                    let v = read_xml_attr(e, "w:val");
+                                    cur_rt_style.based_on = v.clone();
+                                    cur_toc_node.based_on = v;
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            if in_rt_ppr && (style_depth == 2 || in_rt_numpr) {
+                                record_rt_ppr_elem(qname, e, in_rt_numpr, &mut cur_rt_style);
+                            } else if in_rt_rpr && style_depth == 2 {
+                                record_rt_rpr_elem(qname, e, &mut cur_rt_style);
+                            }
+
+                            if in_toc_tabs && style_depth == 3 && qname == "w:tab" {
+                                record_toc_tab(e, &mut cur_toc_node);
+                            } else if in_toc_rpr && style_depth == 2 && qname == "w:rFonts" {
+                                record_toc_rfonts(
+                                    e,
+                                    &mut cur_toc_node.font_ascii,
+                                    &mut cur_toc_node.font_hansi,
+                                    &mut cur_toc_node.font_east_asia,
+                                    &mut cur_toc_node.font_cs,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(Event::End(ref e)) => {
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    if qname == "mc:Fallback" {
+                        fallback_depth = fallback_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    let ln = qname.rsplit_once(':').map_or(qname, |(_, tail)| tail);
+                    if ln == "pPrChange" {
+                        ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                        if in_style {
+                            style_depth = style_depth.saturating_sub(1);
+                        }
+                        continue;
+                    }
+                    if ln == "rPrChange" {
+                        rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                        if in_style {
+                            style_depth = style_depth.saturating_sub(1);
+                        }
+                        continue;
+                    }
+                    if ppr_change_depth > 0 || rpr_change_depth > 0 {
+                        if in_style {
+                            style_depth = style_depth.saturating_sub(1);
+                        }
+                        continue;
+                    }
+
+                    if in_doc_defaults {
+                        match qname {
+                            "w:pPr" => default_ppr = false,
+                            "w:rPr" => default_rpr = false,
+                            "w:pPrDefault" => in_ppr_default = false,
+                            "w:rPrDefault" => in_rpr_default = false,
+                            "w:docDefaults" => in_doc_defaults = false,
+                            _ => {}
+                        }
+                    } else if in_style {
+                        if qname == "w:tblBorders" {
+                            in_tbl_borders = false;
+                        }
+                        if qname == "w:pPr" && in_pag_ppr {
+                            in_pag_ppr = false;
+                        }
+                        match qname {
+                            "w:numPr" if in_rt_numpr => in_rt_numpr = false,
+                            "w:tabs" if in_toc_tabs => in_toc_tabs = false,
+                            "w:pPr" if style_depth == 2 => {
+                                in_rt_ppr = false;
+                                in_rt_numpr = false;
+                                in_toc_ppr = false;
+                                in_toc_tabs = false;
+                            }
+                            "w:rPr" if style_depth == 2 => {
+                                in_rt_rpr = false;
+                                in_toc_rpr = false;
+                            }
+                            _ => {}
+                        }
+                        style_depth = style_depth.saturating_sub(1);
+                        if style_depth == 0 {
+                            in_style = false;
+
+                            // Finalize runtime catalog style
+                            let finished = std::mem::take(&mut cur_rt_style);
+                            if !finished.style_id.is_empty() {
+                                if finished.is_default
+                                    && finished.style_type == "paragraph"
+                                    && rt_cat.default_paragraph_style_id.is_none()
+                                {
+                                    rt_cat.default_paragraph_style_id =
+                                        Some(finished.style_id.clone());
+                                }
+                                rt_cat.styles.insert(finished.style_id.clone(), finished);
+                            }
+
+                            // Finalize pagination style
+                            if let Some(id) = cur_pag_id.take() {
+                                cache
+                                    .pagination
+                                    .styles
+                                    .insert(id, std::mem::take(&mut cur_pag_node));
+                            }
+                            in_pag_ppr = false;
+
+                            // Finalize bordered table style
+                            if let Some(id) = cur_tbl_id.take()
+                                && tbl_has_real_border
+                            {
+                                cache.bordered_table_styles.insert(id.to_ascii_lowercase());
+                            }
+                            in_tbl_borders = false;
+                            tbl_has_real_border = false;
+
+                            // Finalize TOC style
+                            if cur_toc_is_para && !cur_toc_id.is_empty() {
+                                cache.toc_catalog.styles.insert(
+                                    std::mem::take(&mut cur_toc_id),
+                                    std::mem::take(&mut cur_toc_node),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        cache.runtime_catalog = rt_xml_ok.then_some(rt_cat);
+        cache
+    }
+}
+
+/// Single-pass parsed scan of `word/document.xml` shared across all lint rules
+/// (`W001`, `FONT_PLATFORM_DRIFT`, `FONT_MOJIBAKE`, `FONT001`/`FONT002`, `CJK_LAYOUT_DRIFT`,
+/// `PAG001`/`PAG002`, `ACR001`/`ACR002`, `SYM001`, format/numbering/layout rules,
+/// `PAG_RESTART_CONTINUITY`/`PAG_SECTION_LINK`, `FIELD_UPDATE_ON_OPEN`, `WIN_NESTED_SDT`,
+/// `WIN_MISSING_NOTES_PART`, `CITE_NAKED_SUPERSCRIPT`, and `FMT_SUPERSCRIPT_LEAK`).
+pub struct LintXmlScan {
+    w001_issues: Vec<LintIssue>,
+    doc_font_acc: BTreeMap<String, FontAccum>,
+    doc_used_rfonts: BTreeSet<String>,
+    doc_mojibake: BTreeMap<String, MojibakeAccum>,
+    cjk_stats: CjkLayoutStats,
+    inline_para_pagination: Vec<InlineParaPagination>,
+    nested_sdts: Vec<(Option<usize>, String)>,
+    has_footnote_pr: bool,
+    has_endnote_pr: bool,
+    // Academic / Nature / Submission profile fields
+    para_scans: HashMap<usize, ScannedParaFmt>,
+    any_active_line_pitch: bool,
+    linenum_issues: Vec<LintIssue>,
+    fit_text_issues: Vec<LintIssue>,
+    body_section_slots: Vec<crate::layout::SectPrSlot>,
+    dirty_field_count: usize,
+    first_dirty_para: Option<usize>,
+    first_dirty_snippet: String,
+    sup_paragraphs: Vec<ScannedSupParagraph>,
+}
+
+impl LintXmlScan {
+    /// Scans `word/document.xml` in a single `quick_xml::Reader` pass for the given `profile`.
+    pub fn scan(
+        xml: &str,
+        index: &DocumentIndex,
+        styles: &StylesLintCache,
+        profile: LintProfile,
+    ) -> Self {
+        record_doc_xml_scan();
+
+        let include_academic = matches!(
+            profile,
+            LintProfile::Academic | LintProfile::Nature | LintProfile::Submission
+        );
+        let bordered_tbl_styles = &styles.bordered_table_styles;
+
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(false);
+
+        let mut w001_issues: Vec<LintIssue> = Vec::new();
+        let mut doc_font_acc: BTreeMap<String, FontAccum> = BTreeMap::new();
+        let mut doc_used_rfonts: BTreeSet<String> = BTreeSet::new();
+        let mut doc_mojibake: BTreeMap<String, MojibakeAccum> = BTreeMap::new();
+        let mut cjk_stats = CjkLayoutStats::default();
+        let mut inline_para_pagination: Vec<InlineParaPagination> =
+            Vec::with_capacity(index.paragraphs.len());
+        let mut nested_sdts: Vec<(Option<usize>, String)> = Vec::new();
+        let mut has_footnote_pr = false;
+        let mut has_endnote_pr = false;
+
+        // Shared XML state
+        let mut fallback_depth = 0usize;
+        let mut p_stack: Vec<usize> = Vec::new();
+        let mut next_para_idx = 0usize;
+        let mut ppr_depth = 0usize;
+        let mut ppr_change_depth = 0usize;
+        let mut rpr_change_depth = 0usize;
+        let mut sect_pr_change_depth = 0usize;
+        let mut math_depth = 0usize;
+        let mut del_depth = 0usize;
+        let mut sdt_content_depth = 0usize;
+
+        // Spacing + rFonts + CJK run state
+        let mut run_stack: Vec<PendingRunScan> = Vec::new();
+        let mut in_wt = false;
+        let mut has_preserve = false;
+        let mut wt_buf = String::new();
+        let mut in_del_text = false;
+        let mut del_text_buf = String::new();
+
+        // Academic: dirty fields state
+        let mut dirty_field_count = 0usize;
+        let mut first_dirty_para: Option<usize> = None;
+        let mut first_dirty_snippet = String::new();
+
+        // Academic: body section slots state (mirrors layout::find_body_section_slots)
+        let mut body_section_slots: Vec<crate::layout::SectPrSlot> = Vec::new();
+        let mut in_body = false;
+        let mut body_tbl_depth = 0usize;
+        let mut body_p_depth = 0usize;
+        let mut body_ppr_depth = 0usize;
+        let mut body_next_para_idx = 0usize;
+        let mut body_cur_top_para_idx: Option<usize> = None;
+        let mut body_sect_depth = 0usize;
+        let mut body_sect_start = 0usize;
+        let mut body_sect_is_trailing = false;
+        let mut body_sect_para_idx: Option<usize> = None;
+
+        // Academic: format/numbering/layout scan state
+        let mut para_scans: HashMap<usize, ScannedParaFmt> = if include_academic {
+            HashMap::with_capacity(index.paragraphs.len())
+        } else {
+            HashMap::new()
+        };
+        let mut any_active_line_pitch = false;
+        let mut linenum_issues: Vec<LintIssue> = Vec::new();
+        let mut fit_text_issues: Vec<LintIssue> = Vec::new();
+        let mut numpr_depth = 0usize;
+        let mut fmt_sect_depth = 0usize;
+        let mut cur_sect_has_linenum = false;
+        let mut pending_borderless_tables: Vec<(Option<usize>, String)> = Vec::new();
+        let mut pending_neg_anchors: Vec<(Option<usize>, i64, &'static str)> = Vec::new();
+        let mut tbl_stack: Vec<PendingTableScan> = Vec::new();
+        let mut tc_stack: Vec<PendingTcFitScan> = Vec::new();
+        let mut tbl_pr_depth = 0usize;
+        let mut tbl_borders_depth = 0usize;
+        let mut anchor_depth = 0usize;
+        let mut cur_anchor_axis: &'static str = "H";
+        let mut in_pos_offset = false;
+        let mut pos_offset_buf = String::new();
+        let mut fmt_cur_run: Option<ScannedRunFmt> = None;
+        let mut fmt_run_depth = 0usize;
+        let mut fmt_in_run_rpr = false;
+        let mut fmt_in_wt = false;
+        let mut in_instr = false;
+        let mut instr_buf = String::new();
+        let mut fld_stack: Vec<bool> = Vec::new();
+        let mut fld_wait_instr: Vec<bool> = Vec::new();
+
+        let is_grid_style = |st: &str| {
+            let low = st.trim().to_ascii_lowercase();
+            bordered_tbl_styles.contains(&low) || low.contains("grid") || low.contains("网格")
+        };
+
+        let flush_section = |linenum_active: bool,
+                             tables: &mut Vec<(Option<usize>, String)>,
+                             anchors: &mut Vec<(Option<usize>, i64, &'static str)>,
+                             out: &mut Vec<LintIssue>| {
+            if linenum_active {
+                for (p_idx, desc) in tables.drain(..) {
+                    out.push(LintIssue {
+                        code: "LAY_LINENUM_SUPPRESSED".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: p_idx,
+                        message: format!(
+                            "active <w:lnNumType> with multi-paragraph {desc} may suppress or desynchronize margin line numbers"
+                        ),
+                        snippet: desc,
+                    });
+                }
+                for (p_idx, offset, axis) in anchors.drain(..) {
+                    out.push(LintIssue {
+                        code: "LAY_LINENUM_SUPPRESSED".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: p_idx,
+                        message: format!(
+                            "active <w:lnNumType> with floating <wp:anchor> negative {axis} offset (<wp:posOffset>{offset}</wp:posOffset>) encroaches on margin line numbers"
+                        ),
+                        snippet: format!("<wp:posOffset>{offset}</wp:posOffset>"),
+                    });
+                }
+            } else {
+                tables.clear();
+                anchors.clear();
+            }
+        };
+
+        // Academic: superscript scan state (mirrors wordx_cite::scan_superscript_findings_in_part)
+        struct ActiveSupRun {
+            start: usize,
+            ignored: bool,
+            is_superscript: bool,
+            has_note_ref: bool,
+            in_wt: bool,
+            text: String,
+        }
+        struct TxbxStoryState {
+            start: usize,
+            prev_fld_simple_depth: usize,
+            prev_math_depth: usize,
+        }
+        let balanced_fields = include_academic.then(|| BalancedFieldSpanIndex::new(index));
+        let mut sup_paragraphs: Vec<ScannedSupParagraph> = if include_academic {
+            Vec::with_capacity(index.paragraphs.len())
+        } else {
+            Vec::new()
+        };
+        let mut sup_para_stack: Vec<(usize, Option<String>, Vec<RunPiece>)> = Vec::new();
+        let mut sup_ppr_depth = 0usize;
+        let mut sup_math_depth = 0usize;
+        let mut sup_del_depth = 0usize;
+        let mut sup_fld_simple_depth = 0usize;
+        let mut txbx_story_stack: Vec<TxbxStoryState> = Vec::new();
+        let mut sup_run_stack: Vec<ActiveSupRun> = Vec::new();
+
+        let push_non_sup_barrier = |stack: &mut Vec<(usize, Option<String>, Vec<RunPiece>)>| {
+            if let Some((_, _, runs)) = stack.last_mut()
+                && runs
+                    .last()
+                    .is_some_and(|r| r.is_superscript || !r.text.ends_with(char::is_whitespace))
+            {
+                runs.push(RunPiece {
+                    text: " ".to_string(),
+                    is_superscript: false,
+                });
+            }
+        };
+
+        let is_vert_align_superscript = |e: &quick_xml::events::BytesStart<'_>| -> bool {
+            e.attributes().flatten().any(|a| {
+                a.key.as_ref() == "w:val"
+                    && wordx_span::decode_attr_value(&a)
+                        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("superscript"))
+            })
+        };
+
+        loop {
+            let ev_start = reader.buffer_position() as usize;
+            let ev = reader.read_event();
+            let ev_end = reader.buffer_position() as usize;
+
+            match ev {
+                Ok(Event::Eof) | Err(_) => break,
+                Ok(Event::Start(ref e)) => {
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    if qname == "mc:Fallback" {
+                        fallback_depth += 1;
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    let ln = qname.rsplit_once(':').map_or(qname, |(_, tail)| tail);
+                    let pr_change_depth = ppr_change_depth + rpr_change_depth;
+
+                    // 1. Always-on rFonts tracking (used_rfonts, mojibake, drift, and academic fmt run)
+                    if ln == "rFonts" && pr_change_depth == 0 {
+                        let slots = extract_rfonts_slots(e);
+                        if !slots.is_empty() {
+                            for (slot_name, val) in &slots {
+                                doc_used_rfonts.insert(val.clone());
+                                if qname == "w:rFonts"
+                                    && let Some(suggested) = detect_mojibake_font(val)
+                                {
+                                    let entry =
+                                        doc_mojibake.entry(val.clone()).or_insert_with(|| {
+                                            MojibakeAccum {
+                                                suggested,
+                                                occurrences: 0,
+                                                first_para_idx: p_stack.last().copied(),
+                                                first_snippet: format!(r#"w:{slot_name}="{val}""#),
+                                            }
+                                        });
+                                    entry.occurrences += 1;
+                                }
+                            }
+                            if qname == "w:rFonts" {
+                                if include_academic && fmt_in_run_rpr && rpr_change_depth == 0 {
+                                    if let Some(r) = fmt_cur_run.as_mut() {
+                                        if let Some((_, f)) = slots
+                                            .iter()
+                                            .find(|(s, _)| *s == "ascii")
+                                            .or_else(|| slots.iter().find(|(s, _)| *s == "hAnsi"))
+                                        {
+                                            r.font_ascii = Some(f.clone());
+                                        }
+                                        if let Some((_, ea)) =
+                                            slots.iter().find(|(s, _)| *s == "eastAsia")
+                                        {
+                                            r.font_east_asia = Some(ea.clone());
+                                        }
+                                    }
+                                }
+                                let in_body_run_scope = ppr_depth == 0 && math_depth == 0;
+                                if in_body_run_scope
+                                    && let Some(cur_run) = run_stack
+                                        .last_mut()
+                                        .filter(|r| r.para_idx == p_stack.last().copied())
+                                {
+                                    if slots.iter().any(|(slot, _)| *slot == "eastAsia") {
+                                        cur_run.has_east_asia = true;
+                                    }
+                                    cur_run.rfonts_entries.push(slots);
+                                } else {
+                                    commit_rfonts_slots(
+                                        slots,
+                                        p_stack.last().copied(),
+                                        &mut doc_font_acc,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Always-on structural & paragraph/run tracking
+                    match qname {
+                        "w:body" => {
+                            if include_academic {
+                                in_body = true;
+                            }
+                        }
+                        "w:pPrChange" => ppr_change_depth += 1,
+                        "w:rPrChange" => rpr_change_depth += 1,
+                        "w:sectPrChange" => sect_pr_change_depth += 1,
+                        "w:footnotePr" => has_footnote_pr = true,
+                        "w:endnotePr" => has_endnote_pr = true,
+                        "w:sdt" => {
+                            if sdt_content_depth > 0 {
+                                nested_sdts.push((
+                                    p_stack.last().copied(),
+                                    "<w:sdt> nested inside <w:sdtContent>".to_string(),
+                                ));
+                            }
+                        }
+                        "w:sdtContent" => sdt_content_depth += 1,
+                        "w:p" => {
+                            let idx = next_para_idx;
+                            next_para_idx += 1;
+                            p_stack.push(idx);
+                            inline_para_pagination.push(InlineParaPagination::default());
+
+                            if include_academic {
+                                // Body section slot para tracking
+                                if in_body {
+                                    if body_p_depth == 0 {
+                                        body_cur_top_para_idx = Some(body_next_para_idx);
+                                    }
+                                    body_next_para_idx += 1;
+                                    body_p_depth += 1;
+                                }
+                                // Format/table para tracking
+                                for t in &mut tbl_stack {
+                                    t.para_count += 1;
+                                    if t.first_para_idx.is_none() {
+                                        t.first_para_idx = Some(idx);
+                                    }
+                                }
+                                let mut info = ScannedParaFmt::default();
+                                if fld_stack.iter().any(|&active| active) {
+                                    info.in_zotero_bibl_field = true;
+                                }
+                                para_scans.insert(idx, info);
+
+                                // Superscript para tracking
+                                let mut p_id = None;
+                                for attr in e.attributes().flatten() {
+                                    if attr.key.local_name().as_ref() == "paraId"
+                                        && let Ok(decoded) = wordx_span::decode_attr_value(&attr)
+                                    {
+                                        let t = decoded.trim();
+                                        if !t.is_empty() {
+                                            p_id = Some(t.to_string());
+                                        }
+                                    }
+                                }
+                                sup_para_stack.push((idx, p_id, Vec::new()));
+                            }
+                        }
+                        "w:pPr" => {
+                            if !p_stack.is_empty() && ppr_change_depth == 0 && rpr_change_depth == 0
+                            {
+                                ppr_depth += 1;
+                            }
+                            if include_academic {
+                                if in_body && body_p_depth > 0 && ppr_change_depth == 0 {
+                                    body_ppr_depth += 1;
+                                }
+                                if !sup_para_stack.is_empty() {
+                                    sup_ppr_depth += 1;
+                                }
+                            }
+                        }
+                        "w:keepNext" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            if let Some(&p_idx) = p_stack.last()
+                                && let Some(inline) = inline_para_pagination.get_mut(p_idx)
+                            {
+                                inline.keep_next = Some(parse_w_on_off(e));
+                            }
+                        }
+                        "w:widowControl" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            if let Some(&p_idx) = p_stack.last()
+                                && let Some(inline) = inline_para_pagination.get_mut(p_idx)
+                            {
+                                inline.widow_control = Some(parse_w_on_off(e));
+                            }
+                        }
+                        "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            if let (Some(&p_idx), Some(lvl)) = (
+                                p_stack.last(),
+                                read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok()),
+                            ) {
+                                if let Some(inline) = inline_para_pagination.get_mut(p_idx) {
+                                    inline.outline_lvl = Some(lvl);
+                                }
+                                if include_academic && let Some(info) = para_scans.get_mut(&p_idx) {
+                                    info.inline_outline_lvl = Some(lvl);
+                                }
+                            }
+                        }
+                        "m:oMath" | "m:oMathPara" => {
+                            math_depth += 1;
+                            if include_academic {
+                                if sup_ppr_depth == 0 && sup_del_depth == 0 {
+                                    push_non_sup_barrier(&mut sup_para_stack);
+                                }
+                                sup_math_depth += 1;
+                            }
+                        }
+                        "w:del" | "w:moveFrom" => {
+                            if ppr_depth == 0 {
+                                del_depth += 1;
+                            }
+                            if include_academic && sup_ppr_depth == 0 {
+                                sup_del_depth += 1;
+                            }
+                        }
+                        "w:r" => {
+                            if ppr_depth == 0 && math_depth == 0 {
+                                run_stack.push(PendingRunScan {
+                                    para_idx: p_stack.last().copied(),
+                                    has_east_asia: false,
+                                    has_visible_content: false,
+                                    rfonts_entries: Vec::new(),
+                                });
+                            }
+                            if include_academic {
+                                if !p_stack.is_empty()
+                                    && ppr_depth == 0
+                                    && math_depth == 0
+                                    && del_depth == 0
+                                {
+                                    if fmt_run_depth == 0 {
+                                        fmt_cur_run = Some(ScannedRunFmt::default());
+                                        fmt_in_run_rpr = false;
+                                    }
+                                    fmt_run_depth += 1;
+                                }
+                                sup_run_stack.push(ActiveSupRun {
+                                    start: ev_start,
+                                    ignored: sup_ppr_depth > 0 || sup_del_depth > 0,
+                                    is_superscript: false,
+                                    has_note_ref: false,
+                                    in_wt: false,
+                                    text: String::new(),
+                                });
+                            }
+                        }
+                        "w:docGrid" if sect_pr_change_depth == 0 => {
+                            cjk_stats.has_doc_grid = true;
+                            if include_academic && fmt_sect_depth == 1 {
+                                let is_default = read_xml_attr(e, "w:type")
+                                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
+                                let has_pitch = read_xml_attr(e, "w:linePitch")
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                                    .is_some_and(|p| p > 0);
+                                if !is_default && has_pitch {
+                                    any_active_line_pitch = true;
+                                }
+                            }
+                        }
+                        "w:t" => {
+                            in_wt = true;
+                            wt_buf.clear();
+                            has_preserve = e.attributes().flatten().any(|a| {
+                                a.key.as_ref() == "xml:space" && a.value.as_ref() == "preserve"
+                            });
+                            if include_academic {
+                                if fmt_cur_run.is_some() {
+                                    fmt_in_wt = true;
+                                }
+                                if sup_ppr_depth == 0
+                                    && sup_del_depth == 0
+                                    && let Some(r) = sup_run_stack.last_mut().filter(|r| !r.ignored)
+                                {
+                                    r.in_wt = true;
+                                }
+                            }
+                        }
+                        "w:delText" if !run_stack.is_empty() => {
+                            in_del_text = true;
+                            del_text_buf.clear();
+                        }
+                        "w:sym"
+                        | "w:noBreakHyphen"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference"
+                        | "w:pgNum"
+                        | "w:ruby" => {
+                            if let Some(cur_run) =
+                                active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
+                            {
+                                cur_run.has_visible_content = true;
+                            }
+                            if include_academic
+                                && matches!(qname, "w:footnoteReference" | "w:endnoteReference")
+                                && let Some(r) = sup_run_stack.last_mut().filter(|r| !r.ignored)
+                            {
+                                r.has_note_ref = true;
+                            }
+                        }
+                        _ if include_academic => match qname {
+                            "w:tbl" => {
+                                if in_body {
+                                    body_tbl_depth += 1;
+                                }
+                                tbl_stack.push(PendingTableScan::default());
+                            }
+                            "w:tc" => tc_stack.push(PendingTcFitScan::default()),
+                            "w:tcPr" if !tc_stack.is_empty() => {
+                                if let Some(tc) = tc_stack.last_mut() {
+                                    tc.tc_pr_depth += 1;
+                                }
+                            }
+                            "w:tcPrChange"
+                                if tc_stack.last().is_some_and(|tc| tc.tc_pr_depth > 0) =>
+                            {
+                                if let Some(tc) = tc_stack.last_mut() {
+                                    tc.tc_pr_change_depth += 1;
+                                }
+                            }
+                            "w:tcFitText"
+                                if tc_stack.last().is_some_and(|tc| {
+                                    tc.tc_pr_depth == 1 && tc.tc_pr_change_depth == 0
+                                }) =>
+                            {
+                                if parse_xml_on_off(e)
+                                    && let Some(tc) = tc_stack.last_mut()
+                                {
+                                    tc.has_tc_fit_text = true;
+                                }
+                            }
+                            "w:tblPr" if !tbl_stack.is_empty() && p_stack.is_empty() => {
+                                tbl_pr_depth += 1;
+                            }
+                            "w:tblBorders" if tbl_pr_depth > 0 => {
+                                tbl_borders_depth += 1;
+                                if let Some(t) = tbl_stack.last_mut() {
+                                    t.tbl_borders_present = true;
+                                }
+                            }
+                            "w:numPr" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                                numpr_depth += 1;
+                            }
+                            "w:sectPr" => {
+                                // Body section slots
+                                if in_body && sect_pr_change_depth == 0 && ppr_change_depth == 0 {
+                                    if body_sect_depth == 0 {
+                                        body_sect_start = ev_start;
+                                        body_sect_is_trailing =
+                                            body_p_depth == 0 && body_tbl_depth == 0;
+                                        body_sect_para_idx = if body_ppr_depth > 0 {
+                                            body_cur_top_para_idx
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                    body_sect_depth += 1;
+                                }
+                                // Format/layout section tracking
+                                if fmt_sect_depth == 0 {
+                                    cur_sect_has_linenum = false;
+                                }
+                                fmt_sect_depth += 1;
+                            }
+                            "w:lnNumType" if fmt_sect_depth == 1 && sect_pr_change_depth == 0 => {
+                                let count_zero =
+                                    read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
+                                if !count_zero {
+                                    cur_sect_has_linenum = true;
+                                }
+                            }
+                            "w:fldSimple" => {
+                                if has_truthy_dirty_attr(e) {
+                                    if dirty_field_count == 0 {
+                                        first_dirty_para = p_stack.last().copied();
+                                        first_dirty_snippet =
+                                            xml[ev_start..ev_end].chars().take(120).collect();
+                                    }
+                                    dirty_field_count += 1;
+                                }
+                                if let Some(p_idx) = p_stack.last().copied()
+                                    && read_xml_attr(e, "w:instr")
+                                        .is_some_and(|s| s.contains("ZOTERO_BIBL"))
+                                    && let Some(info) = para_scans.get_mut(&p_idx)
+                                {
+                                    info.in_zotero_bibl_field = true;
+                                }
+                                sup_fld_simple_depth += 1;
+                            }
+                            "w:fldChar" => {
+                                if has_truthy_dirty_attr(e) {
+                                    if dirty_field_count == 0 {
+                                        first_dirty_para = p_stack.last().copied();
+                                        first_dirty_snippet =
+                                            xml[ev_start..ev_end].chars().take(120).collect();
+                                    }
+                                    dirty_field_count += 1;
+                                }
+                                if sup_ppr_depth == 0 && sup_del_depth == 0 {
+                                    push_non_sup_barrier(&mut sup_para_stack);
+                                }
+                            }
+                            "w:drawing" if sup_ppr_depth == 0 && sup_del_depth == 0 => {
+                                push_non_sup_barrier(&mut sup_para_stack);
+                            }
+                            "w:txbxContent" => {
+                                txbx_story_stack.push(TxbxStoryState {
+                                    start: ev_start,
+                                    prev_fld_simple_depth: sup_fld_simple_depth,
+                                    prev_math_depth: sup_math_depth,
+                                });
+                                sup_fld_simple_depth = 0;
+                                sup_math_depth = 0;
+                            }
+                            "w:vertAlign"
+                                if sup_ppr_depth == 0
+                                    && sup_del_depth == 0
+                                    && rpr_change_depth == 0
+                                    && sup_math_depth == 0 =>
+                            {
+                                if let Some(r) = sup_run_stack.last_mut().filter(|r| !r.ignored)
+                                    && is_vert_align_superscript(e)
+                                {
+                                    r.is_superscript = true;
+                                }
+                            }
+                            "w:rPr"
+                                if fmt_cur_run.is_some()
+                                    && fmt_run_depth == 1
+                                    && rpr_change_depth == 0 =>
+                            {
+                                fmt_in_run_rpr = true;
+                            }
+                            "w:instrText" if !p_stack.is_empty() => {
+                                in_instr = true;
+                                instr_buf.clear();
+                            }
+                            "wp:anchor" => anchor_depth += 1,
+                            "wp:positionH" if anchor_depth > 0 => cur_anchor_axis = "H",
+                            "wp:positionV" if anchor_depth > 0 => cur_anchor_axis = "V",
+                            "wp:posOffset" if anchor_depth > 0 => {
+                                in_pos_offset = true;
+                                pos_offset_buf.clear();
+                            }
+                            _ => apply_scan_leaf_props(
+                                e,
+                                ppr_depth,
+                                ppr_change_depth,
+                                numpr_depth,
+                                fmt_in_run_rpr,
+                                rpr_change_depth,
+                                &p_stack,
+                                &mut para_scans,
+                                &mut fmt_cur_run,
+                            ),
+                        },
+                        _ => {}
+                    }
+                }
+                Ok(Event::Empty(ref e)) => {
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    let ln = qname.rsplit_once(':').map_or(qname, |(_, tail)| tail);
+                    let pr_change_depth = ppr_change_depth + rpr_change_depth;
+
+                    // 1. Always-on rFonts tracking
+                    if ln == "rFonts" && pr_change_depth == 0 {
+                        let slots = extract_rfonts_slots(e);
+                        if !slots.is_empty() {
+                            for (slot_name, val) in &slots {
+                                doc_used_rfonts.insert(val.clone());
+                                if qname == "w:rFonts"
+                                    && let Some(suggested) = detect_mojibake_font(val)
+                                {
+                                    let entry =
+                                        doc_mojibake.entry(val.clone()).or_insert_with(|| {
+                                            MojibakeAccum {
+                                                suggested,
+                                                occurrences: 0,
+                                                first_para_idx: p_stack.last().copied(),
+                                                first_snippet: format!(r#"w:{slot_name}="{val}""#),
+                                            }
+                                        });
+                                    entry.occurrences += 1;
+                                }
+                            }
+                            if qname == "w:rFonts" {
+                                if include_academic && fmt_in_run_rpr && rpr_change_depth == 0 {
+                                    if let Some(r) = fmt_cur_run.as_mut() {
+                                        if let Some((_, f)) = slots
+                                            .iter()
+                                            .find(|(s, _)| *s == "ascii")
+                                            .or_else(|| slots.iter().find(|(s, _)| *s == "hAnsi"))
+                                        {
+                                            r.font_ascii = Some(f.clone());
+                                        }
+                                        if let Some((_, ea)) =
+                                            slots.iter().find(|(s, _)| *s == "eastAsia")
+                                        {
+                                            r.font_east_asia = Some(ea.clone());
+                                        }
+                                    }
+                                }
+                                let in_body_run_scope = ppr_depth == 0 && math_depth == 0;
+                                if in_body_run_scope
+                                    && let Some(cur_run) = run_stack
+                                        .last_mut()
+                                        .filter(|r| r.para_idx == p_stack.last().copied())
+                                {
+                                    if slots.iter().any(|(slot, _)| *slot == "eastAsia") {
+                                        cur_run.has_east_asia = true;
+                                    }
+                                    cur_run.rfonts_entries.push(slots);
+                                } else {
+                                    commit_rfonts_slots(
+                                        slots,
+                                        p_stack.last().copied(),
+                                        &mut doc_font_acc,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Always-on empty element handling
+                    match qname {
+                        "w:footnotePr" => has_footnote_pr = true,
+                        "w:endnotePr" => has_endnote_pr = true,
+                        "w:sdt" if sdt_content_depth > 0 => {
+                            nested_sdts.push((
+                                p_stack.last().copied(),
+                                "<w:sdt/> nested inside <w:sdtContent>".to_string(),
+                            ));
+                        }
+                        "w:p" => {
+                            let idx = next_para_idx;
+                            next_para_idx += 1;
+                            inline_para_pagination.push(InlineParaPagination::default());
+                            if include_academic {
+                                if in_body {
+                                    body_next_para_idx += 1;
+                                }
+                                for t in &mut tbl_stack {
+                                    t.para_count += 1;
+                                    if t.first_para_idx.is_none() {
+                                        t.first_para_idx = Some(idx);
+                                    }
+                                }
+                            }
+                        }
+                        "w:keepNext" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            if let Some(&p_idx) = p_stack.last()
+                                && let Some(inline) = inline_para_pagination.get_mut(p_idx)
+                            {
+                                inline.keep_next = Some(parse_w_on_off(e));
+                            }
+                        }
+                        "w:widowControl" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            if let Some(&p_idx) = p_stack.last()
+                                && let Some(inline) = inline_para_pagination.get_mut(p_idx)
+                            {
+                                inline.widow_control = Some(parse_w_on_off(e));
+                            }
+                        }
+                        "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
+                            if let (Some(&p_idx), Some(lvl)) = (
+                                p_stack.last(),
+                                read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok()),
+                            ) {
+                                if let Some(inline) = inline_para_pagination.get_mut(p_idx) {
+                                    inline.outline_lvl = Some(lvl);
+                                }
+                                if include_academic && let Some(info) = para_scans.get_mut(&p_idx) {
+                                    info.inline_outline_lvl = Some(lvl);
+                                }
+                            }
+                        }
+                        "w:docGrid" if sect_pr_change_depth == 0 => {
+                            cjk_stats.has_doc_grid = true;
+                            if include_academic && fmt_sect_depth == 1 {
+                                let is_default = read_xml_attr(e, "w:type")
+                                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
+                                let has_pitch = read_xml_attr(e, "w:linePitch")
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                                    .is_some_and(|p| p > 0);
+                                if !is_default && has_pitch {
+                                    any_active_line_pitch = true;
+                                }
+                            }
+                        }
+                        "w:sym"
+                        | "w:noBreakHyphen"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference"
+                        | "w:pgNum" => {
+                            if let Some(cur_run) =
+                                active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
+                            {
+                                cur_run.has_visible_content = true;
+                            }
+                            if include_academic
+                                && matches!(qname, "w:footnoteReference" | "w:endnoteReference")
+                                && let Some(r) = sup_run_stack.last_mut().filter(|r| !r.ignored)
+                            {
+                                r.has_note_ref = true;
+                            }
+                        }
+                        _ if include_academic => match qname {
+                            "w:sectPr"
+                                if in_body
+                                    && sect_pr_change_depth == 0
+                                    && ppr_change_depth == 0
+                                    && body_sect_depth == 0 =>
+                            {
+                                body_section_slots.push(crate::layout::SectPrSlot {
+                                    span: ByteSpan {
+                                        start: ev_start,
+                                        end: ev_end,
+                                    },
+                                    is_body_trailing: body_p_depth == 0 && body_tbl_depth == 0,
+                                    para_idx: if body_ppr_depth > 0 {
+                                        body_cur_top_para_idx
+                                    } else {
+                                        None
+                                    },
+                                });
+                            }
+                            "w:tblStyle" if tbl_pr_depth > 0 => {
+                                if let Some(t) = tbl_stack.last_mut() {
+                                    t.tbl_style = read_xml_attr(e, "w:val");
+                                }
+                            }
+                            "w:tblBorders" if tbl_pr_depth > 0 => {
+                                if let Some(t) = tbl_stack.last_mut() {
+                                    t.tbl_borders_present = true;
+                                }
+                            }
+                            "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH"
+                            | "w:insideV"
+                                if tbl_borders_depth > 0 =>
+                            {
+                                if let Some(v) = read_xml_attr(e, "w:val") {
+                                    let low = v.trim().to_ascii_lowercase();
+                                    if !low.is_empty() && low != "none" && low != "nil" {
+                                        if let Some(t) = tbl_stack.last_mut() {
+                                            t.any_real_border = true;
+                                        }
+                                    }
+                                }
+                            }
+                            "w:lnNumType" if fmt_sect_depth == 1 && sect_pr_change_depth == 0 => {
+                                let count_zero =
+                                    read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
+                                if !count_zero {
+                                    cur_sect_has_linenum = true;
+                                }
+                            }
+                            "w:fldChar" => {
+                                if has_truthy_dirty_attr(e) {
+                                    if dirty_field_count == 0 {
+                                        first_dirty_para = p_stack.last().copied();
+                                        first_dirty_snippet =
+                                            xml[ev_start..ev_end].chars().take(120).collect();
+                                    }
+                                    dirty_field_count += 1;
+                                }
+                                if let Some(kind) = read_xml_attr(e, "w:fldCharType") {
+                                    match kind.as_str() {
+                                        "begin" => {
+                                            fld_stack.push(false);
+                                            fld_wait_instr.push(true);
+                                        }
+                                        "separate" => {
+                                            if let Some(w) = fld_wait_instr.last_mut() {
+                                                *w = false;
+                                            }
+                                            if fld_stack.last().copied() == Some(true)
+                                                && let Some(&p_idx) = p_stack.last()
+                                                && let Some(info) = para_scans.get_mut(&p_idx)
+                                            {
+                                                info.in_zotero_bibl_field = true;
+                                            }
+                                        }
+                                        "end" => {
+                                            fld_stack.pop();
+                                            fld_wait_instr.pop();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if sup_ppr_depth == 0 && sup_del_depth == 0 {
+                                    push_non_sup_barrier(&mut sup_para_stack);
+                                }
+                            }
+                            "w:fldSimple" => {
+                                if has_truthy_dirty_attr(e) {
+                                    if dirty_field_count == 0 {
+                                        first_dirty_para = p_stack.last().copied();
+                                        first_dirty_snippet =
+                                            xml[ev_start..ev_end].chars().take(120).collect();
+                                    }
+                                    dirty_field_count += 1;
+                                }
+                            }
+                            "m:oMath" | "m:oMathPara" | "w:drawing"
+                                if sup_ppr_depth == 0 && sup_del_depth == 0 =>
+                            {
+                                push_non_sup_barrier(&mut sup_para_stack);
+                            }
+                            "w:vertAlign"
+                                if sup_ppr_depth == 0
+                                    && sup_del_depth == 0
+                                    && rpr_change_depth == 0
+                                    && sup_math_depth == 0 =>
+                            {
+                                if let Some(r) = sup_run_stack.last_mut().filter(|r| !r.ignored)
+                                    && is_vert_align_superscript(e)
+                                {
+                                    r.is_superscript = true;
+                                }
+                            }
+                            "w:tcFitText"
+                                if tc_stack.last().is_some_and(|tc| {
+                                    tc.tc_pr_depth == 1 && tc.tc_pr_change_depth == 0
+                                }) =>
+                            {
+                                if parse_xml_on_off(e)
+                                    && let Some(tc) = tc_stack.last_mut()
+                                {
+                                    tc.has_tc_fit_text = true;
+                                }
+                            }
+                            _ => apply_scan_leaf_props(
+                                e,
+                                ppr_depth,
+                                ppr_change_depth,
+                                numpr_depth,
+                                fmt_in_run_rpr,
+                                rpr_change_depth,
+                                &p_stack,
+                                &mut para_scans,
+                                &mut fmt_cur_run,
+                            ),
+                        },
+                        _ => {}
+                    }
+                }
+                Ok(Event::Text(ref e)) if fallback_depth == 0 => {
+                    let t = e.xml10_content();
+                    if in_wt {
+                        wt_buf.push_str(&t);
+                    } else if in_del_text {
+                        del_text_buf.push_str(&t);
+                    }
+                    if include_academic {
+                        if fmt_in_wt {
+                            if let Some(r) = fmt_cur_run.as_mut() {
+                                r.text.push_str(&t);
+                            }
+                        } else if in_instr {
+                            instr_buf.push_str(&t);
+                        } else if in_pos_offset {
+                            pos_offset_buf.push_str(&t);
+                        }
+                        if sup_del_depth == 0
+                            && let Some(r) =
+                                sup_run_stack.last_mut().filter(|r| !r.ignored && r.in_wt)
+                        {
+                            r.text.push_str(&t);
+                        }
+                    }
+                }
+                Ok(Event::CData(ref e)) if fallback_depth == 0 => {
+                    if include_academic
+                        && sup_del_depth == 0
+                        && let Some(r) = sup_run_stack.last_mut().filter(|r| !r.ignored && r.in_wt)
+                    {
+                        r.text.push_str(e.as_ref());
+                    }
+                }
+                Ok(Event::GeneralRef(ref e)) if fallback_depth == 0 => {
+                    if let Ok(t) = wordx_span::decode_general_ref(e) {
+                        if in_wt {
+                            wt_buf.push_str(&t);
+                        } else if in_del_text {
+                            del_text_buf.push_str(&t);
+                        }
+                        if include_academic {
+                            if fmt_in_wt {
+                                if let Some(r) = fmt_cur_run.as_mut() {
+                                    r.text.push_str(&t);
+                                }
+                            } else if in_instr {
+                                instr_buf.push_str(&t);
+                            } else if in_pos_offset {
+                                pos_offset_buf.push_str(&t);
+                            }
+                            if sup_del_depth == 0
+                                && let Some(r) =
+                                    sup_run_stack.last_mut().filter(|r| !r.ignored && r.in_wt)
+                            {
+                                r.text.push_str(&t);
+                            }
+                        }
+                    }
+                }
+                Ok(Event::End(ref e)) => {
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    if qname == "mc:Fallback" {
+                        fallback_depth = fallback_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+                    match qname {
+                        "w:t" => {
+                            if in_wt && !wt_buf.is_empty() {
+                                if !wt_buf.trim().is_empty()
+                                    && let Some(cur_run) = active_run_mut(
+                                        &mut run_stack,
+                                        &p_stack,
+                                        ppr_depth,
+                                        math_depth,
+                                    )
+                                {
+                                    cur_run.has_visible_content = true;
+                                }
+                                let active =
+                                    active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth);
+                                let in_active_run = active.is_some() && del_depth == 0;
+                                let run_has_east_asia = active.is_some_and(|r| r.has_east_asia);
+                                handle_wt_text(
+                                    &wt_buf,
+                                    true,
+                                    has_preserve,
+                                    true,
+                                    ppr_depth,
+                                    math_depth,
+                                    del_depth,
+                                    in_active_run,
+                                    run_has_east_asia,
+                                    &p_stack,
+                                    &mut w001_issues,
+                                    Some(&mut cjk_stats),
+                                );
+                            }
+                            in_wt = false;
+                            wt_buf.clear();
+                            has_preserve = false;
+                            if include_academic {
+                                fmt_in_wt = false;
+                                if let Some(r) = sup_run_stack.last_mut() {
+                                    r.in_wt = false;
+                                }
+                            }
+                        }
+                        "w:delText" => {
+                            if in_del_text
+                                && !del_text_buf.trim().is_empty()
+                                && let Some(cur_run) =
+                                    active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
+                            {
+                                cur_run.has_visible_content = true;
+                            }
+                            in_del_text = false;
+                            del_text_buf.clear();
+                        }
+                        "w:r" => {
+                            if ppr_depth == 0
+                                && math_depth == 0
+                                && let Some(finished) = run_stack.pop()
+                                && finished.has_visible_content
+                            {
+                                for slots in finished.rfonts_entries {
+                                    commit_rfonts_slots(
+                                        slots,
+                                        finished.para_idx,
+                                        &mut doc_font_acc,
+                                    );
+                                }
+                            }
+                            if include_academic {
+                                if !p_stack.is_empty()
+                                    && ppr_depth == 0
+                                    && math_depth == 0
+                                    && del_depth == 0
+                                    && fmt_run_depth > 0
+                                {
+                                    fmt_run_depth -= 1;
+                                    if fmt_run_depth == 0 {
+                                        if let Some(r) = fmt_cur_run.take() {
+                                            if r.text.chars().any(is_cjk_char)
+                                                && let Some(tc) = tc_stack.last_mut()
+                                                && tc.first_cjk_para_idx.is_none()
+                                            {
+                                                tc.first_cjk_para_idx = p_stack.last().copied();
+                                                tc.first_cjk_snippet =
+                                                    r.text.trim().chars().take(100).collect();
+                                            }
+                                            if let Some(&p_idx) = p_stack.last()
+                                                && let Some(info) = para_scans.get_mut(&p_idx)
+                                            {
+                                                info.runs.push(r);
+                                            }
+                                        }
+                                        fmt_in_run_rpr = false;
+                                        fmt_in_wt = false;
+                                    }
+                                }
+                                if let Some(r) = sup_run_stack.pop()
+                                    && !r.ignored
+                                    && !r.text.is_empty()
+                                {
+                                    let run_end = ev_end;
+                                    let txbx_start = txbx_story_stack.last().map(|s| s.start);
+                                    let in_balanced_field =
+                                        balanced_fields.as_ref().is_some_and(|bf| {
+                                            bf.contains_run(r.start, run_end, txbx_start)
+                                        });
+                                    let is_sup = r.is_superscript
+                                        && !in_balanced_field
+                                        && sup_fld_simple_depth == 0
+                                        && sup_math_depth == 0
+                                        && !r.has_note_ref;
+                                    if let Some((_, _, runs)) = sup_para_stack.last_mut() {
+                                        runs.push(RunPiece {
+                                            text: r.text,
+                                            is_superscript: is_sup,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        "w:pPrChange" => {
+                            ppr_change_depth = ppr_change_depth.saturating_sub(1);
+                        }
+                        "w:rPrChange" => {
+                            rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                        }
+                        "w:sectPrChange" => {
+                            sect_pr_change_depth = sect_pr_change_depth.saturating_sub(1);
+                        }
+                        "w:pPr" => {
+                            if !p_stack.is_empty() && ppr_change_depth == 0 && rpr_change_depth == 0
+                            {
+                                ppr_depth = ppr_depth.saturating_sub(1);
+                            }
+                            if include_academic {
+                                if in_body && ppr_change_depth == 0 {
+                                    body_ppr_depth = body_ppr_depth.saturating_sub(1);
+                                }
+                                if !sup_para_stack.is_empty() {
+                                    sup_ppr_depth = sup_ppr_depth.saturating_sub(1);
+                                }
+                            }
+                        }
+                        "m:oMath" | "m:oMathPara" => {
+                            math_depth = math_depth.saturating_sub(1);
+                            if include_academic {
+                                sup_math_depth = sup_math_depth.saturating_sub(1);
+                            }
+                        }
+                        "w:del" | "w:moveFrom" => {
+                            if ppr_depth == 0 {
+                                del_depth = del_depth.saturating_sub(1);
+                            }
+                            if include_academic && sup_ppr_depth == 0 {
+                                sup_del_depth = sup_del_depth.saturating_sub(1);
+                            }
+                        }
+                        "w:sdtContent" => {
+                            sdt_content_depth = sdt_content_depth.saturating_sub(1);
+                        }
+                        "w:p" => {
+                            p_stack.pop();
+                            if include_academic {
+                                if in_body {
+                                    body_p_depth = body_p_depth.saturating_sub(1);
+                                    if body_p_depth == 0 {
+                                        body_cur_top_para_idx = None;
+                                    }
+                                }
+                                if let Some((para_idx, para_id, runs)) = sup_para_stack.pop() {
+                                    sup_paragraphs.push(ScannedSupParagraph {
+                                        para_idx,
+                                        para_id,
+                                        runs,
+                                    });
+                                }
+                            }
+                        }
+                        _ if include_academic => match qname {
+                            "w:body" => in_body = false,
+                            "w:tblBorders" => {
+                                tbl_borders_depth = tbl_borders_depth.saturating_sub(1);
+                            }
+                            "w:tblPr" if tbl_pr_depth > 0 && p_stack.is_empty() => {
+                                tbl_pr_depth = tbl_pr_depth.saturating_sub(1);
+                            }
+                            "w:tcPrChange"
+                                if tc_stack.last().is_some_and(|tc| tc.tc_pr_change_depth > 0) =>
+                            {
+                                if let Some(tc) = tc_stack.last_mut() {
+                                    tc.tc_pr_change_depth = tc.tc_pr_change_depth.saturating_sub(1);
+                                }
+                            }
+                            "w:tcPr" if tc_stack.last().is_some_and(|tc| tc.tc_pr_depth > 0) => {
+                                if let Some(tc) = tc_stack.last_mut() {
+                                    tc.tc_pr_depth = tc.tc_pr_depth.saturating_sub(1);
+                                }
+                            }
+                            "w:tc" => {
+                                if let Some(tc) = tc_stack.pop()
+                                    && tc.has_tc_fit_text
+                                    && let Some(p_idx) = tc.first_cjk_para_idx
+                                {
+                                    fit_text_issues.push(LintIssue {
+                                        code: "CJK_TABLE_FIT_TEXT".to_string(),
+                                        severity: LintSeverity::Warning,
+                                        para_idx: Some(p_idx),
+                                        message: "table cell contains <w:tcFitText/> alongside CJK text, causing character squishing/overlap; clear with `wordx table props --fit-text false` (and `wordx format text --clear-char-spacing` if character spacing/scaling persists)".to_string(),
+                                        snippet: tc.first_cjk_snippet,
+                                    });
+                                }
+                            }
+                            "w:tbl" => {
+                                if in_body {
+                                    body_tbl_depth = body_tbl_depth.saturating_sub(1);
+                                }
+                                if let Some(t) = tbl_stack.pop() {
+                                    let borderless = if t.tbl_borders_present {
+                                        !t.any_real_border
+                                    } else {
+                                        !t.tbl_style.as_deref().is_some_and(&is_grid_style)
+                                    };
+                                    if borderless && t.para_count >= 2 {
+                                        pending_borderless_tables.push((
+                                            t.first_para_idx,
+                                            format!(
+                                                "borderless layout table ({} paragraphs)",
+                                                t.para_count
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            "w:sectPr" => {
+                                if in_body
+                                    && sect_pr_change_depth == 0
+                                    && ppr_change_depth == 0
+                                    && body_sect_depth > 0
+                                {
+                                    body_sect_depth -= 1;
+                                    if body_sect_depth == 0 {
+                                        body_section_slots.push(crate::layout::SectPrSlot {
+                                            span: ByteSpan {
+                                                start: body_sect_start,
+                                                end: ev_end,
+                                            },
+                                            is_body_trailing: body_sect_is_trailing,
+                                            para_idx: body_sect_para_idx,
+                                        });
+                                    }
+                                }
+                                fmt_sect_depth = fmt_sect_depth.saturating_sub(1);
+                                if fmt_sect_depth == 0 {
+                                    flush_section(
+                                        cur_sect_has_linenum,
+                                        &mut pending_borderless_tables,
+                                        &mut pending_neg_anchors,
+                                        &mut linenum_issues,
+                                    );
+                                    cur_sect_has_linenum = false;
+                                }
+                            }
+                            "wp:posOffset" if in_pos_offset => {
+                                in_pos_offset = false;
+                                if let Ok(val) = pos_offset_buf.trim().parse::<i64>()
+                                    && val < 0
+                                {
+                                    pending_neg_anchors.push((
+                                        p_stack.last().copied(),
+                                        val,
+                                        cur_anchor_axis,
+                                    ));
+                                }
+                                pos_offset_buf.clear();
+                            }
+                            "wp:anchor" => anchor_depth = anchor_depth.saturating_sub(1),
+                            "w:instrText" if in_instr => {
+                                in_instr = false;
+                                if instr_buf.contains("ZOTERO_BIBL")
+                                    && fld_wait_instr.last().copied() == Some(true)
+                                    && let Some(flag) = fld_stack.last_mut()
+                                {
+                                    *flag = true;
+                                }
+                                instr_buf.clear();
+                            }
+                            "w:rPr"
+                                if fmt_cur_run.is_some()
+                                    && fmt_run_depth == 1
+                                    && rpr_change_depth == 0 =>
+                            {
+                                fmt_in_run_rpr = false;
+                            }
+                            "w:numPr" if ppr_change_depth == 0 => {
+                                numpr_depth = numpr_depth.saturating_sub(1);
+                            }
+                            "w:fldSimple" => {
+                                sup_fld_simple_depth = sup_fld_simple_depth.saturating_sub(1);
+                            }
+                            "w:txbxContent" => {
+                                if let Some(prev) = txbx_story_stack.pop() {
+                                    sup_fld_simple_depth = prev.prev_fld_simple_depth;
+                                    sup_math_depth = prev.prev_math_depth;
+                                }
+                            }
+                            "w:drawing" if sup_ppr_depth == 0 && sup_del_depth == 0 => {
+                                push_non_sup_barrier(&mut sup_para_stack);
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            w001_issues,
+            doc_font_acc,
+            doc_used_rfonts,
+            doc_mojibake,
+            cjk_stats,
+            inline_para_pagination,
+            nested_sdts,
+            has_footnote_pr,
+            has_endnote_pr,
+            para_scans,
+            any_active_line_pitch,
+            linenum_issues,
+            fit_text_issues,
+            body_section_slots,
+            dirty_field_count,
+            first_dirty_para,
+            first_dirty_snippet,
+            sup_paragraphs,
+        }
     }
 }
 
@@ -992,6 +3179,30 @@ pub fn lint_document_with_settings(
     numbering_xml: Option<&str>,
     settings_xml: Option<&str>,
     index: &DocumentIndex,
+    profile: LintProfile,
+) -> Vec<LintIssue> {
+    let styles_cache = StylesLintCache::parse(styles_xml);
+    let xml_scan = LintXmlScan::scan(xml, index, &styles_cache, profile);
+    lint_document_with_scan(
+        xml,
+        numbering_xml,
+        settings_xml,
+        index,
+        &styles_cache,
+        &xml_scan,
+        profile,
+    )
+}
+
+/// Runs all lint checks using pre-built [`StylesLintCache`] and [`LintXmlScan`] passes
+/// so `word/document.xml` and `word/styles.xml` are not re-parsed.
+pub fn lint_document_with_scan(
+    xml: &str,
+    numbering_xml: Option<&str>,
+    settings_xml: Option<&str>,
+    index: &DocumentIndex,
+    styles: &StylesLintCache,
+    scan: &LintXmlScan,
     profile: LintProfile,
 ) -> Vec<LintIssue> {
     let mut issues = Vec::new();
@@ -1014,20 +3225,8 @@ pub fn lint_document_with_settings(
         });
     }
 
-    // Single pass over `xml`: W001 run-boundary spacing + w:rFonts + CJK docGrid/eastAsia extraction.
-    let mut font_acc: BTreeMap<String, FontAccum> = BTreeMap::new();
-    let mut cjk_stats = CjkLayoutStats::default();
-    scan_xml_spacing_and_rfonts(
-        xml,
-        true,
-        true,
-        &mut issues,
-        &mut font_acc,
-        Some(&mut cjk_stats),
-    );
-    if let Some(sxml) = styles_xml {
-        scan_rfonts(sxml, false, &mut font_acc);
-    }
+    // W001 run-boundary spacing from single-pass LintXmlScan.
+    issues.extend(scan.w001_issues.iter().cloned());
 
     // W002: Citation integrity gate.
     let cite_rep = validate_citations(xml, index);
@@ -1086,9 +3285,7 @@ pub fn lint_document_with_settings(
         let re_ascii_neg = ascii_neg_regex();
         let re_upper_p = upper_p_regex();
         let bib_field_paras = collect_bibliography_field_para_indices(index);
-        let styles_info = styles_xml
-            .map(parse_styles_pagination_info)
-            .unwrap_or_default();
+        let styles_info = &styles.pagination;
 
         for p in &index.paragraphs {
             // SUB001: Hidden text (<w:vanish/> / <w:webHidden/>) leak check.
@@ -1138,7 +3335,7 @@ pub fn lint_document_with_settings(
             // W005: ASCII hyphen in year ranges or negative numbers.
             if text.contains('-') {
                 let is_bib_para = bib_field_paras.contains(&p.index)
-                    || is_reference_or_bibliography_style_para(p, &styles_info);
+                    || is_reference_or_bibliography_style_para(p, styles_info);
                 if !is_bib_para
                     && let Some(re) = re_year_hyphen
                     && let Some(m) = re
@@ -1186,26 +3383,26 @@ pub fn lint_document_with_settings(
             }
         }
 
-        if cjk_stats.total_cjk_chars >= 20 {
-            if !cjk_stats.has_doc_grid {
+        if scan.cjk_stats.total_cjk_chars >= 20 {
+            if !scan.cjk_stats.has_doc_grid {
                 issues.push(LintIssue {
                     code: "CJK_LAYOUT_DRIFT".to_string(),
                     severity: LintSeverity::Warning,
                     para_idx: None,
                     message: "document contains >= 20 CJK characters without <w:docGrid> in <w:sectPr>; run `wordx format page --doc-grid lines-and-chars`".to_string(),
-                    snippet: format!("cjk_chars={}", cjk_stats.total_cjk_chars),
+                    snippet: format!("cjk_chars={}", scan.cjk_stats.total_cjk_chars),
                 });
             }
-            if cjk_stats.cjk_runs_missing_east_asia > 0 {
+            if scan.cjk_stats.cjk_runs_missing_east_asia > 0 {
                 issues.push(LintIssue {
                     code: "CJK_LAYOUT_DRIFT".to_string(),
                     severity: LintSeverity::Warning,
-                    para_idx: cjk_stats.first_missing_para,
+                    para_idx: scan.cjk_stats.first_missing_para,
                     message: format!(
                         "{} CJK text run(s) lack w:eastAsia font attribute; run `wordx format text --east-asia 宋体`",
-                        cjk_stats.cjk_runs_missing_east_asia
+                        scan.cjk_stats.cjk_runs_missing_east_asia
                     ),
-                    snippet: cjk_stats.first_missing_snippet,
+                    snippet: scan.cjk_stats.first_missing_snippet.clone(),
                 });
             }
         }
@@ -1263,8 +3460,13 @@ pub fn lint_document_with_settings(
             });
         }
 
-        // CITE_NAKED_SUPERSCRIPT & FMT_SUPERSCRIPT_LEAK: hardcoded citation / formatting leak checks.
-        for finding in scan_superscript_findings_in_part("word/document.xml", xml, index) {
+        // CITE_NAKED_SUPERSCRIPT & FMT_SUPERSCRIPT_LEAK: evaluate pre-scanned superscript runs.
+        for finding in evaluate_superscript_findings_from_runs(
+            "word/document.xml",
+            xml,
+            index,
+            &scan.sup_paragraphs,
+        ) {
             let (code, message) = match finding.kind {
                 SuperscriptIssueKind::NakedCitation => (
                     "CITE_NAKED_SUPERSCRIPT",
@@ -1286,14 +3488,29 @@ pub fn lint_document_with_settings(
 
         // ACR001 / ACR002 / SYM001: acronym bounce-back, bureaucratic parenthetical plurals,
         // and duplicate parenthetical symbol re-definitions.
-        check_academic_nomenclature_rules(xml, styles_xml, index, &mut issues);
+        check_academic_nomenclature_rules_with_scan(
+            xml,
+            index,
+            &styles.pagination,
+            &scan.inline_para_pagination,
+            &mut issues,
+        );
 
         // FMT_STRAY_OUTLINE_LVL / FMT_HIDDEN_ALL_CAPS / CJK_LAYOUT_DRIFT (bib snapToGrid) /
         // LAY_LINENUM_SUPPRESSED / NUM_FONT_DESYNC / NUM_DUPLICATE_HEADING.
-        check_format_numbering_and_layout_rules(xml, styles_xml, numbering_xml, index, &mut issues);
+        check_format_numbering_and_layout_rules_with_scan(
+            xml,
+            numbering_xml,
+            index,
+            styles,
+            scan,
+            &mut issues,
+        );
 
         // PAG_RESTART_CONTINUITY / PAG_SECTION_LINK: multi-section page numbering & link-to-previous audit.
-        if let Ok(pag_findings) = crate::layout::audit_section_page_numbering(xml) {
+        if let Ok(pag_findings) =
+            crate::layout::audit_section_page_numbering_with_slots(xml, &scan.body_section_slots)
+        {
             for f in pag_findings {
                 issues.push(LintIssue {
                     code: f.code,
@@ -1309,21 +3526,38 @@ pub fn lint_document_with_settings(
         if let Some(sxml) = settings_xml {
             issues.extend(lint_settings_update_fields(sxml, profile));
         }
-        check_dirty_fields_on_open(xml, &mut issues);
+        emit_dirty_fields_on_open(
+            scan.dirty_field_count,
+            scan.first_dirty_para,
+            &scan.first_dirty_snippet,
+            &mut issues,
+        );
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
+    let font_acc = merge_font_acc(&scan.doc_font_acc, &styles.font_acc);
     let font_audit = finalize_font_audit(font_acc);
     issues.extend(font_audit.drift_warnings);
 
     // FONT_MOJIBAKE: UTF-8-as-GBK garbled CJK font names in document.xml / styles.xml.
-    issues.extend(lint_mojibake_rfonts_in_xml("word/document.xml", xml, true));
-    if let Some(sxml) = styles_xml {
-        issues.extend(lint_mojibake_rfonts_in_xml("word/styles.xml", sxml, false));
+    issues.extend(finalize_mojibake_issues_ref(
+        "word/document.xml",
+        &scan.doc_mojibake,
+    ));
+    if styles.has_styles_xml {
+        issues.extend(finalize_mojibake_issues_ref(
+            "word/styles.xml",
+            &styles.mojibake,
+        ));
     }
 
     // PAG001 / PAG002: Heading keepNext and widow/orphan control checks resolving styles.xml basedOn chains.
-    check_pagination_rules(xml, styles_xml, index, &mut issues);
+    check_pagination_rules_with_scan(
+        index,
+        &styles.pagination,
+        &scan.inline_para_pagination,
+        &mut issues,
+    );
 
     // XREF001: Broken REF / PAGEREF bookmark targets.
     for entry in crate::xref::list_xrefs(index) {
@@ -1360,13 +3594,13 @@ pub fn lint_document_with_settings(
     }
 
     // Word-for-Windows refusal trigger (c): nested <w:sdt> inside <w:sdtContent>.
-    for (para_idx, snippet) in find_nested_sdts_in_xml(xml) {
+    for (para_idx, snippet) in &scan.nested_sdts {
         issues.push(LintIssue {
             code: "WIN_NESTED_SDT".to_string(),
             severity: LintSeverity::Error,
-            para_idx,
+            para_idx: *para_idx,
             message: "word/document.xml: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)".to_string(),
-            snippet,
+            snippet: snippet.clone(),
         });
     }
 
@@ -1599,15 +3833,67 @@ pub fn lint_word_windows_refusal_parts(
     extra_story_parts: &[(&str, &str)],
     check_doc_nested_sdt: bool,
 ) -> Vec<LintIssue> {
+    record_doc_xml_scan();
+    let (doc_has_fn_pr, doc_has_en_pr) = scan_note_pr_presence(doc_xml);
+    let doc_nested_sdts = if check_doc_nested_sdt {
+        record_doc_xml_scan();
+        find_nested_sdts_in_xml(doc_xml)
+    } else {
+        Vec::new()
+    };
+    lint_word_windows_refusal_parts_inner(
+        package_parts,
+        doc_has_fn_pr,
+        doc_has_en_pr,
+        settings_xml,
+        numbering_xml,
+        custom_xml,
+        extra_story_parts,
+        check_doc_nested_sdt.then_some(&doc_nested_sdts),
+    )
+}
+
+/// Same as [`lint_word_windows_refusal_parts`], reusing `<w:footnotePr>`, `<w:endnotePr>`,
+/// and nested `<w:sdt>` results from a pre-built [`LintXmlScan`] without re-scanning `doc_xml`.
+#[allow(clippy::too_many_arguments)]
+pub fn lint_word_windows_refusal_parts_with_scan(
+    package_parts: &[String],
+    settings_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    custom_xml: Option<&str>,
+    extra_story_parts: &[(&str, &str)],
+    check_doc_nested_sdt: bool,
+    scan: &LintXmlScan,
+) -> Vec<LintIssue> {
+    lint_word_windows_refusal_parts_inner(
+        package_parts,
+        scan.has_footnote_pr,
+        scan.has_endnote_pr,
+        settings_xml,
+        numbering_xml,
+        custom_xml,
+        extra_story_parts,
+        check_doc_nested_sdt.then_some(&scan.nested_sdts),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lint_word_windows_refusal_parts_inner(
+    package_parts: &[String],
+    doc_has_fn_pr: bool,
+    doc_has_en_pr: bool,
+    settings_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    custom_xml: Option<&str>,
+    extra_story_parts: &[(&str, &str)],
+    doc_nested_sdts: Option<&[(Option<usize>, String)]>,
+) -> Vec<LintIssue> {
     let mut issues = Vec::new();
 
     let has_footnotes_part = package_parts.iter().any(|p| p == "word/footnotes.xml");
     let has_endnotes_part = package_parts.iter().any(|p| p == "word/endnotes.xml");
 
-    for (part_name, xml) in std::iter::once(("word/document.xml", doc_xml))
-        .chain(settings_xml.map(|s| ("word/settings.xml", s)))
-    {
-        let (has_fn_pr, has_en_pr) = scan_note_pr_presence(xml);
+    let mut push_note_pr = |part_name: &str, has_fn_pr: bool, has_en_pr: bool| {
         if has_fn_pr && !has_footnotes_part {
             issues.push(LintIssue {
                 code: "WIN_MISSING_NOTES_PART".to_string(),
@@ -1630,6 +3916,12 @@ pub fn lint_word_windows_refusal_parts(
                 snippet: "<w:endnotePr>".to_string(),
             });
         }
+    };
+
+    push_note_pr("word/document.xml", doc_has_fn_pr, doc_has_en_pr);
+    if let Some(sxml) = settings_xml {
+        let (has_fn_pr, has_en_pr) = scan_note_pr_presence(sxml);
+        push_note_pr("word/settings.xml", has_fn_pr, has_en_pr);
     }
 
     if let (Some(cxml), Some(nxml)) = (custom_xml, numbering_xml) {
@@ -1649,11 +3941,19 @@ pub fn lint_word_windows_refusal_parts(
         }
     }
 
-    let doc_iter = check_doc_nested_sdt.then_some(("word/document.xml", doc_xml));
-    for (part_name, xml) in doc_iter
-        .into_iter()
-        .chain(extra_story_parts.iter().copied())
-    {
+    if let Some(hits) = doc_nested_sdts {
+        for (para_idx, snippet) in hits {
+            issues.push(LintIssue {
+                code: "WIN_NESTED_SDT".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: *para_idx,
+                message: "word/document.xml: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)".to_string(),
+                snippet: snippet.clone(),
+            });
+        }
+    }
+
+    for &(part_name, xml) in extra_story_parts {
         for (para_idx, snippet) in find_nested_sdts_in_xml(xml) {
             issues.push(LintIssue {
                 code: "WIN_NESTED_SDT".to_string(),
@@ -1761,6 +4061,7 @@ pub fn detect_mojibake_font(name: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone)]
 struct MojibakeAccum {
     suggested: &'static str,
     occurrences: usize,
@@ -1768,11 +4069,11 @@ struct MojibakeAccum {
     first_snippet: String,
 }
 
-fn finalize_mojibake_issues(
+fn finalize_mojibake_issues_ref(
     part_name: &str,
-    acc: BTreeMap<String, MojibakeAccum>,
+    acc: &BTreeMap<String, MojibakeAccum>,
 ) -> Vec<LintIssue> {
-    acc.into_iter()
+    acc.iter()
         .map(|(garbled, data)| LintIssue {
             code: "FONT_MOJIBAKE".to_string(),
             severity: LintSeverity::Warning,
@@ -1781,15 +4082,27 @@ fn finalize_mojibake_issues(
                 "{part_name}: mojibake font '{garbled}' ({} occurrence(s)) likely garbled from '{}'; fix with `wordx format text <file> --replace-font \"{garbled}={}\"`",
                 data.occurrences, data.suggested, data.suggested
             ),
-            snippet: data.first_snippet,
+            snippet: data.first_snippet.clone(),
         })
         .collect()
+}
+
+fn finalize_mojibake_issues(
+    part_name: &str,
+    acc: BTreeMap<String, MojibakeAccum>,
+) -> Vec<LintIssue> {
+    finalize_mojibake_issues_ref(part_name, &acc)
 }
 
 /// Scans `w:rFonts` (`w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs`) attributes in an OOXML
 /// part and emits one `FONT_MOJIBAKE` warning per distinct garbled font with occurrence
 /// count and suggested replacement.
 pub fn lint_mojibake_rfonts_in_xml(part_name: &str, xml: &str, is_doc: bool) -> Vec<LintIssue> {
+    if is_doc {
+        record_doc_xml_scan();
+    } else {
+        record_styles_xml_scan();
+    }
     if !xml.contains("rFonts") {
         return Vec::new();
     }
@@ -1950,28 +4263,12 @@ pub fn lint_mojibake_font_table_xml(part_name: &str, ft_xml: &str) -> Vec<LintIs
     finalize_mojibake_issues(part_name, acc)
 }
 
-/// Checks `word/fontTable.xml` embedded font integrity (`FONT001`) and UTF-8-as-GBK
-/// mojibake font declarations (`FONT_MOJIBAKE`) across all profiles, plus unembedded
-/// non-standard font usage (`FONT002`) under `LintProfile::Submission`.
-pub fn lint_font_table_parts(
+fn lint_font_table_from_report(
+    rep: &crate::format::FontTableAuditReport,
     font_table_xml: Option<&str>,
-    font_table_rels_xml: Option<&str>,
-    doc_xml: &str,
-    styles_xml: Option<&str>,
-    package_parts: &[String],
     profile: LintProfile,
 ) -> Vec<LintIssue> {
     let mut issues = Vec::new();
-    let Ok(rep) = crate::format::audit_font_table(
-        font_table_xml,
-        font_table_rels_xml,
-        doc_xml,
-        styles_xml,
-        package_parts,
-    ) else {
-        return issues;
-    };
-
     for entry in &rep.declared_fonts {
         for emb in &entry.embeds {
             if emb.path_escape || !emb.present_in_package {
@@ -2011,6 +4308,52 @@ pub fn lint_font_table_parts(
     issues
 }
 
+/// Checks `word/fontTable.xml` embedded font integrity (`FONT001`) and UTF-8-as-GBK
+/// mojibake font declarations (`FONT_MOJIBAKE`) across all profiles, plus unembedded
+/// non-standard font usage (`FONT002`) under `LintProfile::Submission`.
+pub fn lint_font_table_parts(
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    package_parts: &[String],
+    profile: LintProfile,
+) -> Vec<LintIssue> {
+    let Ok(rep) = crate::format::audit_font_table(
+        font_table_xml,
+        font_table_rels_xml,
+        doc_xml,
+        styles_xml,
+        package_parts,
+    ) else {
+        return Vec::new();
+    };
+    lint_font_table_from_report(&rep, font_table_xml, profile)
+}
+
+/// Same as [`lint_font_table_parts`], reusing pre-scanned `w:rFonts` sets from
+/// [`LintXmlScan`] and [`StylesLintCache`] without re-parsing `word/document.xml`
+/// or `word/styles.xml`.
+pub fn lint_font_table_parts_with_scan(
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    styles: &StylesLintCache,
+    scan: &LintXmlScan,
+    package_parts: &[String],
+    profile: LintProfile,
+) -> Vec<LintIssue> {
+    let Ok(rep) = crate::format::audit_font_table_with_used_rfonts(
+        font_table_xml,
+        font_table_rels_xml,
+        &scan.doc_used_rfonts,
+        &styles.used_rfonts,
+        package_parts,
+    ) else {
+        return Vec::new();
+    };
+    lint_font_table_from_report(&rep, font_table_xml, profile)
+}
+
 #[derive(Default)]
 struct StylePaginationNode {
     name: Option<String>,
@@ -2027,7 +4370,7 @@ struct StylesPaginationInfo {
     styles: BTreeMap<String, StylePaginationNode>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InlineParaPagination {
     outline_lvl: Option<u8>,
     keep_next: Option<bool>,
@@ -2044,7 +4387,9 @@ fn parse_w_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     true
 }
 
+#[cfg(test)]
 fn parse_styles_pagination_info(styles_xml: &str) -> StylesPaginationInfo {
+    record_styles_xml_scan();
     let mut info = StylesPaginationInfo::default();
     let mut reader = Reader::from_str(styles_xml);
     reader.config_mut().trim_text(false);
@@ -2203,7 +4548,9 @@ fn parse_styles_pagination_info(styles_xml: &str) -> StylesPaginationInfo {
     info
 }
 
+#[cfg(test)]
 fn scan_inline_para_pagination(para_xml: &str) -> InlineParaPagination {
+    record_inline_para_ppr_scan();
     let mut inline = InlineParaPagination::default();
     if !para_xml.contains("<w:pPr") {
         return inline;
@@ -2407,21 +4754,17 @@ impl StylesPaginationInfo {
     }
 }
 
-fn check_pagination_rules(
-    xml: &str,
-    styles_xml: Option<&str>,
+fn check_pagination_rules_with_scan(
     index: &DocumentIndex,
+    styles_info: &StylesPaginationInfo,
+    inline_pagination: &[InlineParaPagination],
     issues: &mut Vec<LintIssue>,
 ) {
-    let styles_info = styles_xml
-        .map(parse_styles_pagination_info)
-        .unwrap_or_default();
-
+    let default_inline = InlineParaPagination::default();
     for p in &index.paragraphs {
-        let p_xml = p.span.slice(xml);
-        let inline = scan_inline_para_pagination(p_xml);
+        let inline = inline_pagination.get(p.index).unwrap_or(&default_inline);
         let (is_heading, effective_keep_next, effective_widow_control) =
-            styles_info.resolve_para_pagination(p.style.as_deref(), &inline);
+            styles_info.resolve_para_pagination(p.style.as_deref(), inline);
         let text = p.final_text.trim();
 
         if !text.is_empty() && is_heading && !effective_keep_next {
@@ -2457,16 +4800,15 @@ struct DeclaredAcronym {
     para_idx: usize,
 }
 
-fn check_academic_nomenclature_rules(
+fn check_academic_nomenclature_rules_with_scan(
     xml: &str,
-    styles_xml: Option<&str>,
     index: &DocumentIndex,
+    styles_info: &StylesPaginationInfo,
+    inline_pagination: &[InlineParaPagination],
     issues: &mut Vec<LintIssue>,
 ) {
-    let styles_info = styles_xml
-        .map(parse_styles_pagination_info)
-        .unwrap_or_default();
     let bib_field_paras = collect_bibliography_field_para_indices(index);
+    let default_inline = InlineParaPagination::default();
 
     let mut declared_acronyms: Vec<DeclaredAcronym> = Vec::new();
     let mut seen_acrs: BTreeSet<String> = BTreeSet::new();
@@ -2487,14 +4829,10 @@ fn check_academic_nomenclature_rules(
             continue;
         }
 
-        let inline = if p_xml.contains("<w:pPr") {
-            scan_inline_para_pagination(p_xml)
-        } else {
-            InlineParaPagination::default()
-        };
-        let heading_level = styles_info.resolve_heading_level(p.style.as_deref(), &inline);
+        let inline = inline_pagination.get(p.index).unwrap_or(&default_inline);
+        let heading_level = styles_info.resolve_heading_level(p.style.as_deref(), inline);
         let is_heading_style =
-            heading_level.is_some() || has_heading_style_name(p.style.as_deref(), &styles_info);
+            heading_level.is_some() || has_heading_style_name(p.style.as_deref(), styles_info);
 
         if !p.in_table && !p.in_textbox {
             if is_references_heading_para(text, is_heading_style) {
@@ -2518,7 +4856,7 @@ fn check_academic_nomenclature_rules(
 
         if in_references_section
             || bib_field_paras.contains(&p.index)
-            || is_reference_or_bibliography_style_para(p, &styles_info)
+            || is_reference_or_bibliography_style_para(p, styles_info)
             || is_standalone_reference_entry(text, p_xml)
         {
             continue;
@@ -2552,7 +4890,7 @@ fn check_academic_nomenclature_rules(
             }
         }
 
-        if is_heading_or_caption_para(p, p_xml, text, &styles_info) || is_keywords_para(text) {
+        if is_heading_or_caption_para(p, inline, text, styles_info) || is_keywords_para(text) {
             continue;
         }
 
@@ -2767,16 +5105,11 @@ fn is_keywords_para(trimmed: &str) -> bool {
 
 fn is_heading_or_caption_para(
     p: &wordx_span::ParagraphSpan,
-    p_xml: &str,
+    inline: &InlineParaPagination,
     trimmed_text: &str,
     styles_info: &StylesPaginationInfo,
 ) -> bool {
-    let inline = if p_xml.contains("<w:pPr") {
-        scan_inline_para_pagination(p_xml)
-    } else {
-        InlineParaPagination::default()
-    };
-    let (is_heading_pag, _, _) = styles_info.resolve_para_pagination(p.style.as_deref(), &inline);
+    let (is_heading_pag, _, _) = styles_info.resolve_para_pagination(p.style.as_deref(), inline);
     if is_heading_pag {
         return true;
     }
@@ -3883,7 +6216,9 @@ struct PendingTableScan {
     first_para_idx: Option<usize>,
 }
 
+#[cfg(test)]
 fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
+    record_styles_xml_scan();
     let mut out = BTreeSet::new();
     let mut reader = Reader::from_str(styles_xml);
     let mut cur_table_id: Option<String> = None;
@@ -4062,541 +6397,24 @@ fn apply_scan_leaf_props(
     }
 }
 
-fn check_format_numbering_and_layout_rules(
+fn check_format_numbering_and_layout_rules_with_scan(
     xml: &str,
-    styles_xml: Option<&str>,
     numbering_xml: Option<&str>,
     index: &DocumentIndex,
+    styles: &StylesLintCache,
+    scan: &LintXmlScan,
     issues: &mut Vec<LintIssue>,
 ) {
-    let styles_cat = styles_xml.and_then(|s| crate::styles::parse_styles_runtime_catalog(s).ok());
-    let bordered_tbl_styles = styles_xml
-        .map(parse_bordered_table_styles)
-        .unwrap_or_default();
+    let styles_cat = styles.runtime_catalog.as_ref();
     let numbering_map = numbering_xml.and_then(|n| crate::numbering::inspect_numbering_map(n).ok());
     let toc_field_paras = collect_toc_field_para_indices(index);
     let bib_field_paras = collect_bibliography_field_para_indices(index);
 
-    let mut para_scans: HashMap<usize, ScannedParaFmt> =
-        HashMap::with_capacity(index.paragraphs.len());
-    let mut any_active_line_pitch = false;
-    let mut linenum_issues: Vec<LintIssue> = Vec::new();
-    let mut fit_text_issues: Vec<LintIssue> = Vec::new();
+    let para_scans = &scan.para_scans;
+    let any_active_line_pitch = scan.any_active_line_pitch;
 
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
-    let mut fallback_depth = 0usize;
-    let mut next_para_idx = 0usize;
-    let mut p_stack: Vec<usize> = Vec::new();
-    let mut ppr_depth = 0usize;
-    let mut numpr_depth = 0usize;
-    let mut math_depth = 0usize;
-    let mut del_depth = 0usize;
-    let mut sect_depth = 0usize;
-    let mut cur_sect_has_linenum = false;
-    let mut pending_borderless_tables: Vec<(Option<usize>, String)> = Vec::new();
-    let mut pending_neg_anchors: Vec<(Option<usize>, i64, &'static str)> = Vec::new();
-
-    let mut tbl_stack: Vec<PendingTableScan> = Vec::new();
-    let mut tc_stack: Vec<PendingTcFitScan> = Vec::new();
-    let mut tbl_pr_depth = 0usize;
-    let mut tbl_borders_depth = 0usize;
-
-    let mut anchor_depth = 0usize;
-    let mut cur_anchor_axis: &'static str = "H";
-    let mut in_pos_offset = false;
-    let mut pos_offset_buf = String::new();
-
-    let mut cur_run: Option<ScannedRunFmt> = None;
-    let mut run_depth = 0usize;
-    let mut ppr_change_depth = 0usize;
-    let mut sect_pr_change_depth = 0usize;
-    let mut in_run_rpr = false;
-    let mut rpr_change_depth = 0usize;
-    let mut in_wt = false;
-    let mut in_instr = false;
-    let mut instr_buf = String::new();
-    let mut fld_stack: Vec<bool> = Vec::new(); // true => ADDIN ZOTERO_BIBL active after separate
-    let mut fld_wait_instr: Vec<bool> = Vec::new();
-
-    let is_grid_style = |st: &str| {
-        let low = st.trim().to_ascii_lowercase();
-        bordered_tbl_styles.contains(&low) || low.contains("grid") || low.contains("网格")
-    };
-
-    let flush_section = |linenum_active: bool,
-                         tables: &mut Vec<(Option<usize>, String)>,
-                         anchors: &mut Vec<(Option<usize>, i64, &'static str)>,
-                         out: &mut Vec<LintIssue>| {
-        if linenum_active {
-            for (p_idx, desc) in tables.drain(..) {
-                out.push(LintIssue {
-                    code: "LAY_LINENUM_SUPPRESSED".to_string(),
-                    severity: LintSeverity::Warning,
-                    para_idx: p_idx,
-                    message: format!(
-                        "active <w:lnNumType> with multi-paragraph {desc} may suppress or desynchronize margin line numbers"
-                    ),
-                    snippet: desc,
-                });
-            }
-            for (p_idx, offset, axis) in anchors.drain(..) {
-                out.push(LintIssue {
-                    code: "LAY_LINENUM_SUPPRESSED".to_string(),
-                    severity: LintSeverity::Warning,
-                    para_idx: p_idx,
-                    message: format!(
-                        "active <w:lnNumType> with floating <wp:anchor> negative {axis} offset (<wp:posOffset>{offset}</wp:posOffset>) encroaches on margin line numbers"
-                    ),
-                    snippet: format!("<wp:posOffset>{offset}</wp:posOffset>"),
-                });
-            }
-        } else {
-            tables.clear();
-            anchors.clear();
-        }
-    };
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:tbl" => {
-                        tbl_stack.push(PendingTableScan::default());
-                    }
-                    "w:tc" => {
-                        tc_stack.push(PendingTcFitScan::default());
-                    }
-                    "w:tcPr" if !tc_stack.is_empty() => {
-                        if let Some(tc) = tc_stack.last_mut() {
-                            tc.tc_pr_depth += 1;
-                        }
-                    }
-                    "w:tcPrChange" if tc_stack.last().is_some_and(|tc| tc.tc_pr_depth > 0) => {
-                        if let Some(tc) = tc_stack.last_mut() {
-                            tc.tc_pr_change_depth += 1;
-                        }
-                    }
-                    "w:tcFitText"
-                        if tc_stack.last().is_some_and(|tc| {
-                            tc.tc_pr_depth == 1 && tc.tc_pr_change_depth == 0
-                        }) =>
-                    {
-                        if parse_xml_on_off(e)
-                            && let Some(tc) = tc_stack.last_mut()
-                        {
-                            tc.has_tc_fit_text = true;
-                        }
-                    }
-                    "w:tblPr" if !tbl_stack.is_empty() && p_stack.is_empty() => {
-                        tbl_pr_depth += 1;
-                    }
-                    "w:tblBorders" if tbl_pr_depth > 0 => {
-                        tbl_borders_depth += 1;
-                        if let Some(t) = tbl_stack.last_mut() {
-                            t.tbl_borders_present = true;
-                        }
-                    }
-                    "w:p" => {
-                        let idx = next_para_idx;
-                        next_para_idx += 1;
-                        p_stack.push(idx);
-                        for t in &mut tbl_stack {
-                            t.para_count += 1;
-                            if t.first_para_idx.is_none() {
-                                t.first_para_idx = Some(idx);
-                            }
-                        }
-                        let mut info = ScannedParaFmt::default();
-                        if fld_stack.iter().any(|&active| active) {
-                            info.in_zotero_bibl_field = true;
-                        }
-                        para_scans.insert(idx, info);
-                    }
-                    "w:pPr" if !p_stack.is_empty() && ppr_change_depth == 0 => ppr_depth += 1,
-                    "w:pPrChange" if ppr_depth > 0 => ppr_change_depth += 1,
-                    "w:numPr" if ppr_depth == 1 && ppr_change_depth == 0 => numpr_depth += 1,
-                    "w:sectPr" => {
-                        if sect_depth == 0 {
-                            cur_sect_has_linenum = false;
-                        }
-                        sect_depth += 1;
-                    }
-                    "w:sectPrChange" if sect_depth > 0 => sect_pr_change_depth += 1,
-                    "w:lnNumType" if sect_depth == 1 && sect_pr_change_depth == 0 => {
-                        let count_zero =
-                            read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
-                        if !count_zero {
-                            cur_sect_has_linenum = true;
-                        }
-                    }
-                    "w:docGrid" if sect_depth == 1 && sect_pr_change_depth == 0 => {
-                        let is_default = read_xml_attr(e, "w:type")
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
-                        let has_pitch = read_xml_attr(e, "w:linePitch")
-                            .and_then(|v| v.trim().parse::<u64>().ok())
-                            .is_some_and(|p| p > 0);
-                        if !is_default && has_pitch {
-                            any_active_line_pitch = true;
-                        }
-                    }
-                    "w:fldSimple" => {
-                        if let Some(p_idx) = p_stack.last().copied() {
-                            if read_xml_attr(e, "w:instr")
-                                .is_some_and(|s| s.contains("ZOTERO_BIBL"))
-                            {
-                                if let Some(info) = para_scans.get_mut(&p_idx) {
-                                    info.in_zotero_bibl_field = true;
-                                }
-                            }
-                        }
-                    }
-                    "m:oMath" | "m:oMathPara" => math_depth += 1,
-                    "w:del" | "w:moveFrom" if ppr_depth == 0 => del_depth += 1,
-                    "w:r"
-                        if !p_stack.is_empty()
-                            && ppr_depth == 0
-                            && math_depth == 0
-                            && del_depth == 0 =>
-                    {
-                        if run_depth == 0 {
-                            cur_run = Some(ScannedRunFmt::default());
-                            in_run_rpr = false;
-                            rpr_change_depth = 0;
-                        }
-                        run_depth += 1;
-                    }
-                    "w:rPr" if cur_run.is_some() && run_depth == 1 && rpr_change_depth == 0 => {
-                        in_run_rpr = true;
-                    }
-                    "w:rPrChange" if in_run_rpr && run_depth == 1 => rpr_change_depth += 1,
-                    "w:t" if cur_run.is_some() => in_wt = true,
-                    "w:instrText" if !p_stack.is_empty() => {
-                        in_instr = true;
-                        instr_buf.clear();
-                    }
-                    "wp:anchor" => {
-                        anchor_depth += 1;
-                    }
-                    "wp:positionH" if anchor_depth > 0 => cur_anchor_axis = "H",
-                    "wp:positionV" if anchor_depth > 0 => cur_anchor_axis = "V",
-                    "wp:posOffset" if anchor_depth > 0 => {
-                        in_pos_offset = true;
-                        pos_offset_buf.clear();
-                    }
-                    _ => apply_scan_leaf_props(
-                        e,
-                        ppr_depth,
-                        ppr_change_depth,
-                        numpr_depth,
-                        in_run_rpr,
-                        rpr_change_depth,
-                        &p_stack,
-                        &mut para_scans,
-                        &mut cur_run,
-                    ),
-                }
-            }
-            Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 {
-                    continue;
-                }
-                let qn = e.name();
-                match qn.as_ref() {
-                    "w:p" => {
-                        let idx = next_para_idx;
-                        next_para_idx += 1;
-                        for t in &mut tbl_stack {
-                            t.para_count += 1;
-                            if t.first_para_idx.is_none() {
-                                t.first_para_idx = Some(idx);
-                            }
-                        }
-                    }
-                    "w:tblStyle" if tbl_pr_depth > 0 => {
-                        if let Some(t) = tbl_stack.last_mut() {
-                            t.tbl_style = read_xml_attr(e, "w:val");
-                        }
-                    }
-                    "w:tblBorders" if tbl_pr_depth > 0 => {
-                        if let Some(t) = tbl_stack.last_mut() {
-                            t.tbl_borders_present = true;
-                        }
-                    }
-                    "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH" | "w:insideV"
-                        if tbl_borders_depth > 0 =>
-                    {
-                        if let Some(v) = read_xml_attr(e, "w:val") {
-                            let low = v.trim().to_ascii_lowercase();
-                            if !low.is_empty() && low != "none" && low != "nil" {
-                                if let Some(t) = tbl_stack.last_mut() {
-                                    t.any_real_border = true;
-                                }
-                            }
-                        }
-                    }
-                    "w:lnNumType" if sect_depth == 1 && sect_pr_change_depth == 0 => {
-                        let count_zero =
-                            read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
-                        if !count_zero {
-                            cur_sect_has_linenum = true;
-                        }
-                    }
-                    "w:docGrid" if sect_depth == 1 && sect_pr_change_depth == 0 => {
-                        let is_default = read_xml_attr(e, "w:type")
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
-                        let has_pitch = read_xml_attr(e, "w:linePitch")
-                            .and_then(|v| v.trim().parse::<u64>().ok())
-                            .is_some_and(|p| p > 0);
-                        if !is_default && has_pitch {
-                            any_active_line_pitch = true;
-                        }
-                    }
-                    "w:fldChar" => {
-                        if let Some(kind) = read_xml_attr(e, "w:fldCharType") {
-                            match kind.as_str() {
-                                "begin" => {
-                                    fld_stack.push(false);
-                                    fld_wait_instr.push(true);
-                                }
-                                "separate" => {
-                                    if let Some(w) = fld_wait_instr.last_mut() {
-                                        *w = false;
-                                    }
-                                    if fld_stack.last().copied() == Some(true) {
-                                        if let Some(&p_idx) = p_stack.last() {
-                                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                                info.in_zotero_bibl_field = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                "end" => {
-                                    fld_stack.pop();
-                                    fld_wait_instr.pop();
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    "w:tcFitText"
-                        if tc_stack.last().is_some_and(|tc| {
-                            tc.tc_pr_depth == 1 && tc.tc_pr_change_depth == 0
-                        }) =>
-                    {
-                        if parse_xml_on_off(e)
-                            && let Some(tc) = tc_stack.last_mut()
-                        {
-                            tc.has_tc_fit_text = true;
-                        }
-                    }
-                    _ => apply_scan_leaf_props(
-                        e,
-                        ppr_depth,
-                        ppr_change_depth,
-                        numpr_depth,
-                        in_run_rpr,
-                        rpr_change_depth,
-                        &p_stack,
-                        &mut para_scans,
-                        &mut cur_run,
-                    ),
-                }
-            }
-            Ok(Event::Text(ref e)) if fallback_depth == 0 => {
-                let t = e.xml10_content();
-                if in_wt {
-                    if let Some(r) = cur_run.as_mut() {
-                        r.text.push_str(&t);
-                    }
-                } else if in_instr {
-                    instr_buf.push_str(&t);
-                } else if in_pos_offset {
-                    pos_offset_buf.push_str(&t);
-                }
-            }
-            Ok(Event::GeneralRef(ref e)) if fallback_depth == 0 => {
-                if let Ok(t) = wordx_span::decode_general_ref(e) {
-                    if in_wt {
-                        if let Some(r) = cur_run.as_mut() {
-                            r.text.push_str(&t);
-                        }
-                    } else if in_instr {
-                        instr_buf.push_str(&t);
-                    } else if in_pos_offset {
-                        pos_offset_buf.push_str(&t);
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:tblBorders" => tbl_borders_depth = tbl_borders_depth.saturating_sub(1),
-                    "w:tblPr" if tbl_pr_depth > 0 && p_stack.is_empty() => {
-                        tbl_pr_depth = tbl_pr_depth.saturating_sub(1);
-                    }
-                    "w:tcPrChange"
-                        if tc_stack.last().is_some_and(|tc| tc.tc_pr_change_depth > 0) =>
-                    {
-                        if let Some(tc) = tc_stack.last_mut() {
-                            tc.tc_pr_change_depth = tc.tc_pr_change_depth.saturating_sub(1);
-                        }
-                    }
-                    "w:tcPr" if tc_stack.last().is_some_and(|tc| tc.tc_pr_depth > 0) => {
-                        if let Some(tc) = tc_stack.last_mut() {
-                            tc.tc_pr_depth = tc.tc_pr_depth.saturating_sub(1);
-                        }
-                    }
-                    "w:tc" => {
-                        if let Some(tc) = tc_stack.pop()
-                            && tc.has_tc_fit_text
-                            && let Some(p_idx) = tc.first_cjk_para_idx
-                        {
-                            fit_text_issues.push(LintIssue {
-                                code: "CJK_TABLE_FIT_TEXT".to_string(),
-                                severity: LintSeverity::Warning,
-                                para_idx: Some(p_idx),
-                                message: "table cell contains <w:tcFitText/> alongside CJK text, causing character squishing/overlap; clear with `wordx table props --fit-text false` (and `wordx format text --clear-char-spacing` if character spacing/scaling persists)".to_string(),
-                                snippet: tc.first_cjk_snippet,
-                            });
-                        }
-                    }
-                    "w:tbl" => {
-                        if let Some(t) = tbl_stack.pop() {
-                            let borderless = if t.tbl_borders_present {
-                                !t.any_real_border
-                            } else {
-                                !t.tbl_style.as_deref().is_some_and(&is_grid_style)
-                            };
-                            if borderless && t.para_count >= 2 {
-                                pending_borderless_tables.push((
-                                    t.first_para_idx,
-                                    format!(
-                                        "borderless layout table ({} paragraphs)",
-                                        t.para_count
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    "w:sectPrChange" if sect_depth > 0 => {
-                        sect_pr_change_depth = sect_pr_change_depth.saturating_sub(1);
-                    }
-                    "w:sectPr" => {
-                        sect_depth = sect_depth.saturating_sub(1);
-                        if sect_depth == 0 {
-                            flush_section(
-                                cur_sect_has_linenum,
-                                &mut pending_borderless_tables,
-                                &mut pending_neg_anchors,
-                                &mut linenum_issues,
-                            );
-                            cur_sect_has_linenum = false;
-                        }
-                    }
-                    "wp:posOffset" if in_pos_offset => {
-                        in_pos_offset = false;
-                        if let Ok(val) = pos_offset_buf.trim().parse::<i64>() {
-                            if val < 0 {
-                                pending_neg_anchors.push((
-                                    p_stack.last().copied(),
-                                    val,
-                                    cur_anchor_axis,
-                                ));
-                            }
-                        }
-                        pos_offset_buf.clear();
-                    }
-                    "wp:anchor" => anchor_depth = anchor_depth.saturating_sub(1),
-                    "w:instrText" if in_instr => {
-                        in_instr = false;
-                        if instr_buf.contains("ZOTERO_BIBL")
-                            && fld_wait_instr.last().copied() == Some(true)
-                        {
-                            if let Some(flag) = fld_stack.last_mut() {
-                                *flag = true;
-                            }
-                        }
-                        instr_buf.clear();
-                    }
-                    "w:t" => in_wt = false,
-                    "w:rPrChange" if in_run_rpr && run_depth == 1 => {
-                        rpr_change_depth = rpr_change_depth.saturating_sub(1);
-                    }
-                    "w:rPr" if cur_run.is_some() && run_depth == 1 && rpr_change_depth == 0 => {
-                        in_run_rpr = false;
-                    }
-                    "w:r"
-                        if !p_stack.is_empty()
-                            && ppr_depth == 0
-                            && math_depth == 0
-                            && del_depth == 0
-                            && run_depth > 0 =>
-                    {
-                        run_depth -= 1;
-                        if run_depth == 0 {
-                            if let Some(r) = cur_run.take() {
-                                if r.text.chars().any(is_cjk_char)
-                                    && let Some(tc) = tc_stack.last_mut()
-                                    && tc.first_cjk_para_idx.is_none()
-                                {
-                                    tc.first_cjk_para_idx = p_stack.last().copied();
-                                    tc.first_cjk_snippet =
-                                        r.text.trim().chars().take(100).collect();
-                                }
-                                if let Some(&p_idx) = p_stack.last()
-                                    && let Some(info) = para_scans.get_mut(&p_idx)
-                                {
-                                    info.runs.push(r);
-                                }
-                            }
-                            in_run_rpr = false;
-                            rpr_change_depth = 0;
-                            in_wt = false;
-                        }
-                    }
-                    "w:del" | "w:moveFrom" if ppr_depth == 0 => {
-                        del_depth = del_depth.saturating_sub(1);
-                    }
-                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                    "w:numPr" if ppr_change_depth == 0 => {
-                        numpr_depth = numpr_depth.saturating_sub(1);
-                    }
-                    "w:pPrChange" if ppr_depth > 0 => {
-                        ppr_change_depth = ppr_change_depth.saturating_sub(1);
-                    }
-                    "w:pPr" if !p_stack.is_empty() && ppr_change_depth == 0 => {
-                        ppr_depth = ppr_depth.saturating_sub(1);
-                    }
-                    "w:p" => {
-                        p_stack.pop();
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    issues.extend(linenum_issues);
-    issues.extend(fit_text_issues);
+    issues.extend(scan.linenum_issues.iter().cloned());
+    issues.extend(scan.fit_text_issues.iter().cloned());
 
     let re_caps = hidden_caps_unit_panel_regex();
     let mut first_heading_num_by_lvl: BTreeMap<u8, (usize, u64)> = BTreeMap::new();
@@ -5012,10 +6830,8 @@ fn check_format_numbering_and_layout_rules(
 
     // 6. TOC_STYLE_DRIFT: when document contains a TOC field and styles.xml defines TOC 1..3,
     // verify right-aligned dot-leader <w:tabs> and portable (non-OS-specific) fonts.
-    if let Some(sxml) = styles_xml {
-        if has_toc_field(index) {
-            audit_toc_styles(sxml, issues);
-        }
+    if styles.has_styles_xml && has_toc_field(index) {
+        audit_toc_styles_with_catalog(&styles.toc_catalog, issues);
     }
 }
 
@@ -5105,7 +6921,9 @@ struct TocStylesCatalog {
     styles: BTreeMap<String, TocStyleNode>,
 }
 
+#[cfg(test)]
 fn parse_toc_styles_catalog(styles_xml: &str) -> TocStylesCatalog {
+    record_styles_xml_scan();
     let mut cat = TocStylesCatalog::default();
     let mut reader = Reader::from_str(styles_xml);
     reader.config_mut().trim_text(false);
@@ -5298,9 +7116,7 @@ fn parse_toc_styles_catalog(styles_xml: &str) -> TocStylesCatalog {
     cat
 }
 
-fn audit_toc_styles(styles_xml: &str, issues: &mut Vec<LintIssue>) {
-    let cat = parse_toc_styles_catalog(styles_xml);
-
+fn audit_toc_styles_with_catalog(cat: &TocStylesCatalog, issues: &mut Vec<LintIssue>) {
     for (sid, node) in &cat.styles {
         if !is_toc_1_to_3_style(sid, node.name.as_deref()) {
             continue;
@@ -7270,5 +9086,306 @@ mod tests {
             .collect();
         assert_eq!(degraded.len(), 1, "{iq:?}");
         assert_eq!(degraded[0].para_idx, Some(0));
+    }
+
+    #[test]
+    fn consolidated_lint_scan_and_styles_cache_match_standalone_parsers_across_all_profiles() {
+        let styles_xml = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<w:docDefaults>"#,
+            r#"<w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"/><w:sz w:val="24"/></w:rPr></w:rPrDefault>"#,
+            r#"<w:pPrDefault><w:pPr><w:widowControl/></w:pPr></w:pPrDefault>"#,
+            r#"</w:docDefaults>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:sz w:val="32"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/></w:tblBorders></w:tblPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="MojibakeStyle"><w:name w:val="Mojibake"/><w:rPr><w:rFonts w:eastAsia="ËÎÌå"/></w:rPr></w:style>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="w14"><w:style w:type="paragraph" w:styleId="ChoiceStyle"><w:name w:val="Choice"/></w:style></mc:Choice><mc:Fallback><w:style w:type="paragraph" w:styleId="FallbackDecoy"><w:name w:val="FallbackDecoy"/><w:rPr><w:rFonts w:ascii="DecoyFallbackFont"/></w:rPr></w:style></mc:Fallback></mc:AlternateContent>"#,
+            r#"</w:styles>"#,
+        );
+
+        let doc_xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<w:body>"#,
+            // p0: Heading1 with pPrChange decoy
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pPrChange w:id="1" w:author="A"><w:pPr><w:pageBreakBefore/><w:keepNext w:val="0"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>1. Introduction</w:t></w:r></w:p>"#,
+            // p1: W001 spacing + visible OS-specific font + empty-run decoy font + rPrChange decoy + mojibake font + mc:Fallback decoys
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="ËÎÌå"/><w:rPrChange w:id="2" w:author="A"><w:rPr><w:rFonts w:ascii="OldTrackedFont"/></w:rPr></w:rPrChange></w:rPr><w:t>Hello</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="EmptyRunOnlyFont"/></w:rPr></w:r><w:r><w:t>world</w:t></w:r><mc:AlternateContent><mc:Fallback><w:r><w:rPr><w:rFonts w:ascii="FallbackOnlyFont"/><w:vertAlign w:val="superscript"/></w:rPr><w:fldChar w:fldCharType="begin" w:dirty="true"/><w:t>99</w:t></w:r><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p><w:r><w:t>fallback sdt</w:t></w:r></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt></mc:Fallback></mc:AlternateContent></w:p>"#,
+            // p2: dirty fldChar and fldSimple + superscripts (naked citation + leak + balanced field)
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText> REF _Ref1 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:fldSimple w:instr=" PAGE " w:dirty="1"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t>See prior work</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> and also</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>3 and</w:t></w:r></w:p>"#,
+            // p3: nested w:sdt
+            r#"<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p><w:r><w:t>Nested SDT body</w:t></w:r></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt>"#,
+            // p4: paragraph-level sectPr (section break 1) with sectPrChange decoy
+            r#"<w:p><w:pPr><w:keepLines/><w:sectPr><w:pgNumType w:start="1"/><w:sectPrChange w:id="3" w:author="A"><w:sectPr><w:pgNumType w:start="9"/></w:sectPr></w:sectPrChange></w:sectPr></w:pPr><w:r><w:t>Section break paragraph</w:t></w:r></w:p>"#,
+            // Table using TableGrid style
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr><w:tr><w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            // Body-level sectPr with docGrid, footnotePr, endnotePr, and restarted page numbering
+            r#"<w:sectPr><w:pgNumType w:start="1"/><w:docGrid w:type="lines" w:linePitch="312"/><w:footnotePr><w:numFmt w:val="decimal"/></w:footnotePr><w:endnotePr><w:numFmt w:val="lowerRoman"/></w:endnotePr></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let font_table_xml = r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:font w:name="Times New Roman"/></w:fonts>"#;
+        let settings_xml = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/></w:settings>"#;
+        let pkg_parts = vec![
+            "word/document.xml".to_string(),
+            "word/styles.xml".to_string(),
+            "word/settings.xml".to_string(),
+            "word/fontTable.xml".to_string(),
+        ];
+
+        let idx = DocumentIndex::parse(doc_xml).unwrap();
+        let styles_cache = StylesLintCache::parse(Some(styles_xml));
+
+        // 1. Verify StylesLintCache matches every standalone styles parser.
+        let standalone_pag = parse_styles_pagination_info(styles_xml);
+        assert_eq!(
+            styles_cache.pagination.default_keep_next,
+            standalone_pag.default_keep_next
+        );
+        assert_eq!(
+            styles_cache.pagination.default_widow_control,
+            standalone_pag.default_widow_control
+        );
+        assert_eq!(
+            styles_cache.pagination.styles.len(),
+            standalone_pag.styles.len()
+        );
+        for (id, node) in &standalone_pag.styles {
+            let cached = styles_cache
+                .pagination
+                .styles
+                .get(id)
+                .expect("cached pagination style should exist");
+            assert_eq!(cached.name, node.name);
+            assert_eq!(cached.based_on, node.based_on);
+            assert_eq!(cached.outline_lvl, node.outline_lvl);
+            assert_eq!(cached.keep_next, node.keep_next);
+            assert_eq!(cached.widow_control, node.widow_control);
+        }
+        assert_eq!(
+            styles_cache.bordered_table_styles,
+            parse_bordered_table_styles(styles_xml)
+        );
+        let standalone_toc = parse_toc_styles_catalog(styles_xml);
+        assert_eq!(
+            styles_cache.toc_catalog.default_ascii,
+            standalone_toc.default_ascii
+        );
+        assert_eq!(
+            styles_cache.toc_catalog.default_hansi,
+            standalone_toc.default_hansi
+        );
+        assert_eq!(
+            styles_cache.toc_catalog.default_east_asia,
+            standalone_toc.default_east_asia
+        );
+        assert_eq!(
+            styles_cache.toc_catalog.default_cs,
+            standalone_toc.default_cs
+        );
+        assert!(
+            !styles_cache
+                .toc_catalog
+                .styles
+                .contains_key("FallbackDecoy")
+        );
+        assert_eq!(
+            styles_cache.toc_catalog.styles.len(),
+            standalone_toc.styles.len() - 1
+        );
+        for (id, node) in &styles_cache.toc_catalog.styles {
+            let standalone = standalone_toc
+                .styles
+                .get(id)
+                .expect("active toc style should exist in standalone");
+            assert_eq!(node.name, standalone.name);
+            assert_eq!(node.based_on, standalone.based_on);
+            assert_eq!(node.font_ascii, standalone.font_ascii);
+            assert_eq!(node.font_hansi, standalone.font_hansi);
+            assert_eq!(node.font_east_asia, standalone.font_east_asia);
+            assert_eq!(
+                node.has_right_dot_leader_tab,
+                standalone.has_right_dot_leader_tab
+            );
+            assert_eq!(node.clears_tabs, standalone.clears_tabs);
+        }
+
+        let issue_tuples =
+            |v: &[LintIssue]| -> Vec<(String, LintSeverity, Option<usize>, String, String)> {
+                v.iter()
+                    .map(|i| {
+                        (
+                            i.code.clone(),
+                            i.severity,
+                            i.para_idx,
+                            i.message.clone(),
+                            i.snippet.clone(),
+                        )
+                    })
+                    .collect()
+            };
+
+        // 2. Verify parity across all four lint profiles and check exact scan counts.
+        for profile in [
+            LintProfile::General,
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            reset_lint_scan_counters();
+            let cache = StylesLintCache::parse(Some(styles_xml));
+            let scan = LintXmlScan::scan(doc_xml, &idx, &cache, profile);
+
+            let consolidated_doc = lint_document_with_scan(
+                doc_xml,
+                None,
+                Some(settings_xml),
+                &idx,
+                &cache,
+                &scan,
+                profile,
+            );
+            let consolidated_refusal = lint_word_windows_refusal_parts_with_scan(
+                &pkg_parts,
+                Some(settings_xml),
+                None,
+                None,
+                &[],
+                true,
+                &scan,
+            );
+            let consolidated_fonts = lint_font_table_parts_with_scan(
+                Some(font_table_xml),
+                None,
+                &cache,
+                &scan,
+                &pkg_parts,
+                profile,
+            );
+            let counts = lint_scan_counters();
+            assert_eq!(
+                counts.doc_xml_scans, 1,
+                "profile={profile:?} expected 1 doc_xml scan, got {counts:?}"
+            );
+            assert_eq!(
+                counts.styles_xml_scans, 1,
+                "profile={profile:?} expected 1 styles_xml scan, got {counts:?}"
+            );
+            assert_eq!(
+                counts.inline_para_ppr_scans, 0,
+                "profile={profile:?} expected 0 inline para pPr scans, got {counts:?}"
+            );
+
+            // Compare inline para pagination for every paragraph against standalone parser.
+            for p in &idx.paragraphs {
+                let standalone_inline = scan_inline_para_pagination(p.span.slice(doc_xml));
+                let cached_inline = scan
+                    .inline_para_pagination
+                    .get(p.index)
+                    .cloned()
+                    .unwrap_or_default();
+                assert_eq!(cached_inline.keep_next, standalone_inline.keep_next);
+                assert_eq!(cached_inline.widow_control, standalone_inline.widow_control);
+                assert_eq!(cached_inline.outline_lvl, standalone_inline.outline_lvl);
+            }
+
+            // Academic / Nature / Submission profile-specific scan fields.
+            if matches!(
+                profile,
+                LintProfile::Academic | LintProfile::Nature | LintProfile::Submission
+            ) {
+                // Compare dirty fields helper against standalone check_dirty_fields_on_open.
+                let mut standalone_dirty = Vec::new();
+                check_dirty_fields_on_open(doc_xml, &mut standalone_dirty);
+                let mut scan_dirty = Vec::new();
+                emit_dirty_fields_on_open(
+                    scan.dirty_field_count,
+                    scan.first_dirty_para,
+                    &scan.first_dirty_snippet,
+                    &mut scan_dirty,
+                );
+                assert_eq!(
+                    issue_tuples(&scan_dirty),
+                    issue_tuples(&standalone_dirty),
+                    "dirty field parity for {profile:?}"
+                );
+
+                // Compare section page numbering audit against standalone wrapper.
+                let standalone_sections =
+                    crate::layout::audit_section_page_numbering(doc_xml).unwrap();
+                let scan_sections = crate::layout::audit_section_page_numbering_with_slots(
+                    doc_xml,
+                    &scan.body_section_slots,
+                )
+                .unwrap();
+                assert_eq!(
+                    scan_sections, standalone_sections,
+                    "section audit parity for {profile:?}"
+                );
+
+                // Compare superscript findings against standalone XML scanner.
+                let standalone_sup = wordx_cite::scan_superscript_findings_in_part(
+                    "word/document.xml",
+                    doc_xml,
+                    &idx,
+                );
+                let scan_sup = evaluate_superscript_findings_from_runs(
+                    "word/document.xml",
+                    doc_xml,
+                    &idx,
+                    &scan.sup_paragraphs,
+                );
+                assert_eq!(
+                    scan_sup, standalone_sup,
+                    "superscript parity for {profile:?}"
+                );
+            }
+
+            // Compare refusal parts & font table parts against standalone wrappers.
+            let standalone_refusal = lint_word_windows_refusal_parts(
+                &pkg_parts,
+                doc_xml,
+                Some(settings_xml),
+                None,
+                None,
+                &[],
+                true,
+            );
+            assert_eq!(
+                issue_tuples(&consolidated_refusal),
+                issue_tuples(&standalone_refusal),
+                "refusal parts parity for {profile:?}"
+            );
+
+            let standalone_fonts = lint_font_table_parts(
+                Some(font_table_xml),
+                None,
+                doc_xml,
+                Some(styles_xml),
+                &pkg_parts,
+                profile,
+            );
+            assert_eq!(
+                issue_tuples(&consolidated_fonts),
+                issue_tuples(&standalone_fonts),
+                "font table parity for {profile:?}"
+            );
+
+            // Compare lint_document_with_settings wrapper output.
+            let wrapper_doc = lint_document_with_settings(
+                doc_xml,
+                Some(styles_xml),
+                None,
+                Some(settings_xml),
+                &idx,
+                profile,
+            );
+            assert_eq!(
+                issue_tuples(&consolidated_doc),
+                issue_tuples(&wrapper_doc),
+                "lint_document_with_settings parity for {profile:?}"
+            );
+        }
     }
 }

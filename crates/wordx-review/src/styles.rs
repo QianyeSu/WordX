@@ -4484,6 +4484,7 @@ fn parse_style_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
 
 /// Parses `<w:docDefaults>` and `<w:style>` properties from `word/styles.xml`.
 pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCatalog, ReviewError> {
+    crate::lint::record_styles_xml_scan();
     let mut reader = Reader::from_str(styles_xml);
     reader.config_mut().trim_text(false);
 

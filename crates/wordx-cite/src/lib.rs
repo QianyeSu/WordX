@@ -79,10 +79,11 @@ use thiserror::Error;
 
 pub use audit::{
     AuditFieldError, AuditFinding, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard,
-    CitationAuditOptions, CitationLocation, CiteAuditReport, DuplicateBibliographyWork,
-    DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem, StaleCitedItem,
-    SuperscriptFinding, SuperscriptIssueKind, UncitedLibraryItem, audit_citations_in_parts,
-    audit_citations_in_parts_with_options, collect_cited_keys_and_dois,
+    BalancedFieldSpanIndex, CitationAuditOptions, CitationLocation, CiteAuditReport,
+    DuplicateBibliographyWork, DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem,
+    RunPiece, ScannedSupParagraph, StaleCitedItem, SuperscriptFinding, SuperscriptIssueKind,
+    UncitedLibraryItem, audit_citations_in_parts, audit_citations_in_parts_with_options,
+    collect_cited_keys_and_dois, evaluate_superscript_findings_from_runs,
     scan_superscript_findings_in_part,
 };
 pub use backend::{
