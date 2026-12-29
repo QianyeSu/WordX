@@ -1891,8 +1891,10 @@ mod tests {
             "mhtml:http://example.org/a.mht",
             "ms-word:ofe|u|https://example.org/a.docx",
             "shell:desktop",
-            "relative/path.html",
             "//server/share",
+            r"\\server\share",
+            "../relative/\x00path.html",
+            "#book\x07mark",
         ] {
             let err = update_hyperlink(
                 doc,
@@ -1909,6 +1911,26 @@ mod tests {
             assert!(
                 !err.to_string().is_empty(),
                 "expected error for bad URL '{bad_url}'"
+            );
+        }
+
+        // Valid schemeless relative targets and #bookmark fragments
+        for valid_url in ["../relative/path.html", "appendix.pdf", "#bookmark"] {
+            let ok = update_hyperlink(
+                doc,
+                rels,
+                &UpdateHyperlinkOptions {
+                    old_url: Some("https://example.org/old-repo"),
+                    r_id: None,
+                    new_url: valid_url,
+                    update_text: false,
+                    new_text: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                ok.updated_rels_xml.contains(valid_url),
+                "expected updated rels to contain '{valid_url}'"
             );
         }
     }
