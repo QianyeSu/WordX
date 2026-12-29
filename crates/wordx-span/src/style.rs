@@ -143,10 +143,10 @@ fn strip_ppr_children(
                     has_remaining_child = true;
                 }
             }
-            Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
-                if elem_depth == 1 && strip_target_depth.is_none() && ppr_change_depth == 0 {
-                    has_remaining_child = true;
-                }
+            Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_)
+                if elem_depth == 1 && strip_target_depth.is_none() && ppr_change_depth == 0 =>
+            {
+                has_remaining_child = true;
             }
             _ => {}
         }

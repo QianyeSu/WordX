@@ -508,11 +508,11 @@ impl PartValidationScan {
                                 }
                             }
                             "w:p" => {
-                                if let Some(tc) = scope.tc_stack.last_mut() {
-                                    if tc.tbl_depth == 0 {
-                                        tc.has_p = true;
-                                        tc.last_block_is_tbl = false;
-                                    }
+                                if let Some(tc) = scope.tc_stack.last_mut()
+                                    && tc.tbl_depth == 0
+                                {
+                                    tc.has_p = true;
+                                    tc.last_block_is_tbl = false;
                                 }
                             }
                             "w:del" => scope.rev_stack.push(RevTextScope::Del),
@@ -646,18 +646,18 @@ impl PartValidationScan {
                                 "[STRUCT-TC-NO-P] {part_name}: empty <w:tc/> missing required trailing <w:p>"
                             ))),
                             "w:tbl" => {
-                                if let Some(tc) = scope.tc_stack.last_mut() {
-                                    if tc.tbl_depth == 0 {
-                                        tc.last_block_is_tbl = true;
-                                    }
+                                if let Some(tc) = scope.tc_stack.last_mut()
+                                    && tc.tbl_depth == 0
+                                {
+                                    tc.last_block_is_tbl = true;
                                 }
                             }
                             "w:p" => {
-                                if let Some(tc) = scope.tc_stack.last_mut() {
-                                    if tc.tbl_depth == 0 {
-                                        tc.has_p = true;
-                                        tc.last_block_is_tbl = false;
-                                    }
+                                if let Some(tc) = scope.tc_stack.last_mut()
+                                    && tc.tbl_depth == 0
+                                {
+                                    tc.has_p = true;
+                                    tc.last_block_is_tbl = false;
                                 }
                             }
                             "w:t" if scope.rev_stack.contains(&RevTextScope::Del) => {

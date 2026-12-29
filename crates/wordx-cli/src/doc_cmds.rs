@@ -276,10 +276,11 @@ fn collect_rel_ids_from_notes(
                 }
             }
             quick_xml::events::Event::End(ref e) => {
-                if let Some((nd, _)) = active_note {
-                    if depth == nd && e.name().as_ref() == note_tag {
-                        active_note = None;
-                    }
+                if let Some((nd, _)) = active_note
+                    && depth == nd
+                    && e.name().as_ref() == note_tag
+                {
+                    active_note = None;
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -339,10 +340,11 @@ fn rewrite_note_rel_ids(
                 }
             }
             quick_xml::events::Event::End(ref e) => {
-                if let Some((nd, _)) = active_note {
-                    if depth == nd && e.name().as_ref() == note_tag {
-                        active_note = None;
-                    }
+                if let Some((nd, _)) = active_note
+                    && depth == nd
+                    && e.name().as_ref() == note_tag
+                {
+                    active_note = None;
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -375,16 +377,16 @@ fn patch_tag_rids(
         return;
     }
     for (name, val_start, val_end) in crate::commands::collect_open_tag_attr_value_spans(tag) {
-        if let Some(old_val) = decoded.get(name) {
-            if let Some(new_val) = rid_map.get(old_val.trim()) {
-                patches.replace(
-                    wordx_span::ByteSpan {
-                        start: tag_offset + val_start,
-                        end: tag_offset + val_end,
-                    },
-                    wordx_span::escape_xml_attr(new_val),
-                );
-            }
+        if let Some(old_val) = decoded.get(name)
+            && let Some(new_val) = rid_map.get(old_val.trim())
+        {
+            patches.replace(
+                wordx_span::ByteSpan {
+                    start: tag_offset + val_start,
+                    end: tag_offset + val_end,
+                },
+                wordx_span::escape_xml_attr(new_val),
+            );
         }
     }
 }
@@ -1634,17 +1636,16 @@ fn count_truthy_dirty_attrs(xml: &str) -> usize {
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
             Ok(quick_xml::events::Event::Start(ref e))
             | Ok(quick_xml::events::Event::Empty(ref e))
-                if matches!(e.name().as_ref(), "w:fldChar" | "w:fldSimple") =>
+                if matches!(e.name().as_ref(), "w:fldChar" | "w:fldSimple")
+                    && e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == "w:dirty" && {
+                            let owned = wordx_span::decode_attr_lossy(&a);
+                            let v = owned.trim();
+                            v.eq_ignore_ascii_case("true") || v == "1"
+                        }
+                    }) =>
             {
-                if e.attributes().flatten().any(|a| {
-                    a.key.as_ref() == "w:dirty" && {
-                        let owned = wordx_span::decode_attr_lossy(&a);
-                        let v = owned.trim();
-                        v.eq_ignore_ascii_case("true") || v == "1"
-                    }
-                }) {
-                    count += 1;
-                }
+                count += 1;
             }
             _ => {}
         }
@@ -2586,10 +2587,10 @@ pub fn apply_export_md_with_opts(
     )
     .map_err(|e| e.to_string())?;
 
-    if let Some(media_dir) = extract_media_dir {
-        if !media_dir_created {
-            fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
-        }
+    if let Some(media_dir) = extract_media_dir
+        && !media_dir_created
+    {
+        fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
     }
 
     if let Some(out_md) = output {
@@ -2599,10 +2600,10 @@ pub fn apply_export_md_with_opts(
                 out_md.display()
             ));
         }
-        if let Some(parent) = out_md.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
+        if let Some(parent) = out_md.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         fs::write(out_md, res.markdown.as_bytes()).map_err(|e| e.to_string())?;
     }
@@ -3632,15 +3633,17 @@ pub fn apply_style_import_pkg(
         }
     }
 
-    if ct_changed && (styles_modified || theme_written) {
-        if let Some(ct) = cur_ct {
-            pkg.set_part_string("[Content_Types].xml", &ct);
-        }
+    if ct_changed
+        && (styles_modified || theme_written)
+        && let Some(ct) = cur_ct
+    {
+        pkg.set_part_string("[Content_Types].xml", &ct);
     }
-    if rels_changed && (styles_modified || theme_written) {
-        if let Some(rels) = cur_rels {
-            pkg.set_part_string("word/_rels/document.xml.rels", &rels);
-        }
+    if rels_changed
+        && (styles_modified || theme_written)
+        && let Some(rels) = cur_rels
+    {
+        pkg.set_part_string("word/_rels/document.xml.rels", &rels);
     }
 
     Ok(rep)
@@ -4733,36 +4736,33 @@ fn resolve_sync_preview_style(
         ));
     }
 
-    if pkg.has_part("docProps/custom.xml") {
-        if let Ok(custom_xml) = pkg.read_part_string("docProps/custom.xml") {
-            if let Ok(Some(prefs)) = read_zotero_prefs(Some(&custom_xml)) {
-                if let Some(style_uri) = prefs.style_id.as_deref() {
-                    if let Ok(resolved) = resolve_journal_style(style_uri, None) {
-                        return Ok((
-                            resolved.preview_style,
-                            format!("{:?}", resolved.preview_style),
-                        ));
-                    }
-                    let lower = style_uri.to_ascii_lowercase();
-                    let inferred = if (lower.contains("gb") && lower.contains("7714"))
-                        && lower.contains("author")
-                    {
-                        PreviewCiteStyle::Gbt7714AuthorYear
-                    } else if lower.contains("gb") && lower.contains("7714") {
-                        PreviewCiteStyle::Gbt7714Numeric
-                    } else if lower.contains("apa") {
-                        PreviewCiteStyle::Apa7
-                    } else if lower.contains("ieee") {
-                        PreviewCiteStyle::IeeeNumeric
-                    } else if lower.contains("author") || lower.contains("harvard") {
-                        PreviewCiteStyle::AuthorYear
-                    } else {
-                        PreviewCiteStyle::NatureNumeric
-                    };
-                    return Ok((inferred, format!("{inferred:?}")));
-                }
-            }
+    if pkg.has_part("docProps/custom.xml")
+        && let Ok(custom_xml) = pkg.read_part_string("docProps/custom.xml")
+        && let Ok(Some(prefs)) = read_zotero_prefs(Some(&custom_xml))
+        && let Some(style_uri) = prefs.style_id.as_deref()
+    {
+        if let Ok(resolved) = resolve_journal_style(style_uri, None) {
+            return Ok((
+                resolved.preview_style,
+                format!("{:?}", resolved.preview_style),
+            ));
         }
+        let lower = style_uri.to_ascii_lowercase();
+        let inferred =
+            if (lower.contains("gb") && lower.contains("7714")) && lower.contains("author") {
+                PreviewCiteStyle::Gbt7714AuthorYear
+            } else if lower.contains("gb") && lower.contains("7714") {
+                PreviewCiteStyle::Gbt7714Numeric
+            } else if lower.contains("apa") {
+                PreviewCiteStyle::Apa7
+            } else if lower.contains("ieee") {
+                PreviewCiteStyle::IeeeNumeric
+            } else if lower.contains("author") || lower.contains("harvard") {
+                PreviewCiteStyle::AuthorYear
+            } else {
+                PreviewCiteStyle::NatureNumeric
+            };
+        return Ok((inferred, format!("{inferred:?}")));
     }
 
     Ok((PreviewCiteStyle::NatureNumeric, "NatureNumeric".to_string()))
@@ -4825,19 +4825,15 @@ fn apply_sync_fields_full_with_bridge(
     let inner = run_sync_fields_inner(input, dest, opts, commit_for_save, bridge);
     match inner {
         Ok((rep, reopen_target)) => {
-            if was_open {
-                if let Some(b) = bridge {
-                    b.reopen(reopen_target.as_deref().unwrap_or(dest))
-                        .map_err(|e| e.to_string())?;
-                }
+            if was_open && let Some(b) = bridge {
+                b.reopen(reopen_target.as_deref().unwrap_or(dest))
+                    .map_err(|e| e.to_string())?;
             }
             Ok(rep)
         }
         Err(err) => {
-            if was_open {
-                if let Some(b) = bridge {
-                    let _ = b.reopen(dest);
-                }
+            if was_open && let Some(b) = bridge {
+                let _ = b.reopen(dest);
             }
             Err(err)
         }

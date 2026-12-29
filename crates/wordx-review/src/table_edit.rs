@@ -243,16 +243,17 @@ fn find_row_tr_pr_span(row_xml: &str) -> Result<(usize, Option<ByteSpan>), Revie
                 }
             }
             Event::End(ref e) => {
-                if depth == 2 && e.name().as_ref() == "w:trPr" {
-                    if let Some(s) = tr_pr_start {
-                        return Ok((
-                            tr_open_end,
-                            Some(ByteSpan {
-                                start: s,
-                                end: ev_end,
-                            }),
-                        ));
-                    }
+                if depth == 2
+                    && e.name().as_ref() == "w:trPr"
+                    && let Some(s) = tr_pr_start
+                {
+                    return Ok((
+                        tr_open_end,
+                        Some(ByteSpan {
+                            start: s,
+                            end: ev_end,
+                        }),
+                    ));
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -868,19 +869,19 @@ pub fn table_convert_to_text(
                     }
                     continue;
                 }
-                if qname == "w:tc" {
-                    if let Some(mut items) = tc_stack.pop() {
-                        while items.last().is_some_and(|(_, is_dummy)| *is_dummy) {
-                            items.pop();
+                if qname == "w:tc"
+                    && let Some(mut items) = tc_stack.pop()
+                {
+                    while items.last().is_some_and(|(_, is_dummy)| *is_dummy) {
+                        items.pop();
+                    }
+                    if let Some(parent_tc) = tc_stack.last_mut() {
+                        for (xml_item, _) in items {
+                            parent_tc.push((xml_item, false));
                         }
-                        if let Some(parent_tc) = tc_stack.last_mut() {
-                            for (xml_item, _) in items {
-                                parent_tc.push((xml_item, false));
-                            }
-                        } else {
-                            for (xml_item, _) in items {
-                                top_level_items.push(xml_item);
-                            }
+                    } else {
+                        for (xml_item, _) in items {
+                            top_level_items.push(xml_item);
                         }
                     }
                 }
@@ -1696,10 +1697,10 @@ fn has_negative_tbl_ind(tbl_children: &[(String, String)]) -> bool {
         return false;
     };
     let mut reader = Reader::from_str(raw);
-    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        if let Some(val) = wordx_span::attr_value_strict(e, "w:w") {
-            return val.trim().parse::<i64>().is_ok_and(|w| w < 0);
-        }
+    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event()
+        && let Some(val) = wordx_span::attr_value_strict(e, "w:w")
+    {
+        return val.trim().parse::<i64>().is_ok_and(|w| w < 0);
     }
     false
 }
@@ -2041,17 +2042,17 @@ fn patch_paragraph_h_align(
     jc_val: &str,
 ) -> Result<(), ReviewError> {
     let para_xml = para_span.slice(doc_xml);
-    if !para_xml.contains("</w:p>") {
-        if let Some(prefix) = para_xml.strip_suffix("/>") {
-            patches.replace(
-                para_span,
-                format!(
-                    r#"{}><w:pPr><w:jc w:val="{jc_val}"/></w:pPr></w:p>"#,
-                    prefix.trim_end()
-                ),
-            );
-            return Ok(());
-        }
+    if !para_xml.contains("</w:p>")
+        && let Some(prefix) = para_xml.strip_suffix("/>")
+    {
+        patches.replace(
+            para_span,
+            format!(
+                r#"{}><w:pPr><w:jc w:val="{jc_val}"/></w:pPr></w:p>"#,
+                prefix.trim_end()
+            ),
+        );
+        return Ok(());
     }
 
     let mut reader = Reader::from_str(para_xml);
@@ -2134,10 +2135,10 @@ fn row_has_tbl_header(tr_children: &[(String, String)]) -> bool {
         return false;
     };
     let mut reader = Reader::from_str(raw);
-    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        if let Some(val) = wordx_span::attr_value_strict(e, "w:val") {
-            return !matches!(val.trim(), "0" | "false" | "off");
-        }
+    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event()
+        && let Some(val) = wordx_span::attr_value_strict(e, "w:val")
+    {
+        return !matches!(val.trim(), "0" | "false" | "off");
     }
     true
 }
@@ -2464,10 +2465,10 @@ pub fn table_set_props(
             }
             None => target_row_flags.fill(true),
         }
-        if let Some(ref cols) = spec.cols {
-            if cols.is_empty() {
-                return Err(ReviewError::Edit("cols filter cannot be empty".to_string()));
-            }
+        if let Some(ref cols) = spec.cols
+            && cols.is_empty()
+        {
+            return Err(ReviewError::Edit("cols filter cannot be empty".to_string()));
         }
 
         for r_idx in 0..rows.len() {
@@ -2477,14 +2478,15 @@ pub fn table_set_props(
             }
             let mapped = logical_cells_in_row(&rows[r_idx]);
             let total_cols = mapped.last().map(|(_, e, _)| *e).unwrap_or(0);
-            if row_targeted && apply_cell_filter_props {
-                if let Some(ref cols) = spec.cols {
-                    for &c in cols {
-                        if c >= total_cols {
-                            return Err(ReviewError::Edit(format!(
-                                "logical col index {c} out of range (0..{total_cols}) in table {table_idx} row {r_idx}"
-                            )));
-                        }
+            if row_targeted
+                && apply_cell_filter_props
+                && let Some(ref cols) = spec.cols
+            {
+                for &c in cols {
+                    if c >= total_cols {
+                        return Err(ReviewError::Edit(format!(
+                            "logical col index {c} out of range (0..{total_cols}) in table {table_idx} row {r_idx}"
+                        )));
                     }
                 }
             }
@@ -2592,12 +2594,10 @@ pub fn table_set_props(
                     }
                 }
 
-                if in_cell_filter {
-                    if let Some(ha) = cell_scoped_h_align {
-                        for &p_span in &cell.paragraph_spans {
-                            patch_paragraph_h_align(doc_xml, &mut patches, p_span, ha.as_w_val())?;
-                            updates += 1;
-                        }
+                if in_cell_filter && let Some(ha) = cell_scoped_h_align {
+                    for &p_span in &cell.paragraph_spans {
+                        patch_paragraph_h_align(doc_xml, &mut patches, p_span, ha.as_w_val())?;
+                        updates += 1;
                     }
                 }
             }
@@ -2669,12 +2669,12 @@ fn parse_cell_number(raw: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    if let Some(first) = s.chars().next() {
-        if matches!(first, '$' | '€' | '£' | '¥') {
-            s = s[first.len_utf8()..].trim_start();
-            if s.is_empty() {
-                return None;
-            }
+    if let Some(first) = s.chars().next()
+        && matches!(first, '$' | '€' | '£' | '¥')
+    {
+        s = s[first.len_utf8()..].trim_start();
+        if s.is_empty() {
+            return None;
         }
     }
     if s.contains(',') {
@@ -3841,12 +3841,10 @@ fn parse_tbl_grid_col_widths(doc_xml: &str, tbl_span: ByteSpan) -> Vec<u32> {
                     && in_grid
                     && tbl_grid_change_depth == 0
                     && qn.as_ref() == "w:gridCol"
-                {
-                    if let Some(w) =
+                    && let Some(w) =
                         wordx_span::attr_value_strict(e, "w:w").and_then(|v| v.parse::<u32>().ok())
-                    {
-                        widths.push(w);
-                    }
+                {
+                    widths.push(w);
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -3857,12 +3855,10 @@ fn parse_tbl_grid_col_widths(doc_xml: &str, tbl_span: ByteSpan) -> Vec<u32> {
                     && in_grid
                     && tbl_grid_change_depth == 0
                     && e.name().as_ref() == "w:gridCol"
-                {
-                    if let Some(w) =
+                    && let Some(w) =
                         wordx_span::attr_value_strict(e, "w:w").and_then(|v| v.parse::<u32>().ok())
-                    {
-                        widths.push(w);
-                    }
+                {
+                    widths.push(w);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -4556,20 +4552,19 @@ fn try_toggle_w14_checkbox_into_patches(
                         }
                         "w:sdt" if sdt_depth > 0 => {
                             sdt_depth -= 1;
-                            if sdt_depth == 0 {
-                                if has_checkbox
-                                    && (checked_span.is_some() || checkbox_span.is_some())
-                                {
-                                    para_sdts.push(ParaSdtCheckbox {
-                                        checked_span: checked_span.take(),
-                                        checkbox_span: checkbox_span.take(),
-                                        content_t_span: content_t_span.take(),
-                                        content_t_is_empty,
-                                        alias_or_tag_matches,
-                                        text_start: sdt_text_start,
-                                        text_end: visible_text.len(),
-                                    });
-                                }
+                            if sdt_depth == 0
+                                && has_checkbox
+                                && (checked_span.is_some() || checkbox_span.is_some())
+                            {
+                                para_sdts.push(ParaSdtCheckbox {
+                                    checked_span: checked_span.take(),
+                                    checkbox_span: checkbox_span.take(),
+                                    content_t_span: content_t_span.take(),
+                                    content_t_is_empty,
+                                    alias_or_tag_matches,
+                                    text_start: sdt_text_start,
+                                    text_end: visible_text.len(),
+                                });
                             }
                         }
                         _ => {}

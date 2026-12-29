@@ -203,16 +203,16 @@ fn scan_cluster_tokens(text: &str) -> (Vec<RawToken>, Vec<RawWarn>) {
                     });
                     break;
                 };
-                if let Some(inner_open_rel) = after.find("{{") {
-                    if inner_open_rel < close_rel {
-                        warns.push(RawWarn {
-                            kind: "unclosed_open_brace",
-                            message: "nested or unclosed '{{' before matching '}}'".to_string(),
-                            snippet: snippet_around(text, open, open + 2 + inner_open_rel),
-                        });
-                        cursor = open + 2 + inner_open_rel;
-                        continue;
-                    }
+                if let Some(inner_open_rel) = after.find("{{")
+                    && inner_open_rel < close_rel
+                {
+                    warns.push(RawWarn {
+                        kind: "unclosed_open_brace",
+                        message: "nested or unclosed '{{' before matching '}}'".to_string(),
+                        snippet: snippet_around(text, open, open + 2 + inner_open_rel),
+                    });
+                    cursor = open + 2 + inner_open_rel;
+                    continue;
                 }
                 let close = open + 2 + close_rel;
                 let raw_tag = text[open..close + 2].to_string();
@@ -777,10 +777,10 @@ fn first_matching_rpr<'a>(
 }
 
 fn resolve_data_key<'a>(data: &'a TemplateValue, key: &str) -> Option<&'a TemplateValue> {
-    if let Some(obj) = data.as_object() {
-        if let Some(v) = obj.get(key) {
-            return Some(v);
-        }
+    if let Some(obj) = data.as_object()
+        && let Some(v) = obj.get(key)
+    {
+        return Some(v);
     }
     if matches!(key, "." | "this") && !data.is_object() && !data.is_array() {
         return Some(data);
@@ -907,24 +907,24 @@ fn patch_cluster_segments(
             seg.rich,
             None,
         )?;
-        if let Some(ins) = &cluster.ins_wrapper {
-            if mid_xml.contains("<m:oMath") {
-                let (span, out) = crate::track::wrap_split_ins_single_replacement(
-                    ins,
-                    first_run.run_span.start,
-                    last_run.run_span.end,
-                    &prefix_xml,
-                    &mid_xml,
-                    &suffix_xml,
-                    || {
-                        let id = *fallback_next_id;
-                        *fallback_next_id += 1;
-                        id
-                    },
-                );
-                patches.replace(span, out);
-                return Ok(1);
-            }
+        if let Some(ins) = &cluster.ins_wrapper
+            && mid_xml.contains("<m:oMath")
+        {
+            let (span, out) = crate::track::wrap_split_ins_single_replacement(
+                ins,
+                first_run.run_span.start,
+                last_run.run_span.end,
+                &prefix_xml,
+                &mid_xml,
+                &suffix_xml,
+                || {
+                    let id = *fallback_next_id;
+                    *fallback_next_id += 1;
+                    id
+                },
+            );
+            patches.replace(span, out);
+            return Ok(1);
         }
 
         patches.replace(
@@ -1031,37 +1031,37 @@ fn patch_cluster_segments(
         rebuilt.push_str(&tail);
     }
 
-    if let Some(ins) = &cluster.ins_wrapper {
-        if rebuilt.contains("<m:oMath") {
-            // If untracked rich substitution inside an existing <w:ins> injected <m:oMath>,
-            // split the <w:ins> around math blocks by rebuilding across the enclosing <w:ins>.
-            let at_ins_start = first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-            let at_ins_end = last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
-            let patch_start = if at_ins_start {
-                ins.ins_span.start
-            } else {
-                first_run.run_span.start
-            };
-            let patch_end = if at_ins_end {
-                ins.ins_span.end
-            } else {
-                last_run.run_span.end
-            };
-            let split =
-                split_ins_around_math(&rebuilt, &ins.open_tag, at_ins_start, at_ins_end, || {
-                    let id = *fallback_next_id;
-                    *fallback_next_id += 1;
-                    id
-                });
-            patches.replace(
-                ByteSpan {
-                    start: patch_start,
-                    end: patch_end,
-                },
-                split,
-            );
-            return Ok(segments.len());
-        }
+    if let Some(ins) = &cluster.ins_wrapper
+        && rebuilt.contains("<m:oMath")
+    {
+        // If untracked rich substitution inside an existing <w:ins> injected <m:oMath>,
+        // split the <w:ins> around math blocks by rebuilding across the enclosing <w:ins>.
+        let at_ins_start = first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
+        let at_ins_end = last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+        let patch_start = if at_ins_start {
+            ins.ins_span.start
+        } else {
+            first_run.run_span.start
+        };
+        let patch_end = if at_ins_end {
+            ins.ins_span.end
+        } else {
+            last_run.run_span.end
+        };
+        let split =
+            split_ins_around_math(&rebuilt, &ins.open_tag, at_ins_start, at_ins_end, || {
+                let id = *fallback_next_id;
+                *fallback_next_id += 1;
+                id
+            });
+        patches.replace(
+            ByteSpan {
+                start: patch_start,
+                end: patch_end,
+            },
+            split,
+        );
+        return Ok(segments.len());
     }
 
     patches.replace(
@@ -1416,10 +1416,10 @@ fn detect_array_row_match(
                             closed_sections.insert(t.name);
                         }
                         TemplateVarKind::Scalar => {
-                            if let Some((prefix, _)) = t.name.split_once('.') {
-                                if resolve_data_key(data, prefix).is_some_and(|v| v.is_array()) {
-                                    dot_arrays.insert(prefix.to_string());
-                                }
+                            if let Some((prefix, _)) = t.name.split_once('.')
+                                && resolve_data_key(data, prefix).is_some_and(|v| v.is_array())
+                            {
+                                dot_arrays.insert(prefix.to_string());
                             }
                         }
                     }

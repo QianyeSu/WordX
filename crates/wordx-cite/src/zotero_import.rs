@@ -424,11 +424,11 @@ pub fn apply_auto_language_normalization(entries: &mut [BibEntry]) -> usize {
             .get("language")
             .and_then(Value::as_str)
             .map(str::trim);
-        if current != Some(inferred.as_str()) {
-            if let Some(obj) = entry.csl_json.as_object_mut() {
-                obj.insert("language".to_string(), json!(inferred));
-                updated += 1;
-            }
+        if current != Some(inferred.as_str())
+            && let Some(obj) = entry.csl_json.as_object_mut()
+        {
+            obj.insert("language".to_string(), json!(inferred));
+            updated += 1;
         }
     }
     updated
@@ -678,15 +678,13 @@ fn push_csl_creator(
             }));
         }
     } else if let Some(name) = literal {
-        if split_cjk_names {
-            if let Some((fam, giv)) = split_cjk_personal_name(name) {
-                out.push(json!({
-                    "creatorType": creator_type,
-                    "firstName": giv,
-                    "lastName": fam,
-                }));
-                return;
-            }
+        if split_cjk_names && let Some((fam, giv)) = split_cjk_personal_name(name) {
+            out.push(json!({
+                "creatorType": creator_type,
+                "firstName": giv,
+                "lastName": fam,
+            }));
+            return;
         }
         out.push(json!({
             "creatorType": creator_type,
@@ -1016,30 +1014,30 @@ fn deduplicate_entries(
         let doi = entry_normalized_doi(entry);
         let ty = entry_normalized_title_year(entry);
 
-        if let Some(ref d) = doi {
-            if let Some(matched) = seen_dois.get(d) {
+        if let Some(ref d) = doi
+            && let Some(matched) = seen_dois.get(d)
+        {
+            skipped.push(SkippedImportItem {
+                key: entry.key.clone(),
+                title: entry.title.clone(),
+                reason: "duplicate_doi".to_string(),
+                matched_existing_key: matched.clone(),
+            });
+            continue;
+        }
+
+        if let Some(ref ty_key) = ty
+            && let Some(fp) = seen_title_years.get(ty_key)
+        {
+            let conflicting_dois = matches!((&doi, &fp.doi), (Some(a), Some(b)) if a != b);
+            if !conflicting_dois {
                 skipped.push(SkippedImportItem {
                     key: entry.key.clone(),
                     title: entry.title.clone(),
-                    reason: "duplicate_doi".to_string(),
-                    matched_existing_key: matched.clone(),
+                    reason: "duplicate_title_year".to_string(),
+                    matched_existing_key: fp.key.clone(),
                 });
                 continue;
-            }
-        }
-
-        if let Some(ref ty_key) = ty {
-            if let Some(fp) = seen_title_years.get(ty_key) {
-                let conflicting_dois = matches!((&doi, &fp.doi), (Some(a), Some(b)) if a != b);
-                if !conflicting_dois {
-                    skipped.push(SkippedImportItem {
-                        key: entry.key.clone(),
-                        title: entry.title.clone(),
-                        reason: "duplicate_title_year".to_string(),
-                        matched_existing_key: fp.key.clone(),
-                    });
-                    continue;
-                }
             }
         }
 
@@ -1185,15 +1183,15 @@ fn find_collection_target_id_recursive(targets: &[Value], wanted_lower: &str) ->
         let id_matches = id_str
             .as_deref()
             .is_some_and(|id| id.trim().to_lowercase() == wanted_lower);
-        if name_matches || id_matches {
-            if let Some(id) = id_str {
-                return Some(id);
-            }
+        if (name_matches || id_matches)
+            && let Some(id) = id_str
+        {
+            return Some(id);
         }
-        if let Some(children) = target.get("children").and_then(Value::as_array) {
-            if let Some(found) = find_collection_target_id_recursive(children, wanted_lower) {
-                return Some(found);
-            }
+        if let Some(children) = target.get("children").and_then(Value::as_array)
+            && let Some(found) = find_collection_target_id_recursive(children, wanted_lower)
+        {
+            return Some(found);
         }
     }
     None
@@ -1211,18 +1209,17 @@ fn resolve_collection_target(
     if let Some(found) = find_collection_target_id_recursive(&col.targets, &wanted_lower) {
         return Some(found);
     }
-    if col
+    if (col
         .name
         .as_deref()
         .is_some_and(|n| n.trim().to_lowercase() == wanted_lower)
         || col
             .key
             .as_deref()
-            .is_some_and(|k| k.trim().to_lowercase() == wanted_lower)
+            .is_some_and(|k| k.trim().to_lowercase() == wanted_lower))
+        && let Some(id) = col.id
     {
-        if let Some(id) = col.id {
-            return Some(format!("C{id}"));
-        }
+        return Some(format!("C{id}"));
     }
     None
 }

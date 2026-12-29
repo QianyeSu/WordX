@@ -458,13 +458,14 @@ pub fn parse_table_structure(
                 }
                 match qn.as_ref() {
                     "w:tbl" => {
-                        if tbl_depth == 2 && cur_cell_start.is_some() {
-                            if let Some(ns) = nested_tbl_start.take() {
-                                cur_nested_table_spans.push(ByteSpan {
-                                    start: ns,
-                                    end: base + ev_end,
-                                });
-                            }
+                        if tbl_depth == 2
+                            && cur_cell_start.is_some()
+                            && let Some(ns) = nested_tbl_start.take()
+                        {
+                            cur_nested_table_spans.push(ByteSpan {
+                                start: ns,
+                                end: base + ev_end,
+                            });
                         }
                         tbl_depth = tbl_depth.saturating_sub(1);
                     }
@@ -511,39 +512,39 @@ pub fn parse_table_structure(
                         }
                     }
                     "w:tc" => {
-                        if tc_depth == 1 {
-                            if let Some(c_start) = cur_cell_start.take() {
-                                tc_pr_depth = 0;
-                                tc_pr_change_depth = 0;
-                                ppr_depth = 0;
-                                in_wt = false;
-                                del_depth = 0;
-                                has_para_in_cell = false;
-                                let row_idx = rows.len();
-                                let col_idx = cur_cells.len();
-                                let span_width = cur_grid_span.max(1);
-                                let grid_col = cur_grid_col;
-                                cur_grid_col = cur_grid_col.saturating_add(span_width);
-                                cur_cells.push(TableCellSpan {
-                                    row_idx,
-                                    col_idx,
-                                    grid_col,
-                                    grid_span: cur_grid_span,
-                                    v_merge: cur_v_merge.take(),
-                                    has_nested_table: cur_has_nested_table,
-                                    nested_table_spans: std::mem::take(&mut cur_nested_table_spans),
-                                    span: ByteSpan {
-                                        start: c_start,
-                                        end: base + ev_end,
-                                    },
-                                    tc_pr_end: cur_tc_pr_end.take(),
-                                    paragraph_spans: std::mem::take(&mut cur_para_spans),
-                                    text: cur_cell_text.trim_end_matches('\n').to_string(),
-                                });
-                                cur_grid_span = 1;
-                                cur_has_nested_table = false;
-                                cur_cell_text.clear();
-                            }
+                        if tc_depth == 1
+                            && let Some(c_start) = cur_cell_start.take()
+                        {
+                            tc_pr_depth = 0;
+                            tc_pr_change_depth = 0;
+                            ppr_depth = 0;
+                            in_wt = false;
+                            del_depth = 0;
+                            has_para_in_cell = false;
+                            let row_idx = rows.len();
+                            let col_idx = cur_cells.len();
+                            let span_width = cur_grid_span.max(1);
+                            let grid_col = cur_grid_col;
+                            cur_grid_col = cur_grid_col.saturating_add(span_width);
+                            cur_cells.push(TableCellSpan {
+                                row_idx,
+                                col_idx,
+                                grid_col,
+                                grid_span: cur_grid_span,
+                                v_merge: cur_v_merge.take(),
+                                has_nested_table: cur_has_nested_table,
+                                nested_table_spans: std::mem::take(&mut cur_nested_table_spans),
+                                span: ByteSpan {
+                                    start: c_start,
+                                    end: base + ev_end,
+                                },
+                                tc_pr_end: cur_tc_pr_end.take(),
+                                paragraph_spans: std::mem::take(&mut cur_para_spans),
+                                text: cur_cell_text.trim_end_matches('\n').to_string(),
+                            });
+                            cur_grid_span = 1;
+                            cur_has_nested_table = false;
+                            cur_cell_text.clear();
                         }
                         tc_depth = tc_depth.saturating_sub(1);
                     }

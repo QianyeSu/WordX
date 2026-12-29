@@ -330,27 +330,26 @@ pub fn list_numbered_paragraphs(
                         }
                     }
                     "w:p" => {
-                        if let Some(p) = p_stack.pop() {
-                            if let Some(num_id) = p.num_id.filter(|&id| id > 0) {
-                                let ilvl = p.ilvl.unwrap_or(0);
-                                let abs_id = lookup.num_to_abstract.get(&num_id).copied();
-                                let num_fmt = abs_id.and_then(|aid| {
-                                    lookup.abstract_lvl_fmt.get(&(aid, ilvl)).cloned()
-                                });
-                                let text = index
-                                    .paragraphs
-                                    .get(p.idx)
-                                    .map(|para| para.final_text.clone())
-                                    .unwrap_or_default();
-                                result.push(NumberedParaInfo {
-                                    para_idx: p.idx,
-                                    num_id,
-                                    ilvl,
-                                    num_fmt,
-                                    abstract_num_id: abs_id,
-                                    text,
-                                });
-                            }
+                        if let Some(p) = p_stack.pop()
+                            && let Some(num_id) = p.num_id.filter(|&id| id > 0)
+                        {
+                            let ilvl = p.ilvl.unwrap_or(0);
+                            let abs_id = lookup.num_to_abstract.get(&num_id).copied();
+                            let num_fmt = abs_id
+                                .and_then(|aid| lookup.abstract_lvl_fmt.get(&(aid, ilvl)).cloned());
+                            let text = index
+                                .paragraphs
+                                .get(p.idx)
+                                .map(|para| para.final_text.clone())
+                                .unwrap_or_default();
+                            result.push(NumberedParaInfo {
+                                para_idx: p.idx,
+                                num_id,
+                                ilvl,
+                                num_fmt,
+                                abstract_num_id: abs_id,
+                                text,
+                            });
                         }
                     }
                     _ => {}
@@ -625,10 +624,8 @@ pub(crate) fn upsert_numbering_definition(
                         max_num_id = max_num_id.max(id);
                     }
                 }
-                "w:numIdMacAtCleanup" => {
-                    if mac_cleanup_start.is_none() {
-                        mac_cleanup_start = Some(ev_start);
-                    }
+                "w:numIdMacAtCleanup" if mac_cleanup_start.is_none() => {
+                    mac_cleanup_start = Some(ev_start);
                 }
                 _ => {}
             },
@@ -657,10 +654,8 @@ pub(crate) fn upsert_numbering_definition(
                         max_num_id = max_num_id.max(id);
                     }
                 }
-                "w:numIdMacAtCleanup" => {
-                    if mac_cleanup_start.is_none() {
-                        mac_cleanup_start = Some(ev_start);
-                    }
+                "w:numIdMacAtCleanup" if mac_cleanup_start.is_none() => {
+                    mac_cleanup_start = Some(ev_start);
                 }
                 _ => {}
             },
@@ -730,10 +725,8 @@ fn append_num_override_in_numbering(
                         max_num_id = max_num_id.max(id);
                     }
                 }
-                "w:numIdMacAtCleanup" => {
-                    if mac_cleanup_start.is_none() {
-                        mac_cleanup_start = Some(ev_start);
-                    }
+                "w:numIdMacAtCleanup" if mac_cleanup_start.is_none() => {
+                    mac_cleanup_start = Some(ev_start);
                 }
                 _ => {}
             },
@@ -754,10 +747,8 @@ fn append_num_override_in_numbering(
                         max_num_id = max_num_id.max(id);
                     }
                 }
-                "w:numIdMacAtCleanup" => {
-                    if mac_cleanup_start.is_none() {
-                        mac_cleanup_start = Some(ev_start);
-                    }
+                "w:numIdMacAtCleanup" if mac_cleanup_start.is_none() => {
+                    mac_cleanup_start = Some(ev_start);
                 }
                 _ => {}
             },
@@ -1595,10 +1586,10 @@ pub fn sync_heading_numbering_fonts(
         target_style_ids.insert(resolved_sid.clone());
         if let Some(ref cat) = styles_cat {
             let eff = cat.resolve(&resolved_sid);
-            if let Some(nid) = eff.num_id.filter(|&n| n > 0) {
-                if let Some(&abs_id) = nmap.num_to_abstract.get(&nid) {
-                    target_levels.insert((abs_id, eff.ilvl.unwrap_or(0)));
-                }
+            if let Some(nid) = eff.num_id.filter(|&n| n > 0)
+                && let Some(&abs_id) = nmap.num_to_abstract.get(&nid)
+            {
+                target_levels.insert((abs_id, eff.ilvl.unwrap_or(0)));
             }
         }
     }
@@ -1644,10 +1635,10 @@ pub fn sync_heading_numbering_fonts(
             let eff_ilvl = inline_ilvl
                 .or_else(|| style_eff.as_ref().and_then(|s| s.ilvl))
                 .unwrap_or(0);
-            if let Some(nid) = eff_nid.filter(|&n| n > 0) {
-                if let Some(&abs_id) = nmap.num_to_abstract.get(&nid) {
-                    target_levels.insert((abs_id, eff_ilvl));
-                }
+            if let Some(nid) = eff_nid.filter(|&n| n > 0)
+                && let Some(&abs_id) = nmap.num_to_abstract.get(&nid)
+            {
+                target_levels.insert((abs_id, eff_ilvl));
             }
         }
     }
@@ -1658,10 +1649,10 @@ pub fn sync_heading_numbering_fonts(
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
     for ((abs_id, ilvl), info) in &nmap.abstract_levels {
-        if let Some(ref ps) = info.p_style {
-            if target_style_keys.contains(&ps.trim().to_ascii_lowercase()) {
-                target_levels.insert((*abs_id, *ilvl));
-            }
+        if let Some(ref ps) = info.p_style
+            && target_style_keys.contains(&ps.trim().to_ascii_lowercase())
+        {
+            target_levels.insert((*abs_id, *ilvl));
         }
     }
 
@@ -1729,42 +1720,40 @@ pub fn sync_heading_numbering_fonts(
                         });
                     }
                     let _ = (abs_id, ilvl);
-                } else if qn.as_ref() == "w:lvl" {
-                    if let Some(abs_id) = cur_abs_id {
-                        if let Some(ilvl) =
-                            read_attr_u64_unescaped(e, "w:ilvl").and_then(|v| u8::try_from(v).ok())
-                        {
-                            if target_levels.contains(&(abs_id, ilvl)) {
-                                let new_rpr = crate::format::patch_rpr_xml("<w:rPr/>", spec)?;
-                                if new_rpr != "<w:rPr></w:rPr>" {
-                                    let open = numbering_xml[ev_start..ev_end]
-                                        .trim_end_matches("/>")
-                                        .trim_end();
-                                    patches.replace(
-                                        ByteSpan {
-                                            start: ev_start,
-                                            end: ev_end,
-                                        },
-                                        format!("{open}>{new_rpr}</w:lvl>"),
-                                    );
-                                    updated_abs.insert(abs_id);
-                                    levels_updated += 1;
-                                }
-                            }
-                        }
+                } else if qn.as_ref() == "w:lvl"
+                    && let Some(abs_id) = cur_abs_id
+                    && let Some(ilvl) =
+                        read_attr_u64_unescaped(e, "w:ilvl").and_then(|v| u8::try_from(v).ok())
+                    && target_levels.contains(&(abs_id, ilvl))
+                {
+                    let new_rpr = crate::format::patch_rpr_xml("<w:rPr/>", spec)?;
+                    if new_rpr != "<w:rPr></w:rPr>" {
+                        let open = numbering_xml[ev_start..ev_end]
+                            .trim_end_matches("/>")
+                            .trim_end();
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            },
+                            format!("{open}>{new_rpr}</w:lvl>"),
+                        );
+                        updated_abs.insert(abs_id);
+                        levels_updated += 1;
                     }
                 }
             }
             Event::End(ref e) => {
                 let qn = e.name();
                 if let Some((abs_id, _ilvl, _)) = cur_lvl_info {
-                    if lvl_depth == 2 && qn.as_ref() == "w:rPr" {
-                        if let Some(st) = rpr_start.take() {
-                            rpr_span = Some(ByteSpan {
-                                start: st,
-                                end: ev_end,
-                            });
-                        }
+                    if lvl_depth == 2
+                        && qn.as_ref() == "w:rPr"
+                        && let Some(st) = rpr_start.take()
+                    {
+                        rpr_span = Some(ByteSpan {
+                            start: st,
+                            end: ev_end,
+                        });
                     }
                     lvl_depth = lvl_depth.saturating_sub(1);
                     if lvl_depth == 0 {

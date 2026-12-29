@@ -71,12 +71,13 @@ pub fn finalize_split_ins_patch(
             xml.drain(.."</w:ins>".len());
             start = ins.ins_span.start;
         }
-        if let Some(reopen) = trailing_reopen_tag {
-            if end + "</w:ins>".len() == ins.ins_span.end && xml.ends_with(reopen) {
-                let new_len = xml.len() - reopen.len();
-                xml.truncate(new_len);
-                end = ins.ins_span.end;
-            }
+        if let Some(reopen) = trailing_reopen_tag
+            && end + "</w:ins>".len() == ins.ins_span.end
+            && xml.ends_with(reopen)
+        {
+            let new_len = xml.len() - reopen.len();
+            xml.truncate(new_len);
+            end = ins.ins_span.end;
         }
     }
     ByteSpan { start, end }

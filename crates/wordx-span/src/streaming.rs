@@ -158,10 +158,8 @@ fn record_common_stats_tag(
         | "w:trPrChange" => {
             record_rev_attrs_bytes(e, stats);
         }
-        "w:fldChar" => {
-            if parse_fld_char_kind(e) == Some(FldCharKind::Begin) {
-                stats.fields += 1;
-            }
+        "w:fldChar" if parse_fld_char_kind(e) == Some(FldCharKind::Begin) => {
+            stats.fields += 1;
         }
         _ => {}
     }
@@ -264,11 +262,9 @@ impl DocumentStats {
                                 stats.display_omath_para += 1;
                             }
                         }
-                        "m:oMath" => {
-                            if math_display_stack.last() == Some(&false) {
-                                math_display_stack.pop();
-                                stats.inline_omath += 1;
-                            }
+                        "m:oMath" if math_display_stack.last() == Some(&false) => {
+                            math_display_stack.pop();
+                            stats.inline_omath += 1;
                         }
                         _ => {}
                     }

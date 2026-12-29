@@ -990,11 +990,10 @@ pub fn extract_editable_clusters_with_context(
                             && ppr_depth == 0
                             && sdt_pr_depth == 0
                             && embedded_depth == 0
-                            && !in_rpr =>
+                            && !in_rpr
+                            && active_run.is_none() =>
                     {
-                        if active_run.is_none() {
-                            flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
-                        }
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut ins_stack);
                     }
                     _ => {}
                 }
@@ -1200,19 +1199,17 @@ pub fn extract_protected_barriers_with_context(
                             cf_start.get_or_insert(r.abs_start);
                         }
                     }
-                    Some(FldCharKind::End) => {
-                        if cf_sep_stack.pop().is_some() {
-                            let start = cf_start.unwrap_or(r.abs_start);
-                            if cf_sep_stack.is_empty() {
-                                *cf_start = None;
-                                *cf_last_end = None;
-                                r.pending_open_barrier = Some((start, std::mem::take(cf_display)));
-                            } else {
-                                *cf_start = Some(start);
-                            }
+                    Some(FldCharKind::End) if cf_sep_stack.pop().is_some() => {
+                        let start = cf_start.unwrap_or(r.abs_start);
+                        if cf_sep_stack.is_empty() {
+                            *cf_start = None;
+                            *cf_last_end = None;
+                            r.pending_open_barrier = Some((start, std::mem::take(cf_display)));
+                        } else {
+                            *cf_start = Some(start);
                         }
                     }
-                    None => {}
+                    _ => {}
                 }
             } else if blocked_by_sdt {
                 match parse_fld_char_kind(e) {
@@ -1224,28 +1221,28 @@ pub fn extract_protected_barriers_with_context(
                             *top = true;
                         }
                     }
-                    Some(FldCharKind::End) => {
-                        if cf_sep_stack.pop().is_some() && cf_sep_stack.is_empty() {
-                            if sdt_stack.iter().any(|f| f.in_cf) {
-                                let start = cf_start.take().unwrap_or(abs_ev_start);
-                                *cf_last_end = None;
-                                barriers.push(ProtectedBarrier {
-                                    span: ByteSpan {
-                                        start,
-                                        end: abs_ev_end,
-                                    },
-                                    kind: BarrierKind::Field,
-                                    visible_text: std::mem::take(cf_display),
-                                });
-                                close_cf_for_sdt_stack(sdt_stack, abs_ev_end, barriers.len());
-                            } else {
-                                *cf_start = None;
-                                *cf_last_end = None;
-                                cf_display.clear();
-                            }
+                    Some(FldCharKind::End)
+                        if cf_sep_stack.pop().is_some() && cf_sep_stack.is_empty() =>
+                    {
+                        if sdt_stack.iter().any(|f| f.in_cf) {
+                            let start = cf_start.take().unwrap_or(abs_ev_start);
+                            *cf_last_end = None;
+                            barriers.push(ProtectedBarrier {
+                                span: ByteSpan {
+                                    start,
+                                    end: abs_ev_end,
+                                },
+                                kind: BarrierKind::Field,
+                                visible_text: std::mem::take(cf_display),
+                            });
+                            close_cf_for_sdt_stack(sdt_stack, abs_ev_end, barriers.len());
+                        } else {
+                            *cf_start = None;
+                            *cf_last_end = None;
+                            cf_display.clear();
                         }
                     }
-                    None => {}
+                    _ => {}
                 }
             } else {
                 match parse_fld_char_kind(e) {

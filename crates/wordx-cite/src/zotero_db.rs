@@ -244,10 +244,10 @@ pub(crate) fn expand_tilde_with_home(raw: &Path, home: Option<&Path>) -> PathBuf
             .map(Path::to_path_buf)
             .unwrap_or_else(|| raw.to_path_buf());
     }
-    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        if let Some(h) = home {
-            return h.join(rest);
-        }
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+        && let Some(h) = home
+    {
+        return h.join(rest);
     }
     raw.to_path_buf()
 }
@@ -259,10 +259,10 @@ pub fn resolve_db_candidate(raw: &Path) -> PathBuf {
     if expanded.is_file() {
         return expanded;
     }
-    if let Some(ext) = expanded.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("sqlite") {
-            return expanded;
-        }
+    if let Some(ext) = expanded.extension().and_then(|e| e.to_str())
+        && ext.eq_ignore_ascii_case("sqlite")
+    {
+        return expanded;
     }
     expanded.join("zotero.sqlite")
 }
@@ -377,17 +377,17 @@ pub fn discover_zotero_db_with_roots(
         if let Ok(ini_text) = fs::read_to_string(&ini_path) {
             for profile_dir in parse_profiles_ini(root, &ini_text) {
                 let prefs_path = profile_dir.join("prefs.js");
-                if let Ok(prefs_text) = fs::read_to_string(&prefs_path) {
-                    if let Some(custom_dir) = parse_zotero_data_dir_from_prefs(&prefs_text) {
-                        let candidate = resolve_db_candidate(&custom_dir);
-                        searched.push(format!("prefs.js: {}", candidate.display()));
-                        if candidate.is_file() {
-                            return Ok(ZoteroDbDiscovery {
-                                db_path: candidate,
-                                source: format!("prefs.js ({})", prefs_path.display()),
-                                searched,
-                            });
-                        }
+                if let Ok(prefs_text) = fs::read_to_string(&prefs_path)
+                    && let Some(custom_dir) = parse_zotero_data_dir_from_prefs(&prefs_text)
+                {
+                    let candidate = resolve_db_candidate(&custom_dir);
+                    searched.push(format!("prefs.js: {}", candidate.display()));
+                    if candidate.is_file() {
+                        return Ok(ZoteroDbDiscovery {
+                            db_path: candidate,
+                            source: format!("prefs.js ({})", prefs_path.display()),
+                            searched,
+                        });
                     }
                 }
             }
@@ -480,21 +480,21 @@ pub(crate) fn discover_zotero_styles_dir_with_roots(
         if let Ok(ini_text) = fs::read_to_string(&ini_path) {
             for profile_dir in parse_profiles_ini(root, &ini_text) {
                 let prefs_path = profile_dir.join("prefs.js");
-                if let Ok(prefs_text) = fs::read_to_string(&prefs_path) {
-                    if let Some(custom_dir) = parse_zotero_data_dir_from_prefs(&prefs_text) {
-                        let candidate = dir_from_db_or_dir_candidate(&custom_dir).join("styles");
-                        if candidate.is_dir() {
-                            return Some(candidate);
-                        }
+                if let Ok(prefs_text) = fs::read_to_string(&prefs_path)
+                    && let Some(custom_dir) = parse_zotero_data_dir_from_prefs(&prefs_text)
+                {
+                    let candidate = dir_from_db_or_dir_candidate(&custom_dir).join("styles");
+                    if candidate.is_dir() {
+                        return Some(candidate);
                     }
                 }
             }
         }
     }
-    if let Some(default_zotero_styles) = home.map(|h| h.join("Zotero").join("styles")) {
-        if default_zotero_styles.is_dir() {
-            return Some(default_zotero_styles);
-        }
+    if let Some(default_zotero_styles) = home.map(|h| h.join("Zotero").join("styles"))
+        && default_zotero_styles.is_dir()
+    {
+        return Some(default_zotero_styles);
     }
     wordx_fallback_styles_dir_with_roots(home, appdata)
 }
@@ -534,10 +534,10 @@ pub(crate) fn candidate_csl_styles_dirs(
     }
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: Option<PathBuf>| {
-        if let Some(dir) = p {
-            if !out.iter().any(|existing| existing == &dir) {
-                out.push(dir);
-            }
+        if let Some(dir) = p
+            && !out.iter().any(|existing| existing == &dir)
+        {
+            out.push(dir);
         }
     };
     push_unique(discover_zotero_styles_dir(None, config_override));
@@ -577,17 +577,17 @@ pub fn parse_profiles_ini(root: &Path, ini: &str) -> Vec<PathBuf> {
             }
             continue;
         }
-        if let Some(sec) = current.as_mut() {
-            if let Some((k, v)) = line.split_once('=') {
-                let key = k.trim();
-                let val = v.trim();
-                if key.eq_ignore_ascii_case("Path") {
-                    sec.path = Some(val.to_string());
-                } else if key.eq_ignore_ascii_case("IsRelative") {
-                    sec.is_relative = val == "1";
-                } else if key.eq_ignore_ascii_case("Default") {
-                    sec.is_default = val == "1";
-                }
+        if let Some(sec) = current.as_mut()
+            && let Some((k, v)) = line.split_once('=')
+        {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("Path") {
+                sec.path = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("IsRelative") {
+                sec.is_relative = val == "1";
+            } else if key.eq_ignore_ascii_case("Default") {
+                sec.is_default = val == "1";
             }
         }
     }
@@ -628,12 +628,12 @@ pub fn parse_zotero_data_dir_from_prefs(prefs_js: &str) -> Option<PathBuf> {
             }
         } else if let Some(val) = extract_js_pref_raw_arg(trimmed, "extensions.zotero.dataDir") {
             let trimmed_val = val.trim();
-            if trimmed_val.starts_with('"') && trimmed_val.ends_with('"') {
-                if let Ok(decoded) = serde_json::from_str::<String>(trimmed_val) {
-                    if !decoded.trim().is_empty() {
-                        data_dir = Some(decoded);
-                    }
-                }
+            if trimmed_val.starts_with('"')
+                && trimmed_val.ends_with('"')
+                && let Ok(decoded) = serde_json::from_str::<String>(trimmed_val)
+                && !decoded.trim().is_empty()
+            {
+                data_dir = Some(decoded);
             }
         }
     }
@@ -1111,13 +1111,12 @@ impl ZoteroSqliteBackend {
         let libs = self.list_libraries()?;
         let lower = needle.to_lowercase();
 
-        if matches!(lower.as_str(), "user" | "personal" | "my library") {
-            if let Some(lib) = libs
+        if matches!(lower.as_str(), "user" | "personal" | "my library")
+            && let Some(lib) = libs
                 .iter()
                 .find(|l| l.lib_type.eq_ignore_ascii_case("user"))
-            {
-                return Ok(lib.clone());
-            }
+        {
+            return Ok(lib.clone());
         }
 
         if let Some(lib) = libs.iter().find(|l| l.name.trim().to_lowercase() == lower) {
@@ -1127,23 +1126,19 @@ impl ZoteroSqliteBackend {
         if let Some(rest) = lower
             .strip_prefix("group:")
             .or_else(|| lower.strip_prefix("groups/"))
+            && let Ok(gid) = rest.trim().parse::<i64>()
+            && let Some(lib) = libs.iter().find(|l| l.group_id == Some(gid))
         {
-            if let Ok(gid) = rest.trim().parse::<i64>() {
-                if let Some(lib) = libs.iter().find(|l| l.group_id == Some(gid)) {
-                    return Ok(lib.clone());
-                }
-            }
+            return Ok(lib.clone());
         }
 
         if let Some(rest) = lower
             .strip_prefix("library:")
             .or_else(|| lower.strip_prefix("lib:"))
+            && let Ok(lid) = rest.trim().parse::<i64>()
+            && let Some(lib) = libs.iter().find(|l| l.library_id == lid)
         {
-            if let Ok(lid) = rest.trim().parse::<i64>() {
-                if let Some(lib) = libs.iter().find(|l| l.library_id == lid) {
-                    return Ok(lib.clone());
-                }
-            }
+            return Ok(lib.clone());
         }
 
         if let Ok(num) = needle.parse::<i64>() {
@@ -1372,10 +1367,11 @@ impl ZoteroSqliteBackend {
         library: Option<&str>,
     ) -> Result<Vec<BibEntry>, CiteError> {
         let lib_id = self.resolve_optional_library_id(library)?;
-        if let Some(lid) = lib_id {
-            if !self.has_items_library_id && lid != 1 {
-                return Ok(Vec::new());
-            }
+        if let Some(lid) = lib_id
+            && !self.has_items_library_id
+            && lid != 1
+        {
+            return Ok(Vec::new());
         }
 
         let rows: Vec<(i64, String, String)> = match lib_id.filter(|_| self.has_items_library_id) {
@@ -1427,12 +1423,13 @@ impl ZoteroSqliteBackend {
             )));
         }
 
-        if let Some(lid) = lib_id {
-            if !self.has_collections_library_id && lid != 1 {
-                return Err(CiteError::BibParse(format!(
-                    "Zotero collection not found: {needle}"
-                )));
-            }
+        if let Some(lid) = lib_id
+            && !self.has_collections_library_id
+            && lid != 1
+        {
+            return Err(CiteError::BibParse(format!(
+                "Zotero collection not found: {needle}"
+            )));
         }
 
         let has_deleted_cols: bool = self.conn.query_row(
@@ -1690,10 +1687,11 @@ impl ZoteroSqliteBackend {
             for r in rows {
                 let (item_id, key, type_name, extra_text) = r?;
                 let meta = parse_zotero_extra(&extra_text);
-                if let Some(ref ck) = meta.citation_key {
-                    if unmatched_keys.contains(ck.as_str()) && seen_item_ids.insert(item_id) {
-                        matched_rows.push((item_id, key, type_name));
-                    }
+                if let Some(ref ck) = meta.citation_key
+                    && unmatched_keys.contains(ck.as_str())
+                    && seen_item_ids.insert(item_id)
+                {
+                    matched_rows.push((item_id, key, type_name));
                 }
             }
         }
@@ -1831,10 +1829,11 @@ impl ZoteroSqliteBackend {
             }
         }
 
-        if let Some(lid) = lib_id {
-            if !self.has_items_library_id && lid != 1 {
-                return Ok(Vec::new());
-            }
+        if let Some(lid) = lib_id
+            && !self.has_items_library_id
+            && lid != 1
+        {
+            return Ok(Vec::new());
         }
 
         let tokens: Vec<String> = query
@@ -1857,35 +1856,36 @@ impl ZoteroSqliteBackend {
         let mut sql = String::new();
         let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(sql_tokens.len() + 8);
 
-        if let Some(ref root_id_list) = col_root_id_list {
-            if filter.recursive {
-                let child_lib_scope = if self.has_collections_library_id {
-                    if let Some(lid) = lib_id {
-                        let lib_idx = sql_params.len() + 1;
-                        sql_params.push(rusqlite::types::Value::Integer(lid));
-                        format!(" AND child.libraryID = ?{lib_idx}")
-                    } else {
-                        " AND child.libraryID = parent.libraryID".to_string()
-                    }
+        if let Some(ref root_id_list) = col_root_id_list
+            && filter.recursive
+        {
+            let child_lib_scope = if self.has_collections_library_id {
+                if let Some(lid) = lib_id {
+                    let lib_idx = sql_params.len() + 1;
+                    sql_params.push(rusqlite::types::Value::Integer(lid));
+                    format!(" AND child.libraryID = ?{lib_idx}")
                 } else {
-                    String::new()
-                };
-                let (cte_cols, cte_root, cte_child) = if self.has_collections_library_id {
-                    (
-                        "target_cols(collectionID, libraryID)",
-                        "SELECT c.collectionID, c.libraryID",
-                        "SELECT child.collectionID, child.libraryID",
-                    )
-                } else {
-                    (
-                        "target_cols(collectionID)",
-                        "SELECT c.collectionID",
-                        "SELECT child.collectionID",
-                    )
-                };
-                let _ = write!(
-                    sql,
-                    "WITH RECURSIVE {cte_cols} AS (
+                    " AND child.libraryID = parent.libraryID".to_string()
+                }
+            } else {
+                String::new()
+            };
+            let (cte_cols, cte_root, cte_child) = if self.has_collections_library_id {
+                (
+                    "target_cols(collectionID, libraryID)",
+                    "SELECT c.collectionID, c.libraryID",
+                    "SELECT child.collectionID, child.libraryID",
+                )
+            } else {
+                (
+                    "target_cols(collectionID)",
+                    "SELECT c.collectionID",
+                    "SELECT child.collectionID",
+                )
+            };
+            let _ = write!(
+                sql,
+                "WITH RECURSIVE {cte_cols} AS (
                          {cte_root}
                          FROM collections c
                          WHERE c.collectionID IN ({root_id_list})
@@ -1895,8 +1895,7 @@ impl ZoteroSqliteBackend {
                          JOIN target_cols parent ON child.parentCollectionID = parent.collectionID
                          WHERE 1=1{child_lib_scope}{col_deleted_child}
                      ) "
-                );
-            }
+            );
         }
 
         sql.push_str(
@@ -2574,13 +2573,12 @@ impl ZoteroSqliteBackend {
     }
 
     fn build_item_uri(&self, key: &str, library_id: Option<i64>) -> String {
-        if let Some(lid) = library_id {
-            if let Some(meta) = self.libraries_by_id.get(&lid) {
-                if meta.lib_type.eq_ignore_ascii_case("group") {
-                    let gid = meta.group_id.unwrap_or(lid);
-                    return format!("http://zotero.org/groups/{gid}/items/{key}");
-                }
-            }
+        if let Some(lid) = library_id
+            && let Some(meta) = self.libraries_by_id.get(&lid)
+            && meta.lib_type.eq_ignore_ascii_case("group")
+        {
+            let gid = meta.group_id.unwrap_or(lid);
+            return format!("http://zotero.org/groups/{gid}/items/{key}");
         }
         format!(
             "http://zotero.org/users/{}/items/{key}",
@@ -2906,10 +2904,10 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
         return false;
     };
     while let Ok(Some(row)) = rows.next() {
-        if let Ok(name) = row.get::<_, String>(1) {
-            if name.eq_ignore_ascii_case(col) {
-                return true;
-            }
+        if let Ok(name) = row.get::<_, String>(1)
+            && name.eq_ignore_ascii_case(col)
+        {
+            return true;
         }
     }
     false
@@ -3023,10 +3021,10 @@ fn sqlite_val_to_nonempty_string(val: rusqlite::types::Value) -> Option<String> 
 }
 
 fn insert_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<&String>) {
-    if let Some(v) = val {
-        if !v.trim().is_empty() {
-            map.insert(key.to_string(), json!(v));
-        }
+    if let Some(v) = val
+        && !v.trim().is_empty()
+    {
+        map.insert(key.to_string(), json!(v));
     }
 }
 

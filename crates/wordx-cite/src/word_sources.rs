@@ -305,10 +305,10 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
                                 }
                             }
                         }
-                    } else if local == "Source" {
-                        if let Some(src) = cur_source.take() {
-                            out.push(src);
-                        }
+                    } else if local == "Source"
+                        && let Some(src) = cur_source.take()
+                    {
+                        out.push(src);
                     }
                 }
                 if stack.last().is_some_and(|top| top == &local) {

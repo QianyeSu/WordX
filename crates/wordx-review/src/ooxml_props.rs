@@ -83,16 +83,14 @@ pub(crate) fn parse_direct_children(
                     });
                 }
             }
-            Event::End(_) => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 1 {
-                        children.push(XmlChildElem {
-                            name: std::mem::take(&mut child_name),
-                            attrs: std::mem::take(&mut child_attrs),
-                            raw_xml: container_xml[child_start..ev_end].to_string(),
-                        });
-                    }
+            Event::End(_) if depth > 0 => {
+                depth -= 1;
+                if depth == 1 {
+                    children.push(XmlChildElem {
+                        name: std::mem::take(&mut child_name),
+                        attrs: std::mem::take(&mut child_attrs),
+                        raw_xml: container_xml[child_start..ev_end].to_string(),
+                    });
                 }
             }
             _ => {}

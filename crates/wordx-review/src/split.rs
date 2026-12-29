@@ -542,10 +542,10 @@ fn build_heading_level_map(
                 }
                 "w:outlineLvl" if cur_id.is_some() && ppr_depth == 1 => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            if let Ok(v) = a.value.trim().parse::<u8>() {
-                                cur_outline = Some(if v <= 8 { Some(v + 1) } else { None });
-                            }
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.trim().parse::<u8>()
+                        {
+                            cur_outline = Some(if v <= 8 { Some(v + 1) } else { None });
                         }
                     }
                 }
@@ -568,10 +568,10 @@ fn build_heading_level_map(
                 }
                 "w:outlineLvl" if cur_id.is_some() && ppr_depth == 1 => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            if let Ok(v) = a.value.trim().parse::<u8>() {
-                                cur_outline = Some(if v <= 8 { Some(v + 1) } else { None });
-                            }
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.trim().parse::<u8>()
+                        {
+                            cur_outline = Some(if v <= 8 { Some(v + 1) } else { None });
                         }
                     }
                 }
@@ -774,10 +774,9 @@ fn plan_by_section(children: &[BodyChild], sect_slots: &[SectPrSlot]) -> Vec<Pla
         if let Some(c_idx) = children
             .iter()
             .position(|c| c.span.start <= slot.span.start && slot.span.end <= c.span.end)
+            && break_ends.last().copied() != Some(c_idx)
         {
-            if break_ends.last().copied() != Some(c_idx) {
-                break_ends.push(c_idx);
-            }
+            break_ends.push(c_idx);
         }
     }
 
@@ -898,10 +897,8 @@ fn collect_ranged_comment_ids(doc_xml: &str) -> HashSet<String> {
                     ids.insert(id);
                 }
             }
-            Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                }
+            Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth = fallback_depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -1479,13 +1476,14 @@ fn strip_orphan_fldchar_in_run(run_xml: &str, run_span: ByteSpan, patches: &mut 
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 1 && e.name().as_ref() == "w:fldChar" {
-                    if let Some(s) = fc_start.take() {
-                        fldchar_spans.push(ByteSpan {
-                            start: run_span.start + s,
-                            end: run_span.start + ev_e,
-                        });
-                    }
+                if depth == 1
+                    && e.name().as_ref() == "w:fldChar"
+                    && let Some(s) = fc_start.take()
+                {
+                    fldchar_spans.push(ByteSpan {
+                        start: run_span.start + s,
+                        end: run_span.start + ev_e,
+                    });
                 }
             }
             _ => {}
@@ -1635,10 +1633,8 @@ fn collect_slice_ref_usage(doc_xml: &str) -> Result<SliceRefUsage, ReviewError> 
                 }
                 record_slice_ref(e, &mut usage);
             }
-            Event::End(ref e) => {
-                if e.name().as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                }
+            Event::End(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth = fallback_depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -1981,10 +1977,11 @@ fn prune_slice_package<W: SplitPackageWrite>(
                 if let Ok(s) = pkg.read_part_string(name) {
                     owned_rels.push((name.clone(), s));
                 }
-            } else if name.ends_with(".xml") && name != "[Content_Types].xml" {
-                if let Ok(s) = pkg.read_part_string(name) {
-                    owned_xmls.push((name.clone(), s));
-                }
+            } else if name.ends_with(".xml")
+                && name != "[Content_Types].xml"
+                && let Ok(s) = pkg.read_part_string(name)
+            {
+                owned_xmls.push((name.clone(), s));
             }
         }
         let xml_refs: Vec<(&str, &str)> = owned_xmls

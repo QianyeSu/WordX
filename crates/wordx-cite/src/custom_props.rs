@@ -768,10 +768,10 @@ fn extract_zotero_pref_properties(
                 }
             }
             Event::GeneralRef(ref e) if in_lpwstr => {
-                if let Some((_, _, _, ref mut buf)) = active_prop {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        buf.push_str(&t);
-                    }
+                if let Some((_, _, _, ref mut buf)) = active_prop
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    buf.push_str(&t);
                 }
             }
             Event::End(ref e) if e.local_name().as_ref() == "lpwstr" => {
@@ -1011,10 +1011,10 @@ fn max_property_pid(xml: &str) -> i64 {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "property" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == "pid" {
-                            if let Ok(v) = attr.value.parse::<i64>() {
-                                max_pid = max_pid.max(v);
-                            }
+                        if attr.key.local_name().as_ref() == "pid"
+                            && let Ok(v) = attr.value.parse::<i64>()
+                        {
+                            max_pid = max_pid.max(v);
                         }
                     }
                 }
@@ -1093,11 +1093,11 @@ pub fn remove_zotero_prefs(custom_xml: &str) -> Result<(String, usize), CiteErro
             }
             Event::End(ref e) if e.local_name().as_ref() == "property" => {
                 prop_depth = prop_depth.saturating_sub(1);
-                if prop_depth == 0 {
-                    if let Some(start) = active_start.take() {
-                        patches.delete(ByteSpan { start, end: ev_end });
-                        removed += 1;
-                    }
+                if prop_depth == 0
+                    && let Some(start) = active_start.take()
+                {
+                    patches.delete(ByteSpan { start, end: ev_end });
+                    removed += 1;
                 }
             }
             _ => {}
@@ -1182,12 +1182,11 @@ fn max_rid_num(xml: &str) -> usize {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "Id" {
-                            if let Some(num) =
+                        if attr.key.as_ref() == "Id"
+                            && let Some(num) =
                                 attr.value.strip_prefix("rId").and_then(|s| s.parse().ok())
-                            {
-                                max_id = max_id.max(num);
-                            }
+                        {
+                            max_id = max_id.max(num);
                         }
                     }
                 }

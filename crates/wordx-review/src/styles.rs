@@ -403,32 +403,35 @@ fn find_style_span(styles_xml: &str, style_id: &str) -> Result<Option<ByteSpan>,
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 1 && e.name().as_ref() == "w:style" {
-                    if wordx_span::attr_value_strict(e, "w:styleId").as_deref() == Some(style_id) {
-                        target_start = Some(ev_start);
-                    }
+                if depth == 1
+                    && e.name().as_ref() == "w:style"
+                    && wordx_span::attr_value_strict(e, "w:styleId").as_deref() == Some(style_id)
+                {
+                    target_start = Some(ev_start);
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 1 && e.name().as_ref() == "w:style" {
-                    if wordx_span::attr_value_strict(e, "w:styleId").as_deref() == Some(style_id) {
-                        return Ok(Some(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        }));
-                    }
+                if depth == 1
+                    && e.name().as_ref() == "w:style"
+                    && wordx_span::attr_value_strict(e, "w:styleId").as_deref() == Some(style_id)
+                {
+                    return Ok(Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    }));
                 }
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 1 && e.name().as_ref() == "w:style" {
-                    if let Some(st) = target_start.take() {
-                        return Ok(Some(ByteSpan {
-                            start: st,
-                            end: ev_end,
-                        }));
-                    }
+                if depth == 1
+                    && e.name().as_ref() == "w:style"
+                    && let Some(st) = target_start.take()
+                {
+                    return Ok(Some(ByteSpan {
+                        start: st,
+                        end: ev_end,
+                    }));
                 }
             }
             _ => {}
@@ -1666,12 +1669,11 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                 } else if depth == 2
                     && active_kind == Some("style")
                     && matches!(qn.as_ref(), "w:basedOn" | "w:link" | "w:next")
+                    && let Some(dep) = wordx_span::attr_value_strict(e, "w:val")
+                    && !dep.is_empty()
+                    && !active_deps.contains(&dep)
                 {
-                    if let Some(dep) = wordx_span::attr_value_strict(e, "w:val") {
-                        if !dep.is_empty() && !active_deps.contains(&dep) {
-                            active_deps.push(dep);
-                        }
-                    }
+                    active_deps.push(dep);
                 }
                 depth += 1;
             }
@@ -1706,34 +1708,33 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                 } else if depth == 2
                     && active_kind == Some("style")
                     && matches!(qn.as_ref(), "w:basedOn" | "w:link" | "w:next")
+                    && let Some(dep) = wordx_span::attr_value_strict(e, "w:val")
+                    && !dep.is_empty()
+                    && !active_deps.contains(&dep)
                 {
-                    if let Some(dep) = wordx_span::attr_value_strict(e, "w:val") {
-                        if !dep.is_empty() && !active_deps.contains(&dep) {
-                            active_deps.push(dep);
-                        }
-                    }
+                    active_deps.push(dep);
                 }
             }
             Event::End(_) => {
-                if depth == 2 {
-                    if let Some(kind) = active_kind.take() {
-                        let raw = styles_xml[active_start..ev_end].to_string();
-                        match kind {
-                            "docDefaults" => doc_defaults = Some(raw),
-                            "latentStyles" => latent_styles = Some(raw),
-                            "style" => {
-                                let id = std::mem::take(&mut active_style_id);
-                                let deps = std::mem::take(&mut active_deps);
-                                if !id.is_empty() {
-                                    styles.push(ParsedStyleItem {
-                                        style_id: id,
-                                        deps,
-                                        raw_xml: raw,
-                                    });
-                                }
+                if depth == 2
+                    && let Some(kind) = active_kind.take()
+                {
+                    let raw = styles_xml[active_start..ev_end].to_string();
+                    match kind {
+                        "docDefaults" => doc_defaults = Some(raw),
+                        "latentStyles" => latent_styles = Some(raw),
+                        "style" => {
+                            let id = std::mem::take(&mut active_style_id);
+                            let deps = std::mem::take(&mut active_deps);
+                            if !id.is_empty() {
+                                styles.push(ParsedStyleItem {
+                                    style_id: id,
+                                    deps,
+                                    raw_xml: raw,
+                                });
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
                 }
                 depth = depth.saturating_sub(1);
@@ -2947,10 +2948,10 @@ pub fn harden_bibliography_styles(
         }
     }
 
-    if target_ids.is_empty() {
-        if let Some(resolved) = resolve_paragraph_style_id(base_styles_xml, "Bibliography") {
-            target_ids.push(resolved);
-        }
+    if target_ids.is_empty()
+        && let Some(resolved) = resolve_paragraph_style_id(base_styles_xml, "Bibliography")
+    {
+        target_ids.push(resolved);
     }
 
     let mut patches = PatchSet::new();
@@ -3147,26 +3148,27 @@ fn para_ppr_flags(para_xml: &str) -> (bool, bool) {
                 "w:numPr" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
                     has_num_pr = true;
                 }
-                "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
-                    if wordx_span::attr_value_strict(e, "w:val")
-                        .and_then(|v| v.trim().parse::<u8>().ok())
-                        .is_some_and(|lvl| lvl <= 8)
-                    {
-                        has_heading_outline = true;
-                    }
+                "w:outlineLvl"
+                    if p_depth == 1
+                        && ppr_depth == 1
+                        && ppr_change_depth == 0
+                        && wordx_span::attr_value_strict(e, "w:val")
+                            .and_then(|v| v.trim().parse::<u8>().ok())
+                            .is_some_and(|lvl| lvl <= 8) =>
+                {
+                    has_heading_outline = true;
                 }
                 _ => {}
             },
             Ok(Event::Empty(ref e)) if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
                 match e.name().as_ref() {
                     "w:numPr" => has_num_pr = true,
-                    "w:outlineLvl" => {
+                    "w:outlineLvl"
                         if wordx_span::attr_value_strict(e, "w:val")
                             .and_then(|v| v.trim().parse::<u8>().ok())
-                            .is_some_and(|lvl| lvl <= 8)
-                        {
-                            has_heading_outline = true;
-                        }
+                            .is_some_and(|lvl| lvl <= 8) =>
+                    {
+                        has_heading_outline = true;
                     }
                     _ => {}
                 }

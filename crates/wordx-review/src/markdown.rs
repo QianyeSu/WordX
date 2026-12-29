@@ -898,18 +898,17 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 .or_else(|| anchor.map(|a| format!("#{a}")));
                         }
                         "w:commentReference" if ppr_depth == 0 => {
-                            if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
-                                if let Some(cid) = wordx_span::attr_value_strict(e, "w:id") {
-                                    if self.emit_comment_ref(
-                                        &cid,
-                                        &mut out,
-                                        &mut hyperlink_buf,
-                                        in_hyperlink,
-                                    ) {
-                                        only_display_math = false;
-                                        has_non_code_rich_elems = true;
-                                    }
-                                }
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                                && let Some(cid) = wordx_span::attr_value_strict(e, "w:id")
+                                && self.emit_comment_ref(
+                                    &cid,
+                                    &mut out,
+                                    &mut hyperlink_buf,
+                                    in_hyperlink,
+                                )
+                            {
+                                only_display_math = false;
+                                has_non_code_rich_elems = true;
                             }
                         }
                         "w:r" if ppr_depth == 0 => {
@@ -962,19 +961,19 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                                 }
                             }
                         }
-                        "w:footnoteReference" | "w:endnoteReference" if in_run => {
-                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                        "w:footnoteReference" | "w:endnoteReference"
+                            if in_run
+                                && is_visible_in_view(self.opts.view, del_depth, ins_depth)
                                 && self.emit_note_ref(
                                     e,
                                     e.name().as_ref() == "w:endnoteReference",
                                     &mut out,
                                     &mut hyperlink_buf,
                                     in_hyperlink,
-                                )
-                            {
-                                only_display_math = false;
-                                has_non_code_rich_elems = true;
-                            }
+                                ) =>
+                        {
+                            only_display_math = false;
+                            has_non_code_rich_elems = true;
                         }
                         _ => {}
                     }
@@ -1046,18 +1045,17 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         "w:commentReference" if ppr_depth == 0 => {
-                            if is_visible_in_view(self.opts.view, del_depth, ins_depth) {
-                                if let Some(cid) = wordx_span::attr_value_strict(e, "w:id") {
-                                    if self.emit_comment_ref(
-                                        &cid,
-                                        &mut out,
-                                        &mut hyperlink_buf,
-                                        in_hyperlink,
-                                    ) {
-                                        only_display_math = false;
-                                        has_non_code_rich_elems = true;
-                                    }
-                                }
+                            if is_visible_in_view(self.opts.view, del_depth, ins_depth)
+                                && let Some(cid) = wordx_span::attr_value_strict(e, "w:id")
+                                && self.emit_comment_ref(
+                                    &cid,
+                                    &mut out,
+                                    &mut hyperlink_buf,
+                                    in_hyperlink,
+                                )
+                            {
+                                only_display_math = false;
+                                has_non_code_rich_elems = true;
                             }
                         }
                         "w:footnoteReference" | "w:endnoteReference" if in_run => {
@@ -1364,17 +1362,15 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         | "upperroman"
                 )
             });
-            if !ordered {
-                if let Some((checked, task_rest)) = parse_task_prefix(trimmed) {
-                    return Ok((
-                        Some(ExportBlock::TaskItem {
-                            level: ilvl,
-                            checked,
-                            text: task_rest.to_string(),
-                        }),
-                        jc_val,
-                    ));
-                }
+            if !ordered && let Some((checked, task_rest)) = parse_task_prefix(trimmed) {
+                return Ok((
+                    Some(ExportBlock::TaskItem {
+                        level: ilvl,
+                        checked,
+                        text: task_rest.to_string(),
+                    }),
+                    jc_val,
+                ));
             }
             return Ok((
                 Some(ExportBlock::ListItem {
@@ -1410,20 +1406,18 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
             ));
         }
 
-        if !has_any_display_math {
-            if let Some((checked, task_rest)) = parse_task_prefix(trimmed) {
-                let level = ind_left_twips
-                    .map(|tw| (tw.saturating_sub(360) / 360).min(6) as u8)
-                    .unwrap_or(0);
-                return Ok((
-                    Some(ExportBlock::TaskItem {
-                        level,
-                        checked,
-                        text: task_rest.to_string(),
-                    }),
-                    jc_val,
-                ));
-            }
+        if !has_any_display_math && let Some((checked, task_rest)) = parse_task_prefix(trimmed) {
+            let level = ind_left_twips
+                .map(|tw| (tw.saturating_sub(360) / 360).min(6) as u8)
+                .unwrap_or(0);
+            return Ok((
+                Some(ExportBlock::TaskItem {
+                    level,
+                    checked,
+                    text: task_rest.to_string(),
+                }),
+                jc_val,
+            ));
         }
 
         Ok((Some(ExportBlock::Paragraph(trimmed.to_string())), jc_val))
@@ -1468,21 +1462,22 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                     if cell_jc.is_none() {
                         cell_jc = jc;
                     }
-                    if let Some(ExportBlock::Paragraph(txt)) = rendered {
-                        if !txt.is_empty() {
-                            cell_parts.push(txt);
-                        }
+                    if let Some(ExportBlock::Paragraph(txt)) = rendered
+                        && !txt.is_empty()
+                    {
+                        cell_parts.push(txt);
                     }
                 }
-                if r_idx == 0 && c_pos < col_count {
-                    if let Some(ref jc) = cell_jc {
-                        col_aligns[c_pos] = match jc.trim().to_ascii_lowercase().as_str() {
-                            "left" | "start" => ":---",
-                            "center" => ":---:",
-                            "right" | "end" => "---:",
-                            _ => "---",
-                        };
-                    }
+                if r_idx == 0
+                    && c_pos < col_count
+                    && let Some(ref jc) = cell_jc
+                {
+                    col_aligns[c_pos] = match jc.trim().to_ascii_lowercase().as_str() {
+                        "left" | "start" => ":---",
+                        "center" => ":---:",
+                        "right" | "end" => "---:",
+                        _ => "---",
+                    };
                 }
                 let joined = cell_parts.join("<br>");
                 cols.push(sanitize_cell(&joined));
@@ -1584,12 +1579,12 @@ fn export_markdown_impl<P: MergePackageRead>(
     let doc_xml = pkg.read_part_string("word/document.xml")?;
     let idx = DocumentIndex::parse(&doc_xml)?;
 
-    if let Some((r_start, r_end)) = ext_opts.para_range {
-        if r_start > r_end {
-            return Err(ReviewError::Edit(format!(
-                "invalid para_range ({r_start}, {r_end}): start > end"
-            )));
-        }
+    if let Some((r_start, r_end)) = ext_opts.para_range
+        && r_start > r_end
+    {
+        return Err(ReviewError::Edit(format!(
+            "invalid para_range ({r_start}, {r_end}): start > end"
+        )));
     }
 
     let (style_headings, style_roles) = if pkg.has_part("word/styles.xml") {
@@ -1817,10 +1812,10 @@ fn export_markdown_impl<P: MergePackageRead>(
     }
 
     let mut sections: Vec<String> = Vec::new();
-    if opts.frontmatter {
-        if let Some(fm) = build_yaml_frontmatter(pkg)? {
-            sections.push(fm);
-        }
+    if opts.frontmatter
+        && let Some(fm) = build_yaml_frontmatter(pkg)?
+    {
+        sections.push(fm);
     }
 
     let mut list_counters: HashMap<(u64, u8), usize> = HashMap::new();
@@ -1860,12 +1855,11 @@ fn export_markdown_impl<P: MergePackageRead>(
                         lang: next_lang,
                         line: next_line,
                     } = &blocks[i]
+                        && (*next_lang == block_lang || next_lang.is_none())
                     {
-                        if *next_lang == block_lang || next_lang.is_none() {
-                            code_lines.push(next_line.as_str());
-                            i += 1;
-                            continue;
-                        }
+                        code_lines.push(next_line.as_str());
+                        i += 1;
+                        continue;
                     }
                     break;
                 }
@@ -2514,21 +2508,21 @@ fn parse_md_document(
                 i += 1;
             }
             if !quote_lines.is_empty() {
-                if depth == 1 {
-                    if let Some((kind, first_rest)) = parse_callout_tag_prefix(&quote_lines[0]) {
-                        let mut body_parts = Vec::new();
-                        if !first_rest.is_empty() {
-                            body_parts.push(first_rest.to_string());
-                        }
-                        for extra_line in quote_lines.iter().skip(1) {
-                            body_parts.push(extra_line.clone());
-                        }
-                        blocks.push(MdBlock::Callout {
-                            kind,
-                            text: body_parts.join(" "),
-                        });
-                        continue;
+                if depth == 1
+                    && let Some((kind, first_rest)) = parse_callout_tag_prefix(&quote_lines[0])
+                {
+                    let mut body_parts = Vec::new();
+                    if !first_rest.is_empty() {
+                        body_parts.push(first_rest.to_string());
                     }
+                    for extra_line in quote_lines.iter().skip(1) {
+                        body_parts.push(extra_line.clone());
+                    }
+                    blocks.push(MdBlock::Callout {
+                        kind,
+                        text: body_parts.join(" "),
+                    });
+                    continue;
                 }
                 blocks.push(MdBlock::Blockquote {
                     depth,
@@ -2539,22 +2533,23 @@ fn parse_md_document(
         }
 
         // GFM Pipe Table (header row + | --- | separator)
-        if trimmed.starts_with('|') && i + 1 < lines.len() {
-            if let Some(alignments) = parse_pipe_alignments(lines[i + 1].trim()) {
-                let mut rows = Vec::new();
-                rows.push(split_pipe_row(trimmed));
-                i += 2; // skip separator line
-                while i < lines.len() {
-                    let row_t = lines[i].trim();
-                    if row_t.is_empty() || !row_t.starts_with('|') {
-                        break;
-                    }
-                    rows.push(split_pipe_row(row_t));
-                    i += 1;
+        if trimmed.starts_with('|')
+            && i + 1 < lines.len()
+            && let Some(alignments) = parse_pipe_alignments(lines[i + 1].trim())
+        {
+            let mut rows = Vec::new();
+            rows.push(split_pipe_row(trimmed));
+            i += 2; // skip separator line
+            while i < lines.len() {
+                let row_t = lines[i].trim();
+                if row_t.is_empty() || !row_t.starts_with('|') {
+                    break;
                 }
-                blocks.push(MdBlock::Table { alignments, rows });
-                continue;
+                rows.push(split_pipe_row(row_t));
+                i += 1;
             }
+            blocks.push(MdBlock::Table { alignments, rows });
+            continue;
         }
 
         // GFM Task list item (- [ ] / - [x])
@@ -2699,14 +2694,13 @@ fn split_pipe_row(line: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                if next == '|' {
-                    cur.push('|');
-                    chars.next();
-                    continue;
-                }
-            }
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && next == '|'
+        {
+            cur.push('|');
+            chars.next();
+            continue;
         }
         if c == '|' {
             cells.push(cur.trim().to_string());
@@ -2726,18 +2720,17 @@ fn parse_task_line(line: &str) -> Option<(bool, u8, &str)> {
     for bullet in ["- ", "* ", "+ "] {
         if let Some(after) = rest.strip_prefix(bullet) {
             let trimmed_after = after.trim_start();
-            if let Some(task_body) = trimmed_after.strip_prefix("[ ]") {
-                if task_body.is_empty() || task_body.starts_with(char::is_whitespace) {
-                    return Some((false, level, task_body.trim()));
-                }
+            if let Some(task_body) = trimmed_after.strip_prefix("[ ]")
+                && (task_body.is_empty() || task_body.starts_with(char::is_whitespace))
+            {
+                return Some((false, level, task_body.trim()));
             }
             if let Some(task_body) = trimmed_after
                 .strip_prefix("[x]")
                 .or_else(|| trimmed_after.strip_prefix("[X]"))
+                && (task_body.is_empty() || task_body.starts_with(char::is_whitespace))
             {
-                if task_body.is_empty() || task_body.starts_with(char::is_whitespace) {
-                    return Some((true, level, task_body.trim()));
-                }
+                return Some((true, level, task_body.trim()));
             }
         }
     }
@@ -2799,22 +2792,22 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             i += 2;
             continue;
         }
-        if c == '`' {
-            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '`') {
-                flush(&mut plain, &mut out);
-                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
-                out.push(MdInline::Text {
-                    text: inner,
-                    bold: false,
-                    italic: false,
-                    strike: false,
-                    sup: false,
-                    sub: false,
-                    code: true,
-                });
-                i = i + 1 + rel + 1;
-                continue;
-            }
+        if c == '`'
+            && let Some(rel) = find_closing_unescaped(&chars[i + 1..], '`')
+        {
+            flush(&mut plain, &mut out);
+            let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
+            out.push(MdInline::Text {
+                text: inner,
+                bold: false,
+                italic: false,
+                strike: false,
+                sup: false,
+                sub: false,
+                code: true,
+            });
+            i = i + 1 + rel + 1;
+            continue;
         }
         if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
             if let Some(rel) = find_closing_double(&chars[i + 2..], '$') {
@@ -2828,168 +2821,182 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
             i += 2;
             continue;
         }
-        if c == '$' {
-            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '$') {
+        if c == '$'
+            && let Some(rel) = find_closing_unescaped(&chars[i + 1..], '$')
+        {
+            flush(&mut plain, &mut out);
+            let latex: String = chars[i + 1..i + 1 + rel].iter().collect();
+            out.push(MdInline::Math(latex));
+            i = i + 1 + rel + 1;
+            continue;
+        }
+        if c == '!'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '['
+            && let Some(close_bracket) = find_closing_unescaped(&chars[i + 2..], ']')
+        {
+            let after_b = i + 2 + close_bracket + 1;
+            if after_b < chars.len()
+                && chars[after_b] == '('
+                && let Some(close_paren) = find_closing_unescaped(&chars[after_b + 1..], ')')
+            {
                 flush(&mut plain, &mut out);
-                let latex: String = chars[i + 1..i + 1 + rel].iter().collect();
-                out.push(MdInline::Math(latex));
-                i = i + 1 + rel + 1;
+                let alt: String = chars[i + 2..i + 2 + close_bracket].iter().collect();
+                let url: String = chars[after_b + 1..after_b + 1 + close_paren]
+                    .iter()
+                    .collect();
+                out.push(MdInline::Image { alt, url });
+                i = after_b + 1 + close_paren + 1;
                 continue;
             }
         }
-        if c == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
-            if let Some(close_bracket) = find_closing_unescaped(&chars[i + 2..], ']') {
-                let after_b = i + 2 + close_bracket + 1;
-                if after_b < chars.len() && chars[after_b] == '(' {
-                    if let Some(close_paren) = find_closing_unescaped(&chars[after_b + 1..], ')') {
-                        flush(&mut plain, &mut out);
-                        let alt: String = chars[i + 2..i + 2 + close_bracket].iter().collect();
-                        let url: String = chars[after_b + 1..after_b + 1 + close_paren]
-                            .iter()
-                            .collect();
-                        out.push(MdInline::Image { alt, url });
-                        i = after_b + 1 + close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if c == '[' && i + 1 < chars.len() && chars[i + 1] == '^' {
-            if let Some(close_bracket) = find_closing_unescaped(&chars[i + 2..], ']') {
-                let after_b = i + 2 + close_bracket + 1;
-                let id_slice = &chars[i + 2..i + 2 + close_bracket];
-                let valid_id = !id_slice.is_empty()
-                    && !id_slice
-                        .iter()
-                        .any(|ch| ch.is_whitespace() || *ch == '[' || *ch == ']')
-                    && chars.get(after_b) != Some(&'(');
-                if valid_id {
-                    flush(&mut plain, &mut out);
-                    let id: String = id_slice.iter().collect();
-                    out.push(MdInline::FootnoteRef(id));
-                    i = after_b;
-                    continue;
-                }
-            }
-        }
-        if c == '[' {
-            if let Some(close_bracket) = find_closing_unescaped(&chars[i + 1..], ']') {
-                let after_b = i + 1 + close_bracket + 1;
-                if after_b < chars.len() && chars[after_b] == '(' {
-                    if let Some(close_paren) = find_closing_unescaped(&chars[after_b + 1..], ')') {
-                        flush(&mut plain, &mut out);
-                        let label: String = chars[i + 1..i + 1 + close_bracket].iter().collect();
-                        let url: String = chars[after_b + 1..after_b + 1 + close_paren]
-                            .iter()
-                            .collect();
-                        out.push(MdInline::Link { label, url });
-                        i = after_b + 1 + close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if c == '*' && i + 2 < chars.len() && chars[i + 1] == '*' && chars[i + 2] == '*' {
-            if let Some(rel) = find_closing_triple(&chars[i + 3..], '*') {
+        if c == '['
+            && i + 1 < chars.len()
+            && chars[i + 1] == '^'
+            && let Some(close_bracket) = find_closing_unescaped(&chars[i + 2..], ']')
+        {
+            let after_b = i + 2 + close_bracket + 1;
+            let id_slice = &chars[i + 2..i + 2 + close_bracket];
+            let valid_id = !id_slice.is_empty()
+                && !id_slice
+                    .iter()
+                    .any(|ch| ch.is_whitespace() || *ch == '[' || *ch == ']')
+                && chars.get(after_b) != Some(&'(');
+            if valid_id {
                 flush(&mut plain, &mut out);
-                let inner: String = chars[i + 3..i + 3 + rel].iter().collect();
-                out.push(MdInline::Text {
-                    text: inner,
-                    bold: true,
-                    italic: true,
-                    strike: false,
-                    sup: false,
-                    sub: false,
-                    code: false,
-                });
-                i = i + 3 + rel + 3;
+                let id: String = id_slice.iter().collect();
+                out.push(MdInline::FootnoteRef(id));
+                i = after_b;
                 continue;
             }
         }
-        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            if let Some(rel) = find_closing_double(&chars[i + 2..], '*') {
+        if c == '['
+            && let Some(close_bracket) = find_closing_unescaped(&chars[i + 1..], ']')
+        {
+            let after_b = i + 1 + close_bracket + 1;
+            if after_b < chars.len()
+                && chars[after_b] == '('
+                && let Some(close_paren) = find_closing_unescaped(&chars[after_b + 1..], ')')
+            {
                 flush(&mut plain, &mut out);
-                let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
-                out.push(MdInline::Text {
-                    text: inner,
-                    bold: true,
-                    italic: false,
-                    strike: false,
-                    sup: false,
-                    sub: false,
-                    code: false,
-                });
-                i = i + 2 + rel + 2;
+                let label: String = chars[i + 1..i + 1 + close_bracket].iter().collect();
+                let url: String = chars[after_b + 1..after_b + 1 + close_paren]
+                    .iter()
+                    .collect();
+                out.push(MdInline::Link { label, url });
+                i = after_b + 1 + close_paren + 1;
                 continue;
             }
         }
-        if c == '*' {
-            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '*') {
-                flush(&mut plain, &mut out);
-                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
-                out.push(MdInline::Text {
-                    text: inner,
-                    bold: false,
-                    italic: true,
-                    strike: false,
-                    sup: false,
-                    sub: false,
-                    code: false,
-                });
-                i = i + 1 + rel + 1;
-                continue;
-            }
+        if c == '*'
+            && i + 2 < chars.len()
+            && chars[i + 1] == '*'
+            && chars[i + 2] == '*'
+            && let Some(rel) = find_closing_triple(&chars[i + 3..], '*')
+        {
+            flush(&mut plain, &mut out);
+            let inner: String = chars[i + 3..i + 3 + rel].iter().collect();
+            out.push(MdInline::Text {
+                text: inner,
+                bold: true,
+                italic: true,
+                strike: false,
+                sup: false,
+                sub: false,
+                code: false,
+            });
+            i = i + 3 + rel + 3;
+            continue;
         }
-        if c == '^' {
-            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '^') {
-                flush(&mut plain, &mut out);
-                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
-                out.push(MdInline::Text {
-                    text: inner,
-                    bold: false,
-                    italic: false,
-                    strike: false,
-                    sup: true,
-                    sub: false,
-                    code: false,
-                });
-                i = i + 1 + rel + 1;
-                continue;
-            }
+        if c == '*'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '*'
+            && let Some(rel) = find_closing_double(&chars[i + 2..], '*')
+        {
+            flush(&mut plain, &mut out);
+            let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
+            out.push(MdInline::Text {
+                text: inner,
+                bold: true,
+                italic: false,
+                strike: false,
+                sup: false,
+                sub: false,
+                code: false,
+            });
+            i = i + 2 + rel + 2;
+            continue;
         }
-        if c == '~' && i + 1 < chars.len() && chars[i + 1] == '~' {
-            if let Some(rel) = find_closing_double(&chars[i + 2..], '~') {
-                flush(&mut plain, &mut out);
-                let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
-                out.push(MdInline::Text {
-                    text: inner,
-                    bold: false,
-                    italic: false,
-                    strike: true,
-                    sup: false,
-                    sub: false,
-                    code: false,
-                });
-                i = i + 2 + rel + 2;
-                continue;
-            }
+        if c == '*'
+            && let Some(rel) = find_closing_unescaped(&chars[i + 1..], '*')
+        {
+            flush(&mut plain, &mut out);
+            let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
+            out.push(MdInline::Text {
+                text: inner,
+                bold: false,
+                italic: true,
+                strike: false,
+                sup: false,
+                sub: false,
+                code: false,
+            });
+            i = i + 1 + rel + 1;
+            continue;
         }
-        if c == '~' && !(i + 1 < chars.len() && chars[i + 1] == '~') {
-            if let Some(rel) = find_closing_unescaped(&chars[i + 1..], '~') {
-                flush(&mut plain, &mut out);
-                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
-                out.push(MdInline::Text {
-                    text: inner,
-                    bold: false,
-                    italic: false,
-                    strike: false,
-                    sup: false,
-                    sub: true,
-                    code: false,
-                });
-                i = i + 1 + rel + 1;
-                continue;
-            }
+        if c == '^'
+            && let Some(rel) = find_closing_unescaped(&chars[i + 1..], '^')
+        {
+            flush(&mut plain, &mut out);
+            let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
+            out.push(MdInline::Text {
+                text: inner,
+                bold: false,
+                italic: false,
+                strike: false,
+                sup: true,
+                sub: false,
+                code: false,
+            });
+            i = i + 1 + rel + 1;
+            continue;
+        }
+        if c == '~'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '~'
+            && let Some(rel) = find_closing_double(&chars[i + 2..], '~')
+        {
+            flush(&mut plain, &mut out);
+            let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
+            out.push(MdInline::Text {
+                text: inner,
+                bold: false,
+                italic: false,
+                strike: true,
+                sup: false,
+                sub: false,
+                code: false,
+            });
+            i = i + 2 + rel + 2;
+            continue;
+        }
+        if c == '~'
+            && !(i + 1 < chars.len() && chars[i + 1] == '~')
+            && let Some(rel) = find_closing_unescaped(&chars[i + 1..], '~')
+        {
+            flush(&mut plain, &mut out);
+            let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
+            out.push(MdInline::Text {
+                text: inner,
+                bold: false,
+                italic: false,
+                strike: false,
+                sup: false,
+                sub: true,
+                code: false,
+            });
+            i = i + 1 + rel + 1;
+            continue;
         }
         plain.push(c);
         i += 1;
@@ -3137,27 +3144,27 @@ fn compile_md_inline_to_ooxml(
                 out.push_str(&omml);
             }
             MdInline::FootnoteRef(label) => {
-                if let Some(fc) = footnotes.as_deref_mut() {
-                    if let Some(def_body) = fc.defs.get(&label) {
-                        let fid = if let Some(&existing) = fc.assigned.get(&label) {
-                            existing
-                        } else {
-                            let id = fc.next_id;
-                            fc.next_id += 1;
-                            fc.assigned.insert(label, id);
-                            fc.ordered_notes.push((id, def_body.clone()));
-                            id
-                        };
-                        flush_buf(&mut buf, &mut out, &mut track)?;
-                        let ref_run = format!(
-                            r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="{fid}"/></w:r>"#
-                        );
-                        match track.as_deref_mut() {
-                            Some(tb) => out.push_str(&tb.wrap_insertion(&ref_run)?),
-                            None => out.push_str(&ref_run),
-                        }
-                        continue;
+                if let Some(fc) = footnotes.as_deref_mut()
+                    && let Some(def_body) = fc.defs.get(&label)
+                {
+                    let fid = if let Some(&existing) = fc.assigned.get(&label) {
+                        existing
+                    } else {
+                        let id = fc.next_id;
+                        fc.next_id += 1;
+                        fc.assigned.insert(label, id);
+                        fc.ordered_notes.push((id, def_body.clone()));
+                        id
+                    };
+                    flush_buf(&mut buf, &mut out, &mut track)?;
+                    let ref_run = format!(
+                        r#"<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="{fid}"/></w:r>"#
+                    );
+                    match track.as_deref_mut() {
+                        Some(tb) => out.push_str(&tb.wrap_insertion(&ref_run)?),
+                        None => out.push_str(&ref_run),
                     }
+                    continue;
                 }
                 let literal = format!("[^{label}]");
                 buf.push_str(&RunBuilder::from_style(&literal, base_style).build_xml());
@@ -3220,39 +3227,39 @@ fn compile_md_inline_to_ooxml(
                 let alt_trimmed = alt.trim();
                 let url_trimmed = url.trim();
                 // Never read arbitrary local files from disk here so Markdown cannot bypass McpSandbox.
-                if is_http_url(url_trimmed) {
-                    if let Some(ref mut lc) = links {
-                        let label = if alt_trimmed.is_empty() {
-                            format!("[Image: {url_trimmed}]")
-                        } else {
-                            format!("[Image: {alt_trimmed}]")
-                        };
-                        let mut rb = RunBuilder::from_style(&label, base_style).color("0563C1");
-                        rb.east_asia_font = base_style.east_asia_font.clone();
-                        let mut rpr = rb.build_rpr_xml();
-                        rpr = rpr.replacen("</w:rPr>", r#"<w:u w:val="single"/></w:rPr>"#, 1);
-                        let sp = space_preserve_attr(&label);
-                        let esc_lbl = escape_xml_text(&label);
-                        let run_xml = format!("<w:r>{rpr}<w:t{sp}>{esc_lbl}</w:t></w:r>");
+                if is_http_url(url_trimmed)
+                    && let Some(ref mut lc) = links
+                {
+                    let label = if alt_trimmed.is_empty() {
+                        format!("[Image: {url_trimmed}]")
+                    } else {
+                        format!("[Image: {alt_trimmed}]")
+                    };
+                    let mut rb = RunBuilder::from_style(&label, base_style).color("0563C1");
+                    rb.east_asia_font = base_style.east_asia_font.clone();
+                    let mut rpr = rb.build_rpr_xml();
+                    rpr = rpr.replacen("</w:rPr>", r#"<w:u w:val="single"/></w:rPr>"#, 1);
+                    let sp = space_preserve_attr(&label);
+                    let esc_lbl = escape_xml_text(&label);
+                    let run_xml = format!("<w:r>{rpr}<w:t{sp}>{esc_lbl}</w:t></w:r>");
 
-                        flush_buf(&mut buf, &mut out, &mut track)?;
-                        lc.next_rid += 1;
-                        let rid = format!("rId{}", lc.next_rid);
-                        lc.new_rels.push(format!(
+                    flush_buf(&mut buf, &mut out, &mut track)?;
+                    lc.next_rid += 1;
+                    let rid = format!("rId{}", lc.next_rid);
+                    lc.new_rels.push(format!(
                             r#"<Relationship Id="{}" Type="{HYPERLINK_REL_TYPE}" Target="{}" TargetMode="External"/>"#,
                             escape_xml_attr(&rid),
                             escape_xml_attr(url_trimmed),
                         ));
-                        let wrapped = match track.as_deref_mut() {
-                            Some(tb) => tb.wrap_insertion(&run_xml)?,
-                            None => run_xml,
-                        };
-                        out.push_str(&format!(
-                            r#"<w:hyperlink r:id="{}">{wrapped}</w:hyperlink>"#,
-                            escape_xml_attr(&rid)
-                        ));
-                        continue;
-                    }
+                    let wrapped = match track.as_deref_mut() {
+                        Some(tb) => tb.wrap_insertion(&run_xml)?,
+                        None => run_xml,
+                    };
+                    out.push_str(&format!(
+                        r#"<w:hyperlink r:id="{}">{wrapped}</w:hyperlink>"#,
+                        escape_xml_attr(&rid)
+                    ));
+                    continue;
                 }
 
                 let placeholder = match (alt_trimmed.is_empty(), url_trimmed.is_empty()) {
@@ -3329,12 +3336,11 @@ fn max_footnote_id_in_xml(xml: &str, tag_name: &str) -> u64 {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.name().as_ref() == tag_name {
-                    if let Some(id) =
+                if e.name().as_ref() == tag_name
+                    && let Some(id) =
                         wordx_span::attr_value_strict(e, "w:id").and_then(|s| s.parse::<u64>().ok())
-                    {
-                        max_id = max_id.max(id);
-                    }
+                {
+                    max_id = max_id.max(id);
                 }
             }
             _ => {}
@@ -4054,15 +4060,15 @@ fn compile_markdown_blocks(
         &footnote_collector.ordered_notes,
         base_run_style,
     )?;
-    if !new_rels.is_empty() {
-        if let Some(rels) = cur_rels.take() {
-            let close_idx = rels
-                .rfind("</Relationships>")
-                .ok_or_else(|| ReviewError::Xml("missing </Relationships>".to_string()))?;
-            let mut p = PatchSet::new();
-            p.insert_at(close_idx, new_rels.concat());
-            cur_rels = Some(p.apply(&rels)?);
-        }
+    if !new_rels.is_empty()
+        && let Some(rels) = cur_rels.take()
+    {
+        let close_idx = rels
+            .rfind("</Relationships>")
+            .ok_or_else(|| ReviewError::Xml("missing </Relationships>".to_string()))?;
+        let mut p = PatchSet::new();
+        p.insert_at(close_idx, new_rels.concat());
+        cur_rels = Some(p.apply(&rels)?);
     }
 
     if updated_footnotes.is_some() {
@@ -4443,48 +4449,48 @@ pub fn append_markdown_to_pkg_ext<B: MergePackageWrite>(
         pkg.set_part_string("word/_rels/document.xml.rels", &rels);
     }
 
-    if opts.apply_frontmatter_to_core {
-        if let Some(ref fm) = rep.frontmatter {
-            let has_core_fields = fm.title.is_some()
-                || fm.author.is_some()
-                || fm.subject.is_some()
-                || fm.description.is_some()
-                || fm.keywords.is_some();
-            if has_core_fields {
-                if pkg.has_part("docProps/core.xml") {
-                    let core_xml = pkg.read_part_string("docProps/core.xml")?;
-                    let updated_core = apply_parsed_frontmatter_to_core_xml(&core_xml, fm);
-                    if updated_core != core_xml {
-                        verify_well_formed_xml(&updated_core)?;
-                        pkg.set_part_string("docProps/core.xml", &updated_core);
-                    }
-                } else {
-                    let base_core = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    if opts.apply_frontmatter_to_core
+        && let Some(ref fm) = rep.frontmatter
+    {
+        let has_core_fields = fm.title.is_some()
+            || fm.author.is_some()
+            || fm.subject.is_some()
+            || fm.description.is_some()
+            || fm.keywords.is_some();
+        if has_core_fields {
+            if pkg.has_part("docProps/core.xml") {
+                let core_xml = pkg.read_part_string("docProps/core.xml")?;
+                let updated_core = apply_parsed_frontmatter_to_core_xml(&core_xml, fm);
+                if updated_core != core_xml {
+                    verify_well_formed_xml(&updated_core)?;
+                    pkg.set_part_string("docProps/core.xml", &updated_core);
+                }
+            } else {
+                let base_core = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <cp:revision>1</cp:revision>
 </cp:coreProperties>"#;
-                    let updated_core = apply_parsed_frontmatter_to_core_xml(base_core, fm);
-                    verify_well_formed_xml(&updated_core)?;
-                    pkg.set_part_string("docProps/core.xml", &updated_core);
-                    if pkg.has_part("[Content_Types].xml") {
-                        let ct = pkg.read_part_string("[Content_Types].xml")?;
-                        if !ct.contains("/docProps/core.xml") {
-                            let updated_ct = ct.replace(
+                let updated_core = apply_parsed_frontmatter_to_core_xml(base_core, fm);
+                verify_well_formed_xml(&updated_core)?;
+                pkg.set_part_string("docProps/core.xml", &updated_core);
+                if pkg.has_part("[Content_Types].xml") {
+                    let ct = pkg.read_part_string("[Content_Types].xml")?;
+                    if !ct.contains("/docProps/core.xml") {
+                        let updated_ct = ct.replace(
                                 "</Types>",
                                 r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#,
                             );
-                            pkg.set_part_string("[Content_Types].xml", &updated_ct);
-                        }
+                        pkg.set_part_string("[Content_Types].xml", &updated_ct);
                     }
-                    if pkg.has_part("_rels/.rels") {
-                        let rels = pkg.read_part_string("_rels/.rels")?;
-                        if !rels.contains("docProps/core.xml") {
-                            let updated_rels = rels.replace(
+                }
+                if pkg.has_part("_rels/.rels") {
+                    let rels = pkg.read_part_string("_rels/.rels")?;
+                    if !rels.contains("docProps/core.xml") {
+                        let updated_rels = rels.replace(
                                 "</Relationships>",
                                 r#"  <Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
                             );
-                            pkg.set_part_string("_rels/.rels", &updated_rels);
-                        }
+                        pkg.set_part_string("_rels/.rels", &updated_rels);
                     }
                 }
             }

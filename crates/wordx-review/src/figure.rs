@@ -495,15 +495,17 @@ fn normalize_figure_stem(raw: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    if let Some(rest) = compact.strip_prefix("figure") {
-        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
-            return format!("fig{}", rest.trim_start_matches('0').max("0"));
-        }
+    if let Some(rest) = compact.strip_prefix("figure")
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && !rest.is_empty()
+    {
+        return format!("fig{}", rest.trim_start_matches('0').max("0"));
     }
-    if let Some(rest) = compact.strip_prefix("fig") {
-        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
-            return format!("fig{}", rest.trim_start_matches('0').max("0"));
-        }
+    if let Some(rest) = compact.strip_prefix("fig")
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && !rest.is_empty()
+    {
+        return format!("fig{}", rest.trim_start_matches('0').max("0"));
     }
     compact
 }
@@ -1413,10 +1415,9 @@ pub fn ensure_image_content_type(
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "Default" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "Extension" {
-                            if attr.value.eq_ignore_ascii_case(ext) {
-                                return Ok((ct_xml.to_string(), false));
-                            }
+                        if attr.key.as_ref() == "Extension" && attr.value.eq_ignore_ascii_case(ext)
+                        {
+                            return Ok((ct_xml.to_string(), false));
                         }
                     }
                 }
@@ -1456,12 +1457,11 @@ pub fn append_image_relationship(
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "Id" {
-                            if let Some(num) =
+                        if attr.key.as_ref() == "Id"
+                            && let Some(num) =
                                 attr.value.strip_prefix("rId").and_then(|s| s.parse().ok())
-                            {
-                                max_id = max_id.max(num);
-                            }
+                        {
+                            max_id = max_id.max(num);
                         }
                     }
                 }
@@ -2404,15 +2404,15 @@ fn drawing_contains_svg_rid(drawing_xml: &str, target_rid: &str) -> bool {
                 txbx_depth -= 1
             }
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if fallback_depth == 0 && txbx_depth == 0 =>
+                if fallback_depth == 0
+                    && txbx_depth == 0
+                    && e.local_name().as_ref() == "svgBlip" =>
             {
-                if e.local_name().as_ref() == "svgBlip" {
-                    for attr in e.attributes().flatten() {
-                        if (attr.key.as_ref() == "r:embed" || attr.key.as_ref() == "embed")
-                            && attr.value.as_ref() == target_rid
-                        {
-                            return true;
-                        }
+                for attr in e.attributes().flatten() {
+                    if (attr.key.as_ref() == "r:embed" || attr.key.as_ref() == "embed")
+                        && attr.value.as_ref() == target_rid
+                    {
+                        return true;
                     }
                 }
             }
@@ -2528,15 +2528,15 @@ pub fn resolve_figure<'a>(
 
             for fig in figures {
                 let mut texts: Vec<&str> = Vec::new();
-                if let Some(ref name) = fig.name {
-                    if !name.trim().is_empty() {
-                        texts.push(name.trim());
-                    }
+                if let Some(ref name) = fig.name
+                    && !name.trim().is_empty()
+                {
+                    texts.push(name.trim());
                 }
-                if let Some(ref descr) = fig.descr {
-                    if !descr.trim().is_empty() {
-                        texts.push(descr.trim());
-                    }
+                if let Some(ref descr) = fig.descr
+                    && !descr.trim().is_empty()
+                {
+                    texts.push(descr.trim());
                 }
                 texts.extend(collect_figure_caption_candidates(&index, fig));
 
@@ -2873,42 +2873,38 @@ pub fn patch_figure_properties(
             )?;
         }
 
-        if resized {
-            if let Some((new_cx, new_cy)) = target_dims {
-                for ext in &layout.extent_spans {
-                    let orig = ext.span.slice(drawing_xml);
-                    let close = if orig.trim_end().ends_with("/>") {
-                        "/>"
-                    } else {
-                        ">"
-                    };
-                    patches.replace(
-                        ByteSpan {
-                            start: base + ext.span.start,
-                            end: base + ext.span.end,
-                        },
-                        format!(r#"<{} cx="{new_cx}" cy="{new_cy}"{close}"#, ext.tag_name),
-                    );
-                }
+        if resized && let Some((new_cx, new_cy)) = target_dims {
+            for ext in &layout.extent_spans {
+                let orig = ext.span.slice(drawing_xml);
+                let close = if orig.trim_end().ends_with("/>") {
+                    "/>"
+                } else {
+                    ">"
+                };
+                patches.replace(
+                    ByteSpan {
+                        start: base + ext.span.start,
+                        end: base + ext.span.end,
+                    },
+                    format!(r#"<{} cx="{new_cx}" cy="{new_cy}"{close}"#, ext.tag_name),
+                );
             }
         }
 
-        if align_updated {
-            if let Some(want_align) = spec.h_align {
-                let pos_h = layout.position_h.ok_or_else(|| {
-                    ReviewError::Xml("missing <wp:positionH> inside <wp:anchor>".into())
-                })?;
-                patches.replace(
-                    ByteSpan {
-                        start: base + pos_h.start,
-                        end: base + pos_h.end,
-                    },
-                    format!(
-                        r#"<wp:positionH relativeFrom="column"><wp:align>{}</wp:align></wp:positionH>"#,
-                        want_align.as_wp_align()
-                    ),
-                );
-            }
+        if align_updated && let Some(want_align) = spec.h_align {
+            let pos_h = layout.position_h.ok_or_else(|| {
+                ReviewError::Xml("missing <wp:positionH> inside <wp:anchor>".into())
+            })?;
+            patches.replace(
+                ByteSpan {
+                    start: base + pos_h.start,
+                    end: base + pos_h.end,
+                },
+                format!(
+                    r#"<wp:positionH relativeFrom="column"><wp:align>{}</wp:align></wp:positionH>"#,
+                    want_align.as_wp_align()
+                ),
+            );
         }
 
         let updated = patches.apply(doc_xml)?;
@@ -2930,20 +2926,18 @@ pub fn patch_figure_properties(
             &doc_pr_updates,
         )?;
     }
-    if resized {
-        if let Some((new_cx, new_cy)) = target_dims {
-            for ext in &layout.extent_spans {
-                let orig = ext.span.slice(drawing_xml);
-                let close = if orig.trim_end().ends_with("/>") {
-                    "/>"
-                } else {
-                    ">"
-                };
-                inner_patches.replace(
-                    ext.span,
-                    format!(r#"<{} cx="{new_cx}" cy="{new_cy}"{close}"#, ext.tag_name),
-                );
-            }
+    if resized && let Some((new_cx, new_cy)) = target_dims {
+        for ext in &layout.extent_spans {
+            let orig = ext.span.slice(drawing_xml);
+            let close = if orig.trim_end().ends_with("/>") {
+                "/>"
+            } else {
+                ">"
+            };
+            inner_patches.replace(
+                ext.span,
+                format!(r#"<{} cx="{new_cx}" cy="{new_cy}"{close}"#, ext.tag_name),
+            );
         }
     }
 
@@ -3504,8 +3498,8 @@ pub fn renumber_figures(
                     continue;
                 }
                 if !prefix.is_ascii() {
-                    if let Some(prev) = hay[..full.start()].chars().next_back() {
-                        if matches!(
+                    if let Some(prev) = hay[..full.start()].chars().next_back()
+                        && matches!(
                             prev,
                             '试' | '企'
                                 | '意'
@@ -3521,14 +3515,14 @@ pub fn renumber_figures(
                                 | '截'
                                 | '草'
                                 | '版'
-                        ) {
-                            continue;
-                        }
-                    }
-                } else if let Some(prev) = hay[..full.start()].chars().next_back() {
-                    if prev.is_ascii_alphanumeric() || prev == '_' {
+                        )
+                    {
                         continue;
                     }
+                } else if let Some(prev) = hay[..full.start()].chars().next_back()
+                    && (prev.is_ascii_alphanumeric() || prev == '_')
+                {
+                    continue;
                 }
                 let after = &hay[full.end()..];
                 if let Some(rest) = after.strip_prefix('.') {

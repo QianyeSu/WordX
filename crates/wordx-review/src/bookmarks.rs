@@ -425,24 +425,23 @@ pub fn delete_bookmark(
     let mut matched_names: Vec<String> = Vec::new();
     if let Some(n) = target_name {
         for m in &markers {
-            if m.is_start && m.name.as_deref() == Some(n) {
-                if target_id.is_none_or(|tid| tid == m.id) {
-                    matched_ids.insert(m.id.clone());
-                    if !matched_names.iter().any(|x| x == n) {
-                        matched_names.push(n.to_string());
-                    }
+            if m.is_start && m.name.as_deref() == Some(n) && target_id.is_none_or(|tid| tid == m.id)
+            {
+                matched_ids.insert(m.id.clone());
+                if !matched_names.iter().any(|x| x == n) {
+                    matched_names.push(n.to_string());
                 }
             }
         }
     } else if let Some(tid) = target_id {
         matched_ids.insert(tid.to_string());
         for m in &markers {
-            if m.is_start && m.id == tid {
-                if let Some(ref n) = m.name {
-                    if !matched_names.iter().any(|x| x == n) {
-                        matched_names.push(n.clone());
-                    }
-                }
+            if m.is_start
+                && m.id == tid
+                && let Some(ref n) = m.name
+                && !matched_names.iter().any(|x| x == n)
+            {
+                matched_names.push(n.clone());
             }
         }
     }
@@ -508,13 +507,14 @@ pub fn delete_bookmark(
 
     // Fallback pass if any excess_ends remain (e.g. unpaired end before deleted start)
     for (idx, m) in markers.iter().enumerate() {
-        if !m.is_start && !delete_marker[idx] && matched_ids.contains(&m.id) {
-            if let Some(r) = excess_ends.get_mut(&m.id)
-                && *r > 0
-            {
-                delete_marker[idx] = true;
-                *r -= 1;
-            }
+        if !m.is_start
+            && !delete_marker[idx]
+            && matched_ids.contains(&m.id)
+            && let Some(r) = excess_ends.get_mut(&m.id)
+            && *r > 0
+        {
+            delete_marker[idx] = true;
+            *r -= 1;
         }
     }
 
@@ -715,11 +715,11 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
                 if matches!(e.name().as_ref(), "w:bookmarkStart" | "w:bookmarkEnd") =>
             {
-                if let Some(val) = wordx_span::attr_value_lossy(e, "w:id") {
-                    if let Ok(n) = val.trim().parse::<u64>() {
-                        max_id = max_id.max(n);
-                        saw_any = true;
-                    }
+                if let Some(val) = wordx_span::attr_value_lossy(e, "w:id")
+                    && let Ok(n) = val.trim().parse::<u64>()
+                {
+                    max_id = max_id.max(n);
+                    saw_any = true;
                 }
             }
             Err(e) => return Err(ReviewError::Xml(e.to_string())),

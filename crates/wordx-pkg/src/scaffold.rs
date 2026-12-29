@@ -766,12 +766,12 @@ fn unescape_xml_entities(raw: &str) -> String {
         let after_amp = &rest[amp + 1..];
         if let Some(semi) = after_amp.find(';') {
             let candidate = &after_amp[..semi];
-            if !candidate.contains('&') {
-                if let Some(ch) = decode_xml_entity(candidate) {
-                    out.push(ch);
-                    rest = &after_amp[semi + 1..];
-                    continue;
-                }
+            if !candidate.contains('&')
+                && let Some(ch) = decode_xml_entity(candidate)
+            {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
             }
         }
         out.push('&');
@@ -1049,12 +1049,11 @@ fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgErr
         match tag.kind {
             XmlTagKind::Close => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    if let Some(sect_s) = last_sect_start.take() {
-                        if tag.name == "w:sectPr" {
-                            last_sect_pr = Some(&inner[sect_s..tag.end]);
-                        }
-                    }
+                if depth == 0
+                    && let Some(sect_s) = last_sect_start.take()
+                    && tag.name == "w:sectPr"
+                {
+                    last_sect_pr = Some(&inner[sect_s..tag.end]);
                 }
             }
             XmlTagKind::Empty => {
@@ -1092,12 +1091,11 @@ fn root_tag_slice<'a>(xml: &'a str, local_root: &str) -> Option<(XmlTag<'a>, &'a
 }
 
 fn qualify_child_for_root(xml: &str, root_local: &str, child_local: &str) -> String {
-    if let Some((root_tag, root_slice)) = root_tag_slice(xml, root_local) {
-        if extract_attr_value(root_slice, "xmlns").is_none() {
-            if let Some(prefix) = xml_tag_prefix(root_tag.name) {
-                return format!("{prefix}:{child_local}");
-            }
-        }
+    if let Some((root_tag, root_slice)) = root_tag_slice(xml, root_local)
+        && extract_attr_value(root_slice, "xmlns").is_none()
+        && let Some(prefix) = xml_tag_prefix(root_tag.name)
+    {
+        return format!("{prefix}:{child_local}");
     }
     child_local.to_string()
 }
@@ -1142,15 +1140,14 @@ fn append_child_to_root(xml: &str, root_local_name: &str, child_xml: &str) -> St
 }
 
 fn resolve_core_prop_tag(core_xml: &str, tag: &str) -> String {
-    if let Some(local) = tag.strip_prefix("cp:") {
-        if let Some((root_tag, root_slice)) = root_tag_slice(core_xml, "coreProperties") {
-            if extract_attr_value(root_slice, "xmlns:cp").is_none() {
-                return match xml_tag_prefix(root_tag.name) {
-                    Some(prefix) => format!("{prefix}:{local}"),
-                    None => local.to_string(),
-                };
-            }
-        }
+    if let Some(local) = tag.strip_prefix("cp:")
+        && let Some((root_tag, root_slice)) = root_tag_slice(core_xml, "coreProperties")
+        && extract_attr_value(root_slice, "xmlns:cp").is_none()
+    {
+        return match xml_tag_prefix(root_tag.name) {
+            Some(prefix) => format!("{prefix}:{local}"),
+            None => local.to_string(),
+        };
     }
     tag.to_string()
 }
@@ -1197,14 +1194,16 @@ fn detect_paper_from_doc_xml(doc_xml: &str) -> String {
             }
             continue;
         }
-        if skip_depth == 0 && tag.name == "w:pgSz" && tag.kind != XmlTagKind::Close {
-            if let Some(w) = extract_attr_value(&doc_xml[tag.start..tag.end], "w:w") {
-                if w == "12240" {
-                    return "letter".to_string();
-                }
-                if w == "11906" {
-                    return "a4".to_string();
-                }
+        if skip_depth == 0
+            && tag.name == "w:pgSz"
+            && tag.kind != XmlTagKind::Close
+            && let Some(w) = extract_attr_value(&doc_xml[tag.start..tag.end], "w:w")
+        {
+            if w == "12240" {
+                return "letter".to_string();
+            }
+            if w == "11906" {
+                return "a4".to_string();
             }
         }
     }

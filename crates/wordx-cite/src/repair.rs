@@ -391,10 +391,8 @@ pub fn repair_citations_in_parts_with_options(
             let disp_blocked = target_display_opt.is_some()
                 && (pf.in_revision || contains_any_revision_tag(disp_slice));
             let do_backfill = props_need_backfill && !disp_blocked;
-            if do_backfill {
-                if let Some(ref target_disp) = target_display_opt {
-                    update_payload_properties(&mut pf.payload, target_disp, superscript);
-                }
+            if do_backfill && let Some(ref target_disp) = target_display_opt {
+                update_payload_properties(&mut pf.payload, target_disp, superscript);
             }
 
             if rtf_changed || need_id_reassign || do_backfill {
@@ -451,10 +449,8 @@ pub fn repair_citations_in_parts_with_options(
                 }
             }
         } else {
-            if props_need_backfill {
-                if let Some(ref target_disp) = target_display_opt {
-                    update_payload_properties(&mut pf.payload, target_disp, superscript);
-                }
+            if props_need_backfill && let Some(ref target_disp) = target_display_opt {
+                update_payload_properties(&mut pf.payload, target_disp, superscript);
             }
             let final_disp = target_display_opt
                 .clone()
@@ -485,16 +481,14 @@ pub fn repair_citations_in_parts_with_options(
                 fixed_sequences: pf.rtf_fixed_count,
             });
         }
-        if instr_patched {
-            if let Some(reassigned) = new_id {
-                report.citation_ids_reassigned.push(ReassignedCitationId {
-                    part: part_name.to_string(),
-                    field_index: pf.field_index,
-                    para_idx: pf.para_idx,
-                    old_id,
-                    new_id: reassigned,
-                });
-            }
+        if instr_patched && let Some(reassigned) = new_id {
+            report.citation_ids_reassigned.push(ReassignedCitationId {
+                part: part_name.to_string(),
+                field_index: pf.field_index,
+                para_idx: pf.para_idx,
+                old_id,
+                new_id: reassigned,
+            });
         }
         if disp_patched && let Some(target_disp) = target_display_opt {
             report.display_runs_normalized.push(NormalizedDisplayRun {
@@ -907,11 +901,11 @@ fn resolve_display_normalization(
         return (Some(fmt_disp), "formattedCitation".to_string(), true);
     }
 
-    if let Some(items) = payload.get("citationItems").and_then(|v| v.as_array()) {
-        if !items.is_empty() {
-            let derived = format_author_year_items(items);
-            return (Some(derived), "citationItems".to_string(), true);
-        }
+    if let Some(items) = payload.get("citationItems").and_then(|v| v.as_array())
+        && !items.is_empty()
+    {
+        let derived = format_author_year_items(items);
+        return (Some(derived), "citationItems".to_string(), true);
     }
 
     (Some("[Citation]".to_string()), "fallback".to_string(), true)
@@ -1054,10 +1048,10 @@ fn collect_all_zotero_pref_props(xml: &str) -> Result<(Vec<PrefPropChunk>, i64),
                 }
             }
             Event::GeneralRef(ref e) if in_lpwstr => {
-                if let Some((_, _, _, _, ref mut buf)) = active {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        buf.push_str(&t);
-                    }
+                if let Some((_, _, _, _, ref mut buf)) = active
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    buf.push_str(&t);
                 }
             }
             Event::End(ref e) if e.local_name().as_ref() == "lpwstr" => {
@@ -1724,30 +1718,30 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
             Event::End(ref e) => {
                 let qn = e.name();
                 let name = qn.as_ref();
-                if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom") {
-                    if let Some((is_del, open_span, open_tag, close_tag, depth)) = stack.pop() {
-                        let close_span = ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        };
-                        out.push(RevisionElemSpan {
-                            is_del,
-                            is_empty: false,
-                            open_span,
-                            close_span,
-                            outer_span: ByteSpan {
-                                start: open_span.start,
-                                end: close_span.end,
-                            },
-                            inner_span: ByteSpan {
-                                start: open_span.end,
-                                end: close_span.start,
-                            },
-                            open_tag,
-                            close_tag,
-                            depth,
-                        });
-                    }
+                if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom")
+                    && let Some((is_del, open_span, open_tag, close_tag, depth)) = stack.pop()
+                {
+                    let close_span = ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    };
+                    out.push(RevisionElemSpan {
+                        is_del,
+                        is_empty: false,
+                        open_span,
+                        close_span,
+                        outer_span: ByteSpan {
+                            start: open_span.start,
+                            end: close_span.end,
+                        },
+                        inner_span: ByteSpan {
+                            start: open_span.end,
+                            end: close_span.start,
+                        },
+                        open_tag,
+                        close_tag,
+                        depth,
+                    });
                 }
             }
             _ => {}

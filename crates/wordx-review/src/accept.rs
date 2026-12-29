@@ -218,10 +218,10 @@ fn summarize_revision_entries(
     let mut total_deleted_words = 0usize;
 
     for e in entries {
-        if let Some(ref af) = clean_filter {
-            if !e.author.trim().eq_ignore_ascii_case(af) {
-                continue;
-            }
+        if let Some(ref af) = clean_filter
+            && !e.author.trim().eq_ignore_ascii_case(af)
+        {
+            continue;
         }
 
         let (ins, del, mf, mt, fmt, add_w, del_w) = match e.kind.as_str() {
@@ -534,21 +534,18 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                 .iter()
                 .rev()
                 .find(|r| matches!(r.kind, RevKind::Ins | RevKind::MoveTo | RevKind::MoveFrom))
+                && let Some(Some(entry)) = slots.get_mut(active.slot)
             {
-                if let Some(Some(entry)) = slots.get_mut(active.slot) {
-                    entry.text.push_str(txt);
-                }
+                entry.text.push_str(txt);
             }
-        } else if in_del_text {
-            if let Some(active) = rev_stack
+        } else if in_del_text
+            && let Some(active) = rev_stack
                 .iter()
                 .rev()
                 .find(|r| matches!(r.kind, RevKind::Del | RevKind::MoveFrom))
-            {
-                if let Some(Some(entry)) = slots.get_mut(active.slot) {
-                    entry.text.push_str(txt);
-                }
-            }
+            && let Some(Some(entry)) = slots.get_mut(active.slot)
+        {
+            entry.text.push_str(txt);
         }
     };
 
@@ -747,13 +744,12 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                 if prop_snapshot_depth > 0 {
                     if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                         prop_snapshot_depth -= 1;
-                        if prop_snapshot_depth == 0 {
-                            if let Some(pos) = rev_stack
+                        if prop_snapshot_depth == 0
+                            && let Some(pos) = rev_stack
                                 .iter()
                                 .rposition(|r| r.kind == RevKind::PropChange)
-                            {
-                                rev_stack.remove(pos);
-                            }
+                        {
+                            rev_stack.remove(pos);
                         }
                     }
                     continue;
@@ -1289,21 +1285,21 @@ fn merge_deleted_para_breaks_for_accept(
                                     ap.sect_pr_depth = Some(depth);
                                     ap.sect_pr_start = Some(ev_start);
                                 }
-                            } else if let Some(rpr_d) = ap.rpr_depth {
-                                if depth == rpr_d + 1 {
-                                    if tag == "w:del"
-                                        && ap.matched_del.is_none()
-                                        && ap.unmatched_del_xml.is_none()
-                                    {
-                                        ap.del_depth = Some(depth);
-                                        ap.del_start = Some(ev_start);
-                                        ap.del_matched = matches_filter(e);
-                                        if !ap.del_matched {
-                                            ap.rpr_other_children = true;
-                                        }
-                                    } else {
+                            } else if let Some(rpr_d) = ap.rpr_depth
+                                && depth == rpr_d + 1
+                            {
+                                if tag == "w:del"
+                                    && ap.matched_del.is_none()
+                                    && ap.unmatched_del_xml.is_none()
+                                {
+                                    ap.del_depth = Some(depth);
+                                    ap.del_start = Some(ev_start);
+                                    ap.del_matched = matches_filter(e);
+                                    if !ap.del_matched {
                                         ap.rpr_other_children = true;
                                     }
+                                } else {
+                                    ap.rpr_other_children = true;
                                 }
                             }
                         }
@@ -1364,25 +1360,25 @@ fn merge_deleted_para_breaks_for_accept(
                                 if ap.ppr_change_start.is_none() {
                                     ap.ppr_change_start = Some(ev_start);
                                 }
-                            } else if let Some(rpr_d) = ap.rpr_depth {
-                                if empty_depth == rpr_d + 1 {
-                                    if tag == "w:del"
-                                        && ap.matched_del.is_none()
-                                        && ap.unmatched_del_xml.is_none()
-                                    {
-                                        if matches_filter(e) {
-                                            ap.matched_del = Some(ByteSpan {
-                                                start: ev_start,
-                                                end: ev_end,
-                                            });
-                                        } else {
-                                            ap.rpr_other_children = true;
-                                            ap.unmatched_del_xml =
-                                                Some(xml[ev_start..ev_end].to_string());
-                                        }
+                            } else if let Some(rpr_d) = ap.rpr_depth
+                                && empty_depth == rpr_d + 1
+                            {
+                                if tag == "w:del"
+                                    && ap.matched_del.is_none()
+                                    && ap.unmatched_del_xml.is_none()
+                                {
+                                    if matches_filter(e) {
+                                        ap.matched_del = Some(ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        });
                                     } else {
                                         ap.rpr_other_children = true;
+                                        ap.unmatched_del_xml =
+                                            Some(xml[ev_start..ev_end].to_string());
                                     }
+                                } else {
+                                    ap.rpr_other_children = true;
                                 }
                             }
                         }
@@ -1458,27 +1454,28 @@ fn merge_deleted_para_breaks_for_accept(
                             }
                             continue;
                         }
-                        if ap.para_depth == closing_depth && tag == "w:p" {
-                            if let Some(done_p) = frame.active_para.take() {
-                                frame.items.push(ContainerItem::Para(ParaInfo {
-                                    span: ByteSpan {
-                                        start: done_p.start,
-                                        end: ev_end,
-                                    },
-                                    is_empty: false,
-                                    open_end: done_p.open_end,
-                                    close_start: ev_start,
-                                    ppr_span: done_p.ppr_span,
-                                    ppr_close_start: done_p.ppr_close_start,
-                                    ppr_change_start: done_p.ppr_change_start,
-                                    ppr_has_sect_pr: done_p.ppr_has_sect_pr,
-                                    ppr_sect_pr_xml: done_p.ppr_sect_pr_xml,
-                                    rpr_in_ppr_span: done_p.rpr_span,
-                                    rpr_in_ppr_other_children: done_p.rpr_other_children,
-                                    matched_para_del: done_p.matched_del,
-                                    unmatched_para_del_xml: done_p.unmatched_del_xml,
-                                }));
-                            }
+                        if ap.para_depth == closing_depth
+                            && tag == "w:p"
+                            && let Some(done_p) = frame.active_para.take()
+                        {
+                            frame.items.push(ContainerItem::Para(ParaInfo {
+                                span: ByteSpan {
+                                    start: done_p.start,
+                                    end: ev_end,
+                                },
+                                is_empty: false,
+                                open_end: done_p.open_end,
+                                close_start: ev_start,
+                                ppr_span: done_p.ppr_span,
+                                ppr_close_start: done_p.ppr_close_start,
+                                ppr_change_start: done_p.ppr_change_start,
+                                ppr_has_sect_pr: done_p.ppr_has_sect_pr,
+                                ppr_sect_pr_xml: done_p.ppr_sect_pr_xml,
+                                rpr_in_ppr_span: done_p.rpr_span,
+                                rpr_in_ppr_other_children: done_p.rpr_other_children,
+                                matched_para_del: done_p.matched_del,
+                                unmatched_para_del_xml: done_p.unmatched_del_xml,
+                            }));
                         }
                     }
                 }
@@ -1976,12 +1973,11 @@ fn accept_revisions_impl(
                 if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                     let anc_del = ancestor_deleting(&rev_stack);
                     let (m, id) = matches_filter(e);
-                    if !(!anc_del && m) {
-                        if let Some(tr) = tr_stack.last_mut() {
-                            if tr.tr_pr_depth.is_some_and(|d| depth == d + 1) {
-                                tr.tr_pr_has_other_children = true;
-                            }
-                        }
+                    if !(!anc_del && m)
+                        && let Some(tr) = tr_stack.last_mut()
+                        && tr.tr_pr_depth.is_some_and(|d| depth == d + 1)
+                    {
+                        tr.tr_pr_has_other_children = true;
                     }
                     rev_stack.push(RevFrame {
                         kind: RevKind::PropChange,
@@ -2034,40 +2030,40 @@ fn accept_revisions_impl(
                     continue;
                 }
                 let empty_depth = depth + 1;
-                if let Some(tr) = tr_stack.last_mut() {
-                    if tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1) {
-                        let ins_tag = tr.ins_tag();
-                        let del_tag = tr.del_tag();
-                        if qn.as_ref() == ins_tag {
-                            let (m, _) = matches_filter(e);
-                            if m {
-                                tr.matched_ins = true;
-                                tr.matched_tags.push(ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                });
-                                ins_unwrapped += 1;
-                            } else {
-                                tr.tr_pr_has_other_children = true;
-                            }
-                            continue;
-                        } else if qn.as_ref() == del_tag {
-                            let (m, _) = matches_filter(e);
-                            if m {
-                                tr.matched_del = true;
-                                del_removed += 1;
-                            } else {
-                                tr.tr_pr_has_other_children = true;
-                            }
-                            continue;
-                        } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                            let (m, _) = matches_filter(e);
-                            if !m {
-                                tr.tr_pr_has_other_children = true;
-                            }
+                if let Some(tr) = tr_stack.last_mut()
+                    && tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1)
+                {
+                    let ins_tag = tr.ins_tag();
+                    let del_tag = tr.del_tag();
+                    if qn.as_ref() == ins_tag {
+                        let (m, _) = matches_filter(e);
+                        if m {
+                            tr.matched_ins = true;
+                            tr.matched_tags.push(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                            ins_unwrapped += 1;
                         } else {
                             tr.tr_pr_has_other_children = true;
                         }
+                        continue;
+                    } else if qn.as_ref() == del_tag {
+                        let (m, _) = matches_filter(e);
+                        if m {
+                            tr.matched_del = true;
+                            del_removed += 1;
+                        } else {
+                            tr.tr_pr_has_other_children = true;
+                        }
+                        continue;
+                    } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        let (m, _) = matches_filter(e);
+                        if !m {
+                            tr.tr_pr_has_other_children = true;
+                        }
+                    } else {
+                        tr.tr_pr_has_other_children = true;
                     }
                 }
 
@@ -2120,19 +2116,18 @@ fn accept_revisions_impl(
                 if prop_snapshot_depth > 0 {
                     if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                         prop_snapshot_depth -= 1;
-                        if prop_snapshot_depth == 0 {
-                            if let Some(pos) = rev_stack
+                        if prop_snapshot_depth == 0
+                            && let Some(pos) = rev_stack
                                 .iter()
                                 .rposition(|f| f.kind == RevKind::PropChange)
-                            {
-                                let frame = rev_stack.remove(pos);
-                                if frame.matched && !frame.ancestor_deleting {
-                                    pending_deletes.push(ByteSpan {
-                                        start: frame.open_span.start,
-                                        end: ev_end,
-                                    });
-                                    prop_changes_removed += 1;
-                                }
+                        {
+                            let frame = rev_stack.remove(pos);
+                            if frame.matched && !frame.ancestor_deleting {
+                                pending_deletes.push(ByteSpan {
+                                    start: frame.open_span.start,
+                                    end: ev_end,
+                                });
+                                prop_changes_removed += 1;
                             }
                         }
                     }
@@ -2144,28 +2139,27 @@ fn accept_revisions_impl(
                     let del_tag = tr.del_tag();
                     let pr_tag = tr.pr_tag();
                     let elem_tag = if tr.is_cell { "w:tc" } else { "w:tr" };
-                    if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag {
-                        if closing_depth == tag_d
-                            && (qn.as_ref() == ins_tag || qn.as_ref() == del_tag)
-                        {
-                            tr.pending_tr_tag = None;
-                            if matched {
-                                if is_ins {
-                                    tr.matched_ins = true;
-                                    tr.matched_tags.push(ByteSpan {
-                                        start: tag_s,
-                                        end: ev_end,
-                                    });
-                                    ins_unwrapped += 1;
-                                } else {
-                                    tr.matched_del = true;
-                                    del_removed += 1;
-                                }
+                    if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag
+                        && closing_depth == tag_d
+                        && (qn.as_ref() == ins_tag || qn.as_ref() == del_tag)
+                    {
+                        tr.pending_tr_tag = None;
+                        if matched {
+                            if is_ins {
+                                tr.matched_ins = true;
+                                tr.matched_tags.push(ByteSpan {
+                                    start: tag_s,
+                                    end: ev_end,
+                                });
+                                ins_unwrapped += 1;
                             } else {
-                                tr.tr_pr_has_other_children = true;
+                                tr.matched_del = true;
+                                del_removed += 1;
                             }
-                            continue;
+                        } else {
+                            tr.tr_pr_has_other_children = true;
                         }
+                        continue;
                     }
                     if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == pr_tag {
                         tr.tr_pr_depth = None;
@@ -2229,15 +2223,14 @@ fn accept_revisions_impl(
                             ins_unwrapped += 1;
                         }
                     }
-                } else if let Some(kind) = MoveRangeKind::from_tag(qn.as_ref()) {
-                    if let Some(pos) = move_range_stack
+                } else if let Some(kind) = MoveRangeKind::from_tag(qn.as_ref())
+                    && let Some(pos) = move_range_stack
                         .iter()
                         .rposition(|(k, _, d, _)| *k == kind && *d == closing_depth)
-                    {
-                        let (_, start, _, should_delete) = move_range_stack.remove(pos);
-                        if should_delete {
-                            pending_deletes.push(ByteSpan { start, end: ev_end });
-                        }
+                {
+                    let (_, start, _, should_delete) = move_range_stack.remove(pos);
+                    if should_delete {
+                        pending_deletes.push(ByteSpan { start, end: ev_end });
                     }
                 }
             }
@@ -2399,12 +2392,11 @@ pub fn reject_revisions(
                 if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                     let anc_del = ancestor_deleting(&rev_stack);
                     let (m, id) = matches_target(e);
-                    if !(!anc_del && m) {
-                        if let Some(tr) = tr_stack.last_mut() {
-                            if tr.tr_pr_depth.is_some_and(|d| depth == d + 1) {
-                                tr.tr_pr_has_other_children = true;
-                            }
-                        }
+                    if !(!anc_del && m)
+                        && let Some(tr) = tr_stack.last_mut()
+                        && tr.tr_pr_depth.is_some_and(|d| depth == d + 1)
+                    {
+                        tr.tr_pr_has_other_children = true;
                     }
                     rev_stack.push(RevFrame {
                         kind: RevKind::PropChange,
@@ -2486,40 +2478,40 @@ pub fn reject_revisions(
                     continue;
                 }
                 let empty_depth = depth + 1;
-                if let Some(tr) = tr_stack.last_mut() {
-                    if tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1) {
-                        let ins_tag = tr.ins_tag();
-                        let del_tag = tr.del_tag();
-                        if qn.as_ref() == ins_tag {
-                            let (matched, _) = matches_target(e);
-                            if matched {
-                                tr.matched_ins = true;
-                                ins_removed += 1;
-                            } else {
-                                tr.tr_pr_has_other_children = true;
-                            }
-                            continue;
-                        } else if qn.as_ref() == del_tag {
-                            let (matched, _) = matches_target(e);
-                            if matched {
-                                tr.matched_del = true;
-                                tr.matched_tags.push(ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                });
-                                del_restored += 1;
-                            } else {
-                                tr.tr_pr_has_other_children = true;
-                            }
-                            continue;
-                        } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                            let (matched, _) = matches_target(e);
-                            if !matched {
-                                tr.tr_pr_has_other_children = true;
-                            }
+                if let Some(tr) = tr_stack.last_mut()
+                    && tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1)
+                {
+                    let ins_tag = tr.ins_tag();
+                    let del_tag = tr.del_tag();
+                    if qn.as_ref() == ins_tag {
+                        let (matched, _) = matches_target(e);
+                        if matched {
+                            tr.matched_ins = true;
+                            ins_removed += 1;
                         } else {
                             tr.tr_pr_has_other_children = true;
                         }
+                        continue;
+                    } else if qn.as_ref() == del_tag {
+                        let (matched, _) = matches_target(e);
+                        if matched {
+                            tr.matched_del = true;
+                            tr.matched_tags.push(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                            del_restored += 1;
+                        } else {
+                            tr.tr_pr_has_other_children = true;
+                        }
+                        continue;
+                    } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        let (matched, _) = matches_target(e);
+                        if !matched {
+                            tr.tr_pr_has_other_children = true;
+                        }
+                    } else {
+                        tr.tr_pr_has_other_children = true;
                     }
                 }
                 match qn.as_ref() {
@@ -2616,30 +2608,63 @@ pub fn reject_revisions(
                 if prop_snapshot_depth > 0 {
                     if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                         prop_snapshot_depth -= 1;
-                        if prop_snapshot_depth == 0 {
-                            if let Some(pos) = rev_stack
+                        if prop_snapshot_depth == 0
+                            && let Some(pos) = rev_stack
                                 .iter()
                                 .rposition(|f| f.kind == RevKind::PropChange)
-                            {
-                                let frame = rev_stack.remove(pos);
-                                if frame.matched && !frame.ancestor_deleting {
-                                    if let Some(tr) = tr_stack.last_mut() {
-                                        if tr.tr_pr_depth.is_some_and(|d| closing_depth == d + 1) {
-                                            tr.tr_pr_has_other_children = true;
-                                        }
+                        {
+                            let frame = rev_stack.remove(pos);
+                            if frame.matched && !frame.ancestor_deleting {
+                                if let Some(tr) = tr_stack.last_mut()
+                                    && tr.tr_pr_depth.is_some_and(|d| closing_depth == d + 1)
+                                {
+                                    tr.tr_pr_has_other_children = true;
+                                }
+                                let inner_xml = &doc_xml[frame.open_span.end..ev_start];
+                                if qn.as_ref() == "w:pPrChange" {
+                                    if let Some((outer, snap_inner)) =
+                                        extract_ppr_change_context(doc_xml, inner_xml, &pr_stack)
+                                    {
+                                        apply_ppr_change_restoration(
+                                            &outer,
+                                            snap_inner,
+                                            &mut pr_replacements,
+                                        )?;
+                                        pending_ops.push((
+                                            ByteSpan {
+                                                start: frame.open_span.start,
+                                                end: ev_end,
+                                            },
+                                            String::new(),
+                                        ));
+                                        prop_changes_removed += 1;
+                                        continue;
                                     }
-                                    let inner_xml = &doc_xml[frame.open_span.end..ev_start];
-                                    if qn.as_ref() == "w:pPrChange" {
-                                        if let Some((outer, snap_inner)) =
-                                            extract_ppr_change_context(
-                                                doc_xml, inner_xml, &pr_stack,
-                                            )
-                                        {
-                                            apply_ppr_change_restoration(
-                                                &outer,
-                                                snap_inner,
-                                                &mut pr_replacements,
-                                            )?;
+                                } else {
+                                    let restored = enclosing_pr_tag_for_change(qn.as_ref())
+                                        .and_then(|pt| {
+                                            let snap = extract_snapshot_pr(inner_xml, pt)?;
+                                            let snap_inner = extract_pr_inner(snap, pt)?;
+                                            let (ps, _) = pr_stack
+                                                .iter()
+                                                .rev()
+                                                .find(|(_, t)| *t == pt)
+                                                .copied()?;
+                                            let pe = find_matching_pr_end(doc_xml, ps, pt)?;
+                                            let (outer_empty, base_span) =
+                                                inspect_outer_pr_base_span(doc_xml, ps, pe, pt)?;
+                                            Some((outer_empty, base_span, snap, snap_inner))
+                                        });
+                                    if let Some((outer_empty, base_span, snap, snap_inner)) =
+                                        restored
+                                    {
+                                        if outer_empty {
+                                            pr_replacements.push((base_span, snap.to_string()));
+                                        } else {
+                                            if !base_span.is_empty() || !snap_inner.is_empty() {
+                                                pr_replacements
+                                                    .push((base_span, snap_inner.to_string()));
+                                            }
                                             pending_ops.push((
                                                 ByteSpan {
                                                     start: frame.open_span.start,
@@ -2647,57 +2672,19 @@ pub fn reject_revisions(
                                                 },
                                                 String::new(),
                                             ));
-                                            prop_changes_removed += 1;
-                                            continue;
                                         }
-                                    } else {
-                                        let restored = enclosing_pr_tag_for_change(qn.as_ref())
-                                            .and_then(|pt| {
-                                                let snap = extract_snapshot_pr(inner_xml, pt)?;
-                                                let snap_inner = extract_pr_inner(snap, pt)?;
-                                                let (ps, _) = pr_stack
-                                                    .iter()
-                                                    .rev()
-                                                    .find(|(_, t)| *t == pt)
-                                                    .copied()?;
-                                                let pe = find_matching_pr_end(doc_xml, ps, pt)?;
-                                                let (outer_empty, base_span) =
-                                                    inspect_outer_pr_base_span(
-                                                        doc_xml, ps, pe, pt,
-                                                    )?;
-                                                Some((outer_empty, base_span, snap, snap_inner))
-                                            });
-                                        if let Some((outer_empty, base_span, snap, snap_inner)) =
-                                            restored
-                                        {
-                                            if outer_empty {
-                                                pr_replacements.push((base_span, snap.to_string()));
-                                            } else {
-                                                if !base_span.is_empty() || !snap_inner.is_empty() {
-                                                    pr_replacements
-                                                        .push((base_span, snap_inner.to_string()));
-                                                }
-                                                pending_ops.push((
-                                                    ByteSpan {
-                                                        start: frame.open_span.start,
-                                                        end: ev_end,
-                                                    },
-                                                    String::new(),
-                                                ));
-                                            }
-                                            prop_changes_removed += 1;
-                                            continue;
-                                        }
+                                        prop_changes_removed += 1;
+                                        continue;
                                     }
-                                    pending_ops.push((
-                                        ByteSpan {
-                                            start: frame.open_span.start,
-                                            end: ev_end,
-                                        },
-                                        String::new(),
-                                    ));
-                                    prop_changes_removed += 1;
                                 }
+                                pending_ops.push((
+                                    ByteSpan {
+                                        start: frame.open_span.start,
+                                        end: ev_end,
+                                    },
+                                    String::new(),
+                                ));
+                                prop_changes_removed += 1;
                             }
                         }
                     }
@@ -2709,28 +2696,27 @@ pub fn reject_revisions(
                     let del_tag = tr.del_tag();
                     let pr_tag = tr.pr_tag();
                     let elem_tag = if tr.is_cell { "w:tc" } else { "w:tr" };
-                    if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag {
-                        if closing_depth == tag_d
-                            && (qn.as_ref() == ins_tag || qn.as_ref() == del_tag)
-                        {
-                            tr.pending_tr_tag = None;
-                            if matched {
-                                if is_ins {
-                                    tr.matched_ins = true;
-                                    ins_removed += 1;
-                                } else {
-                                    tr.matched_del = true;
-                                    tr.matched_tags.push(ByteSpan {
-                                        start: tag_s,
-                                        end: ev_end,
-                                    });
-                                    del_restored += 1;
-                                }
+                    if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag
+                        && closing_depth == tag_d
+                        && (qn.as_ref() == ins_tag || qn.as_ref() == del_tag)
+                    {
+                        tr.pending_tr_tag = None;
+                        if matched {
+                            if is_ins {
+                                tr.matched_ins = true;
+                                ins_removed += 1;
                             } else {
-                                tr.tr_pr_has_other_children = true;
+                                tr.matched_del = true;
+                                tr.matched_tags.push(ByteSpan {
+                                    start: tag_s,
+                                    end: ev_end,
+                                });
+                                del_restored += 1;
                             }
-                            continue;
+                        } else {
+                            tr.tr_pr_has_other_children = true;
                         }
+                        continue;
                     }
                     if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == pr_tag {
                         tr.tr_pr_depth = None;
@@ -3632,10 +3618,12 @@ fn extract_para_text_with_math_placeholder(para_xml: &str, final_view: bool) -> 
                             }
                         }
                     }
-                    "w:noBreakHyphen" if math_depth == 0 => {
-                        if (final_view && del_depth == 0) || (!final_view && ins_depth == 0) {
-                            out.push('\u{2011}');
-                        }
+                    "w:noBreakHyphen"
+                        if math_depth == 0
+                            && ((final_view && del_depth == 0)
+                                || (!final_view && ins_depth == 0)) =>
+                    {
+                        out.push('\u{2011}');
                     }
                     _ => {}
                 }
@@ -4187,15 +4175,16 @@ pub fn scan_and_clean_review_colors(
                     } else if let Some(top) = run_stack.last_mut() {
                         if top.rpr_depth == closing_depth && qn == "w:rPr" {
                             top.rpr_depth = 0;
-                        } else if qn == "w:r" && top.run_depth == closing_depth {
-                            if let Some(done) = run_stack.pop() {
-                                if !done.is_hyperlink && !done.review_color_spans.is_empty() {
-                                    matched_runs += 1;
-                                    if normalize {
-                                        for sp in done.review_color_spans {
-                                            patches.delete(sp);
-                                        }
-                                    }
+                        } else if qn == "w:r"
+                            && top.run_depth == closing_depth
+                            && let Some(done) = run_stack.pop()
+                            && !done.is_hyperlink
+                            && !done.review_color_spans.is_empty()
+                        {
+                            matched_runs += 1;
+                            if normalize {
+                                for sp in done.review_color_spans {
+                                    patches.delete(sp);
                                 }
                             }
                         }

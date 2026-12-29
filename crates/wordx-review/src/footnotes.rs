@@ -276,10 +276,8 @@ pub fn list_notes(
                 if !skip_note && current_id.is_some() {
                     match tag {
                         "w:t" => in_t = true,
-                        "w:p" => {
-                            if !current_text.is_empty() && !current_text.ends_with('\n') {
-                                current_text.push('\n');
-                            }
+                        "w:p" if !current_text.is_empty() && !current_text.ends_with('\n') => {
+                            current_text.push('\n');
                         }
                         _ => {}
                     }
@@ -312,15 +310,13 @@ pub fn list_notes(
                 let qn = e.name();
                 let tag = qn.as_ref();
                 if tag == note_tag && guard.fallback_depth == 0 {
-                    if !skip_note {
-                        if let Some(id) = current_id.take() {
-                            items.push(NoteItem {
-                                id,
-                                kind,
-                                text: current_text.trim().to_string(),
-                                para_idx: ref_map.get(&id).copied(),
-                            });
-                        }
+                    if !skip_note && let Some(id) = current_id.take() {
+                        items.push(NoteItem {
+                            id,
+                            kind,
+                            text: current_text.trim().to_string(),
+                            para_idx: ref_map.get(&id).copied(),
+                        });
                     }
                     skip_note = false;
                     current_text.clear();
@@ -570,12 +566,10 @@ fn extract_source_notes_for_convert(
                         _ => {}
                     }
                 }
-                if !is_separator {
-                    if let Some(v) = id_val.filter(|&v| v > 0) {
-                        active_id = Some(v as u64);
-                        full_start = ev_start;
-                        inner_start = ev_end;
-                    }
+                if !is_separator && let Some(v) = id_val.filter(|&v| v > 0) {
+                    active_id = Some(v as u64);
+                    full_start = ev_start;
+                    inner_start = ev_end;
                 }
             }
             Event::End(ref e) if e.name().as_ref() == note_tag => {
@@ -698,16 +692,16 @@ fn rewrite_note_inner_xml(
                             format!(r#"<w:rStyle w:val="{to_ref_style}"/>"#),
                         );
                     }
-                } else if tag == "w:pStyle" {
-                    if let Some(s) = pstyle_start.take() {
-                        patches.replace(
-                            ByteSpan {
-                                start: s,
-                                end: ev_end,
-                            },
-                            format!(r#"<w:pStyle w:val="{to_para_style}"/>"#),
-                        );
-                    }
+                } else if tag == "w:pStyle"
+                    && let Some(s) = pstyle_start.take()
+                {
+                    patches.replace(
+                        ByteSpan {
+                            start: s,
+                            end: ev_end,
+                        },
+                        format!(r#"<w:pStyle w:val="{to_para_style}"/>"#),
+                    );
                 }
             }
             _ => {}
@@ -1208,12 +1202,11 @@ fn extract_note_ref_paragraphs(
                 if guard.on_start(tag) {
                     continue;
                 }
-                if tag == ref_tag {
-                    if let Some(id) = attr_u64(e, "w:id") {
-                        if let Some(&p_idx) = para_stack.last() {
-                            map.entry(id).or_insert(p_idx);
-                        }
-                    }
+                if tag == ref_tag
+                    && let Some(id) = attr_u64(e, "w:id")
+                    && let Some(&p_idx) = para_stack.last()
+                {
+                    map.entry(id).or_insert(p_idx);
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -1224,12 +1217,12 @@ fn extract_note_ref_paragraphs(
                 let tag = qn.as_ref();
                 if tag == "w:p" {
                     next_para_idx += 1;
-                } else if tag == ref_tag && !guard.is_skipping() {
-                    if let Some(id) = attr_u64(e, "w:id") {
-                        if let Some(&p_idx) = para_stack.last() {
-                            map.entry(id).or_insert(p_idx);
-                        }
-                    }
+                } else if tag == ref_tag
+                    && !guard.is_skipping()
+                    && let Some(id) = attr_u64(e, "w:id")
+                    && let Some(&p_idx) = para_stack.last()
+                {
+                    map.entry(id).or_insert(p_idx);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -1263,10 +1256,10 @@ fn max_note_id_in_doc(doc_xml: &str, kind: NoteKind) -> Result<u64, ReviewError>
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.name().as_ref() == ref_tag {
-                    if let Some(id) = attr_u64(e, "w:id") {
-                        max_id = max_id.max(id);
-                    }
+                if e.name().as_ref() == ref_tag
+                    && let Some(id) = attr_u64(e, "w:id")
+                {
+                    max_id = max_id.max(id);
                 }
             }
             Err(e) => return Err(ReviewError::Xml(e.to_string())),
@@ -1284,10 +1277,10 @@ fn max_note_id_in_notes(notes_xml: &str, kind: NoteKind) -> Result<u64, ReviewEr
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.name().as_ref() == note_tag {
-                    if let Some(id) = attr_u64(e, "w:id") {
-                        max_id = max_id.max(id);
-                    }
+                if e.name().as_ref() == note_tag
+                    && let Some(id) = attr_u64(e, "w:id")
+                {
+                    max_id = max_id.max(id);
                 }
             }
             Err(e) => return Err(ReviewError::Xml(e.to_string())),

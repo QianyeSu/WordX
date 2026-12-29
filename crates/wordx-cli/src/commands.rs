@@ -337,28 +337,28 @@ pub(crate) fn detect_legacy_compatibility_mode(settings_xml: &str) -> Option<u32
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "compatSetting" {
-                    let mut is_compat_mode = false;
-                    let mut val_num: Option<u32> = None;
-                    for attr in e.attributes().flatten() {
-                        let local = attr.key.local_name();
-                        let val = decode_attr_lossy(&attr);
-                        match local.as_ref() {
-                            "name" => {
-                                if val.trim() == "compatibilityMode" {
-                                    is_compat_mode = true;
-                                }
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == "compatSetting" =>
+            {
+                let mut is_compat_mode = false;
+                let mut val_num: Option<u32> = None;
+                for attr in e.attributes().flatten() {
+                    let local = attr.key.local_name();
+                    let val = decode_attr_lossy(&attr);
+                    match local.as_ref() {
+                        "name" => {
+                            if val.trim() == "compatibilityMode" {
+                                is_compat_mode = true;
                             }
-                            "val" => {
-                                val_num = val.trim().parse::<u32>().ok();
-                            }
-                            _ => {}
                         }
+                        "val" => {
+                            val_num = val.trim().parse::<u32>().ok();
+                        }
+                        _ => {}
                     }
-                    if is_compat_mode && val_num.is_some_and(|mode| mode <= 11) {
-                        return val_num;
-                    }
+                }
+                if is_compat_mode && val_num.is_some_and(|mode| mode <= 11) {
+                    return val_num;
                 }
             }
             _ => {}
@@ -653,18 +653,14 @@ fn commit_package_with_bridge(
 
     match save_res {
         Ok(rep) => {
-            if was_open {
-                if let Some(b) = bridge {
-                    b.reopen(output).map_err(|e| e.to_string())?;
-                }
+            if was_open && let Some(b) = bridge {
+                b.reopen(output).map_err(|e| e.to_string())?;
             }
             Ok(Some(rep))
         }
         Err(err) => {
-            if was_open {
-                if let Some(b) = bridge {
-                    let _ = b.reopen(output);
-                }
+            if was_open && let Some(b) = bridge {
+                let _ = b.reopen(output);
             }
             Err(err)
         }
@@ -749,10 +745,8 @@ pub fn apply_undo_with_bridge(
 
     match restore_res {
         Ok(rep) => {
-            if was_open {
-                if let Some(b) = bridge {
-                    b.reopen(file).map_err(|e| e.to_string())?;
-                }
+            if was_open && let Some(b) = bridge {
+                b.reopen(file).map_err(|e| e.to_string())?;
             }
             Ok(UndoReport {
                 target: rep.target.display().to_string(),
@@ -768,10 +762,8 @@ pub fn apply_undo_with_bridge(
             })
         }
         Err(err) => {
-            if was_open {
-                if let Some(b) = bridge {
-                    let _ = b.reopen(file);
-                }
+            if was_open && let Some(b) = bridge {
+                let _ = b.reopen(file);
             }
             Err(err)
         }
@@ -3749,15 +3741,15 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
         if part.ends_with('/') {
             continue;
         }
-        if let Some(file_name) = part.strip_prefix("word/media/") {
-            if let Some((_, ext)) = file_name.rsplit_once('.') {
-                let ext_lower = ext.to_ascii_lowercase();
-                let abs_part = format!("/{part}");
-                if !default_exts.contains_key(&ext_lower) && !override_parts.contains(&abs_part) {
-                    errors.push(format!(
+        if let Some(file_name) = part.strip_prefix("word/media/")
+            && let Some((_, ext)) = file_name.rsplit_once('.')
+        {
+            let ext_lower = ext.to_ascii_lowercase();
+            let abs_part = format!("/{part}");
+            if !default_exts.contains_key(&ext_lower) && !override_parts.contains(&abs_part) {
+                errors.push(format!(
                         "[Content_Types].xml: media part '{part}' missing <Default Extension=\"{ext_lower}\" .../>"
                     ));
-                }
             }
         }
     }
@@ -3853,34 +3845,32 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "Relationship" {
-                    let mut id = String::new();
-                    let mut target = None;
-                    let mut is_external = false;
-                    for attr in e.attributes().flatten() {
-                        let val = decode_attr_lossy(&attr);
-                        match attr.key.as_ref() {
-                            "Id" => id = val,
-                            "Target" => target = Some(val),
-                            "TargetMode" => {
-                                is_external = val.trim().eq_ignore_ascii_case("external");
-                            }
-                            _ => {}
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == "Relationship" =>
+            {
+                let mut id = String::new();
+                let mut target = None;
+                let mut is_external = false;
+                for attr in e.attributes().flatten() {
+                    let val = decode_attr_lossy(&attr);
+                    match attr.key.as_ref() {
+                        "Id" => id = val,
+                        "Target" => target = Some(val),
+                        "TargetMode" => {
+                            is_external = val.trim().eq_ignore_ascii_case("external");
                         }
+                        _ => {}
                     }
-                    if !is_external {
-                        if let Some(t) = target {
-                            if !t.starts_with('#') {
-                                if let Err(err) = resolve_rel_target_checked(rels_part, &t) {
-                                    let rel_label = if id.is_empty() { "?" } else { id.as_str() };
-                                    part_errors.push(format!(
-                                        "{rels_part}: Relationship '{rel_label}' unsafe Target '{t}': {err}"
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                }
+                if !is_external
+                    && let Some(t) = target
+                    && !t.starts_with('#')
+                    && let Err(err) = resolve_rel_target_checked(rels_part, &t)
+                {
+                    let rel_label = if id.is_empty() { "?" } else { id.as_str() };
+                    part_errors.push(format!(
+                        "{rels_part}: Relationship '{rel_label}' unsafe Target '{t}': {err}"
+                    ));
                 }
             }
             _ => {}
@@ -3999,10 +3989,10 @@ fn rels_references_media_or_external(owner_part: &str, rels_xml: &str) -> bool {
                 if is_external {
                     return true;
                 }
-                if let Some(t) = target {
-                    if resolve_rel_target(owner_part, &t).starts_with("word/media/") {
-                        return true;
-                    }
+                if let Some(t) = target
+                    && resolve_rel_target(owner_part, &t).starts_with("word/media/")
+                {
+                    return true;
                 }
             }
             _ => {}
@@ -11717,49 +11707,48 @@ pub fn build_package_diff_preview(
     if let (Ok(old_xml), Ok(new_xml)) = (
         orig.read_part_string("word/document.xml"),
         modified_pkg.read_part_string("word/document.xml"),
-    ) {
-        if old_xml != new_xml {
-            if let (Ok(old_idx), Ok(new_idx)) = (
-                DocumentIndex::parse(&old_xml),
-                DocumentIndex::parse(&new_xml),
-            ) {
-                let format_para_lines = |xml: &str, idx: &DocumentIndex| -> Vec<String> {
-                    idx.paragraphs
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            format!(
-                                "[p{i}] {}",
-                                render_paragraph_compact(p.span.slice(xml), ReadView::Final)
-                            )
-                        })
-                        .collect()
-                };
-                let old_lines = format_para_lines(&old_xml, &old_idx);
-                let new_lines = format_para_lines(&new_xml, &new_idx);
-                let d = unified_diff_lines(
-                    &old_lines,
-                    &new_lines,
-                    &format!("a/{label} (word/document.xml paragraphs)"),
-                    &format!("b/{label} (word/document.xml paragraphs)"),
-                );
-                if !d.is_empty() {
-                    sections.push(d);
-                    doc_para_diff_emitted = true;
-                }
+    ) && old_xml != new_xml
+    {
+        if let (Ok(old_idx), Ok(new_idx)) = (
+            DocumentIndex::parse(&old_xml),
+            DocumentIndex::parse(&new_xml),
+        ) {
+            let format_para_lines = |xml: &str, idx: &DocumentIndex| -> Vec<String> {
+                idx.paragraphs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        format!(
+                            "[p{i}] {}",
+                            render_paragraph_compact(p.span.slice(xml), ReadView::Final)
+                        )
+                    })
+                    .collect()
+            };
+            let old_lines = format_para_lines(&old_xml, &old_idx);
+            let new_lines = format_para_lines(&new_xml, &new_idx);
+            let d = unified_diff_lines(
+                &old_lines,
+                &new_lines,
+                &format!("a/{label} (word/document.xml paragraphs)"),
+                &format!("b/{label} (word/document.xml paragraphs)"),
+            );
+            if !d.is_empty() {
+                sections.push(d);
+                doc_para_diff_emitted = true;
             }
-            if !doc_para_diff_emitted {
-                let old_tags = split_xml_lines(&old_xml);
-                let new_tags = split_xml_lines(&new_xml);
-                let d = unified_diff_lines(
-                    &old_tags,
-                    &new_tags,
-                    &format!("a/{label} (word/document.xml)"),
-                    &format!("b/{label} (word/document.xml)"),
-                );
-                if !d.is_empty() {
-                    sections.push(d);
-                }
+        }
+        if !doc_para_diff_emitted {
+            let old_tags = split_xml_lines(&old_xml);
+            let new_tags = split_xml_lines(&new_xml);
+            let d = unified_diff_lines(
+                &old_tags,
+                &new_tags,
+                &format!("a/{label} (word/document.xml)"),
+                &format!("b/{label} (word/document.xml)"),
+            );
+            if !d.is_empty() {
+                sections.push(d);
             }
         }
     }
@@ -11887,11 +11876,11 @@ fn unified_diff_lines(
     for ci in change_indices {
         let start = ci.saturating_sub(ctx);
         let end = (ci + ctx + 1).min(ops.len());
-        if let Some(last) = hunks.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
+        if let Some(last) = hunks.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
         }
         hunks.push((start, end));
     }

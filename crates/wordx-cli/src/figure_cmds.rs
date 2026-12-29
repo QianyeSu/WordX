@@ -47,13 +47,12 @@ fn rid_referenced_outside_drawing(
             continue;
         }
         if let quick_xml::events::Event::Start(ref e) | quick_xml::events::Event::Empty(ref e) = ev
-        {
-            if e.attributes().flatten().any(|a| {
+            && e.attributes().flatten().any(|a| {
                 let k = a.key.as_ref();
                 (k.starts_with("r:") || k == "o:relid") && decode_attr_lossy(&a).trim() == rid
-            }) {
-                return true;
-            }
+            })
+        {
+            return true;
         }
     }
     false
@@ -100,14 +99,14 @@ fn rels_target_reference_count_in_pkg(pkg: &DocxPackage, media_part: &str) -> us
                 Ok(quick_xml::events::Event::Eof) | Err(_) => break,
                 Ok(quick_xml::events::Event::Start(ref e))
                 | Ok(quick_xml::events::Event::Empty(ref e))
-                    if e.local_name().as_ref() == "Relationship" =>
+                    if e.local_name().as_ref() == "Relationship"
+                        && e.attributes().flatten().any(|a| {
+                            a.key.as_ref() == "Target"
+                                && resolve_rels_target_part(&owner, &decode_attr_lossy(&a))
+                                    == norm_part
+                        }) =>
                 {
-                    if e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == "Target"
-                            && resolve_rels_target_part(&owner, &decode_attr_lossy(&a)) == norm_part
-                    }) {
-                        count += 1;
-                    }
+                    count += 1;
                 }
                 _ => {}
             }

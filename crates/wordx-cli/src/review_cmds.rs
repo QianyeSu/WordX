@@ -166,10 +166,8 @@ pub fn apply_review_list_with_scope(
                     }
                 }
             }
-            if !any_resolved {
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
+            if !any_resolved && let Some(err) = first_err {
+                return Err(err);
             }
             items.retain(|item| {
                 let part_key = item.part.as_deref().unwrap_or("word/document.xml");

@@ -140,11 +140,11 @@ fn strip_heading_props_from_ppr(ppr_xml: &str) -> String {
                 }
             }
             Event::End(_) => {
-                if let Some((rd, start)) = remove_depth {
-                    if depth == rd {
-                        patches.delete(ByteSpan { start, end: ev_end });
-                        remove_depth = None;
-                    }
+                if let Some((rd, start)) = remove_depth
+                    && depth == rd
+                {
+                    patches.delete(ByteSpan { start, end: ev_end });
+                    remove_depth = None;
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -680,12 +680,11 @@ pub fn resolve_inject_display_and_locator_label(
     if let Some(ll) = clean_loc_lbl {
         return (clean_label, Some(ll));
     }
-    if has_locator {
-        if let Some(ref lbl) = clean_label {
-            if is_csl_locator_label(lbl) {
-                return (None, Some(lbl.clone()));
-            }
-        }
+    if has_locator
+        && let Some(ref lbl) = clean_label
+        && is_csl_locator_label(lbl)
+    {
+        return (None, Some(lbl.clone()));
     }
     (clean_label, None)
 }
@@ -871,12 +870,11 @@ fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan
                     let val = decode_attr_lossy(&attr);
                     if attr.key.as_ref() == "w:id" && val == id_str {
                         id_match = true;
-                    } else if attr.key.as_ref() == "w:type" {
-                        if val.eq_ignore_ascii_case("separator")
-                            || val.eq_ignore_ascii_case("continuationSeparator")
-                        {
-                            is_separator = true;
-                        }
+                    } else if attr.key.as_ref() == "w:type"
+                        && (val.eq_ignore_ascii_case("separator")
+                            || val.eq_ignore_ascii_case("continuationSeparator"))
+                    {
+                        is_separator = true;
                     }
                 }
                 if id_match {
@@ -934,10 +932,11 @@ fn find_enclosing_note_id(xml: &str, part_path: &str, para_span: ByteSpan) -> Op
                 active = Some((ev_start, id_val));
             }
             Event::End(ref e) if e.name().as_ref() == tag_name => {
-                if let Some((st, id_val)) = active.take() {
-                    if st <= para_span.start && para_span.end <= ev_end {
-                        return id_val;
-                    }
+                if let Some((st, id_val)) = active.take()
+                    && st <= para_span.start
+                    && para_span.end <= ev_end
+                {
+                    return id_val;
                 }
             }
             _ => {}
@@ -2764,10 +2763,11 @@ pub fn apply_cite_prefs_get(pkg: &DocxPackage) -> Result<CitePrefsGetReport, Str
 
     let mut custom_xml_parts: Vec<(String, String)> = Vec::new();
     for part_name in pkg.part_names() {
-        if part_name.starts_with("customXml/item") && part_name.ends_with(".xml") {
-            if let Ok(content) = pkg.read_part_string(&part_name) {
-                custom_xml_parts.push((part_name, content));
-            }
+        if part_name.starts_with("customXml/item")
+            && part_name.ends_with(".xml")
+            && let Ok(content) = pkg.read_part_string(&part_name)
+        {
+            custom_xml_parts.push((part_name, content));
         }
     }
     let part_refs: Vec<(&str, &str)> = custom_xml_parts
@@ -3573,14 +3573,14 @@ pub fn resolve_bib_export_format(
     if let Some(raw) = format_raw {
         return parse_bib_export_format(raw).map_err(|e| e.to_string());
     }
-    if let Some(out) = output {
-        if let Some(ext) = out.extension().and_then(|e| e.to_str()) {
-            match ext.to_ascii_lowercase().as_str() {
-                "ris" => return Ok(BibExportFormat::Ris),
-                "json" => return Ok(BibExportFormat::CslJson),
-                "bib" => return Ok(BibExportFormat::Bibtex),
-                _ => {}
-            }
+    if let Some(out) = output
+        && let Some(ext) = out.extension().and_then(|e| e.to_str())
+    {
+        match ext.to_ascii_lowercase().as_str() {
+            "ris" => return Ok(BibExportFormat::Ris),
+            "json" => return Ok(BibExportFormat::CslJson),
+            "bib" => return Ok(BibExportFormat::Bibtex),
+            _ => {}
         }
     }
     Ok(BibExportFormat::Bibtex)

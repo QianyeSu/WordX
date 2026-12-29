@@ -113,12 +113,10 @@ pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
     let mut i = 0;
     while let Some(ch) = raw[i..].chars().next() {
         let prev_ok = is_home_boundary(raw[..i].chars().next_back());
-        if prev_ok {
-            if let Some(matched_len) = match_windows_home_at(&raw[i..], trimmed) {
-                out.push('~');
-                i += matched_len;
-                continue;
-            }
+        if prev_ok && let Some(matched_len) = match_windows_home_at(&raw[i..], trimmed) {
+            out.push('~');
+            i += matched_len;
+            continue;
         }
         out.push(ch);
         i += ch.len_utf8();
@@ -533,12 +531,12 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
 }
 
 pub(crate) fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String {
-    if let Some(p) = file_path {
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            let trimmed = stem.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+    if let Some(p) = file_path
+        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+    {
+        let trimmed = stem.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
     let no_frag = id.split('#').next().unwrap_or(id);
@@ -823,10 +821,10 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
-                if active_tag.is_some() {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        text_buf.push_str(&t);
-                    }
+                if active_tag.is_some()
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    text_buf.push_str(&t);
                 }
             }
             Ok(Event::CData(ref e)) => {
@@ -838,24 +836,25 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                 let qname = e.name();
                 let ln = xml_local_name(qname.as_ref());
                 if in_info {
-                    if let Some(ref tag) = active_tag {
-                        if info_depth == 2 && tag.as_str() == ln {
-                            let val = text_buf.trim();
-                            if !val.is_empty() {
-                                match ln {
-                                    "id" if id.is_empty() => id = val.to_string(),
-                                    "title" if title.is_empty() => title = val.to_string(),
-                                    "title-short" if title_short.is_none() => {
-                                        title_short = Some(val.to_string());
-                                    }
-                                    "issn" if issn.is_none() => issn = Some(val.to_string()),
-                                    "eissn" if eissn.is_none() => eissn = Some(val.to_string()),
-                                    _ => {}
+                    if let Some(ref tag) = active_tag
+                        && info_depth == 2
+                        && tag.as_str() == ln
+                    {
+                        let val = text_buf.trim();
+                        if !val.is_empty() {
+                            match ln {
+                                "id" if id.is_empty() => id = val.to_string(),
+                                "title" if title.is_empty() => title = val.to_string(),
+                                "title-short" if title_short.is_none() => {
+                                    title_short = Some(val.to_string());
                                 }
+                                "issn" if issn.is_none() => issn = Some(val.to_string()),
+                                "eissn" if eissn.is_none() => eissn = Some(val.to_string()),
+                                _ => {}
                             }
-                            active_tag = None;
-                            text_buf.clear();
                         }
+                        active_tag = None;
+                        text_buf.clear();
                     }
                     info_depth = info_depth.saturating_sub(1);
                     if info_depth == 0 || ln == "info" {
@@ -2212,10 +2211,10 @@ fn derive_safe_installed_slug(
     match validate_safe_csl_slug(parsed_slug) {
         Ok(s) => Ok(s),
         Err(orig_err) => {
-            if let Some(hint) = fallback_hint {
-                if let Ok(s) = validate_safe_csl_slug(hint) {
-                    return Ok(s);
-                }
+            if let Some(hint) = fallback_hint
+                && let Ok(s) = validate_safe_csl_slug(hint)
+            {
+                return Ok(s);
             }
             Err(orig_err)
         }

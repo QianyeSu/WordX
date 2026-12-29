@@ -610,29 +610,29 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
                             .or_else(|| style_eff.as_ref().and_then(|s| s.color.as_deref()));
 
                         let mut diffs: Vec<String> = Vec::new();
-                        if let (Some(hf), Some(lf)) = (head_font, lvl_eff_font) {
-                            if !hf.eq_ignore_ascii_case(lf) {
-                                diffs.push(format!("font '{lf}' != '{hf}'"));
-                            }
+                        if let (Some(hf), Some(lf)) = (head_font, lvl_eff_font)
+                            && !hf.eq_ignore_ascii_case(lf)
+                        {
+                            diffs.push(format!("font '{lf}' != '{hf}'"));
                         }
-                        if let (Some(hea), Some(lea)) = (head_ea, lvl_eff_ea) {
-                            if !hea.eq_ignore_ascii_case(lea) {
-                                diffs.push(format!("eastAsia '{lea}' != '{hea}'"));
-                            }
+                        if let (Some(hea), Some(lea)) = (head_ea, lvl_eff_ea)
+                            && !hea.eq_ignore_ascii_case(lea)
+                        {
+                            diffs.push(format!("eastAsia '{lea}' != '{hea}'"));
                         }
-                        if let (Some(hs), Some(ls)) = (head_size, lvl_eff_size) {
-                            if hs != ls {
-                                diffs.push(format!(
-                                    "size {}pt != {}pt",
-                                    ls as f32 / 2.0,
-                                    hs as f32 / 2.0
-                                ));
-                            }
+                        if let (Some(hs), Some(ls)) = (head_size, lvl_eff_size)
+                            && hs != ls
+                        {
+                            diffs.push(format!(
+                                "size {}pt != {}pt",
+                                ls as f32 / 2.0,
+                                hs as f32 / 2.0
+                            ));
                         }
-                        if let (Some(hc), Some(lc)) = (head_color, lvl_eff_color) {
-                            if !hc.eq_ignore_ascii_case(lc) {
-                                diffs.push(format!("color #{lc} != #{hc}"));
-                            }
+                        if let (Some(hc), Some(lc)) = (head_color, lvl_eff_color)
+                            && !hc.eq_ignore_ascii_case(lc)
+                        {
+                            diffs.push(format!("color #{lc} != #{hc}"));
                         }
                         if !diffs.is_empty() {
                             issues.push(LintIssue {
@@ -654,14 +654,16 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
 
     // If Bibliography style exists in styles.xml without snapToGrid="0" while docGrid linePitch is active,
     // flag even when no Bibliography paragraphs have been populated yet.
-    if any_active_line_pitch && !any_bib_para_flagged {
-        if let Some(ref cat) = styles_cat {
-            for sid in cat.styles.keys() {
-                let info = cat.resolve(sid);
-                let is_bib = is_bibliography_style_name(sid)
-                    || info.name.as_deref().is_some_and(is_bibliography_style_name);
-                if is_bib && info.snap_to_grid != Some(false) {
-                    issues.push(LintIssue {
+    if any_active_line_pitch
+        && !any_bib_para_flagged
+        && let Some(ref cat) = styles_cat
+    {
+        for sid in cat.styles.keys() {
+            let info = cat.resolve(sid);
+            let is_bib = is_bibliography_style_name(sid)
+                || info.name.as_deref().is_some_and(is_bibliography_style_name);
+            if is_bib && info.snap_to_grid != Some(false) {
+                issues.push(LintIssue {
                         code: "CJK_LAYOUT_DRIFT".to_string(),
                         severity: LintSeverity::Warning,
                         para_idx: None,
@@ -670,7 +672,6 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
                         ),
                         snippet: sid.clone(),
                     });
-                }
             }
         }
     }

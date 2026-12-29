@@ -76,10 +76,10 @@ fn parse_os_error_code(msg: &str) -> Option<i32> {
     let mut rest = msg;
     while let Some(idx) = rest.find(marker) {
         let after = &rest[idx + marker.len()..];
-        if let Some(end) = after.find(')') {
-            if let Ok(code) = after[..end].trim().parse::<i32>() {
-                return Some(code);
-            }
+        if let Some(end) = after.find(')')
+            && let Ok(code) = after[..end].trim().parse::<i32>()
+        {
+            return Some(code);
         }
         rest = after;
     }

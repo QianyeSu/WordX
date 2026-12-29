@@ -435,10 +435,10 @@ mod win32 {
 
         let backup_w = match backup {
             Some(backup_path) => {
-                if let Some(parent) = backup_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    if !parent.exists() {
-                        fs::create_dir_all(parent)?;
-                    }
+                if let Some(parent) = backup_path.parent().filter(|p| !p.as_os_str().is_empty())
+                    && !parent.exists()
+                {
+                    fs::create_dir_all(parent)?;
                 }
                 Some(to_wide_null(backup_path)?)
             }

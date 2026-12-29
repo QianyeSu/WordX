@@ -555,15 +555,14 @@ fn validate_mcp_bbt_url(raw: &str) -> Result<&str, String> {
     if !host_ok {
         return Err(err());
     }
-    if let Some(rest) = path_rest.filter(|p| !p.is_empty()) {
-        if rest.contains('?')
+    if let Some(rest) = path_rest.filter(|p| !p.is_empty())
+        && (rest.contains('?')
             || rest.contains('#')
             || rest.contains('\\')
             || rest.split('/').any(|seg| seg == "..")
-            || !(rest == "better-bibtex" || rest.starts_with("better-bibtex/"))
-        {
-            return Err(err());
-        }
+            || !(rest == "better-bibtex" || rest.starts_with("better-bibtex/")))
+    {
+        return Err(err());
     }
     Ok(raw)
 }
@@ -1167,20 +1166,20 @@ impl CachedDoc {
     }
 
     fn set_inspect_report(&self, val: Value) {
-        if self.inspect_report.set(val).is_ok() {
-            if let Some(stored) = self.inspect_report.get() {
-                self.approx_bytes
-                    .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
-            }
+        if self.inspect_report.set(val).is_ok()
+            && let Some(stored) = self.inspect_report.get()
+        {
+            self.approx_bytes
+                .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
         }
     }
 
     fn set_validate_report(&self, val: Value) {
-        if self.validate_report.set(val).is_ok() {
-            if let Some(stored) = self.validate_report.get() {
-                self.approx_bytes
-                    .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
-            }
+        if self.validate_report.set(val).is_ok()
+            && let Some(stored) = self.validate_report.get()
+        {
+            self.approx_bytes
+                .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
         }
     }
 }
@@ -1469,17 +1468,17 @@ impl McpDocCache {
         };
 
         let mut added = 0usize;
-        if !self.entries[pos].inspect_accounted {
-            if let Some(val) = self.entries[pos].doc.inspect_report.get() {
-                added = added.saturating_add(estimate_json_value_bytes(val));
-                self.entries[pos].inspect_accounted = true;
-            }
+        if !self.entries[pos].inspect_accounted
+            && let Some(val) = self.entries[pos].doc.inspect_report.get()
+        {
+            added = added.saturating_add(estimate_json_value_bytes(val));
+            self.entries[pos].inspect_accounted = true;
         }
-        if !self.entries[pos].validate_accounted {
-            if let Some(val) = self.entries[pos].doc.validate_report.get() {
-                added = added.saturating_add(estimate_json_value_bytes(val));
-                self.entries[pos].validate_accounted = true;
-            }
+        if !self.entries[pos].validate_accounted
+            && let Some(val) = self.entries[pos].doc.validate_report.get()
+        {
+            added = added.saturating_add(estimate_json_value_bytes(val));
+            self.entries[pos].validate_accounted = true;
         }
         if added == 0 {
             return;
@@ -1487,10 +1486,10 @@ impl McpDocCache {
 
         self.entries[pos].tracked_bytes = self.entries[pos].tracked_bytes.saturating_add(added);
         self.total_bytes = self.total_bytes.saturating_add(added);
-        if pos + 1 < self.entries.len() {
-            if let Some(entry) = self.entries.remove(pos) {
-                self.entries.push_back(entry);
-            }
+        if pos + 1 < self.entries.len()
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
         }
         self.evict_over_budget();
     }
@@ -1710,10 +1709,10 @@ fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value
         }
         if let Some(ops) = args.get("ops").and_then(Value::as_array) {
             for op in ops {
-                if op.get("op").and_then(Value::as_str) == Some("split") {
-                    if let Some(out_dir) = op.get("out_dir").and_then(Value::as_str) {
-                        cache.invalidate_prefix(Path::new(out_dir));
-                    }
+                if op.get("op").and_then(Value::as_str) == Some("split")
+                    && let Some(out_dir) = op.get("out_dir").and_then(Value::as_str)
+                {
+                    cache.invalidate_prefix(Path::new(out_dir));
                 }
             }
         }
@@ -1731,10 +1730,10 @@ fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value
             }
         }
     }
-    if name == "wordx_merge" {
-        if let Some(out_dir) = opt_str(args, "out_dir") {
-            cache.invalidate_prefix(Path::new(out_dir));
-        }
+    if name == "wordx_merge"
+        && let Some(out_dir) = opt_str(args, "out_dir")
+    {
+        cache.invalidate_prefix(Path::new(out_dir));
     }
 }
 
@@ -1944,10 +1943,11 @@ fn check_split_overwrite_policy(
         if let Ok(entries) = fs::read_dir(&out_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                    if fname.starts_with(&expected_prefix) && fname.ends_with(".docx") {
-                        return Err(overwrite_denied_message(&p, server_policy));
-                    }
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                    && fname.starts_with(&expected_prefix)
+                    && fname.ends_with(".docx")
+                {
+                    return Err(overwrite_denied_message(&p, server_policy));
                 }
             }
         }
@@ -1964,14 +1964,13 @@ fn check_dir_existing_files_overwrite_policy(
     if dir.is_file() {
         return Err(overwrite_denied_message(&dir, server_policy));
     }
-    if dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink() || m.is_file())
-                {
-                    return Err(overwrite_denied_message(&p, server_policy));
-                }
+    if dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink() || m.is_file()) {
+                return Err(overwrite_denied_message(&p, server_policy));
             }
         }
     }
@@ -1989,12 +1988,12 @@ fn check_output_overwrite_policy(
     }
     if name == "wordx_new" {
         let overwrite_arg = opt_bool(args, "overwrite", true);
-        if opts.no_overwrite || !overwrite_arg {
-            if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
-                let dest = sandbox.check_write_path(Path::new(file_raw))?;
-                if dest.exists() {
-                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
-                }
+        if (opts.no_overwrite || !overwrite_arg)
+            && let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty())
+        {
+            let dest = sandbox.check_write_path(Path::new(file_raw))?;
+            if dest.exists() {
+                return Err(overwrite_denied_message(&dest, opts.no_overwrite));
             }
         }
         return Ok(());
@@ -2040,28 +2039,28 @@ fn check_output_overwrite_policy(
             ))
             || (name == "wordx_eq_xref" && opt_str(args, "action") == Some("sync_frontmatter"))
             || (name == "wordx_review_accept" && opt_str(args, "action") == Some("export_clean"));
-        if !file_is_readonly_input {
-            if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
-                let dest = sandbox.check_write_path(Path::new(file_raw))?;
-                if dest.exists() {
-                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
-                }
+        if !file_is_readonly_input
+            && let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty())
+        {
+            let dest = sandbox.check_write_path(Path::new(file_raw))?;
+            if dest.exists() {
+                return Err(overwrite_denied_message(&dest, opts.no_overwrite));
             }
         }
     }
 
     // Enforce overwrite checks across all secondary destinations.
-    if matches!(name, "wordx_figure_edit" | "wordx_table_edit") {
-        if let Some(arr) = args.get("cross_docs").and_then(Value::as_array) {
-            for entry in arr {
-                let raw = entry
-                    .as_str()
-                    .ok_or_else(|| "cross_docs array entries must be path strings".to_string())?;
-                let r = sandbox.check_read_path(Path::new(raw))?;
-                let dest = sandbox.check_write_path(&r)?;
-                if dest.exists() {
-                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
-                }
+    if matches!(name, "wordx_figure_edit" | "wordx_table_edit")
+        && let Some(arr) = args.get("cross_docs").and_then(Value::as_array)
+    {
+        for entry in arr {
+            let raw = entry
+                .as_str()
+                .ok_or_else(|| "cross_docs array entries must be path strings".to_string())?;
+            let r = sandbox.check_read_path(Path::new(raw))?;
+            let dest = sandbox.check_write_path(&r)?;
+            if dest.exists() {
+                return Err(overwrite_denied_message(&dest, opts.no_overwrite));
             }
         }
     }
@@ -2113,20 +2112,20 @@ fn check_output_overwrite_policy(
         }
     }
 
-    if name == "wordx_batch" {
-        if let Some(ops) = args.get("ops").and_then(Value::as_array) {
-            let src_raw = opt_str(args, "file");
-            for op in ops {
-                if op.get("op").and_then(Value::as_str) == Some("split") {
-                    check_split_overwrite_policy(
-                        src_raw,
-                        op.get("out_dir").and_then(Value::as_str),
-                        op.get("prefix").and_then(Value::as_str),
-                        op.get("force").and_then(Value::as_bool).unwrap_or(false),
-                        sandbox,
-                        opts.no_overwrite,
-                    )?;
-                }
+    if name == "wordx_batch"
+        && let Some(ops) = args.get("ops").and_then(Value::as_array)
+    {
+        let src_raw = opt_str(args, "file");
+        for op in ops {
+            if op.get("op").and_then(Value::as_str) == Some("split") {
+                check_split_overwrite_policy(
+                    src_raw,
+                    op.get("out_dir").and_then(Value::as_str),
+                    op.get("prefix").and_then(Value::as_str),
+                    op.get("force").and_then(Value::as_bool).unwrap_or(false),
+                    sandbox,
+                    opts.no_overwrite,
+                )?;
             }
         }
     }
@@ -2178,20 +2177,15 @@ fn check_output_overwrite_policy(
                         Ok(r) => !r.installed,
                         Err(_) => true,
                     };
-                    if would_fetch {
-                        if let Some(expected_slug) =
+                    if would_fetch
+                        && let Some(expected_slug) =
                             wordx_cite::csl_styles::expected_csl_fetch_slug(
                                 &style_checked,
                                 opt_str(args, "source"),
                             )
                             .map_err(|e| e.to_string())?
-                        {
-                            check_csl_slug_overwrite(
-                                &styles_dir,
-                                &expected_slug,
-                                opts.no_overwrite,
-                            )?;
-                        }
+                    {
+                        check_csl_slug_overwrite(&styles_dir, &expected_slug, opts.no_overwrite)?;
                     }
                 }
             }
@@ -2575,12 +2569,12 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
                     .ok_or_else(|| format!("invalid MCP header line: {htrimmed}"))?;
                 if hname.eq_ignore_ascii_case("content-length") {
                     let parsed = parse_content_length_value(hval, htrimmed)?;
-                    if let Some(prev) = content_len {
-                        if prev != parsed {
-                            return Err(format!(
-                                "conflicting Content-Length headers: {prev} vs {parsed}"
-                            ));
-                        }
+                    if let Some(prev) = content_len
+                        && prev != parsed
+                    {
+                        return Err(format!(
+                            "conflicting Content-Length headers: {prev} vs {parsed}"
+                        ));
                     }
                     content_len = Some(parsed);
                 }
@@ -3595,10 +3589,8 @@ fn dispatch_tool_with_opts(
                     || !out["zotero_track_changes_hazards"]
                         .as_array()
                         .is_some_and(|a| a.is_empty());
-                if has_warn {
-                    if let Some(obj) = out.as_object_mut() {
-                        obj.insert("ok".to_string(), json!(false));
-                    }
+                if has_warn && let Some(obj) = out.as_object_mut() {
+                    obj.insert("ok".to_string(), json!(false));
                 }
                 Ok(out)
             } else {
@@ -6958,10 +6950,10 @@ fn dispatch_tool_with_opts(
                     BatchOp::Split { out_dir, .. } => {
                         *out_dir = sandbox.check_write_path(out_dir)?;
                     }
-                    BatchOp::AppendMd { md_file, .. } => {
-                        if let Some(p) = md_file {
-                            *p = sandbox.check_read_path(p)?;
-                        }
+                    BatchOp::AppendMd {
+                        md_file: Some(p), ..
+                    } => {
+                        *p = sandbox.check_read_path(p)?;
                     }
                     _ => {}
                 }
@@ -7152,14 +7144,14 @@ fn dispatch_tool_with_opts(
                     None => apply_review_summary(&pkg, author)?,
                 };
                 let mut val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
-                if fmt == "md" || fmt == "markdown" {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("format".to_string(), json!("md"));
-                        obj.insert(
-                            "markdown".to_string(),
-                            json!(format_revision_summary_markdown(&rep)),
-                        );
-                    }
+                if (fmt == "md" || fmt == "markdown")
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert("format".to_string(), json!("md"));
+                    obj.insert(
+                        "markdown".to_string(),
+                        json!(format_revision_summary_markdown(&rep)),
+                    );
                 }
                 Ok(val)
             } else {

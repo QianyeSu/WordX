@@ -217,10 +217,10 @@ fn entry_matches_single_token(entry: &BibEntry, tok_lower: &str) -> bool {
         "eprint",
         "arXiv",
     ] {
-        if let Some(val) = entry.csl_json.get(field).and_then(|v| v.as_str()) {
-            if contains_ci(val, tok_lower) {
-                return true;
-            }
+        if let Some(val) = entry.csl_json.get(field).and_then(|v| v.as_str())
+            && contains_ci(val, tok_lower)
+        {
+            return true;
         }
     }
 
@@ -235,10 +235,10 @@ fn entry_matches_single_token(entry: &BibEntry, tok_lower: &str) -> bool {
                     "suffix",
                     "literal",
                 ] {
-                    if let Some(s) = p.get(field).and_then(|x| x.as_str()) {
-                        if contains_ci(s, tok_lower) {
-                            return true;
-                        }
+                    if let Some(s) = p.get(field).and_then(|x| x.as_str())
+                        && contains_ci(s, tok_lower)
+                    {
+                        return true;
                     }
                 }
             }
@@ -519,10 +519,10 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
         }
     }
 
-    if let Some(urldate) = fields.get("urldate") {
-        if let Some(csl_date) = parse_date_to_csl_value(urldate) {
-            csl.insert("accessed".to_string(), csl_date);
-        }
+    if let Some(urldate) = fields.get("urldate")
+        && let Some(csl_date) = parse_date_to_csl_value(urldate)
+    {
+        csl.insert("accessed".to_string(), csl_date);
     }
     insert_opt(
         &mut csl,
@@ -1105,13 +1105,13 @@ pub fn parse_ris(input: &str) -> Result<Vec<BibEntry>, CiteError> {
                 "PB" if rec.active && !val.is_empty() => rec.publisher = Some(val.to_string()),
                 _ => {}
             }
-        } else if rec.active && !line.trim().is_empty() {
-            if matches!(last_tag.as_deref(), Some("TI" | "T1")) {
-                if let Some(ref mut t) = rec.title {
-                    t.push(' ');
-                    t.push_str(line.trim());
-                }
-            }
+        } else if rec.active
+            && !line.trim().is_empty()
+            && matches!(last_tag.as_deref(), Some("TI" | "T1"))
+            && let Some(ref mut t) = rec.title
+        {
+            t.push(' ');
+            t.push_str(line.trim());
         }
     }
 
@@ -1244,18 +1244,18 @@ fn unescape_latex_inner(
                         if let Some(after_brace) = after_u.strip_prefix('{') {
                             let end = after_brace.find('}').unwrap_or(0);
                             let hex = &after_brace[..end];
-                            if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                if let Some(c) = char::from_u32(code) {
-                                    out.push(c);
-                                }
+                            if let Ok(code) = u32::from_str_radix(hex, 16)
+                                && let Some(c) = char::from_u32(code)
+                            {
+                                out.push(c);
                             }
                             i += 1 + 1 + 1 + end + 1;
                         } else {
                             let hex = &after_u[..4];
-                            if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                if let Some(c) = char::from_u32(code) {
-                                    out.push(c);
-                                }
+                            if let Ok(code) = u32::from_str_radix(hex, 16)
+                                && let Some(c) = char::from_u32(code)
+                            {
+                                out.push(c);
                             }
                             i += 1 + 1 + 4;
                         }
@@ -1301,19 +1301,19 @@ fn unescape_latex_inner(
                                         let tail = &after_cmd[rel_close + 1..];
                                         let tail_ws = tail.len() - tail.trim_start().len();
                                         let tail_trim = &tail[tail_ws..];
-                                        if tail_trim.starts_with('{') {
-                                            if let Some(c2) = find_matching_brace(tail_trim) {
-                                                // Replace URL with link label while preserving preceding text
-                                                out.truncate(before_arg1);
-                                                unescape_latex_inner(
-                                                    &tail_trim[1..c2],
-                                                    preserve_tilde,
-                                                    depth + 1,
-                                                    out,
-                                                    protected,
-                                                );
-                                                consumed += tail_ws + c2 + 1;
-                                            }
+                                        if tail_trim.starts_with('{')
+                                            && let Some(c2) = find_matching_brace(tail_trim)
+                                        {
+                                            // Replace URL with link label while preserving preceding text
+                                            out.truncate(before_arg1);
+                                            unescape_latex_inner(
+                                                &tail_trim[1..c2],
+                                                preserve_tilde,
+                                                depth + 1,
+                                                out,
+                                                protected,
+                                            );
+                                            consumed += tail_ws + c2 + 1;
                                         }
                                     }
                                 } else {
@@ -1391,40 +1391,38 @@ fn apply_latex_accent(cmd: char, after_cmd: &str) -> (String, usize) {
     if trimmed.is_empty() {
         return (standalone_accent(cmd).to_string(), 0);
     }
-    if trimmed.starts_with('{') {
-        if let Some(rel_close) = find_matching_brace(trimmed) {
-            let inner = trimmed[1..rel_close].trim();
-            if inner.is_empty() {
-                return (standalone_accent(cmd).to_string(), ws + rel_close + 1);
+    if trimmed.starts_with('{')
+        && let Some(rel_close) = find_matching_brace(trimmed)
+    {
+        let inner = trimmed[1..rel_close].trim();
+        if inner.is_empty() {
+            return (standalone_accent(cmd).to_string(), ws + rel_close + 1);
+        }
+        let base_ch = match inner {
+            "\\i" | "i" => 'i',
+            "\\j" | "j" => 'j',
+            _ => {
+                let unesc = unescape_latex(inner);
+                unesc.chars().next().unwrap_or(' ')
             }
-            let base_ch = match inner {
-                "\\i" | "i" => 'i',
-                "\\j" | "j" => 'j',
-                _ => {
-                    let unesc = unescape_latex(inner);
-                    unesc.chars().next().unwrap_or(' ')
-                }
-            };
-            return (compose_accent(cmd, base_ch), ws + rel_close + 1);
-        }
+        };
+        return (compose_accent(cmd, base_ch), ws + rel_close + 1);
     }
-    if let Some(after_i) = trimmed.strip_prefix("\\i") {
-        if !after_i
+    if let Some(after_i) = trimmed.strip_prefix("\\i")
+        && !after_i
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic())
-        {
-            return (compose_accent(cmd, 'i'), ws + 2);
-        }
+    {
+        return (compose_accent(cmd, 'i'), ws + 2);
     }
-    if let Some(after_j) = trimmed.strip_prefix("\\j") {
-        if !after_j
+    if let Some(after_j) = trimmed.strip_prefix("\\j")
+        && !after_j
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic())
-        {
-            return (compose_accent(cmd, 'j'), ws + 2);
-        }
+    {
+        return (compose_accent(cmd, 'j'), ws + 2);
     }
     let Some(ch) = trimmed.chars().next() else {
         return (standalone_accent(cmd).to_string(), ws);
@@ -1726,29 +1724,27 @@ fn parse_date_to_csl_value(raw: &str) -> Option<Value> {
     }
     let primary = t.split('/').next().unwrap_or(t).trim();
     let segs: Vec<&str> = primary.split('-').collect();
-    if !segs.is_empty() && segs[0].len() == 4 {
-        if let Ok(y) = segs[0].parse::<i64>() {
-            if (1000..=2100).contains(&y) {
-                let mut parts = vec![y];
-                if let Some(m_str) = segs.get(1) {
-                    if let Ok(m) = m_str.trim().parse::<i64>() {
-                        if (1..=12).contains(&m) {
-                            parts.push(m);
-                            if let Some(d_str) = segs.get(2) {
-                                let d_clean: String =
-                                    d_str.chars().take_while(|c| c.is_ascii_digit()).collect();
-                                if let Ok(d) = d_clean.parse::<i64>() {
-                                    if (1..=31).contains(&d) {
-                                        parts.push(d);
-                                    }
-                                }
-                            }
-                        }
-                    }
+    if !segs.is_empty()
+        && segs[0].len() == 4
+        && let Ok(y) = segs[0].parse::<i64>()
+        && (1000..=2100).contains(&y)
+    {
+        let mut parts = vec![y];
+        if let Some(m_str) = segs.get(1)
+            && let Ok(m) = m_str.trim().parse::<i64>()
+            && (1..=12).contains(&m)
+        {
+            parts.push(m);
+            if let Some(d_str) = segs.get(2) {
+                let d_clean: String = d_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(d) = d_clean.parse::<i64>()
+                    && (1..=31).contains(&d)
+                {
+                    parts.push(d);
                 }
-                return Some(json!({ "date-parts": [parts] }));
             }
         }
+        return Some(json!({ "date-parts": [parts] }));
     }
     if let Some(yr) = extract_year(t).and_then(|s| s.parse::<i64>().ok()) {
         return Some(json!({ "date-parts": [[yr]] }));
@@ -1773,10 +1769,10 @@ fn extract_year(raw: &str) -> Option<String> {
     for win in raw.as_bytes().windows(4) {
         if win.iter().all(|b| b.is_ascii_digit()) {
             let s = std::str::from_utf8(win).ok()?;
-            if let Ok(y) = s.parse::<u16>() {
-                if (1000..=2100).contains(&y) {
-                    return Some(s.to_string());
-                }
+            if let Ok(y) = s.parse::<u16>()
+                && (1000..=2100).contains(&y)
+            {
+                return Some(s.to_string());
             }
         }
     }
@@ -2139,16 +2135,15 @@ pub fn entry_to_bibtex(entry: &BibEntry) -> String {
             fields.push((bib_key, clean));
         }
     }
-    if !csl.contains_key("eprint") {
-        if let Some(arxiv) = csl
+    if !csl.contains_key("eprint")
+        && let Some(arxiv) = csl
             .get("arXiv")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            fields.push(("eprint", arxiv.to_string()));
-            fields.push(("eprinttype", "arxiv".to_string()));
-        }
+    {
+        fields.push(("eprint", arxiv.to_string()));
+        fields.push(("eprinttype", "arxiv".to_string()));
     }
     if let Some(urldate) = csl.get("accessed").and_then(format_csl_date_iso) {
         fields.push(("urldate", urldate));
@@ -2256,15 +2251,14 @@ pub(crate) fn csl_object_to_bib_entry(
     }
 
     // Normalize Better BibTeX `citekey` alias if `citation-key` is absent.
-    if !csl.contains_key("citation-key") {
-        if let Some(ck) = obj
+    if !csl.contains_key("citation-key")
+        && let Some(ck) = obj
             .get("citekey")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            csl.insert("citation-key".to_string(), json!(ck));
-        }
+    {
+        csl.insert("citation-key".to_string(), json!(ck));
     }
 
     let title = csl
@@ -2361,19 +2355,16 @@ fn extract_csl_first_author(csl: &Map<String, Value>) -> String {
         .get("author")
         .or_else(|| csl.get("editor"))
         .and_then(|v| v.as_array())
+        && let Some(first) = arr.first()
+        && let Some(name) = first
+            .get("family")
+            .or_else(|| first.get("literal"))
+            .or_else(|| first.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
-        if let Some(first) = arr.first() {
-            if let Some(name) = first
-                .get("family")
-                .or_else(|| first.get("literal"))
-                .or_else(|| first.get("name"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return name.to_string();
-            }
-        }
+        return name.to_string();
     }
     "Unknown".to_string()
 }
@@ -2399,10 +2390,9 @@ fn extract_csl_item_year(csl: &Map<String, Value>) -> String {
             .get("literal")
             .or_else(|| issued.get("raw"))
             .and_then(|v| v.as_str())
+            && let Some(y) = extract_year(lit)
         {
-            if let Some(y) = extract_year(lit) {
-                return y;
-            }
+            return y;
         }
     }
     if let Some(y) = csl.get("year") {

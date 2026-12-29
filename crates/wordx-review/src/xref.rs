@@ -460,10 +460,10 @@ fn is_caption_tail_valid(
         return true;
     }
     // Single hyphen-space ("Fig. 1 - Overview") counts as caption punctuation
-    if let Some(rest_dash) = after_num.trim_start().strip_prefix('-') {
-        if rest_dash.is_empty() || rest_dash.starts_with(char::is_whitespace) {
-            return true;
-        }
+    if let Some(rest_dash) = after_num.trim_start().strip_prefix('-')
+        && (rest_dash.is_empty() || rest_dash.starts_with(char::is_whitespace))
+    {
+        return true;
     }
     if is_chinese {
         let has_leading_space = after_num.chars().next().is_some_and(char::is_whitespace);
@@ -1679,15 +1679,15 @@ fn resolve_label_selector(
     available: &[(LabelKey, ByteSpan)],
 ) -> Result<LabelKey, ReviewError> {
     let parsed = LabelKey::parse(raw)?;
-    if parsed.chapter.is_none() {
-        if let Some(ch) = chapter_ctx {
-            let candidate = LabelKey::chaptered(ch, '-', parsed.seq);
-            if available
-                .iter()
-                .any(|(k, _)| k.norm_key() == candidate.norm_key())
-            {
-                return Ok(candidate);
-            }
+    if parsed.chapter.is_none()
+        && let Some(ch) = chapter_ctx
+    {
+        let candidate = LabelKey::chaptered(ch, '-', parsed.seq);
+        if available
+            .iter()
+            .any(|(k, _)| k.norm_key() == candidate.norm_key())
+        {
+            return Ok(candidate);
         }
     }
     Ok(parsed)
@@ -2701,35 +2701,35 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
                     sub_toks.push((t, start, combined.len()));
                 }
                 let trimmed = combined.trim();
-                if id_re.is_match(trimmed) {
-                    if let Ok(key) = LabelKey::parse(trimmed) {
-                        if sub_toks.len() == 1 {
-                            let tok = sub_toks[0].0;
-                            let raw = tok.raw_span.slice(doc_xml);
-                            if let Some(pos) = raw.find(trimmed) {
-                                return Some((
-                                    key,
-                                    ByteSpan {
-                                        start: tok.raw_span.start + pos,
-                                        end: tok.raw_span.start + pos + trimmed.len(),
-                                    },
-                                ));
-                            }
-                        } else if key.chapter.is_some() {
-                            // Chapter-numbered inside multiple <m:t>: update only the final seq <m:t> if it holds seq digits
-                            if let Some((last_tok, _, _)) = sub_toks.last() {
-                                let lt = last_tok.text.trim();
-                                if lt == key.seq.to_string() {
-                                    let raw = last_tok.raw_span.slice(doc_xml);
-                                    if let Some(pos) = raw.find(lt) {
-                                        return Some((
-                                            key,
-                                            ByteSpan {
-                                                start: last_tok.raw_span.start + pos,
-                                                end: last_tok.raw_span.start + pos + lt.len(),
-                                            },
-                                        ));
-                                    }
+                if id_re.is_match(trimmed)
+                    && let Ok(key) = LabelKey::parse(trimmed)
+                {
+                    if sub_toks.len() == 1 {
+                        let tok = sub_toks[0].0;
+                        let raw = tok.raw_span.slice(doc_xml);
+                        if let Some(pos) = raw.find(trimmed) {
+                            return Some((
+                                key,
+                                ByteSpan {
+                                    start: tok.raw_span.start + pos,
+                                    end: tok.raw_span.start + pos + trimmed.len(),
+                                },
+                            ));
+                        }
+                    } else if key.chapter.is_some() {
+                        // Chapter-numbered inside multiple <m:t>: update only the final seq <m:t> if it holds seq digits
+                        if let Some((last_tok, _, _)) = sub_toks.last() {
+                            let lt = last_tok.text.trim();
+                            if lt == key.seq.to_string() {
+                                let raw = last_tok.raw_span.slice(doc_xml);
+                                if let Some(pos) = raw.find(lt) {
+                                    return Some((
+                                        key,
+                                        ByteSpan {
+                                            start: last_tok.raw_span.start + pos,
+                                            end: last_tok.raw_span.start + pos + lt.len(),
+                                        },
+                                    ));
                                 }
                             }
                         }
@@ -2746,53 +2746,51 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
                 joined.push_str(&t.text);
                 ranges.push((idx, start, joined.len()));
             }
-            if let Some(hash_pos) = joined.rfind('#') {
-                if let Some(caps) = hash_id_re.captures(&joined[hash_pos..]) {
-                    let m = caps.get(1)?;
-                    let abs_num_start = hash_pos + m.start();
-                    let abs_num_end = hash_pos + m.end();
-                    let key = LabelKey::parse(m.as_str()).ok()?;
-                    for &(tok_idx, s, e) in &ranges {
-                        if abs_num_start >= s && abs_num_end <= e {
-                            let tok = &toks[tok_idx];
-                            let raw = tok.raw_span.slice(doc_xml);
-                            let offset_in_tok = abs_num_start - s;
-                            if raw.get(offset_in_tok..offset_in_tok + m.as_str().len())
-                                == Some(m.as_str())
-                            {
-                                return Some((
-                                    key,
-                                    ByteSpan {
-                                        start: tok.raw_span.start + offset_in_tok,
-                                        end: tok.raw_span.start + offset_in_tok + m.as_str().len(),
-                                    },
-                                ));
-                            }
+            if let Some(hash_pos) = joined.rfind('#')
+                && let Some(caps) = hash_id_re.captures(&joined[hash_pos..])
+            {
+                let m = caps.get(1)?;
+                let abs_num_start = hash_pos + m.start();
+                let abs_num_end = hash_pos + m.end();
+                let key = LabelKey::parse(m.as_str()).ok()?;
+                for &(tok_idx, s, e) in &ranges {
+                    if abs_num_start >= s && abs_num_end <= e {
+                        let tok = &toks[tok_idx];
+                        let raw = tok.raw_span.slice(doc_xml);
+                        let offset_in_tok = abs_num_start - s;
+                        if raw.get(offset_in_tok..offset_in_tok + m.as_str().len())
+                            == Some(m.as_str())
+                        {
+                            return Some((
+                                key,
+                                ByteSpan {
+                                    start: tok.raw_span.start + offset_in_tok,
+                                    end: tok.raw_span.start + offset_in_tok + m.as_str().len(),
+                                },
+                            ));
                         }
                     }
-                    if key.chapter.is_some() {
-                        let seq_str = key.seq.to_string();
-                        if let Some(abs_seq_start) = abs_num_end.checked_sub(seq_str.len())
-                            && abs_seq_start >= abs_num_start
-                        {
-                            for &(tok_idx, s, e) in &ranges {
-                                if abs_seq_start >= s && abs_num_end <= e {
-                                    let tok = &toks[tok_idx];
-                                    let raw = tok.raw_span.slice(doc_xml);
-                                    let offset_in_tok = abs_seq_start - s;
-                                    if raw.get(offset_in_tok..offset_in_tok + seq_str.len())
-                                        == Some(seq_str.as_str())
-                                    {
-                                        return Some((
-                                            key,
-                                            ByteSpan {
-                                                start: tok.raw_span.start + offset_in_tok,
-                                                end: tok.raw_span.start
-                                                    + offset_in_tok
-                                                    + seq_str.len(),
-                                            },
-                                        ));
-                                    }
+                }
+                if key.chapter.is_some() {
+                    let seq_str = key.seq.to_string();
+                    if let Some(abs_seq_start) = abs_num_end.checked_sub(seq_str.len())
+                        && abs_seq_start >= abs_num_start
+                    {
+                        for &(tok_idx, s, e) in &ranges {
+                            if abs_seq_start >= s && abs_num_end <= e {
+                                let tok = &toks[tok_idx];
+                                let raw = tok.raw_span.slice(doc_xml);
+                                let offset_in_tok = abs_seq_start - s;
+                                if raw.get(offset_in_tok..offset_in_tok + seq_str.len())
+                                    == Some(seq_str.as_str())
+                                {
+                                    return Some((
+                                        key,
+                                        ByteSpan {
+                                            start: tok.raw_span.start + offset_in_tok,
+                                            end: tok.raw_span.start + offset_in_tok + seq_str.len(),
+                                        },
+                                    ));
                                 }
                             }
                         }
@@ -2844,22 +2842,20 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
                 let qn = e.name();
                 if qn.as_ref() == "m:begChr" && d_stack.last().is_some_and(|d| d.0) {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "m:val" {
-                            if let Some(ch) = a.value.chars().next() {
-                                if let Some(d) = d_stack.last_mut() {
-                                    d.1 = ch;
-                                }
-                            }
+                        if a.key.as_ref() == "m:val"
+                            && let Some(ch) = a.value.chars().next()
+                            && let Some(d) = d_stack.last_mut()
+                        {
+                            d.1 = ch;
                         }
                     }
                 } else if qn.as_ref() == "m:endChr" && d_stack.last().is_some_and(|d| d.0) {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "m:val" {
-                            if let Some(ch) = a.value.chars().next() {
-                                if let Some(d) = d_stack.last_mut() {
-                                    d.2 = ch;
-                                }
-                            }
+                        if a.key.as_ref() == "m:val"
+                            && let Some(ch) = a.value.chars().next()
+                            && let Some(d) = d_stack.last_mut()
+                        {
+                            d.2 = ch;
                         }
                     }
                 }
@@ -3034,20 +3030,20 @@ fn detect_equation_blocks_with_ctx(
             continue;
         }
 
-        if para.has_math {
-            if let Some((key, num_span)) = find_eq_arr_label(doc_xml, para.span) {
-                blocks.push(EquationBlock {
-                    number: key.seq,
-                    label: key.canonical_id(),
-                    kind: EquationKind::EqArr,
-                    para_idx: p_idx,
-                    span: para.span,
-                    num_text_span: Some(num_span),
-                    bookmark_name: ctx.first_bookmark_name(index, p_idx).map(str::to_owned),
-                    seq_field_idx: None,
-                });
-                continue;
-            }
+        if para.has_math
+            && let Some((key, num_span)) = find_eq_arr_label(doc_xml, para.span)
+        {
+            blocks.push(EquationBlock {
+                number: key.seq,
+                label: key.canonical_id(),
+                kind: EquationKind::EqArr,
+                para_idx: p_idx,
+                span: para.span,
+                num_text_span: Some(num_span),
+                bookmark_name: ctx.first_bookmark_name(index, p_idx).map(str::to_owned),
+                seq_field_idx: None,
+            });
+            continue;
         }
 
         let trimmed = para.final_text.trim();
@@ -3103,19 +3099,19 @@ fn detect_equation_blocks_with_ctx(
                     && index.paragraphs[p_idx + 1].has_math
                     && index.paragraphs[p_idx + 1].final_text.trim().is_empty());
 
-            if para.has_math || seq_field.is_some() || row_has_math || adj_has_math {
-                if let Ok(key) = LabelKey::parse(raw_m.as_str()) {
-                    blocks.push(EquationBlock {
-                        number: key.seq,
-                        label: key.canonical_id(),
-                        kind: EquationKind::Caption,
-                        para_idx: p_idx,
-                        span: para.span,
-                        num_text_span: None,
-                        bookmark_name: ctx.first_bookmark_name(index, p_idx).map(str::to_owned),
-                        seq_field_idx: seq_field.map(|f| f.index),
-                    });
-                }
+            if (para.has_math || seq_field.is_some() || row_has_math || adj_has_math)
+                && let Ok(key) = LabelKey::parse(raw_m.as_str())
+            {
+                blocks.push(EquationBlock {
+                    number: key.seq,
+                    label: key.canonical_id(),
+                    kind: EquationKind::Caption,
+                    para_idx: p_idx,
+                    span: para.span,
+                    num_text_span: None,
+                    bookmark_name: ctx.first_bookmark_name(index, p_idx).map(str::to_owned),
+                    seq_field_idx: seq_field.map(|f| f.index),
+                });
             }
         }
     }
@@ -3204,28 +3200,25 @@ pub fn sync_equations_auto_with_opts(
 
     // Update <m:eqArr> numbers directly on their <m:t> span
     for (blk, old_lbl) in blocks.iter().zip(parsed_labels.iter()) {
-        if blk.kind == EquationKind::EqArr {
-            if let (Some(num_span), Some(new_lbl)) =
+        if blk.kind == EquationKind::EqArr
+            && let (Some(num_span), Some(new_lbl)) =
                 (blk.num_text_span, id_map.get(&old_lbl.norm_key()))
-            {
-                if old_lbl.norm_key() != new_lbl.norm_key() {
-                    let old_slice = num_span.slice(doc_xml);
-                    let rep_str =
-                        if old_slice == old_lbl.seq.to_string() && new_lbl.chapter.is_some() {
-                            new_lbl.seq.to_string()
-                        } else {
-                            new_lbl.format_with_sep(old_lbl.sep)
-                        };
-                    patches.replace(num_span, rep_str.clone());
-                    eq_arr_updated += 1;
-                    modified_paras.insert(blk.para_idx);
-                    changes.push(RenumberEdit {
-                        para_index: blk.para_idx,
-                        before: format!("#({})", old_lbl.canonical_id()),
-                        after: format!("#({})", new_lbl.canonical_id()),
-                    });
-                }
-            }
+            && old_lbl.norm_key() != new_lbl.norm_key()
+        {
+            let old_slice = num_span.slice(doc_xml);
+            let rep_str = if old_slice == old_lbl.seq.to_string() && new_lbl.chapter.is_some() {
+                new_lbl.seq.to_string()
+            } else {
+                new_lbl.format_with_sep(old_lbl.sep)
+            };
+            patches.replace(num_span, rep_str.clone());
+            eq_arr_updated += 1;
+            modified_paras.insert(blk.para_idx);
+            changes.push(RenumberEdit {
+                para_index: blk.para_idx,
+                before: format!("#({})", old_lbl.canonical_id()),
+                after: format!("#({})", new_lbl.canonical_id()),
+            });
         }
     }
 
@@ -3285,19 +3278,19 @@ pub fn sync_equations_auto_with_opts(
                     let open_p = open_m.as_str();
                     let raw_id = raw_m.as_str();
                     let close_p = close_m.as_str();
-                    if let Ok(old_key) = LabelKey::parse(raw_id) {
-                        if let Some(new_lbl) = id_map.get(&old_key.norm_key()) {
-                            let new_id = new_lbl.format_with_sep(old_key.sep);
-                            let after = format!("{open_p}{new_id}{close_p}");
-                            if after != trimmed {
-                                let lead = hay.len() - hay.trim_start().len();
-                                local_edits.push((
-                                    lead,
-                                    lead + trimmed.len(),
-                                    trimmed.to_string(),
-                                    after,
-                                ));
-                            }
+                    if let Ok(old_key) = LabelKey::parse(raw_id)
+                        && let Some(new_lbl) = id_map.get(&old_key.norm_key())
+                    {
+                        let new_id = new_lbl.format_with_sep(old_key.sep);
+                        let after = format!("{open_p}{new_id}{close_p}");
+                        if after != trimmed {
+                            let lead = hay.len() - hay.trim_start().len();
+                            local_edits.push((
+                                lead,
+                                lead + trimmed.len(),
+                                trimmed.to_string(),
+                                after,
+                            ));
                         }
                     }
                 }
@@ -3829,30 +3822,29 @@ pub fn link_equation_xrefs_with_opts(
             let blk_key = LabelKey::parse(&blk.label)?;
             match blk.kind {
                 EquationKind::EqArr => {
-                    if blk.bookmark_name.is_none() {
-                        if let Some(m_span) = index
+                    if blk.bookmark_name.is_none()
+                        && let Some(m_span) = index
                             .math_spans
                             .iter()
                             .filter(|m| m.para_idx == Some(p_idx))
                             .max_by_key(|m| m.is_display)
-                        {
-                            let bm_name = eq_to_bm[&blk_key.norm_key()].clone();
-                            let bm_id = next_bm_id;
-                            next_bm_id += 1;
-                            patches.insert_at(
-                                m_span.span.start,
-                                format!(
-                                    r#"<w:bookmarkStart w:id="{bm_id}" w:name="{}"/>"#,
-                                    escape_xml_attr(&bm_name)
-                                ),
-                            );
-                            patches.insert_at(
-                                m_span.span.end,
-                                format!(r#"<w:bookmarkEnd w:id="{bm_id}"/>"#),
-                            );
-                            bookmarks_created.push(bm_name);
-                            equations_linked += 1;
-                        }
+                    {
+                        let bm_name = eq_to_bm[&blk_key.norm_key()].clone();
+                        let bm_id = next_bm_id;
+                        next_bm_id += 1;
+                        patches.insert_at(
+                            m_span.span.start,
+                            format!(
+                                r#"<w:bookmarkStart w:id="{bm_id}" w:name="{}"/>"#,
+                                escape_xml_attr(&bm_name)
+                            ),
+                        );
+                        patches.insert_at(
+                            m_span.span.end,
+                            format!(r#"<w:bookmarkEnd w:id="{bm_id}"/>"#),
+                        );
+                        bookmarks_created.push(bm_name);
+                        equations_linked += 1;
                     }
                 }
                 EquationKind::Caption => {
@@ -3906,43 +3898,43 @@ pub fn link_equation_xrefs_with_opts(
                             continue;
                         }
                     }
-                    if let Some(last_cluster) = clusters.last() {
-                        if !last_cluster.runs.is_empty() {
-                            let hay = &last_cluster.combined_text;
-                            let trimmed_lead = hay.len() - hay.trim_start().len();
-                            let trimmed = hay.trim();
-                            if let Some(caps) = trailing_paren_re.captures(trimmed)
-                                && let (Some(open_m), Some(raw_m), Some(close_m)) =
-                                    (caps.get(1), caps.get(2), caps.get(3))
-                            {
-                                let open_p = open_m.as_str();
-                                let raw_id = raw_m.as_str();
-                                let close_p = close_m.as_str();
-                                let (chap_prefix, seq_num_str) = if blk_key.chapter.is_some() {
-                                    let (after_sep, tail) = split_chapter_sep_tail(raw_id);
-                                    (&raw_id[..after_sep], tail)
-                                } else {
-                                    ("", raw_id)
-                                };
-                                let bm_id = next_bm_id;
-                                next_bm_id += 1;
-                                bookmarks_created.push(bm_name.clone());
-                                equations_linked += 1;
+                    if let Some(last_cluster) = clusters.last()
+                        && !last_cluster.runs.is_empty()
+                    {
+                        let hay = &last_cluster.combined_text;
+                        let trimmed_lead = hay.len() - hay.trim_start().len();
+                        let trimmed = hay.trim();
+                        if let Some(caps) = trailing_paren_re.captures(trimmed)
+                            && let (Some(open_m), Some(raw_m), Some(close_m)) =
+                                (caps.get(1), caps.get(2), caps.get(3))
+                        {
+                            let open_p = open_m.as_str();
+                            let raw_id = raw_m.as_str();
+                            let close_p = close_m.as_str();
+                            let (chap_prefix, seq_num_str) = if blk_key.chapter.is_some() {
+                                let (after_sep, tail) = split_chapter_sep_tail(raw_id);
+                                (&raw_id[..after_sep], tail)
+                            } else {
+                                ("", raw_id)
+                            };
+                            let bm_id = next_bm_id;
+                            next_bm_id += 1;
+                            bookmarks_created.push(bm_name.clone());
+                            equations_linked += 1;
 
-                                let (patch_span, xml) = build_caption_seq_cluster_xml(
-                                    last_cluster,
-                                    trimmed_lead,
-                                    trimmed_lead + trimmed.len(),
-                                    &format!("{open_p}{chap_prefix}"),
-                                    "Equation",
-                                    seq_num_str,
-                                    close_p,
-                                    bm_id,
-                                    &bm_name,
-                                    &mut next_rev_id,
-                                );
-                                patches.replace(patch_span, xml);
-                            }
+                            let (patch_span, xml) = build_caption_seq_cluster_xml(
+                                last_cluster,
+                                trimmed_lead,
+                                trimmed_lead + trimmed.len(),
+                                &format!("{open_p}{chap_prefix}"),
+                                "Equation",
+                                seq_num_str,
+                                close_p,
+                                bm_id,
+                                &bm_name,
+                                &mut next_rev_id,
+                            );
+                            patches.replace(patch_span, xml);
                         }
                     }
                 }
@@ -4160,20 +4152,19 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
                 }
             }
         }
-        if resolved.is_none() {
-            if let Some(p_idx) = bm.para_idx {
-                if let Some(p) = index.paragraphs.get(p_idx) {
-                    if p.has_math {
-                        if let Some((eq_lbl, _)) = find_eq_arr_label(doc_xml, p.span) {
-                            resolved = Some(eq_lbl);
-                        }
-                    }
-                    if resolved.is_none() {
-                        if let Some(m) = lead_num_re.find(&p.final_text) {
-                            resolved = LabelKey::parse(m.as_str()).ok();
-                        }
-                    }
-                }
+        if resolved.is_none()
+            && let Some(p_idx) = bm.para_idx
+            && let Some(p) = index.paragraphs.get(p_idx)
+        {
+            if p.has_math
+                && let Some((eq_lbl, _)) = find_eq_arr_label(doc_xml, p.span)
+            {
+                resolved = Some(eq_lbl);
+            }
+            if resolved.is_none()
+                && let Some(m) = lead_num_re.find(&p.final_text)
+            {
+                resolved = LabelKey::parse(m.as_str()).ok();
             }
         }
         if let Some(lbl) = resolved {
@@ -4201,13 +4192,12 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
                 }
             } else {
                 let new_disp = new_n.to_string();
-                if f.display_text.trim() != new_disp {
-                    if let Some((span, xml)) =
+                if f.display_text.trim() != new_disp
+                    && let Some((span, xml)) =
                         build_field_display_replacement(doc_xml, f, &new_disp)
-                    {
-                        patches.replace(span, xml);
-                        seq_updated += 1;
-                    }
+                {
+                    patches.replace(span, xml);
+                    seq_updated += 1;
                 }
             }
         } else if let Some((kind, target)) = parse_ref_target(&f.instr_text) {
@@ -4222,13 +4212,12 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
                     } else {
                         replace_first_number(&f.display_text, new_lbl.seq)
                     };
-                    if new_disp != f.display_text {
-                        if let Some((span, xml)) =
+                    if new_disp != f.display_text
+                        && let Some((span, xml)) =
                             build_field_display_replacement(doc_xml, f, &new_disp)
-                        {
-                            patches.replace(span, xml);
-                            ref_updated += 1;
-                        }
+                    {
+                        patches.replace(span, xml);
+                        ref_updated += 1;
                     }
                 } else if !bm_names.contains(target.as_str()) {
                     broken_refs.push(DanglingRef {
@@ -4256,13 +4245,12 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
                     } else {
                         replace_last_number(&f.display_text, target_page)
                     };
-                    if new_disp != f.display_text {
-                        if let Some((span, xml)) =
+                    if new_disp != f.display_text
+                        && let Some((span, xml)) =
                             build_field_display_replacement(doc_xml, f, &new_disp)
-                        {
-                            patches.replace(span, xml);
-                            pageref_updated += 1;
-                        }
+                    {
+                        patches.replace(span, xml);
+                        pageref_updated += 1;
                     }
                 } else {
                     broken_refs.push(DanglingRef {
@@ -4388,12 +4376,11 @@ fn parse_toc_field_instruction(instr: &str) -> Option<ParsedTocInstruction> {
         if tok.eq_ignore_ascii_case("\\o") {
             if let Some(next) = tokens.get(i + 1)
                 && !next.starts_with('\\')
+                && let Ok(parsed) = crate::styles::parse_toc_level_range(next)
             {
-                if let Ok(parsed) = crate::styles::parse_toc_level_range(next) {
-                    levels = Some(parsed);
-                    i += 2;
-                    continue;
-                }
+                levels = Some(parsed);
+                i += 2;
+                continue;
             }
             levels.get_or_insert((1, 9));
             i += 1;
@@ -4540,17 +4527,16 @@ fn find_sdt_content_spans(doc_xml: &str) -> Result<Vec<(ByteSpan, bool)>, Review
                         }
                     }
                     "w:docPartGallery" => {
-                        if let Some(top) = stack.last_mut() {
-                            if top.in_pr {
-                                if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
-                                    let low = val.trim().to_ascii_lowercase();
-                                    if low.contains("table of contents")
-                                        || low.contains("table of figures")
-                                        || low.contains("table of tables")
-                                    {
-                                        top.is_toc_gallery = true;
-                                    }
-                                }
+                        if let Some(top) = stack.last_mut()
+                            && top.in_pr
+                            && let Some(val) = attr_str_val(e, &["w:val", "val"])
+                        {
+                            let low = val.trim().to_ascii_lowercase();
+                            if low.contains("table of contents")
+                                || low.contains("table of figures")
+                                || low.contains("table of tables")
+                            {
+                                top.is_toc_gallery = true;
                             }
                         }
                     }
@@ -4561,19 +4547,17 @@ fn find_sdt_content_spans(doc_xml: &str) -> Result<Vec<(ByteSpan, bool)>, Review
                 if fallback_depth > 0 {
                     continue;
                 }
-                if e.name().as_ref() == "w:docPartGallery" {
-                    if let Some(top) = stack.last_mut() {
-                        if top.in_pr {
-                            if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
-                                let low = val.trim().to_ascii_lowercase();
-                                if low.contains("table of contents")
-                                    || low.contains("table of figures")
-                                    || low.contains("table of tables")
-                                {
-                                    top.is_toc_gallery = true;
-                                }
-                            }
-                        }
+                if e.name().as_ref() == "w:docPartGallery"
+                    && let Some(top) = stack.last_mut()
+                    && top.in_pr
+                    && let Some(val) = attr_str_val(e, &["w:val", "val"])
+                {
+                    let low = val.trim().to_ascii_lowercase();
+                    if low.contains("table of contents")
+                        || low.contains("table of figures")
+                        || low.contains("table of tables")
+                    {
+                        top.is_toc_gallery = true;
                     }
                 }
             }
@@ -4593,16 +4577,16 @@ fn find_sdt_content_spans(doc_xml: &str) -> Result<Vec<(ByteSpan, bool)>, Review
                         }
                     }
                     "w:sdtContent" => {
-                        if let Some(top) = stack.last_mut() {
-                            if let Some(start) = top.content_start.take() {
-                                out.push((
-                                    ByteSpan {
-                                        start,
-                                        end: ev_start,
-                                    },
-                                    top.is_toc_gallery,
-                                ));
-                            }
+                        if let Some(top) = stack.last_mut()
+                            && let Some(start) = top.content_start.take()
+                        {
+                            out.push((
+                                ByteSpan {
+                                    start,
+                                    end: ev_start,
+                                },
+                                top.is_toc_gallery,
+                            ));
                         }
                     }
                     "w:sdt" => {
@@ -4624,19 +4608,17 @@ fn infer_toc_heading_level_from_style(raw: &str) -> Option<u8> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("heading") {
-        if let Ok(lvl) = rest.trim().parse::<u8>() {
-            if (1..=9).contains(&lvl) {
-                return Some(lvl);
-            }
-        }
+    if let Some(rest) = lower.strip_prefix("heading")
+        && let Ok(lvl) = rest.trim().parse::<u8>()
+        && (1..=9).contains(&lvl)
+    {
+        return Some(lvl);
     }
-    if let Some(rest) = trimmed.strip_prefix("标题") {
-        if let Ok(lvl) = rest.trim().parse::<u8>() {
-            if (1..=9).contains(&lvl) {
-                return Some(lvl);
-            }
-        }
+    if let Some(rest) = trimmed.strip_prefix("标题")
+        && let Ok(lvl) = rest.trim().parse::<u8>()
+        && (1..=9).contains(&lvl)
+    {
+        return Some(lvl);
     }
     None
 }
@@ -5020,10 +5002,10 @@ fn scan_toc_prefix_slice(prefix_xml: &str) -> TocBoundaryScan {
                         scan.markers
                             .push(prefix_xml[marker_start..ev_end].to_string());
                     }
-                } else if is_toc_inline_wrapper(tag) {
-                    if let Some(pos) = scan.open_wrappers.iter().rposition(|(w, _)| w == tag) {
-                        scan.open_wrappers.remove(pos);
-                    }
+                } else if is_toc_inline_wrapper(tag)
+                    && let Some(pos) = scan.open_wrappers.iter().rposition(|(w, _)| w == tag)
+                {
+                    scan.open_wrappers.remove(pos);
                 }
             }
             _ => {}
@@ -5202,10 +5184,10 @@ fn rewrite_toc_instr_flags(
 }
 
 fn resolve_toc_entry_style(styles_xml: Option<&str>, canonical: &str) -> String {
-    if let Some(sx) = styles_xml {
-        if let Some(resolved) = crate::styles::resolve_style_id(sx, canonical) {
-            return resolved;
-        }
+    if let Some(sx) = styles_xml
+        && let Some(resolved) = crate::styles::resolve_style_id(sx, canonical)
+    {
+        return resolved;
     }
     canonical.to_string()
 }
@@ -5970,17 +5952,17 @@ pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanC
         if ctx.span_inside_toc_sdt(f.full_span) {
             continue;
         }
-        if let Some((_, target)) = parse_ref_target(&f.instr_text) {
-            if let Some(Some(target_para)) = bm_para_map.get(target.as_str()) {
-                if let Some(k) = own_fig_at_para.get(target_para) {
-                    referenced_figs.insert(k.clone());
-                }
-                if let Some(k) = own_tbl_at_para.get(target_para) {
-                    referenced_tbls.insert(k.clone());
-                }
-                if let Some(k) = own_eq_at_para.get(target_para) {
-                    referenced_eqs.insert(k.clone());
-                }
+        if let Some((_, target)) = parse_ref_target(&f.instr_text)
+            && let Some(Some(target_para)) = bm_para_map.get(target.as_str())
+        {
+            if let Some(k) = own_fig_at_para.get(target_para) {
+                referenced_figs.insert(k.clone());
+            }
+            if let Some(k) = own_tbl_at_para.get(target_para) {
+                referenced_tbls.insert(k.clone());
+            }
+            if let Some(k) = own_eq_at_para.get(target_para) {
+                referenced_eqs.insert(k.clone());
             }
         }
     }
@@ -6265,10 +6247,10 @@ fn extract_norm_keys_from_expr(expr: &str, chapter_mode: bool) -> Vec<(Option<St
                         out.push((Some(ch2), n2));
                     }
                 }
-            } else if let (Some(c), Some(s)) = (caps.get(7), caps.get(9)) {
-                if let Ok(n) = s.as_str().parse::<usize>() {
-                    out.push((Some(c.as_str().to_ascii_uppercase()), n));
-                }
+            } else if let (Some(c), Some(s)) = (caps.get(7), caps.get(9))
+                && let Ok(n) = s.as_str().parse::<usize>()
+            {
+                out.push((Some(c.as_str().to_ascii_uppercase()), n));
             }
         }
         return out;
@@ -6297,10 +6279,10 @@ fn extract_norm_keys_from_expr(expr: &str, chapter_mode: bool) -> Vec<(Option<St
                     out.push((None, end));
                 }
             }
-        } else if let Some(n_m) = caps.get(3) {
-            if let Ok(n) = n_m.as_str().parse::<usize>() {
-                out.push((None, n));
-            }
+        } else if let Some(n_m) = caps.get(3)
+            && let Ok(n) = n_m.as_str().parse::<usize>()
+        {
+            out.push((None, n));
         }
     }
     out
@@ -6677,20 +6659,8 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                         "w:p" if st.in_p => {
                             if st.para_has_sect_pr && !st.para_sect_continuous {
                                 st.cur_page += match st.para_sect_parity {
-                                    1 => {
-                                        if st.cur_page % 2 == 1 {
-                                            2
-                                        } else {
-                                            1
-                                        }
-                                    }
-                                    2 => {
-                                        if st.cur_page % 2 == 0 {
-                                            2
-                                        } else {
-                                            1
-                                        }
-                                    }
+                                    1 if st.cur_page % 2 == 1 => 2,
+                                    2 if st.cur_page % 2 == 0 => 2,
                                     _ => 1,
                                 };
                                 st.just_broke_explicit = true;
@@ -7894,23 +7864,23 @@ impl XrefScanContext {
         let mut para_field_indices = vec![0usize; total_indexed_fields];
         let mut cursors = para_field_offsets[..p_len].to_vec();
         for (fi, f) in index.fields.iter().enumerate() {
-            if let Some(sp) = f.para_idx {
-                if sp < p_len {
-                    let slot = cursors[sp];
-                    para_field_indices[slot] = fi;
-                    cursors[sp] = slot + 1;
-                }
+            if let Some(sp) = f.para_idx
+                && sp < p_len
+            {
+                let slot = cursors[sp];
+                para_field_indices[slot] = fi;
+                cursors[sp] = slot + 1;
             }
         }
 
         let mut first_bookmark_by_para = vec![None; p_len];
         for (bi, bm) in index.bookmarks.iter().enumerate() {
-            if !bm.name.starts_with("_GoBack") {
-                if let Some(pi) = bm.para_idx {
-                    if pi < p_len && first_bookmark_by_para[pi].is_none() {
-                        first_bookmark_by_para[pi] = Some(bi);
-                    }
-                }
+            if !bm.name.starts_with("_GoBack")
+                && let Some(pi) = bm.para_idx
+                && pi < p_len
+                && first_bookmark_by_para[pi].is_none()
+            {
+                first_bookmark_by_para[pi] = Some(bi);
             }
         }
 
@@ -8067,13 +8037,12 @@ impl XrefScanContext {
         let fwd_idx = self
             .body_level_tables
             .partition_point(|(sp, _)| sp.start < para_span.end);
-        if let Some(&(tbl_span, tbl_idx)) = self.body_level_tables.get(fwd_idx) {
-            if !claimed_tables.contains(&tbl_idx)
-                && same_sdt_container(&self.sdt_contents, para_span, tbl_span)
-                && !self.has_non_empty_body_para_between(para_span.end, tbl_span.start)
-            {
-                return Some(tbl_idx);
-            }
+        if let Some(&(tbl_span, tbl_idx)) = self.body_level_tables.get(fwd_idx)
+            && !claimed_tables.contains(&tbl_idx)
+            && same_sdt_container(&self.sdt_contents, para_span, tbl_span)
+            && !self.has_non_empty_body_para_between(para_span.end, tbl_span.start)
+        {
+            return Some(tbl_idx);
         }
 
         let bwd_count = self
@@ -8858,36 +8827,31 @@ pub fn renumber_cross_doc_mentions(
         if !f.balanced {
             continue;
         }
-        if let Some((kind, ref_bm)) = parse_ref_target(&f.instr_text) {
-            if kind == "REF" {
-                if let Some(old_n) = parse_cross_doc_bookmark_num(&ref_bm, scope_bm_prefix) {
-                    if deleted_set.contains(&old_n) {
-                        dangling_refs.push(DanglingRef {
-                            para_index: f.para_idx.unwrap_or(0),
-                            text: f.display_text.trim().to_string(),
-                            missing_number: Some(old_n),
-                            reason: format!(
-                                "{entity_kind} {old_n} referenced by native REF '{ref_bm}' was deleted"
-                            ),
-                        });
-                    } else if let Some(&new_n) = explicit_map.get(&old_n) {
-                        let new_lbl = LabelKey::flat(new_n);
-                        let new_disp = format_label_for_display_change(
-                            &f.display_text,
-                            &new_lbl,
-                            opts.numbering,
-                        );
-                        if new_disp != f.display_text {
-                            if let Some((span, xml)) =
-                                build_field_display_replacement(doc_xml, f, &new_disp)
-                            {
-                                patches.replace(span, xml);
-                                native_xrefs_updated += 1;
-                                if let Some(pi) = f.para_idx {
-                                    modified_paras.insert(pi);
-                                }
-                            }
-                        }
+        if let Some((kind, ref_bm)) = parse_ref_target(&f.instr_text)
+            && kind == "REF"
+            && let Some(old_n) = parse_cross_doc_bookmark_num(&ref_bm, scope_bm_prefix)
+        {
+            if deleted_set.contains(&old_n) {
+                dangling_refs.push(DanglingRef {
+                    para_index: f.para_idx.unwrap_or(0),
+                    text: f.display_text.trim().to_string(),
+                    missing_number: Some(old_n),
+                    reason: format!(
+                        "{entity_kind} {old_n} referenced by native REF '{ref_bm}' was deleted"
+                    ),
+                });
+            } else if let Some(&new_n) = explicit_map.get(&old_n) {
+                let new_lbl = LabelKey::flat(new_n);
+                let new_disp =
+                    format_label_for_display_change(&f.display_text, &new_lbl, opts.numbering);
+                if new_disp != f.display_text
+                    && let Some((span, xml)) =
+                        build_field_display_replacement(doc_xml, f, &new_disp)
+                {
+                    patches.replace(span, xml);
+                    native_xrefs_updated += 1;
+                    if let Some(pi) = f.para_idx {
+                        modified_paras.insert(pi);
                     }
                 }
             }
@@ -9559,25 +9523,25 @@ fn strip_annotation_markers_xml(fragment: &str) -> String {
                     } else if del_open_stack.is_empty() {
                         patches.delete(sp);
                     }
-                } else if let Some(rs) = run_start {
-                    if del_open_stack.is_empty() {
-                        if run_child_depth == 0 && tag == "w:r" {
-                            if !run_stripped_spans.is_empty() {
-                                if !run_has_other_content {
-                                    patches.delete(ByteSpan {
-                                        start: rs,
-                                        end: ev_end,
-                                    });
-                                } else {
-                                    for sp in run_stripped_spans.drain(..) {
-                                        patches.delete(sp);
-                                    }
+                } else if let Some(rs) = run_start
+                    && del_open_stack.is_empty()
+                {
+                    if run_child_depth == 0 && tag == "w:r" {
+                        if !run_stripped_spans.is_empty() {
+                            if !run_has_other_content {
+                                patches.delete(ByteSpan {
+                                    start: rs,
+                                    end: ev_end,
+                                });
+                            } else {
+                                for sp in run_stripped_spans.drain(..) {
+                                    patches.delete(sp);
                                 }
                             }
-                            run_start = None;
-                        } else {
-                            run_child_depth = run_child_depth.saturating_sub(1);
                         }
+                        run_start = None;
+                    } else {
+                        run_child_depth = run_child_depth.saturating_sub(1);
                     }
                 }
             }

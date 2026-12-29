@@ -483,10 +483,10 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         });
                     }
                     "w:sdtPr" => {
-                        if let Some(top) = stack.last_mut() {
-                            if top.content_depth == 0 {
-                                top.pr_depth += 1;
-                            }
+                        if let Some(top) = stack.last_mut()
+                            && top.content_depth == 0
+                        {
+                            top.pr_depth += 1;
                         }
                     }
                     "w:sdtContent" => {
@@ -498,30 +498,31 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         }
                     }
                     _ => {
-                        if let Some(top) = stack.last_mut() {
-                            if top.pr_depth > 0 && top.content_depth == 0 {
-                                match qn.as_ref() {
-                                    "w:showingPlcHdr" if top.showing_plc_hdr_span.is_none() => {
-                                        top.showing_plc_hdr_start = Some(ev_start);
-                                    }
-                                    "w14:checkbox" if top.checkbox_span.is_none() => {
-                                        top.checkbox_start = Some(ev_start);
-                                    }
-                                    "w14:checked" if top.checked_span.is_none() => {
-                                        top.checked_start = Some(ev_start);
-                                    }
-                                    _ => {}
+                        if let Some(top) = stack.last_mut()
+                            && top.pr_depth > 0
+                            && top.content_depth == 0
+                        {
+                            match qn.as_ref() {
+                                "w:showingPlcHdr" if top.showing_plc_hdr_span.is_none() => {
+                                    top.showing_plc_hdr_start = Some(ev_start);
                                 }
-                                apply_sdt_pr_element(
-                                    e,
-                                    &mut top.id,
-                                    &mut top.tag,
-                                    &mut top.alias,
-                                    &mut top.lock,
-                                    &mut top.has_data_binding,
-                                    &mut top.explicit_kind,
-                                );
+                                "w14:checkbox" if top.checkbox_span.is_none() => {
+                                    top.checkbox_start = Some(ev_start);
+                                }
+                                "w14:checked" if top.checked_span.is_none() => {
+                                    top.checked_start = Some(ev_start);
+                                }
+                                _ => {}
                             }
+                            apply_sdt_pr_element(
+                                e,
+                                &mut top.id,
+                                &mut top.tag,
+                                &mut top.alias,
+                                &mut top.lock,
+                                &mut top.has_data_binding,
+                                &mut top.explicit_kind,
+                            );
                         }
                     }
                 }
@@ -557,13 +558,14 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         });
                     }
                     "w:sdtContent" => {
-                        if let Some(top) = stack.last_mut() {
-                            if top.content_depth == 0 && top.content_self_closing_span.is_none() {
-                                top.content_self_closing_span = Some(ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                });
-                            }
+                        if let Some(top) = stack.last_mut()
+                            && top.content_depth == 0
+                            && top.content_self_closing_span.is_none()
+                        {
+                            top.content_self_closing_span = Some(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
                         }
                     }
                     "w:br" | "w:cr" if del_depth == 0 => {
@@ -574,39 +576,40 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         }
                     }
                     _ => {
-                        if let Some(top) = stack.last_mut() {
-                            if top.pr_depth > 0 && top.content_depth == 0 {
-                                match qn.as_ref() {
-                                    "w:showingPlcHdr" if top.showing_plc_hdr_span.is_none() => {
-                                        top.showing_plc_hdr_span = Some(ByteSpan {
-                                            start: ev_start,
-                                            end: ev_end,
-                                        });
-                                    }
-                                    "w14:checkbox" if top.checkbox_span.is_none() => {
-                                        top.checkbox_span = Some(ByteSpan {
-                                            start: ev_start,
-                                            end: ev_end,
-                                        });
-                                    }
-                                    "w14:checked" if top.checked_span.is_none() => {
-                                        top.checked_span = Some(ByteSpan {
-                                            start: ev_start,
-                                            end: ev_end,
-                                        });
-                                    }
-                                    _ => {}
+                        if let Some(top) = stack.last_mut()
+                            && top.pr_depth > 0
+                            && top.content_depth == 0
+                        {
+                            match qn.as_ref() {
+                                "w:showingPlcHdr" if top.showing_plc_hdr_span.is_none() => {
+                                    top.showing_plc_hdr_span = Some(ByteSpan {
+                                        start: ev_start,
+                                        end: ev_end,
+                                    });
                                 }
-                                apply_sdt_pr_element(
-                                    e,
-                                    &mut top.id,
-                                    &mut top.tag,
-                                    &mut top.alias,
-                                    &mut top.lock,
-                                    &mut top.has_data_binding,
-                                    &mut top.explicit_kind,
-                                );
+                                "w14:checkbox" if top.checkbox_span.is_none() => {
+                                    top.checkbox_span = Some(ByteSpan {
+                                        start: ev_start,
+                                        end: ev_end,
+                                    });
+                                }
+                                "w14:checked" if top.checked_span.is_none() => {
+                                    top.checked_span = Some(ByteSpan {
+                                        start: ev_start,
+                                        end: ev_end,
+                                    });
+                                }
+                                _ => {}
                             }
+                            apply_sdt_pr_element(
+                                e,
+                                &mut top.id,
+                                &mut top.tag,
+                                &mut top.alias,
+                                &mut top.lock,
+                                &mut top.has_data_binding,
+                                &mut top.explicit_kind,
+                            );
                         }
                     }
                 }
@@ -681,10 +684,10 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         }
                     }
                     "w:sdtPr" => {
-                        if let Some(top) = stack.last_mut() {
-                            if top.content_depth == 0 {
-                                top.pr_depth = top.pr_depth.saturating_sub(1);
-                            }
+                        if let Some(top) = stack.last_mut()
+                            && top.content_depth == 0
+                        {
+                            top.pr_depth = top.pr_depth.saturating_sub(1);
                         }
                     }
                     "w:sdtContent" => {
@@ -765,16 +768,8 @@ fn apply_sdt_pr_element(
         "citation" | "bibliography" => *explicit_kind = Some(SdtKind::Citation),
         "date" => *explicit_kind = Some(SdtKind::Date),
         "dropDownList" | "comboBox" => *explicit_kind = Some(SdtKind::Dropdown),
-        "text" => {
-            if explicit_kind.is_none() {
-                *explicit_kind = Some(SdtKind::Text);
-            }
-        }
-        "richText" => {
-            if explicit_kind.is_none() {
-                *explicit_kind = Some(SdtKind::RichText);
-            }
-        }
+        "text" if explicit_kind.is_none() => *explicit_kind = Some(SdtKind::Text),
+        "richText" if explicit_kind.is_none() => *explicit_kind = Some(SdtKind::RichText),
         _ => {}
     }
 }

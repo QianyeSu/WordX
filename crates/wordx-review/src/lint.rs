@@ -458,16 +458,17 @@ pub fn lint_document_with_scan(
                 }
                 if let Some(re) = re_ascii_neg
                     && let Some(cap) = re.captures(text)
+                    && let Some(m) = cap.get(1)
                 {
-                    if let Some(m) = cap.get(1) {
-                        issues.push(LintIssue {
-                            code: "W005".to_string(),
-                            severity: LintSeverity::Warning,
-                            para_idx: Some(p.index),
-                            message: "ASCII hyphen '-' used for negative number; use Minus Sign '−' (U+2212)".to_string(),
-                            snippet: m.as_str().to_string(),
-                        });
-                    }
+                    issues.push(LintIssue {
+                        code: "W005".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: Some(p.index),
+                        message:
+                            "ASCII hyphen '-' used for negative number; use Minus Sign '−' (U+2212)"
+                                .to_string(),
+                        snippet: m.as_str().to_string(),
+                    });
                 }
             }
 
@@ -812,11 +813,12 @@ fn lint_word_windows_refusal_parts_inner(
         push_note_pr("word/settings.xml", has_fn_pr, has_en_pr);
     }
 
-    if let (Some(cxml), Some(nxml)) = (custom_xml, numbering_xml) {
-        if has_mark_as_final_true(cxml) {
-            let pic_bullets = count_num_pic_bullets(nxml);
-            if pic_bullets >= 2 {
-                issues.push(LintIssue {
+    if let (Some(cxml), Some(nxml)) = (custom_xml, numbering_xml)
+        && has_mark_as_final_true(cxml)
+    {
+        let pic_bullets = count_num_pic_bullets(nxml);
+        if pic_bullets >= 2 {
+            issues.push(LintIssue {
                     code: "WIN_MARK_FINAL_PIC_BULLET".to_string(),
                     severity: LintSeverity::Error,
                     para_idx: None,
@@ -825,7 +827,6 @@ fn lint_word_windows_refusal_parts_inner(
                     ),
                     snippet: format!("_MarkAsFinal=true, numPicBullet={pic_bullets}"),
                 });
-            }
         }
     }
 
@@ -952,13 +953,14 @@ pub fn lint_submission_package_parts(
     let mut issues = Vec::new();
 
     // SUB003: Check word/comments.xml when document.xml didn't already surface comment anchors.
-    if let Some(cxml) = comments_xml {
-        if index.comment_refs.is_empty() && !index.paragraphs.iter().any(|p| p.has_comments) {
-            if let Ok(items) = crate::comments::parse_comments_full(cxml, doc_xml, comments_ext_xml)
-            {
-                if !items.is_empty() {
-                    let unresolved = items.iter().filter(|c| !c.resolved).count();
-                    issues.push(LintIssue {
+    if let Some(cxml) = comments_xml
+        && index.comment_refs.is_empty()
+        && !index.paragraphs.iter().any(|p| p.has_comments)
+        && let Ok(items) = crate::comments::parse_comments_full(cxml, doc_xml, comments_ext_xml)
+        && !items.is_empty()
+    {
+        let unresolved = items.iter().filter(|c| !c.resolved).count();
+        issues.push(LintIssue {
                         code: "SUB003".to_string(),
                         severity: LintSeverity::Error,
                         para_idx: items.iter().find_map(|c| c.para_idx),
@@ -972,9 +974,6 @@ pub fn lint_submission_package_parts(
                             .map(|c| format!("{}: {}", c.author, c.text).chars().take(100).collect())
                             .unwrap_or_default(),
                     });
-                }
-            }
-        }
     }
 
     // SUB004: Author / Company / LastModifiedBy PII metadata in core.xml / app.xml.
