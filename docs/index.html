@@ -57,7 +57,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content">
     <!-- 01 / WORDX -->
     <section id="wordx" class="section-band section-band--hero" data-anchor-label="WORDX">
       <div class="rail">
@@ -244,7 +244,8 @@
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
             </div>
 
-            <pre class="code-pre"><code id="code-display"></code></pre>
+            <span id="ref-code-region-label" class="sr-only" data-i18n="ref.codeRegion">Reference workflow command example</span>
+            <pre class="code-pre scroll-region" tabindex="0" role="region" aria-labelledby="ref-code-region-label"><code id="code-display"></code></pre>
             <div id="code-foot" class="code-foot"></div>
           </div>
         </div>
@@ -271,9 +272,45 @@
 
           <figure class="plate-frame plate-frame--media">
             <figcaption class="plate-caption hud-label" data-i18n="bench.videoCap">DEMO · 1080P WORKFLOW WALKTHROUGH — TRACK CHANGES · OMML · WORD OPEN</figcaption>
-            <video class="promo-video" controls playsinline preload="metadata" poster="assets/wordx-readme-hero.svg">
+            <video id="promo-video" class="promo-video" controls playsinline preload="metadata" poster="assets/wordx-readme-hero.svg">
               <source src="assets/wordx-promo.mp4" type="video/mp4" />
+              <track id="promo-track-en" kind="descriptions" srclang="en" label="English descriptions" src="assets/wordx-promo.en.vtt" default />
+              <track id="promo-track-zh" kind="descriptions" srclang="zh-CN" label="中文音频描述" src="assets/wordx-promo.zh.vtt" />
             </video>
+            <div class="media-a11y-bar">
+              <button type="button" id="promo-ad-toggle" class="media-ad-btn hud-label" aria-pressed="false" data-i18n="bench.adOff">AUDIO DESCRIPTION: OFF</button>
+              <span id="promo-ad-live" class="media-ad-live" role="status" aria-live="polite"></span>
+            </div>
+            <details id="promo-transcript" class="media-transcript">
+              <summary class="media-transcript__summary hud-label">
+                <span data-i18n="bench.transcriptToggle">VIDEO TRANSCRIPT (00:00 – 00:26)</span>
+                <span class="media-transcript__chev" aria-hidden="true">▾</span>
+              </summary>
+              <div class="media-transcript__body">
+                <ol class="media-transcript__list">
+                  <li class="media-transcript__item">
+                    <time class="media-transcript__time">00:00–00:04</time>
+                    <span class="media-transcript__text" data-i18n="bench.tr1"><strong>Act 1 — Kinetic WordX Reveal:</strong> Displays the WordX emblem and headline &ldquo;Pure-Rust Surgical .docx CLI &amp; Sandboxed MCP&rdquo; with core specs: 8.8 MB Binary, 5.5–7.9 ms, 50 MCP Tools, and Zero DOM Re-Serialization.</span>
+                  </li>
+                  <li class="media-transcript__item">
+                    <time class="media-transcript__time">00:04–00:10</time>
+                    <span class="media-transcript__text" data-i18n="bench.tr2"><strong>Act 2 — Workflow Contrast:</strong> Compares a legacy Python/OpenXML manual patching script (71,975 output tokens) against a single <code>wordx edit replace-text</code> command with <code>--track</code> (applied in 23.7 ms, byte-identical root, 33,086 output tokens, &minus;54.0%).</span>
+                  </li>
+                  <li class="media-transcript__item">
+                    <time class="media-transcript__time">00:10–00:17</time>
+                    <span class="media-transcript__text" data-i18n="bench.tr3"><strong>Act 3 — Surgical Redline &amp; Invariants:</strong> Shows bilingual EN/ZH word-level tracked edits in <code>word/document.xml</code> keeping inline Cambria Math OMML (<code>α<sub>k</sub> = 0.94</code>) and Zotero <code>[1]</code> outside revision tags, alongside three passing guard cards: Zotero CSL JSON 100% Valid, Comment #1 Anchors Preserved, and macOS Word 0 Dialogs.</span>
+                  </li>
+                  <li class="media-transcript__item">
+                    <time class="media-transcript__time">00:17–00:22.5</time>
+                    <span class="media-transcript__text" data-i18n="bench.tr4"><strong>Act 4 — Controlled Benchmark Dashboard (<code>d87f81f</code>):</strong> Animates 4-task bilingual metrics: Output Tokens 71,975 vs 33,086 (&minus;54.0%, 2.18&times;), Fresh Input Tokens 306,117 vs 272,686 (&minus;10.9%), Total Wall-Clock 441.0 s vs 408.0 s (&minus;7.5%), and 61/61 checks with 100% clean macOS Word open.</span>
+                  </li>
+                  <li class="media-transcript__item">
+                    <time class="media-transcript__time">00:22.5–00:26</time>
+                    <span class="media-transcript__text" data-i18n="bench.tr5"><strong>Act 5 — MCP Outro:</strong> Closes with the WordX emblem, <code>wordx mcp --toolset core,review,cite --untrusted-fence</code>, and repository URL <code>github.com/QianyeSu/WordX</code> (Pure Rust · Zero Runtime Deps · MIT / Apache-2.0).</span>
+                  </li>
+                </ol>
+              </div>
+            </details>
           </figure>
 
           <div class="bench-strip" aria-label="Controlled 4-task benchmark summary">
@@ -301,21 +338,22 @@
 
           <p class="bench-note hud-label" data-i18n="bench.note">CONTROLLED 4-TASK BILINGUAL BENCHMARK (D87F81F · GEMINI-4-HYDROGEN-HIGH) · CACHE-WEIGHTED INPUT: 472.7K VS 467.6K (−1.1%)</p>
 
-          <div class="table-wrap">
+          <div class="table-wrap scroll-region" tabindex="0" role="region" aria-labelledby="cmp-table-caption">
             <table class="data-table">
+              <caption id="cmp-table-caption" class="data-table__caption hud-label" data-i18n="cmp.caption">WordX v0.2.0 capability comparison</caption>
               <thead>
                 <tr>
-                  <th class="hud-label" data-i18n="cmp.colFeature">Capability</th>
-                  <th class="hud-label col-wordx">WordX v0.2.0</th>
-                  <th class="hud-label">python-docx</th>
-                  <th class="hud-label">Office-Word-MCP</th>
-                  <th class="hud-label">word-mcp-live</th>
-                  <th class="hud-label">OfficeCLI</th>
+                  <th scope="col" class="hud-label" data-i18n="cmp.colFeature">Capability</th>
+                  <th scope="col" class="hud-label col-wordx">WordX v0.2.0</th>
+                  <th scope="col" class="hud-label">python-docx</th>
+                  <th scope="col" class="hud-label">Office-Word-MCP</th>
+                  <th scope="col" class="hud-label">word-mcp-live</th>
+                  <th scope="col" class="hud-label">OfficeCLI</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td data-i18n="cmp.r1">Runtime</td>
+                  <th scope="row" data-i18n="cmp.r1">Runtime</th>
                   <td class="col-wordx val-strong" data-i18n="cmp.r1w">Pure Rust</td>
                   <td>Python lxml</td>
                   <td>Python</td>
@@ -323,7 +361,7 @@
                   <td>.NET</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r2">XML Mutation</td>
+                  <th scope="row" data-i18n="cmp.r2">XML Mutation</th>
                   <td class="col-wordx val-strong" data-i18n="cmp.r2w">Byte-span</td>
                   <td data-i18n="cmp.dom">DOM rewrite</td>
                   <td data-i18n="cmp.dom">DOM rewrite</td>
@@ -331,7 +369,7 @@
                   <td data-i18n="cmp.sdk">SDK wrapper</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r3">Offline Zotero SQLite &amp; URI Sync</td>
+                  <th scope="row" data-i18n="cmp.r3">Offline Zotero SQLite &amp; URI Sync</th>
                   <td class="col-wordx val-teal">✓</td>
                   <td class="val-muted">—</td>
                   <td class="val-muted">—</td>
@@ -339,7 +377,7 @@
                   <td class="val-muted">—</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r4">Bilingual Xrefs, OMML &amp; Mojibake Fix</td>
+                  <th scope="row" data-i18n="cmp.r4">Bilingual Xrefs, OMML &amp; Mojibake Fix</th>
                   <td class="col-wordx val-teal">✓</td>
                   <td class="val-muted">—</td>
                   <td class="val-muted">—</td>
@@ -347,7 +385,7 @@
                   <td data-i18n="cmp.partial">Partial</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r5">Sandboxed MCP (50 Tools) &amp; SHA-256</td>
+                  <th scope="row" data-i18n="cmp.r5">Sandboxed MCP (50 Tools) &amp; SHA-256</th>
                   <td class="col-wordx val-teal">✓</td>
                   <td class="val-muted">—</td>
                   <td data-i18n="cmp.unfiltered">Unfiltered</td>
@@ -383,15 +421,16 @@
             <div class="split-panel">
               <h3 class="split-panel__head hud-label" data-i18n="qs.pkgHead">CLI BINARY &amp; MCP SERVER</h3>
               <div class="install-box">
-                <code id="install-cmd" class="install-cmd">npm install -g wordx</code>
+                <span id="install-cmd-label" class="sr-only" data-i18n="qs.installRegion">npm global install command</span>
+                <code id="install-cmd" class="install-cmd scroll-region" tabindex="0" role="region" aria-labelledby="install-cmd-label">npm install -g wordx</code>
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
               <div class="install-alt">
                 <div class="install-alt__bar">
-                  <span class="hud-label" data-i18n="qs.altLabel">HOMEBREW · CARGO · SANDBOXED MCP</span>
+                  <span id="install-alt-label" class="hud-label" data-i18n="qs.altLabel">HOMEBREW · CARGO · SANDBOXED MCP</span>
                   <button type="button" id="copy-alt-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
                 </div>
-                <pre class="install-alt__pre"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
+                <pre class="install-alt__pre scroll-region" tabindex="0" role="region" aria-labelledby="install-alt-label"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
 cargo install --git https://github.com/QianyeSu/WordX \
   wordx-cli
 wordx mcp --allow-read-dir ./refs \
@@ -455,27 +494,30 @@ wordx mcp --allow-read-dir ./refs \
   </footer>
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
-  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
-  <div
-    id="scroll-ruler"
-    class="scroll-ruler"
-    role="scrollbar"
-    aria-label="Page scroll ruler"
-    aria-orientation="vertical"
-    aria-valuemin="0"
-    aria-valuemax="100"
-    aria-valuenow="0"
-    tabindex="0"
-  >
-    <div id="ruler-track" class="ruler-track">
-      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
-      <div id="ruler-tape" class="ruler-tape"></div>
-      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
-      <div id="ruler-needle" class="ruler-needle">
-        <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
+  <aside aria-label="Page scroll controls">
+    <nav id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></nav>
+    <div
+      id="scroll-ruler"
+      class="scroll-ruler"
+      role="scrollbar"
+      aria-label="Page scroll ruler"
+      aria-controls="main-content"
+      aria-orientation="vertical"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow="0"
+      tabindex="0"
+    >
+      <div id="ruler-track" class="ruler-track">
+        <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+        <div id="ruler-tape" class="ruler-tape"></div>
+        <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+        <div id="ruler-needle" class="ruler-needle">
+          <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
+        </div>
       </div>
     </div>
-  </div>
+  </aside>
 
   <script src="app.js?v=0.2.0"></script>
 </body>

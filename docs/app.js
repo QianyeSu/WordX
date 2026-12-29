@@ -66,6 +66,7 @@
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · FORMAT FIX',
       'ref.title': 'Four workflows, <span class="accent">one binary.</span>',
       'ref.lead': 'Copy-ready v0.2.0 commands across multi-story reading, split-root MCP sandboxing, bilingual Zotero sync, and structural validation/format hygiene.',
+      'ref.codeRegion': 'Reference workflow command example',
       'tab.cli': 'CLI &amp; --part all',
       'tab.mcp': 'MCP Sandbox',
       'tab.zotero': 'Zotero &amp; CJK Bilingual',
@@ -77,6 +78,15 @@
       'bench.title': '2.18× fewer tokens. <span class="accent">Zero dialogs.</span>',
       'bench.lead': 'Controlled 4-task bilingual manuscript benchmark comparing legacy OpenXML workflows against pure-Rust byte-span surgery.',
       'bench.videoCap': 'DEMO · 1080P WORKFLOW WALKTHROUGH — TRACK CHANGES · OMML · WORD OPEN',
+      'bench.adOff': 'AUDIO DESCRIPTION: OFF',
+      'bench.adOn': 'AUDIO DESCRIPTION: ON',
+      'bench.adReady': 'Audio description enabled. Play video to hear synchronized visual narration.',
+      'bench.transcriptToggle': 'VIDEO TRANSCRIPT (00:00 – 00:26)',
+      'bench.tr1': '<strong>Act 1 — Kinetic WordX Reveal:</strong> Displays the WordX emblem and headline &ldquo;Pure-Rust Surgical .docx CLI &amp; Sandboxed MCP&rdquo; with core specs: 8.8 MB Binary, 5.5–7.9 ms, 50 MCP Tools, and Zero DOM Re-Serialization.',
+      'bench.tr2': '<strong>Act 2 — Workflow Contrast:</strong> Compares a legacy Python/OpenXML manual patching script (71,975 output tokens) against a single <code>wordx edit replace-text</code> command with <code>--track</code> (applied in 23.7 ms, byte-identical root, 33,086 output tokens, &minus;54.0%).',
+      'bench.tr3': '<strong>Act 3 — Surgical Redline &amp; Invariants:</strong> Shows bilingual EN/ZH word-level tracked edits in <code>word/document.xml</code> keeping inline Cambria Math OMML (<code>α<sub>k</sub> = 0.94</code>) and Zotero <code>[1]</code> outside revision tags, alongside three passing guard cards: Zotero CSL JSON 100% Valid, Comment #1 Anchors Preserved, and macOS Word 0 Dialogs.',
+      'bench.tr4': '<strong>Act 4 — Controlled Benchmark Dashboard (<code>d87f81f</code>):</strong> Animates 4-task bilingual metrics: Output Tokens 71,975 vs 33,086 (&minus;54.0%, 2.18&times;), Fresh Input Tokens 306,117 vs 272,686 (&minus;10.9%), Total Wall-Clock 441.0 s vs 408.0 s (&minus;7.5%), and 61/61 checks with 100% clean macOS Word open.',
+      'bench.tr5': '<strong>Act 5 — MCP Outro:</strong> Closes with the WordX emblem, <code>wordx mcp --toolset core,review,cite --untrusted-fence</code>, and repository URL <code>github.com/QianyeSu/WordX</code> (Pure Rust · Zero Runtime Deps · MIT / Apache-2.0).',
       'bench.s1Label': 'OUTPUT TOKENS',
       'bench.s1Sub': '71,975 → 33,086 (2.18× fewer)',
       'bench.s2Label': 'FRESH INPUT TOKENS',
@@ -86,6 +96,7 @@
       'bench.s4Label': 'CHECKS &amp; WORD OPEN',
       'bench.s4Sub': '5 / 5 macOS Word clean (0 dialogs)',
       'bench.note': 'CONTROLLED 4-TASK BILINGUAL BENCHMARK (D87F81F · GEMINI-4-HYDROGEN-HIGH) · CACHE-WEIGHTED INPUT: 472.7K VS 467.6K (−1.1%)',
+      'cmp.caption': 'WordX v0.2.0 capability comparison',
       'cmp.colFeature': 'Capability',
       'cmp.r1': 'Runtime',
       'cmp.r1w': 'Pure Rust',
@@ -105,6 +116,7 @@
       'qs.title': 'Install in seconds. <span class="accent">Deploy anywhere.</span>',
       'qs.lead': 'Prebuilt single-file binaries for macOS, Linux, and Windows, plus zero-build static documentation.',
       'qs.pkgHead': 'CLI BINARY &amp; MCP SERVER',
+      'qs.installRegion': 'npm global install command',
       'qs.altLabel': 'HOMEBREW · CARGO · SANDBOXED MCP',
       'qs.resHead': 'STATIC HOSTING &amp; RESOURCES',
       'qs.rtd': 'Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> on push to <code>main</code>.',
@@ -169,6 +181,7 @@
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · 格式修复',
       'ref.title': '四套工作流，<span class="accent">单一二进制。</span>',
       'ref.lead': '覆盖 v0.2.0 多故事精读、双根 MCP 沙箱、双语 Zotero 同步与结构校验/格式修复的可直接复制命令。',
+      'ref.codeRegion': '参考工作流命令示例',
       'tab.cli': 'CLI 与 --part all',
       'tab.mcp': 'MCP 双根沙箱',
       'tab.zotero': 'Zotero 与中英双语',
@@ -180,6 +193,15 @@
       'bench.title': '输出减少 2.18 倍，<span class="accent">零弹窗打开。</span>',
       'bench.lead': '受控 4 项中英双语手稿基准测试：对比传统 OpenXML 脚本与纯 Rust 字节切片手术引擎。',
       'bench.videoCap': 'DEMO · 1080P 全流程演示 — TRACK CHANGES · OMML · WORD 实测打开',
+      'bench.adOff': '音频描述：关',
+      'bench.adOn': '音频描述：开',
+      'bench.adReady': '已开启音频描述。播放视频即可收听同步画面解说。',
+      'bench.transcriptToggle': '视频文字稿（00:00 – 00:26）',
+      'bench.tr1': '<strong>第一幕 — WordX 动态揭示：</strong>展示 WordX 徽标与主标题“Pure-Rust Surgical .docx CLI &amp; Sandboxed MCP”，以及核心指标：8.8 MB 单文件二进制、5.5–7.9 ms 延迟、50 个 MCP 工具、零 DOM 重序列化。',
+      'bench.tr2': '<strong>第二幕 — 工作流对比：</strong>对比传统 Python/OpenXML 手动修补脚本（71,975 输出 Token）与单条 <code>wordx edit replace-text --track</code> 命令（23.7 ms 完成、根节点字节一致、33,086 输出 Token、减少 54.0%）。',
+      'bench.tr3': '<strong>第三幕 — 词级红线与结构守护：</strong>展示 <code>word/document.xml</code> 中的中英双语词级修订，保持行内 Cambria Math OMML（<code>α<sub>k</sub> = 0.94</code>）与 Zotero <code>[1]</code> 位于修订标签之外，并验证三项守护：Zotero CSL JSON 100% 合法、批注 #1 锚点保留、macOS Word 零弹窗打开。',
+      'bench.tr4': '<strong>第四幕 — 受控基准测试面板（<code>d87f81f</code>）：</strong>动态展示 4 项双语任务指标：输出 Token 71,975 vs 33,086（&minus;54.0%，2.18&times;）、未缓存输入 Token 306,117 vs 272,686（&minus;10.9%）、总耗时 441.0 s vs 408.0 s（&minus;7.5%），以及 61/61 项校验与 macOS Word 100% 干净打开。',
+      'bench.tr5': '<strong>第五幕 — MCP 结尾：</strong>以 WordX 徽标、命令 <code>wordx mcp --toolset core,review,cite --untrusted-fence</code> 与仓库地址 <code>github.com/QianyeSu/WordX</code> 收尾（纯 Rust · 零运行时依赖 · MIT / Apache-2.0）。',
       'bench.s1Label': '输出 TOKEN 消耗',
       'bench.s1Sub': '71,975 → 33,086（减少 2.18×）',
       'bench.s2Label': '未缓存输入 TOKEN',
@@ -189,6 +211,7 @@
       'bench.s4Label': '校验与 WORD 实测',
       'bench.s4Sub': '5 / 5 macOS Word 零弹窗打开',
       'bench.note': '受控 4 任务双语基准（D87F81F · GEMINI-4-HYDROGEN-HIGH）· 缓存折算有效输入：472.7K VS 467.6K（−1.1%）',
+      'cmp.caption': 'WordX v0.2.0 核心能力对比',
       'cmp.colFeature': '核心能力',
       'cmp.r1': '运行时栈',
       'cmp.r1w': '纯 Rust',
@@ -208,6 +231,7 @@
       'qs.title': '几秒安装就绪，<span class="accent">随处静态托管。</span>',
       'qs.lead': '提供 macOS、Linux 与 Windows 单文件预编译二进制，并内置零构建静态文档站。',
       'qs.pkgHead': 'CLI 二进制与 MCP 服务',
+      'qs.installRegion': 'npm 全局安装命令',
       'qs.altLabel': 'HOMEBREW · CARGO · 沙箱化 MCP',
       'qs.resHead': '静态托管与仓库资源',
       'qs.rtd': '已内置 <code>.readthedocs.yaml</code>，推送至 <code>main</code> 自动发布 <code>docs/</code>。',
@@ -418,7 +442,9 @@
     stageIdx: 0,
     stagePaused: false,
     stageTimer: null,
-    activeSectionIdx: 0
+    activeSectionIdx: 0,
+    adEnabled: false,
+    savedVideoVolume: 1
   };
 
   var desktopMQ = window.matchMedia ? window.matchMedia('(min-width: 1024px)') : null;
@@ -741,9 +767,182 @@
     renderMarquee();
     renderStage(state.stageIdx, false);
     renderCodeTab(state.tab);
+    syncPromoAccessibilityLanguage();
     updateRulerLabelsLanguage();
     updateSectionMarks();
     updateRuler();
+  }
+
+  /* ========================================================================
+     Promo Video WebVTT Descriptions, Audio Description & Transcript Sync
+     ======================================================================== */
+
+  function cancelSpeech() {
+    if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (e) {}
+    }
+  }
+
+  function speakDescription(text) {
+    var live = document.getElementById('promo-ad-live');
+    if (live) {
+      live.textContent = text || '';
+    }
+    if (!state.adEnabled || !text) {
+      return;
+    }
+    if (window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function') {
+      try {
+        window.speechSynthesis.cancel();
+        var utter = new window.SpeechSynthesisUtterance(text);
+        utter.lang = state.lang === 'zh' ? 'zh-CN' : 'en-US';
+        utter.rate = 1.05;
+        window.speechSynthesis.speak(utter);
+      } catch (e) {}
+    }
+  }
+
+  function getActiveDescriptionTrack(video) {
+    if (!video || !video.textTracks) {
+      return null;
+    }
+    var targetPrefix = state.lang === 'zh' ? 'zh' : 'en';
+    var tracks = video.textTracks;
+    for (var i = 0; i < tracks.length; i++) {
+      var tr = tracks[i];
+      if (tr.kind === 'descriptions' && tr.language && tr.language.toLowerCase().indexOf(targetPrefix) === 0) {
+        return tr;
+      }
+    }
+    return null;
+  }
+
+  function announceActiveCue(video) {
+    if (!state.adEnabled || !video || video.paused || video.ended) {
+      return;
+    }
+    var track = getActiveDescriptionTrack(video);
+    if (!track || !track.activeCues || track.activeCues.length === 0) {
+      return;
+    }
+    var parts = [];
+    for (var i = 0; i < track.activeCues.length; i++) {
+      if (track.activeCues[i].text) {
+        parts.push(track.activeCues[i].text);
+      }
+    }
+    if (parts.length > 0) {
+      speakDescription(parts.join(' '));
+    }
+  }
+
+  function syncPromoAccessibilityLanguage() {
+    var video = document.getElementById('promo-video');
+    var targetPrefix = state.lang === 'zh' ? 'zh' : 'en';
+    if (video && video.textTracks) {
+      var tracks = video.textTracks;
+      for (var i = 0; i < tracks.length; i++) {
+        var tr = tracks[i];
+        if (tr.kind !== 'descriptions') {
+          continue;
+        }
+        var matches = tr.language && tr.language.toLowerCase().indexOf(targetPrefix) === 0;
+        tr.mode = matches ? 'hidden' : 'disabled';
+      }
+    }
+
+    var adBtn = document.getElementById('promo-ad-toggle');
+    if (adBtn) {
+      var key = state.adEnabled ? 'bench.adOn' : 'bench.adOff';
+      adBtn.textContent = I18N[state.lang][key];
+      adBtn.setAttribute('aria-pressed', state.adEnabled ? 'true' : 'false');
+      adBtn.classList.toggle('is-active', state.adEnabled);
+    }
+
+    if (state.adEnabled) {
+      cancelSpeech();
+      if (video && !video.paused && !video.ended) {
+        announceActiveCue(video);
+      } else {
+        var live = document.getElementById('promo-ad-live');
+        if (live) {
+          live.textContent = I18N[state.lang]['bench.adReady'];
+        }
+      }
+    }
+  }
+
+  function initPromoAccessibility() {
+    var video = document.getElementById('promo-video');
+    var adBtn = document.getElementById('promo-ad-toggle');
+    var live = document.getElementById('promo-ad-live');
+    var transcript = document.getElementById('promo-transcript');
+
+    if (transcript) {
+      transcript.addEventListener('toggle', function () {
+        updateSectionMarks();
+        updateRuler();
+      });
+    }
+
+    if (video && video.textTracks) {
+      var tracks = video.textTracks;
+      for (var i = 0; i < tracks.length; i++) {
+        tracks[i].addEventListener('cuechange', function () {
+          announceActiveCue(video);
+        });
+      }
+
+      video.addEventListener('play', function () {
+        if (state.adEnabled) {
+          video.volume = Math.min(state.savedVideoVolume, 0.25);
+          announceActiveCue(video);
+        }
+      });
+
+      video.addEventListener('pause', function () {
+        cancelSpeech();
+      });
+
+      video.addEventListener('ended', function () {
+        cancelSpeech();
+        if (live && state.adEnabled) {
+          live.textContent = I18N[state.lang]['bench.adReady'];
+        }
+      });
+
+      video.addEventListener('seeked', function () {
+        if (state.adEnabled) {
+          cancelSpeech();
+          announceActiveCue(video);
+        }
+      });
+    }
+
+    if (adBtn) {
+      adBtn.addEventListener('click', function () {
+        state.adEnabled = !state.adEnabled;
+        if (video) {
+          if (state.adEnabled) {
+            state.savedVideoVolume = video.volume;
+            video.volume = Math.min(state.savedVideoVolume, 0.25);
+          } else {
+            video.volume = state.savedVideoVolume;
+          }
+        }
+        syncPromoAccessibilityLanguage();
+        if (!state.adEnabled) {
+          cancelSpeech();
+          if (live) {
+            live.textContent = '';
+          }
+        }
+      });
+    }
+
+    syncPromoAccessibilityLanguage();
   }
 
   function fallbackCopy(text, onSuccess) {
@@ -877,6 +1076,15 @@
     }
   }
 
+  function scrollToSection(sectionId) {
+    var target = document.getElementById(sectionId);
+    if (!target) {
+      return;
+    }
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+  }
+
   function buildRulerLabels() {
     var container = document.getElementById('ruler-labels');
     if (!container) {
@@ -891,17 +1099,33 @@
         btn.type = 'button';
         btn.className = 'ruler-anchor';
         btn.setAttribute('data-section-target', sec.id);
-        btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+
+        var label = document.createElement('span');
+        label.className = 'ruler-anchor__label';
+        label.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+        btn.appendChild(label);
+
+        var suppressNextClick = false;
+
+        btn.addEventListener('click', function () {
+          if (suppressNextClick) {
+            suppressNextClick = false;
+            return;
+          }
+          scrollToSection(sec.id);
+        });
+
         btn.addEventListener('pointerdown', function (e) {
           if (e.button !== 0) {
             return;
           }
-          e.preventDefault();
+          suppressNextClick = false;
           var startY = e.clientY;
           var promoted = false;
           var rulerEl = document.getElementById('scroll-ruler');
           var holdTimer = window.setTimeout(function () {
             promoted = true;
+            suppressNextClick = true;
             enterScrubMode(e.pointerId, rulerEl || btn);
             scrollFromPointer(startY);
           }, 180);
@@ -909,6 +1133,7 @@
           function onMove(ev) {
             if (!promoted && Math.abs(ev.clientY - startY) >= 5) {
               promoted = true;
+              suppressNextClick = true;
               window.clearTimeout(holdTimer);
               enterScrubMode(ev.pointerId, rulerEl || btn);
             }
@@ -923,12 +1148,10 @@
             window.removeEventListener('pointerup', onUp);
             window.removeEventListener('pointercancel', onUp);
             if (promoted) {
-              exitScrubMode();
-            } else {
-              var target = document.getElementById(sec.id);
-              if (target) {
-                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }
+              exitScrubMode(rulerEl || btn);
+              window.setTimeout(function () {
+                suppressNextClick = false;
+              }, 0);
             }
           }
 
@@ -945,7 +1168,14 @@
   function updateRulerLabelsLanguage() {
     for (var i = 0; i < rulerState.anchorBtns.length; i++) {
       var sec = SECTIONS[i];
-      rulerState.anchorBtns[i].textContent = state.lang === 'zh' ? sec.zh : sec.en;
+      var btn = rulerState.anchorBtns[i];
+      var label = btn.querySelector('.ruler-anchor__label');
+      var text = state.lang === 'zh' ? sec.zh : sec.en;
+      if (label) {
+        label.textContent = text;
+      } else {
+        btn.textContent = text;
+      }
     }
   }
 
@@ -1009,8 +1239,14 @@
 
     for (var b = 0; b < rulerState.anchorBtns.length; b++) {
       var btn = rulerState.anchorBtns[b];
-      btn.classList.toggle('is-active', b === activeIdx);
+      var isCurrent = b === activeIdx;
+      btn.classList.toggle('is-active', isCurrent);
       btn.classList.toggle('is-split-bottom', b === activeIdx + 1);
+      if (isCurrent) {
+        btn.setAttribute('aria-current', 'location');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
     }
   }
 
@@ -1300,6 +1536,9 @@
         copyWithFeedback(copyAltBtn, cmd ? cmd.textContent : '');
       });
     }
+
+    /* Promo Video Descriptions, Audio Description & Transcript */
+    initPromoAccessibility();
 
     /* Scroll Ruler & Viewport Listeners */
     bindRulerEvents();
