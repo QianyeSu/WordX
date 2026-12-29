@@ -7096,16 +7096,22 @@ mod tests {
             bibl = bibl,
         );
 
-        let (synced_doc, sync_rep) = crate::bib_sync::sync_zotero_citation_previews_with_options(
-            &raw_doc,
-            crate::bib_sync::PreviewCiteStyle::Gbt7714Numeric,
-            crate::bib_sync::SyncPreviewOptions {
-                with_bib: true,
-                bilingual: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (synced_parts, sync_rep) =
+            crate::bib_sync::sync_zotero_citation_previews_in_parts_with_options(
+                &[("word/document.xml", &raw_doc)],
+                crate::bib_sync::PreviewCiteStyle::Gbt7714Numeric,
+                crate::bib_sync::SyncPreviewOptions {
+                    with_bib: true,
+                    bilingual: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let synced_doc = synced_parts
+            .into_iter()
+            .next()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| raw_doc.clone());
         assert_eq!(sync_rep.bib_entries_updated, 5);
         assert!(!synced_doc.contains("<w:br/>"));
         let idx = DocumentIndex::parse(&synced_doc).unwrap();
