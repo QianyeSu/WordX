@@ -585,12 +585,41 @@ pre {
   color: var(--invert-fg);
 }
 
-.stage-status {
+.motion-toggle {
   display: inline-flex;
   align-items: center;
-  padding: 10px 16px;
-  color: var(--faint);
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 14px;
+  color: var(--muted);
   font-size: 10px;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.motion-toggle:hover {
+  color: var(--ink-strong);
+  background: var(--bg-raised);
+}
+
+.motion-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  color: var(--ink-strong);
+}
+
+.motion-toggle[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--app-ink);
+}
+
+.motion-toggle__icon {
+  font-size: 9px;
+  line-height: 1;
+}
+
+.stage-status {
+  border-left: 1px solid var(--line);
 }
 
 .stage-progress {
@@ -744,9 +773,19 @@ pre {
 
 /* Infinite Capability Marquee (Hairline Architectural Strip) */
 .marquee-band {
+  display: flex;
+  align-items: stretch;
   border-top: 1px solid var(--line);
   background: var(--bg-raised);
   overflow: hidden;
+}
+
+.marquee-viewport {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
   padding: 12px 0;
 }
 
@@ -756,8 +795,14 @@ pre {
   animation: marquee-scroll 40s linear infinite;
 }
 
-.marquee-band:hover .marquee-track {
+.marquee-band.is-paused .marquee-track {
   animation-play-state: paused;
+}
+
+.marquee-toggle {
+  flex: 0 0 auto;
+  border-left: 1px solid var(--line);
+  background: var(--bg);
 }
 
 .marquee-group {
@@ -1532,9 +1577,14 @@ html[data-ruler-scrub="on"] {
     padding-right: 18px;
   }
 
-  .eyebrow-bar__right,
-  .stage-status {
+  .eyebrow-bar__right {
     display: none;
+  }
+
+  .stage-status {
+    width: 100%;
+    border-left: none;
+    border-top: 1px solid var(--line);
   }
 
   .spec-row {

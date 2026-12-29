@@ -98,7 +98,10 @@
                 <button type="button" class="stage-preset-btn hud-label" role="tab" aria-selected="false" data-stage="xref" data-i18n="stage.p3">Chinese Xref</button>
                 <button type="button" class="stage-preset-btn hud-label" role="tab" aria-selected="false" data-stage="mcp" data-i18n="stage.p4">MCP Sandbox</button>
               </div>
-              <span id="stage-status" class="stage-status hud-label" data-i18n="stage.auto">AUTO-CYCLING · HOVER TO PAUSE</span>
+              <button type="button" id="stage-status" class="stage-status motion-toggle hud-label" aria-pressed="false" aria-label="Pause hero preview auto-cycling">
+                <span class="motion-toggle__icon" aria-hidden="true">❚❚</span>
+                <span class="motion-toggle__label">PAUSE</span>
+              </button>
               <div id="stage-progress" class="stage-progress is-running" aria-hidden="true"></div>
             </div>
 
@@ -109,10 +112,16 @@
         </div>
 
         <!-- Infinite Capability Marquee -->
-        <div class="marquee-band" aria-label="WordX capabilities marquee">
-          <div id="marquee-track" class="marquee-track">
-            <!-- Populated by app.js for seamless EN/ZH dual-track loop -->
+        <div id="marquee-band" class="marquee-band" aria-label="WordX capabilities marquee">
+          <div class="marquee-viewport">
+            <div id="marquee-track" class="marquee-track">
+              <!-- Populated by app.js for seamless EN/ZH dual-track loop -->
+            </div>
           </div>
+          <button type="button" id="marquee-toggle" class="marquee-toggle motion-toggle hud-label" aria-pressed="false" aria-label="Pause capabilities marquee">
+            <span class="motion-toggle__icon" aria-hidden="true">❚❚</span>
+            <span class="motion-toggle__label">PAUSE</span>
+          </button>
         </div>
       </div>
     </section>

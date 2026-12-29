@@ -37,8 +37,14 @@
       'stage.p2': 'Offline Zotero',
       'stage.p3': 'Chinese Xref',
       'stage.p4': 'MCP Sandbox',
-      'stage.auto': 'AUTO-CYCLING · HOVER TO PAUSE',
-      'stage.paused': 'PAUSED',
+      'stage.pause': 'PAUSE',
+      'stage.resume': 'RESUME',
+      'stage.pauseAria': 'Pause hero preview auto-cycling',
+      'stage.resumeAria': 'Resume hero preview auto-cycling',
+      'marquee.pause': 'PAUSE',
+      'marquee.resume': 'RESUME',
+      'marquee.pauseAria': 'Pause capabilities marquee',
+      'marquee.resumeAria': 'Resume capabilities marquee',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO DOM REWRITE · ZERO RUNTIME DEPS',
       'hl.title': 'Six primitives, <span class="accent">zero DOM drift.</span>',
@@ -140,8 +146,14 @@
       'stage.p2': '离线 Zotero',
       'stage.p3': '中文交叉引用',
       'stage.p4': 'MCP 沙箱',
-      'stage.auto': '自动轮播 · 悬停暂停',
-      'stage.paused': '已暂停',
+      'stage.pause': '暂停',
+      'stage.resume': '继续',
+      'stage.pauseAria': '暂停首页预览自动轮播',
+      'stage.resumeAria': '继续首页预览自动轮播',
+      'marquee.pause': '暂停',
+      'marquee.resume': '继续',
+      'marquee.pauseAria': '暂停能力横幅滚动',
+      'marquee.resumeAria': '继续能力横幅滚动',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 DOM 重写 · 零运行时依赖',
       'hl.title': '六大原生能力，<span class="accent">零 DOM 漂移。</span>',
@@ -637,8 +649,7 @@
 
   function startStageCycle() {
     stopStageCycle();
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || state.stagePaused) {
+    if (state.stagePaused) {
       return;
     }
     state.stageTimer = window.setInterval(function () {
@@ -648,15 +659,15 @@
     }, 6500);
   }
 
-  function setStagePaused(paused) {
+  function applyStagePlayback(paused) {
     state.stagePaused = paused;
     var bar = document.getElementById('stage-progress');
-    var status = document.getElementById('stage-status');
     if (bar) {
-      bar.classList.toggle('is-paused', paused);
-    }
-    if (status) {
-      status.textContent = I18N[state.lang][paused ? 'stage.paused' : 'stage.auto'];
+      if (paused) {
+        bar.classList.add('is-paused');
+      } else {
+        bar.classList.remove('is-paused');
+      }
     }
     if (paused) {
       stopStageCycle();
@@ -665,6 +676,185 @@
       startStageCycle();
     }
   }
+
+  function createMotionController() {
+    var reducedMQ = window.matchMedia
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null;
+    var reducedMotion = !!(reducedMQ && reducedMQ.matches);
+
+    var widgets = {
+      stage: {
+        userPaused: false,
+        hovered: false,
+        focused: false,
+        lastAppliedPaused: null,
+        buttonId: 'stage-status',
+        containerId: 'hero-stage',
+        pauseKey: 'stage.pause',
+        resumeKey: 'stage.resume',
+        pauseAriaKey: 'stage.pauseAria',
+        resumeAriaKey: 'stage.resumeAria',
+        apply: function (paused) {
+          applyStagePlayback(paused);
+        }
+      },
+      marquee: {
+        userPaused: false,
+        hovered: false,
+        focused: false,
+        lastAppliedPaused: null,
+        buttonId: 'marquee-toggle',
+        containerId: 'marquee-band',
+        pauseKey: 'marquee.pause',
+        resumeKey: 'marquee.resume',
+        pauseAriaKey: 'marquee.pauseAria',
+        resumeAriaKey: 'marquee.resumeAria',
+        apply: function (paused) {
+          var band = document.getElementById('marquee-band');
+          if (band) {
+            band.classList.toggle('is-paused', paused);
+          }
+        }
+      }
+    };
+
+    function isExplicitlyPaused(name) {
+      var w = widgets[name];
+      return !!(w && (reducedMotion || w.userPaused));
+    }
+
+    function isPaused(name) {
+      var w = widgets[name];
+      return !!(w && (reducedMotion || w.userPaused || w.hovered || w.focused));
+    }
+
+    function updateButton(name) {
+      var w = widgets[name];
+      if (!w) {
+        return;
+      }
+      var btn = document.getElementById(w.buttonId);
+      if (!btn) {
+        return;
+      }
+      var dict = I18N[state.lang] || I18N.en;
+      var explicitPaused = isExplicitlyPaused(name);
+      btn.setAttribute('aria-pressed', explicitPaused ? 'true' : 'false');
+      btn.setAttribute('aria-label', dict[explicitPaused ? w.resumeAriaKey : w.pauseAriaKey]);
+
+      var iconEl = btn.querySelector('.motion-toggle__icon');
+      var labelEl = btn.querySelector('.motion-toggle__label');
+      if (iconEl) {
+        iconEl.textContent = explicitPaused ? '▶' : '❚❚';
+      }
+      if (labelEl) {
+        labelEl.textContent = dict[explicitPaused ? w.resumeKey : w.pauseKey];
+      }
+    }
+
+    function syncWidget(name, forceApply) {
+      var w = widgets[name];
+      if (!w) {
+        return;
+      }
+      var paused = isPaused(name);
+      if (forceApply || w.lastAppliedPaused !== paused) {
+        w.lastAppliedPaused = paused;
+        w.apply(paused);
+      }
+      updateButton(name);
+    }
+
+    function syncAll(forceApply) {
+      syncWidget('stage', forceApply);
+      syncWidget('marquee', forceApply);
+    }
+
+    function toggle(name) {
+      var w = widgets[name];
+      if (!w) {
+        return;
+      }
+      if (reducedMotion) {
+        syncWidget(name, false);
+        return;
+      }
+      w.userPaused = !w.userPaused;
+      if (!w.userPaused) {
+        w.hovered = false;
+        w.focused = false;
+      }
+      syncWidget(name, false);
+    }
+
+    function bindWidget(name) {
+      var w = widgets[name];
+      var container = document.getElementById(w.containerId);
+      var btn = document.getElementById(w.buttonId);
+
+      if (container) {
+        container.addEventListener('mouseenter', function () {
+          w.hovered = true;
+          syncWidget(name, false);
+        });
+        container.addEventListener('mouseleave', function () {
+          w.hovered = false;
+          syncWidget(name, false);
+        });
+        container.addEventListener('focusin', function () {
+          w.focused = true;
+          syncWidget(name, false);
+        });
+        container.addEventListener('focusout', function (ev) {
+          if (ev.relatedTarget && container.contains(ev.relatedTarget)) {
+            return;
+          }
+          w.focused = false;
+          syncWidget(name, false);
+        });
+      }
+
+      if (btn) {
+        btn.addEventListener('click', function () {
+          toggle(name);
+        });
+      }
+    }
+
+    function handleReducedMotionChange(ev) {
+      reducedMotion = !!(ev && typeof ev.matches === 'boolean' ? ev.matches : (reducedMQ && reducedMQ.matches));
+      syncAll(false);
+    }
+
+    function initController() {
+      bindWidget('stage');
+      bindWidget('marquee');
+
+      if (reducedMQ) {
+        if (typeof reducedMQ.addEventListener === 'function') {
+          reducedMQ.addEventListener('change', handleReducedMotionChange);
+        } else if (typeof reducedMQ.addListener === 'function') {
+          reducedMQ.addListener(handleReducedMotionChange);
+        }
+      }
+
+      syncAll(true);
+    }
+
+    return {
+      init: initController,
+      isPaused: isPaused,
+      isExplicitlyPaused: isExplicitlyPaused,
+      toggle: toggle,
+      syncLanguage: function () {
+        updateButton('stage');
+        updateButton('marquee');
+      }
+    };
+  }
+
+  var motionController = createMotionController();
 
   function renderMarquee() {
     var track = document.getElementById('marquee-track');
@@ -726,10 +916,7 @@
       }
     }
 
-    var status = document.getElementById('stage-status');
-    if (status) {
-      status.textContent = dict[state.stagePaused ? 'stage.paused' : 'stage.auto'];
-    }
+    motionController.syncLanguage();
 
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
@@ -1225,19 +1412,14 @@
       zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
     }
 
-    /* Interactive Split Live Stage Controls */
-    var stageCard = document.getElementById('hero-stage');
-    if (stageCard) {
-      stageCard.addEventListener('mouseenter', function () { setStagePaused(true); });
-      stageCard.addEventListener('mouseleave', function () { setStagePaused(false); });
-    }
+    /* Shared Motion Controller (Hero Stage & Marquee) */
+    motionController.init();
 
     var stageBtns = document.querySelectorAll('.stage-preset-btn[data-stage]');
     for (var s = 0; s < stageBtns.length; s++) {
       (function (btn, idx) {
         btn.addEventListener('click', function () {
-          setStagePaused(true);
-          renderStage(idx, false);
+          renderStage(idx, !motionController.isPaused('stage'));
         });
         btn.addEventListener('keydown', function (ev) {
           if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
@@ -1245,14 +1427,11 @@
             var dir = ev.key === 'ArrowRight' ? 1 : -1;
             var nextIdx = (idx + dir + stageBtns.length) % stageBtns.length;
             stageBtns[nextIdx].focus();
-            setStagePaused(true);
-            renderStage(nextIdx, false);
+            renderStage(nextIdx, !motionController.isPaused('stage'));
           }
         });
       })(stageBtns[s], s);
     }
-
-    startStageCycle();
 
     /* Code Explorer Tabs & Copy Buttons */
     var codeTabs = document.querySelectorAll('.code-tab[data-tab]');
