@@ -107,7 +107,7 @@ jobs:
           if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
             export MACOSX_DEPLOYMENT_TARGET=11.0
           fi
-          cargo build --profile dist --bin wordx --target "${{ matrix.target }}"
+          cargo build --locked --profile dist --bin wordx --target "${{ matrix.target }}"
 
       - name: Verify built binary (Unix)
         if: matrix.archive == 'tar.gz'
