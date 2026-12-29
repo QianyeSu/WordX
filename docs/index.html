@@ -253,7 +253,8 @@
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
             </div>
 
-            <pre class="code-pre"><code id="code-display"></code></pre>
+            <span id="ref-code-region-label" class="sr-only" data-i18n="ref.codeRegion">Reference workflow command example</span>
+            <pre class="code-pre scroll-region" tabindex="0" role="region" aria-labelledby="ref-code-region-label"><code id="code-display"></code></pre>
             <div id="code-foot" class="code-foot"></div>
           </div>
         </div>
@@ -310,21 +311,22 @@
 
           <p class="bench-note hud-label" data-i18n="bench.note">CONTROLLED 4-TASK BILINGUAL BENCHMARK (D87F81F · GEMINI-4-HYDROGEN-HIGH) · CACHE-WEIGHTED INPUT: 472.7K VS 467.6K (−1.1%)</p>
 
-          <div class="table-wrap">
+          <div class="table-wrap scroll-region" tabindex="0" role="region" aria-labelledby="cmp-table-caption">
             <table class="data-table">
+              <caption id="cmp-table-caption" class="data-table__caption hud-label" data-i18n="cmp.caption">WordX v0.2.0 capability comparison</caption>
               <thead>
                 <tr>
-                  <th class="hud-label" data-i18n="cmp.colFeature">Capability</th>
-                  <th class="hud-label col-wordx">WordX v0.2.0</th>
-                  <th class="hud-label">python-docx</th>
-                  <th class="hud-label">Office-Word-MCP</th>
-                  <th class="hud-label">word-mcp-live</th>
-                  <th class="hud-label">OfficeCLI</th>
+                  <th scope="col" class="hud-label" data-i18n="cmp.colFeature">Capability</th>
+                  <th scope="col" class="hud-label col-wordx">WordX v0.2.0</th>
+                  <th scope="col" class="hud-label">python-docx</th>
+                  <th scope="col" class="hud-label">Office-Word-MCP</th>
+                  <th scope="col" class="hud-label">word-mcp-live</th>
+                  <th scope="col" class="hud-label">OfficeCLI</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td data-i18n="cmp.r1">Runtime</td>
+                  <th scope="row" data-i18n="cmp.r1">Runtime</th>
                   <td class="col-wordx val-strong" data-i18n="cmp.r1w">Pure Rust</td>
                   <td>Python lxml</td>
                   <td>Python</td>
@@ -332,7 +334,7 @@
                   <td>.NET</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r2">XML Mutation</td>
+                  <th scope="row" data-i18n="cmp.r2">XML Mutation</th>
                   <td class="col-wordx val-strong" data-i18n="cmp.r2w">Byte-span</td>
                   <td data-i18n="cmp.dom">DOM rewrite</td>
                   <td data-i18n="cmp.dom">DOM rewrite</td>
@@ -340,7 +342,7 @@
                   <td data-i18n="cmp.sdk">SDK wrapper</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r3">Offline Zotero SQLite &amp; URI Sync</td>
+                  <th scope="row" data-i18n="cmp.r3">Offline Zotero SQLite &amp; URI Sync</th>
                   <td class="col-wordx val-teal">✓</td>
                   <td class="val-muted">—</td>
                   <td class="val-muted">—</td>
@@ -348,7 +350,7 @@
                   <td class="val-muted">—</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r4">Bilingual Xrefs, OMML &amp; Mojibake Fix</td>
+                  <th scope="row" data-i18n="cmp.r4">Bilingual Xrefs, OMML &amp; Mojibake Fix</th>
                   <td class="col-wordx val-teal">✓</td>
                   <td class="val-muted">—</td>
                   <td class="val-muted">—</td>
@@ -356,7 +358,7 @@
                   <td data-i18n="cmp.partial">Partial</td>
                 </tr>
                 <tr>
-                  <td data-i18n="cmp.r5">Sandboxed MCP (50 Tools) &amp; SHA-256</td>
+                  <th scope="row" data-i18n="cmp.r5">Sandboxed MCP (50 Tools) &amp; SHA-256</th>
                   <td class="col-wordx val-teal">✓</td>
                   <td class="val-muted">—</td>
                   <td data-i18n="cmp.unfiltered">Unfiltered</td>
@@ -392,15 +394,16 @@
             <div class="split-panel">
               <h3 class="split-panel__head hud-label" data-i18n="qs.pkgHead">CLI BINARY &amp; MCP SERVER</h3>
               <div class="install-box">
-                <code id="install-cmd" class="install-cmd">npm install -g wordx</code>
+                <span id="install-cmd-label" class="sr-only" data-i18n="qs.installRegion">npm global install command</span>
+                <code id="install-cmd" class="install-cmd scroll-region" tabindex="0" role="region" aria-labelledby="install-cmd-label">npm install -g wordx</code>
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
               <div class="install-alt">
                 <div class="install-alt__bar">
-                  <span class="hud-label" data-i18n="qs.altLabel">HOMEBREW · CARGO · SANDBOXED MCP</span>
+                  <span id="install-alt-label" class="hud-label" data-i18n="qs.altLabel">HOMEBREW · CARGO · SANDBOXED MCP</span>
                   <button type="button" id="copy-alt-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
                 </div>
-                <pre class="install-alt__pre"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
+                <pre class="install-alt__pre scroll-region" tabindex="0" role="region" aria-labelledby="install-alt-label"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
 cargo install --git https://github.com/QianyeSu/WordX \
   wordx-cli
 wordx mcp --allow-read-dir ./refs \
@@ -464,27 +467,30 @@ wordx mcp --allow-read-dir ./refs \
   </footer>
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
-  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
-  <div
-    id="scroll-ruler"
-    class="scroll-ruler"
-    role="scrollbar"
-    aria-label="Page scroll ruler"
-    aria-orientation="vertical"
-    aria-valuemin="0"
-    aria-valuemax="100"
-    aria-valuenow="0"
-    tabindex="0"
-  >
-    <div id="ruler-track" class="ruler-track">
-      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
-      <div id="ruler-tape" class="ruler-tape"></div>
-      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
-      <div id="ruler-needle" class="ruler-needle">
-        <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
+  <aside aria-label="Page scroll controls">
+    <nav id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></nav>
+    <div
+      id="scroll-ruler"
+      class="scroll-ruler"
+      role="scrollbar"
+      aria-label="Page scroll ruler"
+      aria-controls="main-content"
+      aria-orientation="vertical"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow="0"
+      tabindex="0"
+    >
+      <div id="ruler-track" class="ruler-track">
+        <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+        <div id="ruler-tape" class="ruler-tape"></div>
+        <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+        <div id="ruler-needle" class="ruler-needle">
+          <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
+        </div>
       </div>
     </div>
-  </div>
+  </aside>
 
   <script src="app.js?v=0.2.0"></script>
 </body>

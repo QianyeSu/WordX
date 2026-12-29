@@ -69,6 +69,7 @@
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · FORMAT FIX',
       'ref.title': 'Four workflows, <span class="accent">one binary.</span>',
       'ref.lead': 'Copy-ready v0.2.0 commands across multi-story reading, split-root MCP sandboxing, bilingual Zotero sync, and structural validation/format hygiene.',
+      'ref.codeRegion': 'Reference workflow command example',
       'tab.cli': 'CLI &amp; --part all',
       'tab.mcp': 'MCP Sandbox',
       'tab.zotero': 'Zotero &amp; CJK Bilingual',
@@ -89,6 +90,7 @@
       'bench.s4Label': 'CHECKS &amp; WORD OPEN',
       'bench.s4Sub': '5 / 5 macOS Word clean (0 dialogs)',
       'bench.note': 'CONTROLLED 4-TASK BILINGUAL BENCHMARK (D87F81F · GEMINI-4-HYDROGEN-HIGH) · CACHE-WEIGHTED INPUT: 472.7K VS 467.6K (−1.1%)',
+      'cmp.caption': 'WordX v0.2.0 capability comparison',
       'cmp.colFeature': 'Capability',
       'cmp.r1': 'Runtime',
       'cmp.r1w': 'Pure Rust',
@@ -108,6 +110,7 @@
       'qs.title': 'Install in seconds. <span class="accent">Deploy anywhere.</span>',
       'qs.lead': 'Prebuilt single-file binaries for macOS, Linux, and Windows, plus zero-build static documentation.',
       'qs.pkgHead': 'CLI BINARY &amp; MCP SERVER',
+      'qs.installRegion': 'npm global install command',
       'qs.altLabel': 'HOMEBREW · CARGO · SANDBOXED MCP',
       'qs.resHead': 'STATIC HOSTING &amp; RESOURCES',
       'qs.rtd': 'Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> on push to <code>main</code>.',
@@ -175,6 +178,7 @@
       'eye.referenceMeta': 'CLI · MCP · ZOTERO · 格式修复',
       'ref.title': '四套工作流，<span class="accent">单一二进制。</span>',
       'ref.lead': '覆盖 v0.2.0 多故事精读、双根 MCP 沙箱、双语 Zotero 同步与结构校验/格式修复的可直接复制命令。',
+      'ref.codeRegion': '参考工作流命令示例',
       'tab.cli': 'CLI 与 --part all',
       'tab.mcp': 'MCP 双根沙箱',
       'tab.zotero': 'Zotero 与中英双语',
@@ -195,6 +199,7 @@
       'bench.s4Label': '校验与 WORD 实测',
       'bench.s4Sub': '5 / 5 macOS Word 零弹窗打开',
       'bench.note': '受控 4 任务双语基准（D87F81F · GEMINI-4-HYDROGEN-HIGH）· 缓存折算有效输入：472.7K VS 467.6K（−1.1%）',
+      'cmp.caption': 'WordX v0.2.0 核心能力对比',
       'cmp.colFeature': '核心能力',
       'cmp.r1': '运行时栈',
       'cmp.r1w': '纯 Rust',
@@ -214,6 +219,7 @@
       'qs.title': '几秒安装就绪，<span class="accent">随处静态托管。</span>',
       'qs.lead': '提供 macOS、Linux 与 Windows 单文件预编译二进制，并内置零构建静态文档站。',
       'qs.pkgHead': 'CLI 二进制与 MCP 服务',
+      'qs.installRegion': 'npm 全局安装命令',
       'qs.altLabel': 'HOMEBREW · CARGO · 沙箱化 MCP',
       'qs.resHead': '静态托管与仓库资源',
       'qs.rtd': '已内置 <code>.readthedocs.yaml</code>，推送至 <code>main</code> 自动发布 <code>docs/</code>。',
@@ -894,6 +900,15 @@
     }
   }
 
+  function scrollToSection(sectionId) {
+    var target = document.getElementById(sectionId);
+    if (!target) {
+      return;
+    }
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+  }
+
   function buildRulerLabels() {
     var container = document.getElementById('ruler-labels');
     if (!container) {
@@ -908,17 +923,33 @@
         btn.type = 'button';
         btn.className = 'ruler-anchor';
         btn.setAttribute('data-section-target', sec.id);
-        btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+
+        var label = document.createElement('span');
+        label.className = 'ruler-anchor__label';
+        label.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+        btn.appendChild(label);
+
+        var suppressNextClick = false;
+
+        btn.addEventListener('click', function () {
+          if (suppressNextClick) {
+            suppressNextClick = false;
+            return;
+          }
+          scrollToSection(sec.id);
+        });
+
         btn.addEventListener('pointerdown', function (e) {
           if (e.button !== 0) {
             return;
           }
-          e.preventDefault();
+          suppressNextClick = false;
           var startY = e.clientY;
           var promoted = false;
           var rulerEl = document.getElementById('scroll-ruler');
           var holdTimer = window.setTimeout(function () {
             promoted = true;
+            suppressNextClick = true;
             enterScrubMode(e.pointerId, rulerEl || btn);
             scrollFromPointer(startY);
           }, 180);
@@ -926,6 +957,7 @@
           function onMove(ev) {
             if (!promoted && Math.abs(ev.clientY - startY) >= 5) {
               promoted = true;
+              suppressNextClick = true;
               window.clearTimeout(holdTimer);
               enterScrubMode(ev.pointerId, rulerEl || btn);
             }
@@ -940,12 +972,10 @@
             window.removeEventListener('pointerup', onUp);
             window.removeEventListener('pointercancel', onUp);
             if (promoted) {
-              exitScrubMode();
-            } else {
-              var target = document.getElementById(sec.id);
-              if (target) {
-                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }
+              exitScrubMode(rulerEl || btn);
+              window.setTimeout(function () {
+                suppressNextClick = false;
+              }, 0);
             }
           }
 
@@ -962,7 +992,14 @@
   function updateRulerLabelsLanguage() {
     for (var i = 0; i < rulerState.anchorBtns.length; i++) {
       var sec = SECTIONS[i];
-      rulerState.anchorBtns[i].textContent = state.lang === 'zh' ? sec.zh : sec.en;
+      var btn = rulerState.anchorBtns[i];
+      var label = btn.querySelector('.ruler-anchor__label');
+      var text = state.lang === 'zh' ? sec.zh : sec.en;
+      if (label) {
+        label.textContent = text;
+      } else {
+        btn.textContent = text;
+      }
     }
   }
 
@@ -1031,8 +1068,14 @@
 
     for (var b = 0; b < rulerState.anchorBtns.length; b++) {
       var btn = rulerState.anchorBtns[b];
-      btn.classList.toggle('is-active', b === activeIdx);
+      var isCurrent = b === activeIdx;
+      btn.classList.toggle('is-active', isCurrent);
       btn.classList.toggle('is-split-bottom', b === activeIdx + 1);
+      if (isCurrent) {
+        btn.setAttribute('aria-current', 'location');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
     }
   }
 
