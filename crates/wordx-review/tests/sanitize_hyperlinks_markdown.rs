@@ -322,11 +322,35 @@ fn hyperlinks_add_rejects_dangerous_urls_and_wraps_ins_inside_hyperlink() {
         "data:text/html,<script>alert(1)</script>",
         "file:///etc/passwd",
         "smb://server/share",
+        "search-ms:query=uri-denylist-marker",
+        "Search-MS:query=mixed",
+        "ms-msdt:uri-denylist-marker",
+        "mhtml:http://example.org/page.mht",
+        "ms-word:ofe|u|https://example.org/doc.docx",
+        "shell:desktop",
+        "//server/share",
         r"\\server\share",
         "https://example.org/with space",
+        "search-ms:\tquery=obfuscated",
+        "../relative/\x00path.html",
+        "#book\x07mark",
     ] {
         let err = add_hyperlink(doc, rels, &ParaSelector::Index(0), "here", bad).unwrap_err();
         assert!(!err.to_string().is_empty(), "expected error for {bad}");
+    }
+
+    for safe in [
+        "https://example.org/safe",
+        "http://example.org/safe",
+        "mailto:user@example.org",
+        "ftp://ftp.example.org/archive.zip",
+        "../relative/path.html",
+        "appendix.pdf",
+        "#bookmark",
+    ] {
+        let ok = add_hyperlink(doc, rels, &ParaSelector::Index(0), "here", safe).unwrap();
+        verify_well_formed_xml(&ok.updated_doc_xml).unwrap();
+        verify_well_formed_xml(&ok.updated_rels_xml).unwrap();
     }
 
     let res = add_hyperlink(
@@ -473,7 +497,16 @@ fn markdown_rejects_dangerous_link_uris_and_preserves_nested_table_tc_trailing_p
         "[click](data:text/html,<script>1</script>)",
         "[click](file:///etc/passwd)",
         "[click](smb://server/share)",
+        "[click](search-ms:query=uri-denylist-marker)",
+        "[click](Search-MS:query=mixed)",
+        "[click](ms-msdt:uri-denylist-marker)",
+        "[click](mhtml:http://example.org/a.mht)",
+        "[click](ms-word:ofe|u|https://example.org/a.docx)",
+        "[click](shell:desktop)",
+        "[click](//server/share)",
         r"[click](\\server\share)",
+        "[click](../relative/\x00path.html)",
+        "[click](#book\x07mark)",
     ] {
         assert!(
             append_markdown_to_doc(doc, bad_md, &AppendMarkdownOptions::default()).is_err(),
@@ -486,6 +519,22 @@ fn markdown_rejects_dangerous_link_uris_and_preserves_nested_table_tc_trailing_p
             append_markdown_to_pkg(&mut pkg, bad_md, &AppendMarkdownOptions::default()).is_err(),
             "expected append_markdown_to_pkg error for {bad_md}"
         );
+    }
+
+    for safe_md in [
+        "[web](https://example.org/docs)",
+        "[plain](http://example.org/docs)",
+        "[email](mailto:editor@example.org)",
+        "[ftp](ftp://ftp.example.org/file.bin)",
+        "[relative](../relative/path.html)",
+        "[appendix](appendix.pdf)",
+        "[bookmark](#bookmark)",
+        "[section](#section)",
+    ] {
+        let mut pkg = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels);
+        append_markdown_to_pkg(&mut pkg, safe_md, &AppendMarkdownOptions::default()).unwrap();
     }
 
     let (out_nested, _) = append_markdown_to_doc(
