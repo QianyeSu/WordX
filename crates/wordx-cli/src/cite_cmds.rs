@@ -1037,6 +1037,7 @@ pub fn apply_cite_inject_with_bbt(
         use_bbt,
         bbt_endpoint,
         None,
+        None,
         style_id,
         superscript,
         track,
@@ -1064,6 +1065,7 @@ pub fn apply_cite_inject_with_bbt_and_library(
     bib_file: Option<&Path>,
     use_bbt: bool,
     bbt_endpoint: Option<&str>,
+    sqlite_fallback_denied: Option<&str>,
     library: Option<&str>,
     style_id: Option<&str>,
     superscript: bool,
@@ -1135,6 +1137,9 @@ pub fn apply_cite_inject_with_bbt_and_library(
         match client.resolve_citekeys(&key_refs) {
             Ok(items) => (format!("bbt:{}", client.endpoint()), items),
             Err(bbt_err) => {
+                if let Some(denied) = sqlite_fallback_denied {
+                    return Err(denied.to_string());
+                }
                 let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
                     .map_err(|sql_err| {
                         format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
@@ -1662,6 +1667,7 @@ pub fn cmd_cite_inject_with_bbt_and_library(
         bib_file,
         use_bbt,
         bbt_endpoint,
+        None,
         library,
         style_id,
         superscript,
@@ -5820,6 +5826,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             Some("Shared Lab"),
             Some("http://www.zotero.org/styles/nature"),

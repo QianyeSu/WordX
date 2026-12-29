@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
@@ -1275,6 +1277,7 @@ fn handle_bookmark_tag(
     ev_end: usize,
     p_stack: &[ActivePara],
     bookmarks: &mut Vec<BookmarkSpan>,
+    open_bookmarks: &mut HashMap<String, Vec<usize>>,
 ) -> bool {
     match qname {
         "w:bookmarkStart" => {
@@ -1288,6 +1291,8 @@ fn handle_bookmark_tag(
                 }
             }
             if let (Some(id), Some(name)) = (bm_id, bm_name) {
+                let bm_idx = bookmarks.len();
+                open_bookmarks.entry(id.clone()).or_default().push(bm_idx);
                 bookmarks.push(BookmarkSpan {
                     id,
                     name,
@@ -1305,15 +1310,13 @@ fn handle_bookmark_tag(
             for attr in e.attributes().flatten() {
                 if attr.key.as_ref() == "w:id" {
                     let id = attr_str(&attr);
-                    if let Some(bm) = bookmarks
-                        .iter_mut()
-                        .rev()
-                        .find(|b| b.id == id && b.end_span.is_none())
-                    {
-                        bm.end_span = Some(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
+                    if let Some(bm_idx) = open_bookmarks.get_mut(&id).and_then(Vec::pop) {
+                        if let Some(bm) = bookmarks.get_mut(bm_idx) {
+                            bm.end_span = Some(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                        }
                     }
                 }
             }
@@ -1713,8 +1716,7 @@ impl FieldParseState {
         for idx in run.begin_field_indices {
             if let Some(af) = self.field_stack.iter_mut().rev().find(|f| f.index == idx) {
                 af.begin_run_span = run_span;
-            }
-            if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
+            } else if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
                 f.begin_run_span = run_span;
                 f.full_span.start = run_span.start;
             }
@@ -1722,8 +1724,7 @@ impl FieldParseState {
         for idx in run.sep_field_indices {
             if let Some(af) = self.field_stack.iter_mut().rev().find(|f| f.index == idx) {
                 af.separate_run_span = Some(run_span);
-            }
-            if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
+            } else if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
                 f.separate_run_span = Some(run_span);
             }
         }
@@ -1762,6 +1763,7 @@ impl DocumentIndex {
         let mut rev_tracker = RevisionTracker::default();
         let mut comment_refs = Vec::new();
         let mut bookmarks: Vec<BookmarkSpan> = Vec::new();
+        let mut open_bookmarks: HashMap<String, Vec<usize>> = HashMap::new();
         let mut drawing_count = 0usize;
         let mut textboxes: Vec<TextboxSpan> = Vec::new();
 
@@ -2170,6 +2172,7 @@ impl DocumentIndex {
                                 ev_end,
                                 &p_stack,
                                 &mut bookmarks,
+                                &mut open_bookmarks,
                             ) {
                                 handle_doc_inline_char_tag(
                                     qname,
@@ -2531,6 +2534,7 @@ impl DocumentIndex {
                                 ev_end,
                                 &p_stack,
                                 &mut bookmarks,
+                                &mut open_bookmarks,
                             ) {
                                 handle_doc_inline_char_tag(
                                     qname,
