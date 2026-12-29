@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static CI guardrails for WordX: privacy paths, PR-diff hygiene, and Rust CPD."""
+"""Static CI guardrails for WordX: privacy paths, workflow pinning, PR-diff hygiene, and Rust CPD."""
 
 from __future__ import annotations
 
@@ -45,6 +45,11 @@ TRACKER_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 OVERSIZED_FILE_LINE_THRESHOLD = 3000
+
+WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s+)?uses\s*:\s*(.+?)\s*$")
+YAML_BLOCK_SCALAR_RE = re.compile(r"^(\s*)(?:-\s+)?[^#\s][^:]*:\s*[|>][+-]?\d*(?:\s+#.*)?$")
+FULL_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+DOCKER_DIGEST_RE = re.compile(r"^docker://.+@sha256:[0-9a-f]{64}$")
 
 CPD_SKIP_DIRS = {"tests", "target"}
 RUST_TOKEN_RE = re.compile(
@@ -159,6 +164,93 @@ def scan_domain_naming(root: pathlib.Path) -> list[str]:
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="ignore")
         errors.extend(check_domain_naming_source(rel, text))
+    return errors
+
+
+def _extract_yaml_scalar_value(raw_value: str) -> str:
+    """Extract the unquoted scalar value from a YAML `uses:` RHS, stripping trailing comments."""
+    val = raw_value.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        end_idx = val.find(quote, 1)
+        if end_idx != -1:
+            return val[1:end_idx].strip()
+    comment_idx = val.find(" #")
+    if comment_idx != -1:
+        val = val[:comment_idx]
+    elif val.startswith("#"):
+        return ""
+    return val.strip()
+
+
+def check_workflow_action_pinning_source(rel_path: str, text: str) -> list[str]:
+    """Fail if any third-party `uses:` entry in a workflow does not pin to a 40-char lowercase SHA."""
+    errors: list[str] = []
+    block_indent: int | None = None
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if block_indent is not None:
+            if indent > block_indent:
+                continue
+            block_indent = None
+
+        if stripped.startswith("#"):
+            continue
+
+        block_match = YAML_BLOCK_SCALAR_RE.match(line)
+        if block_match:
+            block_indent = len(block_match.group(1))
+            continue
+
+        uses_match = WORKFLOW_USES_RE.match(line)
+        if not uses_match:
+            continue
+
+        target = _extract_yaml_scalar_value(uses_match.group(1))
+        if not target:
+            continue
+        if target.startswith("./"):
+            continue
+        if target.startswith("docker://"):
+            if DOCKER_DIGEST_RE.match(target):
+                continue
+            errors.append(
+                f"unpinned Docker action reference (pin to @sha256:<64-char-digest>): "
+                f"{rel_path}:{lineno}: {stripped}"
+            )
+            continue
+
+        if "@" not in target:
+            errors.append(
+                f"unpinned GitHub Actions reference (missing 40-char lowercase commit SHA): "
+                f"{rel_path}:{lineno}: {stripped}"
+            )
+            continue
+
+        _, ref = target.rsplit("@", 1)
+        if not FULL_COMMIT_SHA_RE.match(ref):
+            errors.append(
+                f"unpinned GitHub Actions reference (pin to 40-char lowercase commit SHA): "
+                f"{rel_path}:{lineno}: {stripped}"
+            )
+    return errors
+
+
+def scan_workflow_action_pinning(root: pathlib.Path) -> list[str]:
+    """Scan tracked workflow files under .github/workflows/ for unpinned third-party actions."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, (".github/workflows",)):
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        errors.extend(check_workflow_action_pinning_source(rel, text))
     return errors
 
 
@@ -804,10 +896,11 @@ def run_cpd(
 
 
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
-    """Run privacy path scan, domain-naming hygiene checks, and optional PR-diff checks."""
+    """Run privacy path scan, domain-naming hygiene, workflow pinning, and optional PR-diff checks."""
     errors: list[str] = []
     errors.extend(scan_local_paths(root))
     errors.extend(scan_domain_naming(root))
+    errors.extend(scan_workflow_action_pinning(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors
@@ -1002,6 +1095,37 @@ def run_self_test() -> None:
         "fn valid_domain_behavior() {}\n"
     )
     assert check_domain_naming_source("crates/wordx-cite/src/audit.rs", clean_domain_src) == []
+
+    # 7. Workflow action commit-SHA pinning guardrail
+    pinned_workflow = (
+        "jobs:\n"
+        "  ci:\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n"
+        "      - name: Setup Rust\n"
+        '        uses: "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1" # stable\n'
+        "      - uses: ./.github/actions/local-helper\n"
+        "      - uses: docker://alpine@sha256:" + ("a" * 64) + "\n"
+        "      # - uses: actions/checkout@v7\n"
+        "      - name: Print example\n"
+        "        run: |\n"
+        "          echo 'uses: actions/checkout@v7'\n"
+    )
+    assert check_workflow_action_pinning_source(".github/workflows/ci.yml", pinned_workflow) == []
+
+    for bad_uses in (
+        "      - uses: actions/checkout@v7\n",
+        "      - uses: dtolnay/rust-toolchain@master\n",
+        "      - uses: dtolnay/rust-toolchain@stable\n",
+        "      - uses: Swatinem/rust-cache@v2\n",
+        "      - uses: actions/checkout@3d3c42e\n",
+        "      - uses: actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1\n",
+        "      - uses: actions/checkout\n",
+        "      - uses: docker://alpine:3.20\n",
+    ):
+        errs = check_workflow_action_pinning_source(".github/workflows/ci.yml", bad_uses)
+        assert len(errs) == 1, (bad_uses, errs)
+        assert ".github/workflows/ci.yml:1:" in errs[0], errs[0]
 
     print("SELF_TEST_OK")
 
