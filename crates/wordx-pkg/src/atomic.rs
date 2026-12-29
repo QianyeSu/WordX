@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufReader, Read, Seek, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -937,6 +937,69 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, PkgError> {
     sha256_reader_hex(&mut file)
 }
 
+/// Seek-aware [`Write`] wrapper that incrementally hashes sequential output bytes
+/// in `O(1)` memory. If the caller seeks away from the current high-water mark
+/// (such as a backward seek to patch a ZIP local file header or a forward sparse gap),
+/// the streaming digest is invalidated so the caller falls back to `rewind` +
+/// [`sha256_reader_hex`].
+pub(crate) struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    pos: u64,
+    high_water: u64,
+    valid: bool,
+}
+
+impl<W> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            pos: 0,
+            high_water: 0,
+            valid: true,
+        }
+    }
+
+    pub(crate) fn into_inner_and_digest(self) -> (W, Option<String>) {
+        let digest = self.valid.then(|| self.hasher.finalize_hex());
+        (self.inner, digest)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if self.valid {
+            if self.pos == self.high_water {
+                self.hasher.update(&buf[..n]);
+            } else {
+                self.valid = false;
+            }
+        }
+        self.pos = self.pos.saturating_add(n as u64);
+        if self.pos > self.high_water {
+            self.high_water = self.pos;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for HashingWriter<W> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let new_pos = self.inner.seek(pos)?;
+        if new_pos != self.high_water {
+            self.valid = false;
+        }
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct TempDirGuard(PathBuf);
 
@@ -1680,5 +1743,88 @@ mod tests {
             assert_eq!(fs::read(&target).unwrap(), current);
         }
         assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn hashing_writer_matches_sha256_file_hex_on_sequential_and_backward_seek_paths() {
+        use super::{HashingWriter, sha256_reader_hex};
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = TestDirGuard::new("hashing_writer_parity");
+
+        // 1. Sequential writes with no-op stream_position() queries must yield Some(digest)
+        //    that matches sha256_file_hex byte-for-byte.
+        let seq_path = dir.path().join("sequential.bin");
+        let seq_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&seq_path)
+            .unwrap();
+        let mut hw = HashingWriter::new(seq_file);
+        hw.write_all(b"header-bytes-").unwrap();
+        assert_eq!(hw.stream_position().unwrap(), 13);
+        let chunk = vec![0xA5u8; 70_000];
+        hw.write_all(&chunk).unwrap();
+        assert_eq!(hw.seek(SeekFrom::End(0)).unwrap(), 70_013);
+        hw.write_all(b"-trailer").unwrap();
+        hw.flush().unwrap();
+        let (file, streamed_digest) = hw.into_inner_and_digest();
+        drop(file);
+
+        let expected_seq = sha256_file_hex(&seq_path).unwrap();
+        assert_eq!(streamed_digest.as_deref(), Some(expected_seq.as_str()));
+
+        // 2. Backward seek overwrite must invalidate the streaming digest (None) so fallback
+        //    rewind + sha256_reader_hex matches sha256_file_hex.
+        let seek_path = dir.path().join("backward_seek.bin");
+        let seek_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&seek_path)
+            .unwrap();
+        let mut hw2 = HashingWriter::new(seek_file);
+        hw2.write_all(b"0000-payload-data").unwrap();
+        hw2.seek(SeekFrom::Start(0)).unwrap();
+        hw2.write_all(b"CRC!").unwrap();
+        hw2.seek(SeekFrom::End(0)).unwrap();
+        hw2.write_all(b"-end").unwrap();
+        hw2.flush().unwrap();
+        let (mut file2, streamed_digest2) = hw2.into_inner_and_digest();
+        assert!(
+            streamed_digest2.is_none(),
+            "backward seek must invalidate streaming SHA-256 digest"
+        );
+        file2.rewind().unwrap();
+        let fallback_digest = sha256_reader_hex(&mut file2).unwrap();
+        drop(file2);
+
+        let expected_seek = sha256_file_hex(&seek_path).unwrap();
+        assert_eq!(fallback_digest, expected_seek);
+
+        // 3. Forward seek past high-water mark (sparse gap) must also invalidate streaming digest.
+        let gap_path = dir.path().join("forward_gap.bin");
+        let gap_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&gap_path)
+            .unwrap();
+        let mut hw3 = HashingWriter::new(gap_file);
+        hw3.write_all(b"start").unwrap();
+        hw3.seek(SeekFrom::Start(64)).unwrap();
+        hw3.write_all(b"after-gap").unwrap();
+        hw3.flush().unwrap();
+        let (mut file3, streamed_digest3) = hw3.into_inner_and_digest();
+        assert!(
+            streamed_digest3.is_none(),
+            "forward gap seek must invalidate streaming SHA-256 digest"
+        );
+        file3.rewind().unwrap();
+        let fallback_gap = sha256_reader_hex(&mut file3).unwrap();
+        drop(file3);
+
+        assert_eq!(fallback_gap, sha256_file_hex(&gap_path).unwrap());
     }
 }

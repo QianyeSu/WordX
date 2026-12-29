@@ -561,6 +561,33 @@ fn validate_mcp_bbt_url(raw: &str) -> Result<&str, String> {
     Ok(raw)
 }
 
+/// Validates an MCP caller-supplied Zotero Connector port against the operator-configured port
+/// (`WORDX_ZOTERO_PORT`, `McpOptions::zotero_port`, or default `23119`) to prevent loopback SSRF.
+fn validate_mcp_zotero_port(
+    raw: Option<&Value>,
+    configured_port: Option<u16>,
+    param_name: &str,
+) -> Result<Option<u16>, String> {
+    let configured = configured_port.filter(|&p| p > 0);
+    let allowed_port = wordx_cite::resolve_zotero_port(configured);
+    match raw {
+        None | Some(Value::Null) => Ok(configured),
+        Some(val) => {
+            let p = val
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("invalid Zotero Connector port '{val}'"))?;
+            if p != allowed_port {
+                return Err(format!(
+                    "access denied: MCP {param_name} override ({p}) does not match configured Zotero Connector port ({allowed_port}); configure WORDX_ZOTERO_PORT on the server instead"
+                ));
+            }
+            Ok(Some(p))
+        }
+    }
+}
+
 /// Validates a CSL style reference (alias, Zotero style URI, or sandboxed `.csl` path)
 /// before any filesystem `.exists()` probe.
 fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, String> {
@@ -632,6 +659,7 @@ pub struct McpOptions {
     pub untrusted_fence: bool,
     pub no_overwrite: bool,
     pub default_author: Option<String>,
+    pub zotero_port: Option<u16>,
 }
 
 fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, String> {
@@ -694,6 +722,124 @@ fn tool_group(name: &str) -> &'static str {
     }
 }
 
+fn batch_op_tool_group(op: &BatchOp) -> &'static str {
+    match op {
+        BatchOp::CiteInject { .. }
+        | BatchOp::CiteEdit { .. }
+        | BatchOp::CiteBibInit { .. }
+        | BatchOp::CiteSyncPreview { .. }
+        | BatchOp::UnlinkCitations { .. } => "cite",
+        BatchOp::FigureInsert { .. }
+        | BatchOp::FigureReplace { .. }
+        | BatchOp::FigureRenumber { .. }
+        | BatchOp::FigureSync { .. }
+        | BatchOp::FigureReorder { .. }
+        | BatchOp::EqSync { .. }
+        | BatchOp::EqLink { .. }
+        | BatchOp::LinkAdd { .. } => "xref",
+        BatchOp::CommentsAdd { .. }
+        | BatchOp::CommentsResolve { .. }
+        | BatchOp::StripComments
+        | BatchOp::ReviewAccept { .. }
+        | BatchOp::ReviewReject { .. }
+        | BatchOp::AcceptAll { .. }
+        | BatchOp::FootnoteAdd { .. }
+        | BatchOp::FootnoteDelete { .. }
+        | BatchOp::Sanitize { .. } => "review",
+        BatchOp::FormatText { .. }
+        | BatchOp::FormatPara { .. }
+        | BatchOp::FormatPage { .. }
+        | BatchOp::FormatPreset { .. }
+        | BatchOp::FormatPageBreak { .. }
+        | BatchOp::FormatLandscape { .. }
+        | BatchOp::FormatPageNum { .. }
+        | BatchOp::FormatStyleSet { .. }
+        | BatchOp::FormatClear { .. }
+        | BatchOp::FormatToc { .. }
+        | BatchOp::HeaderFooterSet { .. } => "layout",
+        BatchOp::ReplaceText { .. }
+        | BatchOp::InsertAfter { .. }
+        | BatchOp::InsertBefore { .. }
+        | BatchOp::DeletePara { .. }
+        | BatchOp::TableSetCell { .. }
+        | BatchOp::TableAppendRow { .. }
+        | BatchOp::Checkbox { .. }
+        | BatchOp::TableSync { .. }
+        | BatchOp::TableReorder { .. }
+        | BatchOp::TableLink { .. }
+        | BatchOp::TableStyle { .. }
+        | BatchOp::TableInsertRow { .. }
+        | BatchOp::TableDeleteRow { .. }
+        | BatchOp::TableMerge { .. }
+        | BatchOp::TableSplit { .. }
+        | BatchOp::TableWidths { .. }
+        | BatchOp::TableProps { .. }
+        | BatchOp::ListAdd { .. }
+        | BatchOp::Split { .. }
+        | BatchOp::AppendMd { .. }
+        | BatchOp::MetaSet { .. } => "core",
+    }
+}
+
+fn batch_op_name(op: &BatchOp) -> &'static str {
+    match op {
+        BatchOp::ReplaceText { .. } => "replace_text",
+        BatchOp::InsertAfter { .. } => "insert_after",
+        BatchOp::InsertBefore { .. } => "insert_before",
+        BatchOp::DeletePara { .. } => "delete_para",
+        BatchOp::TableSetCell { .. } => "table_set_cell",
+        BatchOp::TableAppendRow { .. } => "table_append_row",
+        BatchOp::Checkbox { .. } => "checkbox",
+        BatchOp::AcceptAll { .. } => "accept_all",
+        BatchOp::StripComments => "strip_comments",
+        BatchOp::UnlinkCitations { .. } => "unlink_citations",
+        BatchOp::FormatText { .. } => "format_text",
+        BatchOp::FormatPara { .. } => "format_para",
+        BatchOp::FormatPage { .. } => "format_page",
+        BatchOp::FormatPreset { .. } => "format_preset",
+        BatchOp::CiteInject { .. } => "cite_inject",
+        BatchOp::FigureReplace { .. } => "figure_replace",
+        BatchOp::FigureInsert { .. } => "figure_insert",
+        BatchOp::FigureRenumber { .. } => "figure_renumber",
+        BatchOp::FigureSync { .. } => "figure_sync",
+        BatchOp::FigureReorder { .. } => "figure_reorder",
+        BatchOp::CommentsAdd { .. } => "comments_add",
+        BatchOp::CommentsResolve { .. } => "comments_resolve",
+        BatchOp::TableSync { .. } => "table_sync",
+        BatchOp::TableReorder { .. } => "table_reorder",
+        BatchOp::TableLink { .. } => "table_link",
+        BatchOp::TableStyle { .. } => "table_style",
+        BatchOp::TableInsertRow { .. } => "table_insert_row",
+        BatchOp::TableDeleteRow { .. } => "table_delete_row",
+        BatchOp::EqSync { .. } => "eq_sync",
+        BatchOp::EqLink { .. } => "eq_link",
+        BatchOp::ReviewAccept { .. } => "review_accept",
+        BatchOp::ReviewReject { .. } => "review_reject",
+        BatchOp::FootnoteAdd { .. } => "footnote_add",
+        BatchOp::FootnoteDelete { .. } => "footnote_delete",
+        BatchOp::LinkAdd { .. } => "link_add",
+        BatchOp::Sanitize { .. } => "sanitize",
+        BatchOp::CiteBibInit { .. } => "cite_bib_init",
+        BatchOp::CiteEdit { .. } => "cite_edit",
+        BatchOp::CiteSyncPreview { .. } => "cite_sync_preview",
+        BatchOp::FormatPageBreak { .. } => "format_page_break",
+        BatchOp::FormatLandscape { .. } => "format_landscape",
+        BatchOp::FormatPageNum { .. } => "format_page_num",
+        BatchOp::FormatStyleSet { .. } => "format_style_set",
+        BatchOp::FormatClear { .. } => "format_clear",
+        BatchOp::FormatToc { .. } => "format_toc",
+        BatchOp::TableMerge { .. } => "table_merge",
+        BatchOp::TableSplit { .. } => "table_split",
+        BatchOp::TableWidths { .. } => "table_widths",
+        BatchOp::TableProps { .. } => "table_props",
+        BatchOp::ListAdd { .. } => "list_add",
+        BatchOp::Split { .. } => "split",
+        BatchOp::AppendMd { .. } => "append_md",
+        BatchOp::MetaSet { .. } => "meta_set",
+        BatchOp::HeaderFooterSet { .. } => "header_footer_set",
+    }
+}
+
 fn strip_json_nulls(val: Value) -> Value {
     match val {
         Value::Object(mut map) => {
@@ -740,6 +886,7 @@ pub fn cmd_mcp(
         untrusted_fence,
         no_overwrite,
         default_author: default_author.clone(),
+        zotero_port: None,
     };
     let _ = parse_allowed_toolsets(&opts.toolsets)?;
     let sandbox = McpSandbox::new_split(allow_dirs, allow_read_dirs, allow_write_dirs, read_only)?;
@@ -869,6 +1016,9 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         | "wordx_comments_list"
         | "wordx_table_read"
         | "wordx_cite_audit"
+        | "wordx_cite_list"
+        | "wordx_cite_search"
+        | "wordx_cite_db_info"
         | "wordx_stats"
         | "wordx_figure_list"
         | "wordx_format_inspect"
@@ -879,7 +1029,6 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_math_render" => {
             opt_str(args, "action") == Some("list") || opt_bool(args, "dry_run", false)
         }
-        "wordx_cite_list" => opt_str(args, "file").is_some(),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
             opt_str(args, "action") == Some("list")
         }
@@ -888,7 +1037,10 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_link" => matches!(opt_str(args, "action"), Some("list" | "check")),
         "wordx_cite_edit" => opt_bool(args, "dry_run", false),
         "wordx_cite_sync_preview" => {
-            opt_str(args, "action") == Some("prefs_get") || opt_bool(args, "dry_run", false)
+            matches!(
+                opt_str(args, "action"),
+                Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
+            ) || opt_bool(args, "dry_run", false)
         }
         "wordx_format_apply" => {
             let fmt_target = opt_str(args, "target").or_else(|| opt_str(args, "action"));
@@ -2152,6 +2304,8 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                         session_cfg,
                         opts.no_overwrite,
                         default_author.as_deref(),
+                        opts.zotero_port,
+                        allowed_toolsets.as_ref(),
                         &mut doc_cache,
                         &mut recorded_hashes,
                     );
@@ -2951,6 +3105,8 @@ fn dispatch_tool(
         cfg,
         false,
         None,
+        None,
+        None,
         doc_cache,
         &mut ignored,
     )
@@ -2964,6 +3120,8 @@ fn dispatch_tool_with_opts(
     cfg: &WordxConfig,
     no_overwrite: bool,
     default_author: Option<&str>,
+    allowed_zotero_port: Option<u16>,
+    allowed_toolsets: Option<&BTreeSet<String>>,
     doc_cache: &mut McpDocCache,
     write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
@@ -6534,6 +6692,18 @@ fn dispatch_tool_with_opts(
             let mut ops: Vec<BatchOp> = serde_json::from_value(ops_val)
                 .map_err(|e| format!("invalid 'ops' batch array: {e}"))?;
 
+            if let Some(allowed) = allowed_toolsets {
+                for op in &ops {
+                    let group = batch_op_tool_group(op);
+                    if !allowed.contains(group) {
+                        return Err(format!(
+                            "batch op '{}' requires toolset '{group}', which is disabled by active --toolset filter",
+                            batch_op_name(op),
+                        ));
+                    }
+                }
+            }
+
             // Validate nested read paths inside batch ops against the MCP sandbox.
             for op in &mut ops {
                 match op {
@@ -6679,16 +6849,11 @@ fn dispatch_tool_with_opts(
                 }
                 "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg, write_hashes),
                 "sync_fields" => {
-                    let port = match args.get("zotero_port").and_then(Value::as_u64) {
-                        Some(n) => {
-                            let p = u16::try_from(n)
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
-                            Some(p)
-                        }
-                        None => None,
-                    };
+                    let port = validate_mcp_zotero_port(
+                        args.get("zotero_port"),
+                        allowed_zotero_port,
+                        "zotero_port",
+                    )?;
                     let cite_style = opt_str(args, "cite_style")
                         .map(|s| validate_mcp_style_ref(s, sandbox))
                         .transpose()?;
@@ -8044,16 +8209,8 @@ fn dispatch_tool_with_opts(
                         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                         None => None,
                     };
-                    let port = match args.get("port").and_then(Value::as_u64) {
-                        Some(n) => {
-                            let p = u16::try_from(n)
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
-                            Some(p)
-                        }
-                        None => None,
-                    };
+                    let port =
+                        validate_mcp_zotero_port(args.get("port"), allowed_zotero_port, "port")?;
                     let skip_duplicates = opt_bool(args, "skip_duplicates", true);
                     let split_cjk_names = opt_bool(args, "split_cjk_names", false);
                     let auto_language = opt_bool(args, "auto_language", false);
@@ -13144,20 +13301,26 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 3);
 
-        // 1: filtered search with omitted query + array type
+        // 1: filtered search with omitted query + array type (fenced under untrusted_fence)
         assert_eq!(resps[0]["result"]["isError"], false);
-        let r1: Value =
-            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
+        let r1_text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        let r1_inner = r1_text
+            .strip_prefix("<untrusted_docx_content>\n")
+            .and_then(|s| s.strip_suffix("\n</untrusted_docx_content>"))
+            .unwrap_or_else(|| panic!("expected fenced wordx_cite_search output: {r1_text}"));
+        let r1: Value = serde_json::from_str(r1_inner).unwrap();
         let hits = r1["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["key"], "beta2023");
 
-        // 2: wordx_cite_list in library mode (not fenced as untrusted docx)
+        // 2: wordx_cite_list in library mode (fenced under untrusted_fence)
         assert_eq!(resps[1]["result"]["isError"], false);
         let r2_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(!r2_text.contains("<untrusted_docx_content>"));
-        let r2: Value = serde_json::from_str(r2_text).unwrap();
+        let r2_inner = r2_text
+            .strip_prefix("<untrusted_docx_content>\n")
+            .and_then(|s| s.strip_suffix("\n</untrusted_docx_content>"))
+            .unwrap_or_else(|| panic!("expected fenced wordx_cite_list output: {r2_text}"));
+        let r2: Value = serde_json::from_str(r2_inner).unwrap();
         let items = r2["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["key"], "alpha2024");
@@ -16269,7 +16432,14 @@ mod tests {
 
         let sandbox_ro = McpSandbox::new(&[dir.clone()], true).unwrap();
         let sandbox_rw = McpSandbox::new(&[dir.clone()], false).unwrap();
-        let opts = McpOptions::default();
+        let opts = McpOptions {
+            zotero_port: Some(live_port),
+            ..McpOptions::default()
+        };
+        let dead_opts = McpOptions {
+            zotero_port: Some(dead_port),
+            ..McpOptions::default()
+        };
         let cfg = WordxConfig::default();
 
         // 1. Read-only mode blocks live import without dry_run=true, allows dry_run=true
@@ -16312,62 +16482,66 @@ mod tests {
         assert_eq!(dry_rep["skipped_count"], 1);
 
         // 2. Read-write mode executes live mock Connector import and reports offline error cleanly
-        let rw_reqs = format!(
-            "{}\n{}\n",
-            json!({
-                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {
-                    "name": "wordx_cite_sync_preview",
-                    "arguments": {
-                        "action": "import",
-                        "files": [&bib_s],
-                        "collection": "Inbox",
-                        "tags": ["benchmark"],
-                        "port": live_port
-                    }
+        let live_req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "wordx_cite_sync_preview",
+                "arguments": {
+                    "action": "import",
+                    "files": [&bib_s],
+                    "collection": "Inbox",
+                    "tags": ["benchmark"],
+                    "port": live_port
                 }
-            }),
-            json!({
-                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": {
-                    "name": "wordx_cite_sync_preview",
-                    "arguments": {
-                        "action": "import",
-                        "files": [&bib_s],
-                        "port": dead_port
-                    }
-                }
-            }),
-        );
-        let mut rw_out = Vec::new();
+            }
+        })
+        .to_string();
+        let mut live_out = Vec::new();
         run_mcp_server_with_opts(
-            Cursor::new(rw_reqs.as_bytes()),
-            &mut rw_out,
+            Cursor::new(live_req.as_bytes()),
+            &mut live_out,
             &sandbox_rw,
             &opts,
+            &cfg,
+        )
+        .unwrap();
+        let dead_req = json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "wordx_cite_sync_preview",
+                "arguments": {
+                    "action": "import",
+                    "files": [&bib_s],
+                    "port": dead_port
+                }
+            }
+        })
+        .to_string();
+        let mut dead_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(dead_req.as_bytes()),
+            &mut dead_out,
+            &sandbox_rw,
+            &dead_opts,
             &cfg,
         )
         .unwrap();
         srv_handle.join().unwrap();
         dead_handle.join().unwrap();
 
-        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
-        let live_rep: Value = serde_json::from_str(
-            rw_resps[0]["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
+        let live_resp: Value =
+            serde_json::from_str(String::from_utf8(live_out).unwrap().trim()).unwrap();
+        let dead_resp: Value =
+            serde_json::from_str(String::from_utf8(dead_out).unwrap().trim()).unwrap();
+        assert_eq!(live_resp["result"]["isError"], false, "{live_resp}");
+        let live_rep: Value =
+            serde_json::from_str(live_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(live_rep["dry_run"], false);
         assert_eq!(live_rep["imported_count"], 1);
         assert_eq!(live_rep["skipped_count"], 1);
         assert_eq!(live_rep["session_ids"].as_array().unwrap().len(), 1);
-        assert_eq!(rw_resps[1]["result"]["isError"], true);
+        assert_eq!(dead_resp["result"]["isError"], true);
     }
 
     #[test]
@@ -17252,11 +17426,15 @@ mod tests {
             }),
         );
         let mut rw_out = Vec::new();
+        let rw_opts = McpOptions {
+            zotero_port: Some(zot_port),
+            ..McpOptions::default()
+        };
         run_mcp_server_with_opts(
             Cursor::new(rw_reqs.as_bytes()),
             &mut rw_out,
             &rw_sandbox,
-            &McpOptions::default(),
+            &rw_opts,
             &cfg,
         )
         .unwrap();
@@ -21165,6 +21343,158 @@ mod tests {
     }
 
     #[test]
+    fn mcp_zotero_port_guard_blocks_override_without_connecting() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        // Direct unit checks on validate_mcp_zotero_port.
+        assert_eq!(validate_mcp_zotero_port(None, None, "port").unwrap(), None);
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&Value::Null), None, "port").unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_mcp_zotero_port(None, Some(41234), "port").unwrap(),
+            Some(41234)
+        );
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&json!(41234)), Some(41234), "port").unwrap(),
+            Some(41234)
+        );
+        let configured_default = wordx_cite::resolve_zotero_port(None);
+        assert_eq!(
+            validate_mcp_zotero_port(Some(&json!(configured_default)), None, "zotero_port")
+                .unwrap(),
+            Some(configured_default)
+        );
+
+        let mismatch_err =
+            validate_mcp_zotero_port(Some(&json!(41235)), Some(41234), "port").unwrap_err();
+        assert_eq!(classify_mcp_error(&mismatch_err), McpErrorCode::PathDenied);
+        assert!(validate_mcp_zotero_port(Some(&json!(0)), Some(41234), "port").is_err());
+        assert!(validate_mcp_zotero_port(Some(&json!(70000)), Some(41234), "port").is_err());
+
+        // Ephemeral loopback listener that would leak a marker if contacted.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let canary_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let body = "LOCAL_SERVICE_BANNER_MARKER";
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_zotero_port_guard");
+        let dir = _dir_guard.path().to_path_buf();
+        let bib_path = dir.join("ref.bib");
+        std::fs::write(
+            &bib_path,
+            "@article{Canary2026,\n  author = {Tester, Alpha},\n  title = {Canary Reference},\n  year = {2026}\n}\n",
+        )
+        .unwrap();
+        let doc_path = dir.join("paper.docx");
+        create_doc_with_para(&doc_path, "Paper", "Claim one");
+
+        let bib_s = bib_path.display().to_string();
+        let doc_s = doc_path.display().to_string();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        // Configure an allowed port distinct from canary_port.
+        let allowed_port = if canary_port == 23119 { 23120 } else { 23119 };
+        let opts = McpOptions {
+            zotero_port: Some(allowed_port),
+            ..McpOptions::default()
+        };
+
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "import",
+                        "files": [&bib_s],
+                        "port": canary_port,
+                        "skip_duplicates": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "sync_fields",
+                        "zotero_refresh": true,
+                        "zotero_port": canary_port
+                    }
+                }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains("LOCAL_SERVICE_BANNER_MARKER"),
+            "response must not contain canary banner: {out_str}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "ephemeral loopback listener must receive zero connections"
+        );
+        let resps: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], true, "{resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{resp}"
+            );
+        }
+    }
+
+    #[test]
     fn mcp_style_ref_symlinks_and_cache_invalidation() {
         assert_eq!(tool_definitions().len(), 50);
 
@@ -23287,5 +23617,262 @@ mod tests {
             indexes, 1,
             "part='all' after read must reuse cached DocumentIndex"
         );
+    }
+
+    #[test]
+    fn batch_op_tool_group_maps_representative_variants() {
+        let cases: &[(&str, &str, Value)] = &[
+            (
+                "core",
+                "replace_text",
+                json!({ "op": "replace_text", "old": "a", "new": "b" }),
+            ),
+            (
+                "cite",
+                "unlink_citations",
+                json!({ "op": "unlink_citations" }),
+            ),
+            ("cite", "cite_bib_init", json!({ "op": "cite_bib_init" })),
+            (
+                "xref",
+                "link_add",
+                json!({ "op": "link_add", "target_text": "WordX", "url": "https://example.com" }),
+            ),
+            ("xref", "eq_sync", json!({ "op": "eq_sync" })),
+            (
+                "review",
+                "comments_add",
+                json!({ "op": "comments_add", "text": "note" }),
+            ),
+            ("review", "sanitize", json!({ "op": "sanitize" })),
+            (
+                "layout",
+                "format_text",
+                json!({ "op": "format_text", "all": true, "bold": true }),
+            ),
+            (
+                "layout",
+                "header_footer_set",
+                json!({ "op": "header_footer_set", "slot": "header", "text": "Draft" }),
+            ),
+        ];
+
+        for (expected_group, expected_name, raw) in cases {
+            let op: BatchOp = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(batch_op_tool_group(&op), *expected_group);
+            assert_eq!(batch_op_name(&op), *expected_name);
+        }
+
+        assert_eq!(
+            classify_mcp_error(
+                "batch op 'comments_add' requires toolset 'review', which is disabled by active --toolset filter"
+            ),
+            McpErrorCode::ToolsetDisabled
+        );
+    }
+
+    #[test]
+    fn mcp_batch_enforces_per_operation_toolset_filter() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_batch_toolset");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("batch_toolset.docx");
+        create_doc_with_para(&doc_path, "Title", "Hello WordX batch world");
+        let original_bytes = fs::read(&doc_path).unwrap();
+        let doc_s = doc_path.display().to_string();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. Under --toolset core, any batch containing cite, xref, review, or layout ops
+        //    must be rejected atomically with TOOLSET_DISABLED without mutating the file.
+        let core_opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            ..McpOptions::default()
+        };
+        let blocked_batches = [
+            (
+                1,
+                "cite",
+                json!([
+                    { "op": "replace_text", "para": "p1", "old": "Hello", "new": "Mutated" },
+                    { "op": "unlink_citations" }
+                ]),
+            ),
+            (
+                2,
+                "xref",
+                json!([
+                    { "op": "replace_text", "para": "p1", "old": "Hello", "new": "Mutated" },
+                    { "op": "link_add", "para": "p1", "target_text": "WordX", "url": "https://example.com" }
+                ]),
+            ),
+            (
+                3,
+                "review",
+                json!([
+                    { "op": "replace_text", "para": "p1", "old": "Hello", "new": "Mutated" },
+                    { "op": "comments_add", "para": "p1", "text": "Blocked comment" }
+                ]),
+            ),
+            (
+                4,
+                "layout",
+                json!([
+                    { "op": "replace_text", "para": "p1", "old": "Hello", "new": "Mutated" },
+                    { "op": "format_text", "para": "p1", "bold": true }
+                ]),
+            ),
+        ];
+
+        let mut reqs = String::new();
+        for (id, _, ops) in &blocked_batches {
+            reqs.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "wordx_batch",
+                        "arguments": { "file": &doc_s, "ops": ops, "no_backup": true }
+                    }
+                })
+            ));
+        }
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &core_opts,
+            &cfg,
+        )
+        .unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), blocked_batches.len());
+        for (line, (_, expected_group, _)) in lines.iter().zip(blocked_batches.iter()) {
+            let resp: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(resp["result"]["isError"], true, "resp={resp}");
+            let err_payload: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(err_payload["code"], "TOOLSET_DISABLED");
+            assert!(
+                err_payload["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("toolset '{expected_group}'")),
+                "expected message to mention toolset '{expected_group}', got: {err_payload}"
+            );
+        }
+        assert_eq!(
+            fs::read(&doc_path).unwrap(),
+            original_bytes,
+            "rejected batches must leave the target docx untouched"
+        );
+
+        // 2. Under --toolset core,review, a batch with replace_text + comments_add succeeds,
+        //    while a batch containing link_add (xref) is still rejected.
+        let core_review_opts = McpOptions {
+            toolsets: vec!["core".to_string(), "review".to_string()],
+            ..McpOptions::default()
+        };
+        let reqs_cr = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &doc_s,
+                        "no_backup": true,
+                        "ops": [
+                            { "op": "replace_text", "para": "p1", "old": "Hello", "new": "Scoped" },
+                            { "op": "comments_add", "para": "p1", "text": "Allowed review note" }
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &doc_s,
+                        "no_backup": true,
+                        "ops": [
+                            { "op": "link_add", "para": "p1", "target_text": "WordX", "url": "https://example.com" }
+                        ]
+                    }
+                }
+            }),
+        );
+        let mut out_cr = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs_cr.as_bytes()),
+            &mut out_cr,
+            &sandbox,
+            &core_review_opts,
+            &cfg,
+        )
+        .unwrap();
+        let out_cr_str = String::from_utf8(out_cr).unwrap();
+        let cr_lines: Vec<&str> = out_cr_str.lines().collect();
+        assert_eq!(cr_lines.len(), 2);
+
+        let ok_resp: Value = serde_json::from_str(cr_lines[0]).unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false, "resp={ok_resp}");
+        let ok_payload: Value =
+            serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ok_payload["ops_executed"], 2);
+
+        let denied_resp: Value = serde_json::from_str(cr_lines[1]).unwrap();
+        assert_eq!(denied_resp["result"]["isError"], true, "resp={denied_resp}");
+        let denied_payload: Value = serde_json::from_str(
+            denied_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(denied_payload["code"], "TOOLSET_DISABLED");
+
+        // 3. With no --toolset restriction (all enabled), xref ops succeed in wordx_batch.
+        let all_opts = McpOptions::default();
+        let req_all = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &doc_s,
+                        "no_backup": true,
+                        "ops": [
+                            { "op": "link_add", "para": "p1", "target_text": "WordX", "url": "https://example.com" }
+                        ]
+                    }
+                }
+            })
+        );
+        let mut out_all = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req_all.as_bytes()),
+            &mut out_all,
+            &sandbox,
+            &all_opts,
+            &cfg,
+        )
+        .unwrap();
+        let all_resp: Value =
+            serde_json::from_str(String::from_utf8(out_all).unwrap().trim()).unwrap();
+        assert_eq!(all_resp["result"]["isError"], false, "resp={all_resp}");
     }
 }
