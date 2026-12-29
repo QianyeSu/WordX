@@ -119,7 +119,22 @@
       'foot.arch': 'ARCHITECTURE',
       'foot.skill': 'SKILL',
       'foot.issues': 'ISSUES',
-      'foot.top': 'TOP ↑'
+      'foot.top': 'TOP ↑',
+      'a11y.themeToggle': 'Toggle color theme',
+      'a11y.stagePauseBtn': 'Pause live preview auto-cycling',
+      'a11y.copyCode': 'Copy reference workflow commands',
+      'a11y.copyInstall': 'Copy npm install command',
+      'a11y.copyAlt': 'Copy Homebrew, Cargo, and MCP commands',
+      'a11y.copied': 'Copied to clipboard.',
+      'a11y.copiedCode': 'Reference workflow commands copied to clipboard.',
+      'a11y.copiedInstall': 'npm install command copied to clipboard.',
+      'a11y.copiedAlt': 'Homebrew, Cargo, and MCP commands copied to clipboard.',
+      'a11y.themeDark': 'Dark color theme enabled.',
+      'a11y.themeLight': 'Light color theme enabled.',
+      'a11y.langEn': 'Language switched to English.',
+      'a11y.langZh': 'Language switched to Chinese.',
+      'a11y.stagePaused': 'Live preview auto-cycling paused.',
+      'a11y.stageResumed': 'Live preview auto-cycling resumed.'
     },
     zh: {
       'nav.wordx': 'WORDX',
@@ -222,7 +237,22 @@
       'foot.arch': '架构说明',
       'foot.skill': 'SKILL',
       'foot.issues': '问题反馈',
-      'foot.top': '顶部 ↑'
+      'foot.top': '顶部 ↑',
+      'a11y.themeToggle': '切换深浅色主题',
+      'a11y.stagePauseBtn': '暂停实时预览自动轮播',
+      'a11y.copyCode': '复制参考工作流命令',
+      'a11y.copyInstall': '复制 npm 安装命令',
+      'a11y.copyAlt': '复制 Homebrew、Cargo 与 MCP 命令',
+      'a11y.copied': '已复制到剪贴板。',
+      'a11y.copiedCode': '参考工作流命令已复制到剪贴板。',
+      'a11y.copiedInstall': 'npm 安装命令已复制到剪贴板。',
+      'a11y.copiedAlt': 'Homebrew、Cargo 与 MCP 命令已复制到剪贴板。',
+      'a11y.themeDark': '已切换为深色主题。',
+      'a11y.themeLight': '已切换为浅色主题。',
+      'a11y.langEn': '页面语言已切换为英文。',
+      'a11y.langZh': '页面语言已切换为中文。',
+      'a11y.stagePaused': '实时预览自动轮播已暂停。',
+      'a11y.stageResumed': '实时预览自动轮播已恢复。'
     }
   };
 
@@ -264,6 +294,7 @@
         cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "rate $\\alpha_k$ (*p* < 0.01)" --track',
         out: '✓ PatchSet applied (1 span, root byte-identical)\n✓ Cambria Math <m:oMath> outside <w:ins> · 0 OMML002 false positives',
         previewTitle: 'document.xml · Track Changes + OMML',
+        previewLang: 'en',
         previewHtml: '<p>The numerical iteration exhibits <span class="w-del">weak trend</span> <span class="w-ins">rate <span class="w-math">α<sub>k</sub></span> (<em>p</em> &lt; 0.01)</span> across 200–500 K.</p>',
         previewNote: 'w14:paraId=1A2B3C4D · lowercase italic p · native Cambria Math OMML'
       },
@@ -271,6 +302,7 @@
         cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "rate $\\alpha_k$ (*p* < 0.01)" --track',
         out: '✓ PatchSet 已原子写入（1 处字节切片，根节点完全一致）\n✓ Cambria Math <m:oMath> 避开 <w:ins> 嵌套 · 零 OMML002 误报',
         previewTitle: 'document.xml · 修订模式 + 原生 OMML',
+        previewLang: 'en',
         previewHtml: '<p>The numerical iteration exhibits <span class="w-del">weak trend</span> <span class="w-ins">rate <span class="w-math">α<sub>k</sub></span> (<em>p</em> &lt; 0.01)</span> across 200–500 K.</p>',
         previewNote: 'w14:paraId=1A2B3C4D · 小写斜体 p 值 · 原生 Cambria Math 公式'
       }
@@ -280,6 +312,7 @@
         cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" --keys ABCD1234 --style nature\n$ wordx cite audit paper.docx --check-db-uri-drift --json',
         out: '✓ zotero.sqlite opened read-only (mode=ro)\n✓ ADDIN ZOTERO_ITEM CSL_CITATION verified · 0 drifted URIs',
         previewTitle: 'Zotero CSL Field · Offline Audit & Sync',
+        previewLang: 'en',
         previewHtml: '<p>Adaptive solver convergence scales with step size<span class="w-field">[1]</span> across trials.</p>',
         previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · cite sync-itemdata ready'
       },
@@ -287,6 +320,7 @@
         cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" --keys ABCD1234 --style nature\n$ wordx cite audit paper.docx --check-db-uri-drift --json',
         out: '✓ zotero.sqlite 只读打开成功（mode=ro）\n✓ ADDIN ZOTERO_ITEM CSL 活域与本地库 URI 一致性校验通过',
         previewTitle: 'Zotero CSL 活域 · 离线注入与审计',
+        previewLang: 'en',
         previewHtml: '<p>Adaptive solver convergence scales with step size<span class="w-field">[1]</span> across trials.</p>',
         previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · 支持 sync-itemdata 离线同步'
       }
@@ -296,6 +330,7 @@
         cmd: '$ wordx figure sync thesis.docx \\\n  --numbering chapter --chapter 1 --track',
         out: '✓ 4 captions upgraded to SEQ fields + _RefWordxFig* bookmarks\n✓ 6 prose mentions linked via REF \\h · quiet-open cache synced',
         previewTitle: 'Chinese Thesis · Chapter Cross-Ref',
+        previewLang: 'zh-CN',
         previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，实验样本处理流程在高温条件下显著优化（见式 <span class="w-field">(1-1)</span>）。</p>',
         previewNote: '图 1-2  高温条件下实验样本收敛曲线 · Word SEQ / REF 域原生联动'
       },
@@ -303,6 +338,7 @@
         cmd: '$ wordx figure sync thesis.docx \\\n  --numbering chapter --chapter 1 --track',
         out: '✓ 4 处图题已升级为 SEQ 域 + _RefWordxFig* 书签\n✓ 6 处正文引用已绑定 REF \\h 超链接 · 静默缓存已同步',
         previewTitle: '中文论文 · 分章图号自动交叉引用',
+        previewLang: 'zh-CN',
         previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，实验样本处理流程在高温条件下显著优化（见式 <span class="w-field">(1-1)</span>）。</p>',
         previewNote: '图 1-2  高温条件下实验样本收敛曲线 · 原生 SEQ / REF 域自动更新'
       }
@@ -312,6 +348,7 @@
         cmd: '$ wordx mcp --allow-read-dir ./refs --allow-write-dir ./out \\\n  --author "Dr. Chen" --toolset core,cite --untrusted-fence',
         out: '→ 22/50 tools exposed · read/write roots isolated · session author set\n→ wordx_read supports part: "all" · C0/C1 & Bidi escaped',
         previewTitle: 'MCP JSON-RPC 2.0 · Split-Root Sandbox',
+        previewLang: 'en',
         previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[body:p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · read-only ./refs · writable ./out'
       },
@@ -319,6 +356,7 @@
         cmd: '$ wordx mcp --allow-read-dir ./refs --allow-write-dir ./out \\\n  --author "Dr. Chen" --toolset core,cite --untrusted-fence',
         out: '→ 按需开放 22/50 个工具 · 读写根目录隔离 · 已锁定会话作者\n→ wordx_read 支持 part: "all" · 输出经 C0/C1 与 Bidi 安全转义',
         previewTitle: 'MCP JSON-RPC 2.0 · 双根沙箱安全返回',
+        previewLang: 'en',
         previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[body:p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · 只读 ./refs · 可写 ./out'
       }
@@ -417,12 +455,112 @@
     tab: 'cli',
     stageIdx: 0,
     stagePaused: false,
+    stageHoverPaused: false,
+    stageFocusPaused: false,
+    stageManualPaused: false,
     stageTimer: null,
     activeSectionIdx: 0
   };
 
+  var statusRaf = 0;
+  var stageTablist = null;
+  var codeTablist = null;
+
   var desktopMQ = window.matchMedia ? window.matchMedia('(min-width: 1024px)') : null;
   var isDraggingRuler = false;
+
+  /* ========================================================================
+     Shared ARIA Widget Helpers & Centralized Live-Region Announcer
+     ======================================================================== */
+
+  function announceStatus(message) {
+    var el = document.getElementById('a11y-status');
+    if (!el || !message) {
+      return;
+    }
+    if (statusRaf && window.cancelAnimationFrame) {
+      window.cancelAnimationFrame(statusRaf);
+      statusRaf = 0;
+    }
+    el.textContent = '';
+    if (window.requestAnimationFrame) {
+      statusRaf = window.requestAnimationFrame(function () {
+        statusRaf = 0;
+        el.textContent = message;
+      });
+    } else {
+      window.setTimeout(function () {
+        el.textContent = message;
+      }, 16);
+    }
+  }
+
+  function syncToggleState(btn, pressed, label) {
+    if (!btn) {
+      return;
+    }
+    btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+    if (label) {
+      btn.setAttribute('aria-label', label);
+    }
+  }
+
+  function initTablist(options) {
+    var tabs = options.tabs;
+    var panel = options.panel;
+    var onSelect = options.onSelect;
+    if (!tabs || !tabs.length || !panel) {
+      return null;
+    }
+
+    panel.setAttribute('role', 'tabpanel');
+
+    function sync(activeIdx) {
+      var clamped = activeIdx >= 0 && activeIdx < tabs.length ? activeIdx : 0;
+      for (var i = 0; i < tabs.length; i++) {
+        var active = i === clamped;
+        tabs[i].classList.toggle('is-active', active);
+        tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
+        tabs[i].setAttribute('tabindex', active ? '0' : '-1');
+        if (panel.id && !tabs[i].getAttribute('aria-controls')) {
+          tabs[i].setAttribute('aria-controls', panel.id);
+        }
+      }
+      if (tabs[clamped].id) {
+        panel.setAttribute('aria-labelledby', tabs[clamped].id);
+      }
+    }
+
+    for (var i = 0; i < tabs.length; i++) {
+      (function (btn, idx) {
+        if (panel.id && !btn.getAttribute('aria-controls')) {
+          btn.setAttribute('aria-controls', panel.id);
+        }
+        btn.addEventListener('click', function () {
+          onSelect(btn, idx, { fromKeyboard: false });
+        });
+        btn.addEventListener('keydown', function (ev) {
+          var nextIdx = -1;
+          if (ev.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % tabs.length;
+          } else if (ev.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          } else if (ev.key === 'Home') {
+            nextIdx = 0;
+          } else if (ev.key === 'End') {
+            nextIdx = tabs.length - 1;
+          }
+          if (nextIdx !== -1) {
+            ev.preventDefault();
+            tabs[nextIdx].focus();
+            onSelect(tabs[nextIdx], nextIdx, { fromKeyboard: true });
+          }
+        });
+      })(tabs[i], i);
+    }
+
+    return { sync: sync };
+  }
 
   function escapeHtml(str) {
     return str
@@ -541,7 +679,7 @@
     return 'en';
   }
 
-  function applyTheme(theme) {
+  function applyTheme(theme, announce) {
     state.theme = theme === 'dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', state.theme);
     try {
@@ -575,6 +713,14 @@
     if (icon) {
       icon.textContent = isDark ? '☀' : '◐';
     }
+
+    var themeBtn = document.getElementById('theme-toggle');
+    var dict = I18N[state.lang] || I18N.en;
+    syncToggleState(themeBtn, isDark, dict['a11y.themeToggle']);
+
+    if (announce) {
+      announceStatus(dict[isDark ? 'a11y.themeDark' : 'a11y.themeLight']);
+    }
   }
 
   /* ========================================================================
@@ -590,6 +736,11 @@
       return;
     }
 
+    var docLang = document.documentElement.lang || (state.lang === 'zh' ? 'zh-CN' : 'en');
+    var previewLangAttr = (data.previewLang && data.previewLang !== docLang)
+      ? ' lang="' + escapeHtml(data.previewLang) + '"'
+      : '';
+
     split.innerHTML =
       '<div class="stage-pane stage-pane--term stage-animate">' +
         '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.2.0</span></div>' +
@@ -598,17 +749,25 @@
       '</div>' +
       '<div class="stage-pane stage-animate">' +
         '<div class="stage-pane-label"><span>WORD CANVAS</span><span>' + escapeHtml(data.previewTitle) + '</span></div>' +
-        '<div class="stage-word-sheet">' +
+        '<div class="stage-word-sheet"' + previewLangAttr + '>' +
           data.previewHtml +
           '<div class="w-note">' + escapeHtml(data.previewNote) + '</div>' +
         '</div>' +
       '</div>';
 
-    var buttons = document.querySelectorAll('.stage-preset-btn');
-    for (var i = 0; i < buttons.length; i++) {
-      var active = buttons[i].getAttribute('data-stage') === key;
-      buttons[i].classList.toggle('is-active', active);
-      buttons[i].setAttribute('aria-selected', active ? 'true' : 'false');
+    if (stageTablist) {
+      stageTablist.sync(idx);
+    } else {
+      var buttons = document.querySelectorAll('.stage-preset-btn');
+      for (var i = 0; i < buttons.length; i++) {
+        var active = buttons[i].getAttribute('data-stage') === key;
+        buttons[i].classList.toggle('is-active', active);
+        buttons[i].setAttribute('aria-selected', active ? 'true' : 'false');
+        buttons[i].setAttribute('tabindex', active ? '0' : '-1');
+        if (active && buttons[i].id) {
+          split.setAttribute('aria-labelledby', buttons[i].id);
+        }
+      }
     }
 
     if (restartProgress) {
@@ -648,15 +807,18 @@
     }, 6500);
   }
 
-  function setStagePaused(paused) {
+  function setStagePaused(paused, announce) {
+    var prevPaused = state.stagePaused;
     state.stagePaused = paused;
     var bar = document.getElementById('stage-progress');
     var status = document.getElementById('stage-status');
+    var dict = I18N[state.lang] || I18N.en;
     if (bar) {
       bar.classList.toggle('is-paused', paused);
     }
     if (status) {
-      status.textContent = I18N[state.lang][paused ? 'stage.paused' : 'stage.auto'];
+      status.textContent = dict[paused ? 'stage.paused' : 'stage.auto'];
+      syncToggleState(status, state.stageManualPaused, dict['a11y.stagePauseBtn']);
     }
     if (paused) {
       stopStageCycle();
@@ -664,6 +826,14 @@
       resetProgressBar();
       startStageCycle();
     }
+    if (announce && prevPaused !== paused) {
+      announceStatus(dict[paused ? 'a11y.stagePaused' : 'a11y.stageResumed']);
+    }
+  }
+
+  function syncStagePauseFromSignals() {
+    var effectivePaused = state.stageManualPaused || state.stageHoverPaused || state.stageFocusPaused;
+    setStagePaused(effectivePaused, false);
   }
 
   function renderMarquee() {
@@ -693,10 +863,27 @@
     state.tab = tabName;
 
     var tabs = document.querySelectorAll('.code-tab');
+    var activeIdx = 0;
     for (var i = 0; i < tabs.length; i++) {
-      var active = tabs[i].getAttribute('data-tab') === tabName;
-      tabs[i].classList.toggle('is-active', active);
-      tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
+      if (tabs[i].getAttribute('data-tab') === tabName) {
+        activeIdx = i;
+        break;
+      }
+    }
+
+    if (codeTablist) {
+      codeTablist.sync(activeIdx);
+    } else {
+      var codePanel = document.getElementById('code-panel');
+      for (var j = 0; j < tabs.length; j++) {
+        var active = j === activeIdx;
+        tabs[j].classList.toggle('is-active', active);
+        tabs[j].setAttribute('aria-selected', active ? 'true' : 'false');
+        tabs[j].setAttribute('tabindex', active ? '0' : '-1');
+        if (active && codePanel && tabs[j].id) {
+          codePanel.setAttribute('aria-labelledby', tabs[j].id);
+        }
+      }
     }
 
     var snippet = CODE_SNIPPETS[tabName];
@@ -710,7 +897,7 @@
     }
   }
 
-  function applyLanguage(lang) {
+  function applyLanguage(lang, announce) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
     try {
@@ -726,16 +913,30 @@
       }
     }
 
+    var ariaNodes = document.querySelectorAll('[data-i18n-aria-label]');
+    for (var a = 0; a < ariaNodes.length; a++) {
+      var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria-label');
+      if (dict[ariaKey] !== undefined) {
+        ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+      }
+    }
+
     var status = document.getElementById('stage-status');
     if (status) {
       status.textContent = dict[state.stagePaused ? 'stage.paused' : 'stage.auto'];
+      syncToggleState(status, state.stageManualPaused, dict['a11y.stagePauseBtn']);
     }
+
+    var themeBtn = document.getElementById('theme-toggle');
+    syncToggleState(themeBtn, state.theme === 'dark', dict['a11y.themeToggle']);
 
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
     if (enBtn && zhBtn) {
       enBtn.classList.toggle('is-active', state.lang === 'en');
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
+      syncToggleState(enBtn, state.lang === 'en');
+      syncToggleState(zhBtn, state.lang === 'zh');
     }
 
     renderMarquee();
@@ -744,9 +945,14 @@
     updateRulerLabelsLanguage();
     updateSectionMarks();
     updateRuler();
+
+    if (announce) {
+      announceStatus(dict[state.lang === 'zh' ? 'a11y.langZh' : 'a11y.langEn']);
+    }
   }
 
   function fallbackCopy(text, onSuccess) {
+    var prevFocus = document.activeElement;
     var ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
@@ -761,18 +967,28 @@
       onSuccess();
     }
     document.body.removeChild(ta);
+    if (prevFocus && prevFocus.focus) {
+      try {
+        prevFocus.focus({ preventScroll: true });
+      } catch (err) {
+        prevFocus.focus();
+      }
+    }
   }
 
-  function copyWithFeedback(btn, text) {
+  function copyWithFeedback(btn, text, statusKey) {
     if (!btn || !text) {
       return;
     }
-    var orig = I18N[state.lang]['btn.copy'];
-    var copied = I18N[state.lang]['btn.copied'];
+    var dict = I18N[state.lang] || I18N.en;
+    var orig = dict['btn.copy'];
+    var copied = dict['btn.copied'];
     function flash() {
-      btn.textContent = copied;
+      var curDict = I18N[state.lang] || I18N.en;
+      btn.textContent = curDict['btn.copied'] || copied;
+      announceStatus(curDict[statusKey] || curDict['a11y.copied']);
       window.setTimeout(function () {
-        btn.textContent = I18N[state.lang]['btn.copy'] || orig;
+        btn.textContent = (I18N[state.lang] && I18N[state.lang]['btn.copy']) || orig;
       }, 1400);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1203,85 +1419,88 @@
 
   function init() {
     state.lang = getSavedLang();
-    applyTheme(state.theme);
+
+    stageTablist = initTablist({
+      tabs: document.querySelectorAll('.stage-preset-btn[data-stage]'),
+      panel: document.getElementById('stage-split'),
+      onSelect: function (btn, idx) {
+        setStagePaused(true, false);
+        renderStage(idx, false);
+      }
+    });
+
+    codeTablist = initTablist({
+      tabs: document.querySelectorAll('.code-tab[data-tab]'),
+      panel: document.getElementById('code-panel'),
+      onSelect: function (btn) {
+        renderCodeTab(btn.getAttribute('data-tab'));
+        updateSectionMarks();
+        updateRuler();
+      }
+    });
+
+    applyTheme(state.theme, false);
     buildOdometer();
     buildRulerTape();
     buildRulerLabels();
-    applyLanguage(state.lang);
+    applyLanguage(state.lang, false);
 
     var themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {
       themeBtn.addEventListener('click', function () {
-        applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+        applyTheme(state.theme === 'dark' ? 'light' : 'dark', true);
       });
     }
 
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
     if (enBtn) {
-      enBtn.addEventListener('click', function () { applyLanguage('en'); });
+      enBtn.addEventListener('click', function () { applyLanguage('en', true); });
     }
     if (zhBtn) {
-      zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
+      zhBtn.addEventListener('click', function () { applyLanguage('zh', true); });
     }
 
     /* Interactive Split Live Stage Controls */
     var stageCard = document.getElementById('hero-stage');
     if (stageCard) {
-      stageCard.addEventListener('mouseenter', function () { setStagePaused(true); });
-      stageCard.addEventListener('mouseleave', function () { setStagePaused(false); });
+      stageCard.addEventListener('mouseenter', function () {
+        state.stageHoverPaused = true;
+        syncStagePauseFromSignals();
+      });
+      stageCard.addEventListener('mouseleave', function () {
+        state.stageHoverPaused = false;
+        syncStagePauseFromSignals();
+      });
+      stageCard.addEventListener('focusin', function () {
+        state.stageFocusPaused = true;
+        syncStagePauseFromSignals();
+      });
+      stageCard.addEventListener('focusout', function (ev) {
+        if (!ev.relatedTarget || !stageCard.contains(ev.relatedTarget)) {
+          state.stageFocusPaused = false;
+          syncStagePauseFromSignals();
+        }
+      });
     }
 
-    var stageBtns = document.querySelectorAll('.stage-preset-btn[data-stage]');
-    for (var s = 0; s < stageBtns.length; s++) {
-      (function (btn, idx) {
-        btn.addEventListener('click', function () {
-          setStagePaused(true);
-          renderStage(idx, false);
-        });
-        btn.addEventListener('keydown', function (ev) {
-          if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
-            ev.preventDefault();
-            var dir = ev.key === 'ArrowRight' ? 1 : -1;
-            var nextIdx = (idx + dir + stageBtns.length) % stageBtns.length;
-            stageBtns[nextIdx].focus();
-            setStagePaused(true);
-            renderStage(nextIdx, false);
-          }
-        });
-      })(stageBtns[s], s);
+    var stageStatusBtn = document.getElementById('stage-status');
+    if (stageStatusBtn) {
+      stageStatusBtn.addEventListener('click', function () {
+        state.stageManualPaused = !state.stageManualPaused;
+        syncStagePauseFromSignals();
+        var dict = I18N[state.lang] || I18N.en;
+        announceStatus(dict[state.stageManualPaused ? 'a11y.stagePaused' : 'a11y.stageResumed']);
+      });
     }
 
     startStageCycle();
-
-    /* Code Explorer Tabs & Copy Buttons */
-    var codeTabs = document.querySelectorAll('.code-tab[data-tab]');
-    for (var i = 0; i < codeTabs.length; i++) {
-      (function (btn, idx) {
-        btn.addEventListener('click', function () {
-          renderCodeTab(btn.getAttribute('data-tab'));
-          updateSectionMarks();
-          updateRuler();
-        });
-        btn.addEventListener('keydown', function (ev) {
-          if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
-            ev.preventDefault();
-            var dir = ev.key === 'ArrowRight' ? 1 : -1;
-            var nextIdx = (idx + dir + codeTabs.length) % codeTabs.length;
-            codeTabs[nextIdx].focus();
-            renderCodeTab(codeTabs[nextIdx].getAttribute('data-tab'));
-            updateSectionMarks();
-            updateRuler();
-          }
-        });
-      })(codeTabs[i], i);
-    }
 
     var copyCodeBtn = document.getElementById('copy-code-btn');
     if (copyCodeBtn) {
       copyCodeBtn.addEventListener('click', function () {
         var snippet = CODE_SNIPPETS[state.tab];
-        copyWithFeedback(copyCodeBtn, snippet ? snippet.code : '');
+        copyWithFeedback(copyCodeBtn, snippet ? snippet.code : '', 'a11y.copiedCode');
       });
     }
 
@@ -1289,7 +1508,7 @@
     if (copyInstallBtn) {
       copyInstallBtn.addEventListener('click', function () {
         var cmd = document.getElementById('install-cmd');
-        copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'npm install -g wordx');
+        copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'npm install -g wordx', 'a11y.copiedInstall');
       });
     }
 
@@ -1297,7 +1516,7 @@
     if (copyAltBtn) {
       copyAltBtn.addEventListener('click', function () {
         var cmd = document.getElementById('install-alt-cmd');
-        copyWithFeedback(copyAltBtn, cmd ? cmd.textContent : '');
+        copyWithFeedback(copyAltBtn, cmd ? cmd.textContent : '', 'a11y.copiedAlt');
       });
     }
 

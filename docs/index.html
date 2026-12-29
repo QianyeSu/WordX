@@ -43,10 +43,10 @@
 
       <div class="topbar-right">
         <div class="seg-group" role="group" aria-label="Language switcher">
-          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
-          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" lang="en" aria-pressed="true" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" lang="zh-CN" aria-pressed="false" data-lang="zh">中文</button>
         </div>
-        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria-label="a11y.themeToggle" aria-pressed="false" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
         <a class="github-cta hud-label" href="https://github.com/QianyeSu/WordX" target="_blank" rel="noopener noreferrer">
@@ -93,16 +93,16 @@
           <div id="hero-stage" class="stage-shell" aria-label="Interactive live manuscript preview">
             <div class="stage-bar">
               <div class="stage-presets" role="tablist" aria-label="Hero preview presets">
-                <button type="button" class="stage-preset-btn hud-label is-active" role="tab" aria-selected="true" data-stage="track" data-i18n="stage.p1">Track Changes &amp; Math</button>
-                <button type="button" class="stage-preset-btn hud-label" role="tab" aria-selected="false" data-stage="zotero" data-i18n="stage.p2">Offline Zotero</button>
-                <button type="button" class="stage-preset-btn hud-label" role="tab" aria-selected="false" data-stage="xref" data-i18n="stage.p3">Chinese Xref</button>
-                <button type="button" class="stage-preset-btn hud-label" role="tab" aria-selected="false" data-stage="mcp" data-i18n="stage.p4">MCP Sandbox</button>
+                <button type="button" id="stage-tab-track" class="stage-preset-btn hud-label is-active" role="tab" aria-selected="true" aria-controls="stage-split" tabindex="0" data-stage="track" data-i18n="stage.p1">Track Changes &amp; Math</button>
+                <button type="button" id="stage-tab-zotero" class="stage-preset-btn hud-label" role="tab" aria-selected="false" aria-controls="stage-split" tabindex="-1" data-stage="zotero" data-i18n="stage.p2">Offline Zotero</button>
+                <button type="button" id="stage-tab-xref" class="stage-preset-btn hud-label" role="tab" aria-selected="false" aria-controls="stage-split" tabindex="-1" data-stage="xref" data-i18n="stage.p3">Chinese Xref</button>
+                <button type="button" id="stage-tab-mcp" class="stage-preset-btn hud-label" role="tab" aria-selected="false" aria-controls="stage-split" tabindex="-1" data-stage="mcp" data-i18n="stage.p4">MCP Sandbox</button>
               </div>
-              <span id="stage-status" class="stage-status hud-label" data-i18n="stage.auto">AUTO-CYCLING · HOVER TO PAUSE</span>
+              <button type="button" id="stage-status" class="stage-status hud-label" aria-pressed="false" aria-label="Pause live preview auto-cycling" data-i18n-aria-label="a11y.stagePauseBtn" data-i18n="stage.auto">AUTO-CYCLING · HOVER TO PAUSE</button>
               <div id="stage-progress" class="stage-progress is-running" aria-hidden="true"></div>
             </div>
 
-            <div id="stage-split" class="stage-split">
+            <div id="stage-split" class="stage-split" role="tabpanel" aria-labelledby="stage-tab-track">
               <!-- Populated by app.js -->
             </div>
           </div>
@@ -236,16 +236,18 @@
           <div class="code-shell">
             <div class="code-tabs-bar">
               <div class="code-tabs" role="tablist" aria-label="Reference workflow examples">
-                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="cli" data-i18n="tab.cli">CLI &amp; --part all</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="mcp" data-i18n="tab.mcp">MCP Sandbox</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="zotero" data-i18n="tab.zotero">Zotero &amp; CJK Bilingual</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="redline" data-i18n="tab.redline">Validate &amp; Format Fix</button>
+                <button type="button" id="code-tab-cli" class="code-tab hud-label is-active" role="tab" aria-selected="true" aria-controls="code-panel" tabindex="0" data-tab="cli" data-i18n="tab.cli">CLI &amp; --part all</button>
+                <button type="button" id="code-tab-mcp" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-panel" tabindex="-1" data-tab="mcp" data-i18n="tab.mcp">MCP Sandbox</button>
+                <button type="button" id="code-tab-zotero" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-panel" tabindex="-1" data-tab="zotero" data-i18n="tab.zotero">Zotero &amp; CJK Bilingual</button>
+                <button type="button" id="code-tab-redline" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-panel" tabindex="-1" data-tab="redline" data-i18n="tab.redline">Validate &amp; Format Fix</button>
               </div>
-              <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+              <button type="button" id="copy-code-btn" class="copy-btn hud-label" aria-label="Copy reference workflow commands" data-i18n-aria-label="a11y.copyCode" data-i18n="btn.copy">COPY</button>
             </div>
 
-            <pre class="code-pre"><code id="code-display"></code></pre>
-            <div id="code-foot" class="code-foot"></div>
+            <div id="code-panel" role="tabpanel" aria-labelledby="code-tab-cli">
+              <pre class="code-pre"><code id="code-display"></code></pre>
+              <div id="code-foot" class="code-foot"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -384,12 +386,12 @@
               <h3 class="split-panel__head hud-label" data-i18n="qs.pkgHead">CLI BINARY &amp; MCP SERVER</h3>
               <div class="install-box">
                 <code id="install-cmd" class="install-cmd">npm install -g wordx</code>
-                <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
+                <button type="button" id="copy-install-btn" class="invert-block hud-label" aria-label="Copy npm install command" data-i18n-aria-label="a11y.copyInstall" data-i18n="btn.copy">COPY</button>
               </div>
               <div class="install-alt">
                 <div class="install-alt__bar">
                   <span class="hud-label" data-i18n="qs.altLabel">HOMEBREW · CARGO · SANDBOXED MCP</span>
-                  <button type="button" id="copy-alt-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+                  <button type="button" id="copy-alt-btn" class="copy-btn hud-label" aria-label="Copy Homebrew, Cargo, and MCP commands" data-i18n-aria-label="a11y.copyAlt" data-i18n="btn.copy">COPY</button>
                 </div>
                 <pre class="install-alt__pre"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
 cargo install --git https://github.com/QianyeSu/WordX \
@@ -476,6 +478,8 @@ wordx mcp --allow-read-dir ./refs \
       </div>
     </div>
   </div>
+
+  <div id="a11y-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <script src="app.js?v=0.2.0"></script>
 </body>
