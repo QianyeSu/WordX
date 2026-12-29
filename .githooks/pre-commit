@@ -48,7 +48,7 @@ while IFS= read -r path; do
         require_tool "python3" "check Python syntax" "Install Python 3 or ensure 'python3' is on your PATH."
         checked_python=1
       fi
-      if ! PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/wordx-pycache" python3 -B -m py_compile "$path"; then
+      if ! PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), filename=sys.argv[1])' "$path"; then
         printf "pre-commit: Python syntax check failed for '%s'. Fix the syntax error and re-stage.\n" "$path" >&2
         exit 1
       fi
@@ -88,12 +88,12 @@ if [ "$check_guardrails" -eq 1 ]; then
     checked_python=1
   fi
   if [ "${WORDX_PRECOMMIT_CPD:-0}" = "1" ]; then
-    if ! python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5; then
+    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5; then
       printf "pre-commit: CI guardrails (with CPD) failed. Fix the reported issues above and re-stage.\n" >&2
       exit 1
     fi
   else
-    if ! python3 -B tools/check_ci_guardrails.py; then
+    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py; then
       printf "pre-commit: CI guardrails failed. Fix the reported issues above and re-stage.\n" >&2
       exit 1
     fi

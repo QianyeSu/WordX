@@ -35,7 +35,7 @@ Any code or skill contribution must respect WordX's core architectural invariant
    ```bash
    git config core.hooksPath .githooks
    ```
-   The hook inspects staged files and runs only matching fast checks (`cargo fmt --all -- --check`, `node --check`, `python3 -B -m py_compile`, and `python3 -B tools/check_ci_guardrails.py`) without triggering heavy Cargo builds. You can also run it manually on staged changes via `./.githooks/pre-commit` (or `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to include local Rust copy-paste duplication checks).
+   The hook inspects staged files and runs only matching fast checks (`cargo fmt --all -- --check`, `node --check`, zero-disk-write `python3 -B` AST syntax check, and `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py`) without triggering heavy Cargo builds. You can also run it manually on staged changes via `./.githooks/pre-commit` (or `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to include local Rust copy-paste duplication checks).
 4. **Run the full check suite locally before opening a PR**:
    ```bash
    cargo fmt --all -- --check
