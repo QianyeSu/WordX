@@ -864,10 +864,10 @@ impl WordBridge for WindowsWordBridge {
         if !doc_path.exists() {
             return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
         }
-        if let Some(parent) = out_pdf.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = out_pdf.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
 
         let abs_doc = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
@@ -940,21 +940,19 @@ impl WordBridge for WindowsWordBridge {
         }
         let stdout = decode_ps_bytes(&out.stdout);
         let parts: Vec<&str> = stdout.split(',').collect();
-        if parts.len() == 2 {
-            if let (Ok(stories_updated), Ok(fields_updated)) = (
+        if parts.len() == 2
+            && let (Ok(stories_updated), Ok(fields_updated)) = (
                 parts[0].trim().parse::<usize>(),
                 parts[1].trim().parse::<usize>(),
-            ) {
-                return Ok(FieldSyncBridgeReport {
-                    updated_via: "windows_word_com".to_string(),
-                    stories_updated,
-                    fields_updated,
-                    zotero_running: None,
-                    notes: vec![
-                        "Updated fields across StoryRanges via Word COM and saved".to_string(),
-                    ],
-                });
-            }
+            )
+        {
+            return Ok(FieldSyncBridgeReport {
+                updated_via: "windows_word_com".to_string(),
+                stories_updated,
+                fields_updated,
+                zotero_running: None,
+                notes: vec!["Updated fields across StoryRanges via Word COM and saved".to_string()],
+            });
         }
         Err(BridgeError::Automation(format!(
             "unexpected Windows COM sync_fields output: {stdout}"
