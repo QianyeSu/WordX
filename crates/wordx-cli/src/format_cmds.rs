@@ -935,22 +935,22 @@ pub fn apply_format_page_pkg(
         update_section_layout(&doc_xml, section, spec).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated_doc);
 
-    if let Some(ref ln_style) = spec.line_number_style {
-        if !ln_style.is_empty() {
-            let styles_existed = pkg.has_part("word/styles.xml");
-            let base_styles = if styles_existed {
-                pkg.read_part_string("word/styles.xml")
-                    .map_err(|e| e.to_string())?
-            } else {
-                default_minimal_styles_xml().to_string()
-            };
-            let updated_styles = sync_line_number_character_style(&base_styles, ln_style)
-                .map_err(|e| e.to_string())?;
-            pkg.set_part_string("word/styles.xml", &updated_styles);
+    if let Some(ref ln_style) = spec.line_number_style
+        && !ln_style.is_empty()
+    {
+        let styles_existed = pkg.has_part("word/styles.xml");
+        let base_styles = if styles_existed {
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?
+        } else {
+            default_minimal_styles_xml().to_string()
+        };
+        let updated_styles =
+            sync_line_number_character_style(&base_styles, ln_style).map_err(|e| e.to_string())?;
+        pkg.set_part_string("word/styles.xml", &updated_styles);
 
-            if !styles_existed {
-                ensure_styles_part_registered(pkg)?;
-            }
+        if !styles_existed {
+            ensure_styles_part_registered(pkg)?;
         }
     }
 
@@ -979,29 +979,25 @@ pub fn apply_settings_page_flags(
     };
     let mut changed = false;
 
-    if let Some(mm) = mirror_margins {
-        if let Some(updated) =
+    if let Some(mm) = mirror_margins
+        && let Some(updated) =
             set_mirror_margins(settings_opt.as_deref(), mm).map_err(|e| e.to_string())?
-        {
-            settings_opt = Some(updated);
-            changed = true;
-        }
+    {
+        settings_opt = Some(updated);
+        changed = true;
     }
-    if let Some(eo) = even_odd {
-        if let Some(updated) =
+    if let Some(eo) = even_odd
+        && let Some(updated) =
             set_even_and_odd_headers(settings_opt.as_deref(), eo).map_err(|e| e.to_string())?
-        {
-            settings_opt = Some(updated);
-            changed = true;
-        }
+    {
+        settings_opt = Some(updated);
+        changed = true;
     }
 
-    if changed {
-        if let Some(ref updated) = settings_opt {
-            pkg.set_part_string("word/settings.xml", updated);
-            if !settings_existed {
-                ensure_settings_part_registered(pkg)?;
-            }
+    if changed && let Some(ref updated) = settings_opt {
+        pkg.set_part_string("word/settings.xml", updated);
+        if !settings_existed {
+            ensure_settings_part_registered(pkg)?;
         }
     }
     Ok(changed)
@@ -2766,14 +2762,13 @@ pub fn cmd_format_clean_outline(
 fn collect_hf_parts(pkg: &DocxPackage) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for name in pkg.part_names() {
-        if name.starts_with("word/header")
+        if (name.starts_with("word/header")
             || name.starts_with("word/footer")
             || name.starts_with("word/_rels/header")
-            || name.starts_with("word/_rels/footer")
+            || name.starts_with("word/_rels/footer"))
+            && let Ok(xml) = pkg.read_part_string(&name)
         {
-            if let Ok(xml) = pkg.read_part_string(&name) {
-                map.insert(name, xml);
-            }
+            map.insert(name, xml);
         }
     }
     map
@@ -3371,10 +3366,10 @@ pub fn apply_format_watermark(
     let part_names = pkg.part_names();
     let mut parts = BTreeMap::new();
     for p in &part_names {
-        if (p.starts_with("word/header") && p.ends_with(".xml")) || p == "word/settings.xml" {
-            if let Ok(xml) = pkg.read_part_string(p) {
-                parts.insert(p.clone(), xml);
-            }
+        if ((p.starts_with("word/header") && p.ends_with(".xml")) || p == "word/settings.xml")
+            && let Ok(xml) = pkg.read_part_string(p)
+        {
+            parts.insert(p.clone(), xml);
         }
     }
 
