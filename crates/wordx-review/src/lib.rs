@@ -16,6 +16,7 @@ pub mod merge;
 pub mod merge_feedback;
 pub mod meta;
 pub mod numbering;
+pub(crate) mod ooxml_props;
 pub mod rich;
 pub mod sanitize;
 pub mod scope;
