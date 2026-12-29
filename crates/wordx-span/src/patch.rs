@@ -33,6 +33,15 @@ impl PatchSet {
         self.ops.len()
     }
 
+    pub fn ops(&self) -> &[PatchOp] {
+        &self.ops
+    }
+
+    /// Appends all queued [`PatchOp`] entries from `other` into `self`.
+    pub fn extend(&mut self, other: PatchSet) {
+        self.ops.extend(other.ops);
+    }
+
     /// Replaces `[span.start..span.end]` with `replacement`.
     pub fn replace(&mut self, span: ByteSpan, replacement: impl Into<String>) {
         self.ops.push(PatchOp {
