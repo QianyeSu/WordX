@@ -31,7 +31,12 @@ Any code or skill contribution must respect WordX's core architectural invariant
 
 1. **Discuss large changes first**: Open a focused issue before starting architectural rewrites or adding external crate dependencies (remember our MSRV in `Cargo.toml` and dependency policies in `deny.toml`).
 2. **Keep PRs focused**: Target one bug fix or cohesive feature per PR with minimal synthetic regression tests covering edge cases.
-3. **Run the full check suite locally before opening a PR**:
+3. **Enable the tracked pre-commit hook (recommended, zero extra dependencies)**:
+   ```bash
+   git config core.hooksPath .githooks
+   ```
+   The hook inspects staged files and runs only matching fast checks (`cargo fmt --all -- --check`, `node --check`, zero-disk-write `python3 -B` AST syntax check, and `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py`) without triggering heavy Cargo builds. You can also run it manually on staged changes via `./.githooks/pre-commit` (or `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to include local Rust copy-paste duplication checks).
+4. **Run the full check suite locally before opening a PR**:
    ```bash
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness
