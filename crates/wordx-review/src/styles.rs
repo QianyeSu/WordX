@@ -14,6 +14,7 @@ use crate::format::{
     AlignKind, LineNumberStyleSpec, LineSpacingSpec, normalize_color, pt_to_half_pt,
 };
 use crate::meta::{ensure_override_in_ct, ensure_rel_in_rels};
+use crate::ooxml_props::{parse_raw_children, ppr_rank, rpr_rank, upsert_ranked_child};
 
 /// Style definition parsed from `word/styles.xml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,7 +633,7 @@ fn merge_style_ppr(
     }
 
     let (ppr_open, mut ppr_children) = if let Some(raw) = existing_ppr {
-        parse_direct_children(raw)?
+        parse_raw_children(raw)?
     } else {
         ("<w:pPr>".to_string(), Vec::new())
     };
@@ -661,7 +662,7 @@ fn merge_style_ppr(
             &mut ppr_children,
             "w:spacing",
             render_empty_xml_elem("w:spacing", &attrs),
-            crate::format::ppr_rank,
+            ppr_rank,
         );
     }
 
@@ -682,7 +683,7 @@ fn merge_style_ppr(
             &mut ppr_children,
             "w:ind",
             render_empty_xml_elem("w:ind", &attrs),
-            crate::format::ppr_rank,
+            ppr_rank,
         );
     }
 
@@ -692,7 +693,7 @@ fn merge_style_ppr(
             &mut ppr_children,
             "w:jc",
             format!(r#"<w:jc w:val="{jc}"/>"#),
-            crate::format::ppr_rank,
+            ppr_rank,
         );
     }
 
@@ -719,7 +720,7 @@ fn merge_style_rpr(
     }
 
     let (rpr_open, mut rpr_children) = if let Some(raw) = existing_rpr {
-        parse_direct_children(raw)?
+        parse_raw_children(raw)?
     } else {
         ("<w:rPr>".to_string(), Vec::new())
     };
@@ -734,7 +735,7 @@ fn merge_style_rpr(
             spec.font.as_deref(),
             spec.east_asia_font.as_deref(),
         );
-        upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+        upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, rpr_rank);
     }
 
     let set_toggle = |children: &mut Vec<(String, String)>, base: &str, cs: &str, on: bool| {
@@ -746,8 +747,8 @@ fn merge_style_rpr(
                 format!(r#"<{cs} w:val="0"/>"#),
             )
         };
-        upsert_ranked_child(children, base, b_xml, ln_rpr_child_rank);
-        upsert_ranked_child(children, cs, cs_xml, ln_rpr_child_rank);
+        upsert_ranked_child(children, base, b_xml, rpr_rank);
+        upsert_ranked_child(children, cs, cs_xml, rpr_rank);
     };
 
     if let Some(b) = spec.bold {
@@ -762,7 +763,7 @@ fn merge_style_rpr(
             &mut rpr_children,
             "w:color",
             format!(r#"<w:color w:val="{}"/>"#, escape_xml_attr(&hex)),
-            ln_rpr_child_rank,
+            rpr_rank,
         );
     }
     if let Some(pt) = spec.size_pt {
@@ -771,13 +772,13 @@ fn merge_style_rpr(
             &mut rpr_children,
             "w:sz",
             format!(r#"<w:sz w:val="{hp}"/>"#),
-            ln_rpr_child_rank,
+            rpr_rank,
         );
         upsert_ranked_child(
             &mut rpr_children,
             "w:szCs",
             format!(r#"<w:szCs w:val="{hp}"/>"#),
-            ln_rpr_child_rank,
+            rpr_rank,
         );
     }
 
@@ -853,7 +854,7 @@ pub fn create_or_update_style(styles_xml: &str, spec: &StyleSpec) -> Result<Stri
 }
 
 fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<String, ReviewError> {
-    let (open_tag, mut children) = parse_direct_children(existing_style_xml)?;
+    let (open_tag, mut children) = parse_raw_children(existing_style_xml)?;
 
     if let Some(ref name) = spec.name {
         upsert_ranked_child(
@@ -1973,69 +1974,6 @@ pub fn default_minimal_styles_xml() -> &'static str {
     )
 }
 
-#[inline]
-fn ln_rpr_child_rank(name: &str) -> u8 {
-    crate::format::rpr_rank(name)
-}
-
-fn parse_direct_children(
-    container_xml: &str,
-) -> Result<(String, Vec<(String, String)>), ReviewError> {
-    let mut reader = Reader::from_str(container_xml);
-    reader.config_mut().trim_text(false);
-    let mut open_tag = String::new();
-    let mut children: Vec<(String, String)> = Vec::new();
-    let mut depth = 0usize;
-    let mut child_start = 0usize;
-    let mut child_name = String::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                let name = e.name().as_ref().to_string();
-                if depth == 0 {
-                    open_tag = container_xml[ev_start..ev_end].to_string();
-                } else if depth == 1 {
-                    child_start = ev_start;
-                    child_name = name;
-                }
-                depth += 1;
-            }
-            Event::Empty(ref e) => {
-                let name = e.name().as_ref().to_string();
-                if depth == 0 {
-                    open_tag = format!(
-                        "{}>",
-                        container_xml[ev_start..ev_end]
-                            .trim_end_matches("/>")
-                            .trim_end()
-                    );
-                    break;
-                } else if depth == 1 {
-                    children.push((name, container_xml[ev_start..ev_end].to_string()));
-                }
-            }
-            Event::End(_) => {
-                if depth == 2 {
-                    children.push((
-                        std::mem::take(&mut child_name),
-                        container_xml[child_start..ev_end].to_string(),
-                    ));
-                }
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    Ok((open_tag, children))
-}
-
 fn merge_rfonts_tag(existing: Option<&str>, font: Option<&str>, east_asia: Option<&str>) -> String {
     let trimmed_font = font.map(str::trim);
     let trimmed_ea = east_asia.map(str::trim);
@@ -2047,22 +1985,9 @@ fn build_line_number_rpr(
     spec: &LineNumberStyleSpec,
 ) -> Result<String, ReviewError> {
     let mut children = if let Some(raw) = existing_rpr {
-        parse_direct_children(raw)?.1
+        parse_raw_children(raw)?.1
     } else {
         Vec::new()
-    };
-
-    let upsert_rpr = |children: &mut Vec<(String, String)>, name: &str, raw: String| {
-        if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
-            *existing_raw = raw;
-        } else {
-            let rank = ln_rpr_child_rank(name);
-            let pos = children
-                .iter()
-                .position(|(n, _)| ln_rpr_child_rank(n) > rank)
-                .unwrap_or(children.len());
-            children.insert(pos, (name.to_string(), raw));
-        }
     };
 
     if spec.font.is_some() || spec.east_asia.is_some() {
@@ -2075,23 +2000,30 @@ fn build_line_number_rpr(
             spec.font.as_deref(),
             spec.east_asia.as_deref(),
         );
-        upsert_rpr(&mut children, "w:rFonts", new_rfonts);
+        upsert_ranked_child(&mut children, "w:rFonts", new_rfonts, rpr_rank);
     }
     if let Some(ref c) = spec.color {
         let hex = normalize_color(c)?;
-        upsert_rpr(
+        upsert_ranked_child(
             &mut children,
             "w:color",
             format!(r#"<w:color w:val="{}"/>"#, escape_xml_attr(&hex)),
+            rpr_rank,
         );
     }
     if let Some(pt) = spec.size_pt {
         let hp = validate_style_font_size_pt(pt)?;
-        upsert_rpr(&mut children, "w:sz", format!(r#"<w:sz w:val="{hp}"/>"#));
-        upsert_rpr(
+        upsert_ranked_child(
+            &mut children,
+            "w:sz",
+            format!(r#"<w:sz w:val="{hp}"/>"#),
+            rpr_rank,
+        );
+        upsert_ranked_child(
             &mut children,
             "w:szCs",
             format!(r#"<w:szCs w:val="{hp}"/>"#),
+            rpr_rank,
         );
     }
 
@@ -2113,7 +2045,7 @@ pub fn sync_line_number_character_style(
     let mut tail_xml = String::new();
     if let Some(existing_span) = find_style_span(styles_xml, "LineNumber")? {
         let existing = existing_span.slice(styles_xml);
-        let (open_tag, mut children) = parse_direct_children(existing)?;
+        let (open_tag, mut children) = parse_raw_children(existing)?;
 
         if !children.iter().any(|(n, _)| n == "w:name") {
             upsert_ranked_child(
@@ -2204,24 +2136,6 @@ pub struct HardenTocStylesReport {
     pub dry_run: bool,
 }
 
-fn upsert_ranked_child(
-    children: &mut Vec<(String, String)>,
-    name: &str,
-    raw: String,
-    rank_fn: fn(&str) -> u8,
-) {
-    if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
-        *existing_raw = raw;
-    } else {
-        let rank = rank_fn(name);
-        let pos = children
-            .iter()
-            .position(|(n, _)| rank_fn(n) > rank)
-            .unwrap_or(children.len());
-        children.insert(pos, (name.to_string(), raw));
-    }
-}
-
 fn merge_rfonts_explicit(existing: Option<&str>, latin: &str, east_asia: &str) -> String {
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
     if let Some(raw) = existing {
@@ -2253,7 +2167,7 @@ fn merge_rfonts_explicit(existing: Option<&str>, latin: &str, east_asia: &str) -
 fn build_toc_tabs_xml(existing_tabs: Option<&str>, tab_pos: u32) -> Result<String, ReviewError> {
     let mut kept_tabs: Vec<String> = Vec::new();
     if let Some(raw) = existing_tabs {
-        let (_, children) = parse_direct_children(raw)?;
+        let (_, children) = parse_raw_children(raw)?;
         for (name, child_raw) in children {
             if name != "w:tab" {
                 continue;
@@ -2285,14 +2199,14 @@ fn harden_existing_toc_style_xml(
     latin_font: &str,
     east_asia_font: &str,
 ) -> Result<String, ReviewError> {
-    let (open_tag, mut children) = parse_direct_children(existing_style_xml)?;
+    let (open_tag, mut children) = parse_raw_children(existing_style_xml)?;
 
     let existing_ppr = children
         .iter()
         .find(|(n, _)| n == "w:pPr")
         .map(|(_, r)| r.as_str());
     let (ppr_open, mut ppr_children) = if let Some(raw) = existing_ppr {
-        parse_direct_children(raw)?
+        parse_raw_children(raw)?
     } else {
         ("<w:pPr>".to_string(), Vec::new())
     };
@@ -2301,12 +2215,7 @@ fn harden_existing_toc_style_xml(
         .find(|(n, _)| n == "w:tabs")
         .map(|(_, r)| r.as_str());
     let new_tabs = build_toc_tabs_xml(existing_tabs, tab_pos)?;
-    upsert_ranked_child(
-        &mut ppr_children,
-        "w:tabs",
-        new_tabs,
-        crate::format::ppr_rank,
-    );
+    upsert_ranked_child(&mut ppr_children, "w:tabs", new_tabs, ppr_rank);
     let ppr_inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
     upsert_ranked_child(
         &mut children,
@@ -2320,7 +2229,7 @@ fn harden_existing_toc_style_xml(
         .find(|(n, _)| n == "w:rPr")
         .map(|(_, r)| r.as_str());
     let (rpr_open, mut rpr_children) = if let Some(raw) = existing_rpr {
-        parse_direct_children(raw)?
+        parse_raw_children(raw)?
     } else {
         ("<w:rPr>".to_string(), Vec::new())
     };
@@ -2329,7 +2238,7 @@ fn harden_existing_toc_style_xml(
         .find(|(n, _)| n == "w:rFonts")
         .map(|(_, r)| r.as_str());
     let new_rfonts = merge_rfonts_explicit(existing_rfonts, latin_font, east_asia_font);
-    upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+    upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, rpr_rank);
     let rpr_inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
     upsert_ranked_child(
         &mut children,
@@ -2830,7 +2739,7 @@ fn harden_existing_bib_style_xml(
     latin_font: &str,
     east_asia_font: &str,
 ) -> Result<String, ReviewError> {
-    let (open_tag, mut children) = parse_direct_children(existing_style_xml)?;
+    let (open_tag, mut children) = parse_raw_children(existing_style_xml)?;
 
     // 1. Harden <w:pPr> in strict CT_PPr order: snapToGrid (23) -> spacing (24) -> ind (25)
     let existing_ppr = children
@@ -2839,7 +2748,7 @@ fn harden_existing_bib_style_xml(
         .map(|(_, r)| r.as_str())
         .map(str::to_string);
     let (ppr_open, mut ppr_children) = if let Some(ref raw) = existing_ppr {
-        parse_direct_children(raw)?
+        parse_raw_children(raw)?
     } else {
         ("<w:pPr>".to_string(), Vec::new())
     };
@@ -2853,7 +2762,7 @@ fn harden_existing_bib_style_xml(
             &mut ppr_children,
             "w:snapToGrid",
             r#"<w:snapToGrid w:val="0"/>"#.to_string(),
-            crate::format::ppr_rank,
+            ppr_rank,
         );
     }
 
@@ -2863,12 +2772,7 @@ fn harden_existing_bib_style_xml(
         .map(|(_, r)| r.as_str());
     let (spacing_xml, spacing_changed) = build_bib_spacing_xml(existing_spacing, opts)?;
     if spacing_changed {
-        upsert_ranked_child(
-            &mut ppr_children,
-            "w:spacing",
-            spacing_xml,
-            crate::format::ppr_rank,
-        );
+        upsert_ranked_child(&mut ppr_children, "w:spacing", spacing_xml, ppr_rank);
     }
 
     let existing_ind = ppr_children
@@ -2877,10 +2781,10 @@ fn harden_existing_bib_style_xml(
         .map(|(_, r)| r.as_str());
     let (ind_xml, ind_changed) = build_bib_ind_xml(existing_ind, opts.hanging_twips);
     if ind_changed {
-        upsert_ranked_child(&mut ppr_children, "w:ind", ind_xml, crate::format::ppr_rank);
+        upsert_ranked_child(&mut ppr_children, "w:ind", ind_xml, ppr_rank);
     }
 
-    ensure_sorted_by_rank(&mut ppr_children, crate::format::ppr_rank);
+    ensure_sorted_by_rank(&mut ppr_children, ppr_rank);
     let ppr_inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
     let new_ppr = format!("{ppr_open}{ppr_inner}</w:pPr>");
     if existing_ppr.as_deref() != Some(new_ppr.as_str()) {
@@ -2894,7 +2798,7 @@ fn harden_existing_bib_style_xml(
         .map(|(_, r)| r.as_str())
         .map(str::to_string);
     let (rpr_open, mut rpr_children) = if let Some(ref raw) = existing_rpr {
-        parse_direct_children(raw)?
+        parse_raw_children(raw)?
     } else {
         ("<w:rPr>".to_string(), Vec::new())
     };
@@ -2904,7 +2808,7 @@ fn harden_existing_bib_style_xml(
         .map(|(_, r)| r.as_str());
     if !rfonts_already_hardened(existing_rfonts, latin_font, east_asia_font) {
         let new_rfonts = merge_rfonts_explicit(existing_rfonts, latin_font, east_asia_font);
-        upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+        upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, rpr_rank);
     }
     if let Some(sz) = opts.font_size_half_pt {
         let existing_sz = rpr_children
@@ -2916,7 +2820,7 @@ fn harden_existing_bib_style_xml(
                 &mut rpr_children,
                 "w:sz",
                 format!(r#"<w:sz w:val="{sz}"/>"#),
-                ln_rpr_child_rank,
+                rpr_rank,
             );
         }
         let existing_sz_cs = rpr_children
@@ -2928,11 +2832,11 @@ fn harden_existing_bib_style_xml(
                 &mut rpr_children,
                 "w:szCs",
                 format!(r#"<w:szCs w:val="{sz}"/>"#),
-                ln_rpr_child_rank,
+                rpr_rank,
             );
         }
     }
-    ensure_sorted_by_rank(&mut rpr_children, ln_rpr_child_rank);
+    ensure_sorted_by_rank(&mut rpr_children, rpr_rank);
     let rpr_inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
     let new_rpr = format!("{rpr_open}{rpr_inner}</w:rPr>");
     if existing_rpr.as_deref() != Some(new_rpr.as_str()) {
@@ -3765,7 +3669,7 @@ fn normalize_bib_ppr_rpr(
         .filter(|s| !s.is_empty());
 
     if let Some(raw_rpr) = existing_rpr {
-        let (rpr_open, mut rpr_children) = parse_direct_children(raw_rpr)?;
+        let (rpr_open, mut rpr_children) = parse_raw_children(raw_rpr)?;
         let mut changed = false;
 
         if latin.is_some() || east_asia.is_some() {
@@ -3775,7 +3679,7 @@ fn normalize_bib_ppr_rpr(
                 .map(|(_, r)| r.as_str());
             if !rfonts_matches_opts(existing_rfonts, latin, east_asia) {
                 let new_rfonts = merge_rfonts_opts(existing_rfonts, latin, east_asia);
-                upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+                upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, rpr_rank);
                 changed = true;
             }
         }
@@ -3790,7 +3694,7 @@ fn normalize_bib_ppr_rpr(
                     &mut rpr_children,
                     "w:sz",
                     format!(r#"<w:sz w:val="{sz}"/>"#),
-                    ln_rpr_child_rank,
+                    rpr_rank,
                 );
                 changed = true;
             }
@@ -3803,7 +3707,7 @@ fn normalize_bib_ppr_rpr(
                     &mut rpr_children,
                     "w:szCs",
                     format!(r#"<w:szCs w:val="{sz}"/>"#),
-                    ln_rpr_child_rank,
+                    rpr_rank,
                 );
                 changed = true;
             }
@@ -3811,11 +3715,11 @@ fn normalize_bib_ppr_rpr(
 
         let already_sorted = rpr_children
             .windows(2)
-            .all(|w| ln_rpr_child_rank(&w[0].0) <= ln_rpr_child_rank(&w[1].0));
+            .all(|w| rpr_rank(&w[0].0) <= rpr_rank(&w[1].0));
         if !changed && already_sorted {
             return Ok(None);
         }
-        ensure_sorted_by_rank(&mut rpr_children, ln_rpr_child_rank);
+        ensure_sorted_by_rank(&mut rpr_children, rpr_rank);
         let inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
         let new_rpr = format!("{rpr_open}{inner}</w:rPr>");
         if new_rpr == raw_rpr {
@@ -3919,7 +3823,7 @@ fn patch_bib_para_ppr(
 
     let (existing_ppr_opt, ppr_open, mut ppr_children) = if let Some(sp) = ppr_span {
         let existing_ppr = sp.slice(doc_xml);
-        let (open, children) = parse_direct_children(existing_ppr)?;
+        let (open, children) = parse_raw_children(existing_ppr)?;
         (Some((sp, existing_ppr)), open, children)
     } else {
         (None, "<w:pPr>".to_string(), Vec::new())
@@ -3937,7 +3841,7 @@ fn patch_bib_para_ppr(
                 &mut ppr_children,
                 "w:keepNext",
                 "<w:keepNext/>".to_string(),
-                crate::format::ppr_rank,
+                ppr_rank,
             );
             outcome.keep_next_added = true;
         }
@@ -3953,12 +3857,7 @@ fn patch_bib_para_ppr(
         if ind_changed {
             match new_ind_opt {
                 Some(new_ind) => {
-                    upsert_ranked_child(
-                        &mut ppr_children,
-                        "w:ind",
-                        new_ind,
-                        crate::format::ppr_rank,
-                    );
+                    upsert_ranked_child(&mut ppr_children, "w:ind", new_ind, ppr_rank);
                 }
                 None => {
                     ppr_children.retain(|(n, _)| n != "w:ind");
@@ -3974,7 +3873,7 @@ fn patch_bib_para_ppr(
             .find(|(n, _)| n == "w:rPr")
             .map(|(_, r)| r.as_str());
         if let Some(new_rpr) = normalize_bib_ppr_rpr(existing_rpr, opts)? {
-            upsert_ranked_child(&mut ppr_children, "w:rPr", new_rpr, crate::format::ppr_rank);
+            upsert_ranked_child(&mut ppr_children, "w:rPr", new_rpr, ppr_rank);
             outcome.ppr_rpr_normalized = true;
         }
     }
@@ -3985,7 +3884,7 @@ fn patch_bib_para_ppr(
         return Ok(BibPprPatchOutcome::default());
     }
 
-    ensure_sorted_by_rank(&mut ppr_children, crate::format::ppr_rank);
+    ensure_sorted_by_rank(&mut ppr_children, ppr_rank);
     let inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
     if let Some((sp, existing_ppr)) = existing_ppr_opt {
         let new_ppr = if inner.is_empty() {
@@ -4008,7 +3907,7 @@ fn patch_bib_para_ppr(
 }
 
 fn patch_run_rpr_font_size(existing_rpr: &str, sz: u32) -> Result<String, ReviewError> {
-    let (rpr_open, mut rpr_children) = parse_direct_children(existing_rpr)?;
+    let (rpr_open, mut rpr_children) = parse_raw_children(existing_rpr)?;
     let existing_sz = rpr_children
         .iter()
         .find(|(n, _)| n == "w:sz")
@@ -4019,7 +3918,7 @@ fn patch_run_rpr_font_size(existing_rpr: &str, sz: u32) -> Result<String, Review
             &mut rpr_children,
             "w:sz",
             format!(r#"<w:sz w:val="{sz}"/>"#),
-            ln_rpr_child_rank,
+            rpr_rank,
         );
         changed = true;
     }
@@ -4032,14 +3931,14 @@ fn patch_run_rpr_font_size(existing_rpr: &str, sz: u32) -> Result<String, Review
             &mut rpr_children,
             "w:szCs",
             format!(r#"<w:szCs w:val="{sz}"/>"#),
-            ln_rpr_child_rank,
+            rpr_rank,
         );
         changed = true;
     }
     if !changed {
         return Ok(existing_rpr.to_string());
     }
-    ensure_sorted_by_rank(&mut rpr_children, ln_rpr_child_rank);
+    ensure_sorted_by_rank(&mut rpr_children, rpr_rank);
     let inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
     Ok(format!("{rpr_open}{inner}</w:rPr>"))
 }

@@ -8,6 +8,10 @@ use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr};
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::ooxml_props::{
+    XmlChildElem, parse_direct_children, ppr_rank, render_empty_tag, rpr_rank, sect_rank,
+    upsert_attr, upsert_ranked_elem,
+};
 use crate::sanitize::resolve_rel_target;
 
 /// Parses a font size in points (`12`, `10.5`, `12pt`) or standard Chinese
@@ -632,292 +636,6 @@ pub struct CleanOutlineReport {
     pub cleaned: Vec<CleanedOutlinePara>,
 }
 
-#[derive(Debug, Clone)]
-struct XmlChildElem {
-    name: String,
-    attrs: Vec<(String, String)>,
-    raw_xml: String,
-}
-
-fn parse_direct_children(
-    container_xml: &str,
-    outer_tag: &str,
-) -> Result<Vec<XmlChildElem>, ReviewError> {
-    let mut reader = Reader::from_str(container_xml);
-    reader.config_mut().trim_text(false);
-    let mut children = Vec::new();
-    let mut depth = 0usize;
-    let mut cur_start = 0usize;
-    let mut cur_name = String::new();
-    let mut cur_attrs = Vec::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                if depth == 0 && e.name().as_ref() == outer_tag {
-                    depth = 1;
-                    continue;
-                }
-                if depth == 1 {
-                    cur_start = ev_start;
-                    cur_name = e.name().as_ref().to_string();
-                    cur_attrs = e
-                        .attributes()
-                        .flatten()
-                        .map(|a| {
-                            let v = wordx_span::decode_attr_value(&a)
-                                .map(|c| c.into_owned())
-                                .unwrap_or_else(|_| a.value.to_string());
-                            (a.key.as_ref().to_string(), v)
-                        })
-                        .collect();
-                }
-                depth += 1;
-            }
-            Event::Empty(ref e) => {
-                if depth == 1 {
-                    let qn = e.name().as_ref().to_string();
-                    let attrs = e
-                        .attributes()
-                        .flatten()
-                        .map(|a| {
-                            let v = wordx_span::decode_attr_value(&a)
-                                .map(|c| c.into_owned())
-                                .unwrap_or_else(|_| a.value.to_string());
-                            (a.key.as_ref().to_string(), v)
-                        })
-                        .collect();
-                    children.push(XmlChildElem {
-                        name: qn,
-                        attrs,
-                        raw_xml: container_xml[ev_start..ev_end].to_string(),
-                    });
-                }
-            }
-            Event::End(_) => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 1 {
-                        children.push(XmlChildElem {
-                            name: std::mem::take(&mut cur_name),
-                            attrs: std::mem::take(&mut cur_attrs),
-                            raw_xml: container_xml[cur_start..ev_end].to_string(),
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Ok(children)
-}
-
-fn upsert_attr(attrs: &mut Vec<(String, String)>, key: &str, val: &str) {
-    if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == key) {
-        *existing = val.to_string();
-    } else {
-        attrs.push((key.to_string(), val.to_string()));
-    }
-}
-
-fn render_empty_tag(name: &str, attrs: &[(String, String)]) -> String {
-    let mut s = format!("<{name}");
-    for (k, v) in attrs {
-        s.push(' ');
-        s.push_str(k);
-        s.push_str(r#"=""#);
-        s.push_str(&escape_xml_attr(v));
-        s.push('"');
-    }
-    s.push_str("/>");
-    s
-}
-
-pub(crate) fn rpr_rank(name: &str) -> u8 {
-    match name {
-        "w:rStyle" => 1,
-        "w:rFonts" => 2,
-        "w:b" => 3,
-        "w:bCs" => 4,
-        "w:i" => 5,
-        "w:iCs" => 6,
-        "w:caps" => 7,
-        "w:smallCaps" => 8,
-        "w:strike" => 9,
-        "w:dstrike" => 10,
-        "w:outline" => 11,
-        "w:shadow" => 12,
-        "w:emboss" => 13,
-        "w:imprint" => 14,
-        "w:noProof" => 15,
-        "w:snapToGrid" => 16,
-        "w:vanish" => 17,
-        "w:webHidden" => 18,
-        "w:color" => 19,
-        "w:spacing" => 20,
-        "w:w" => 21,
-        "w:kern" => 22,
-        "w:position" => 23,
-        "w:sz" => 24,
-        "w:szCs" => 25,
-        "w:highlight" => 26,
-        "w:u" => 27,
-        "w:effect" => 28,
-        "w:bdr" => 29,
-        "w:shd" => 30,
-        "w:fitText" => 31,
-        "w:vertAlign" => 32,
-        "w:rtl" => 33,
-        "w:cs" => 34,
-        "w:em" => 35,
-        "w:lang" => 36,
-        "w:eastAsianLayout" => 37,
-        "w:specVanish" => 38,
-        "w:oMath" => 39,
-        "w:rPrChange" => 45,
-        _ => 40,
-    }
-}
-
-fn upsert_rpr_child(children: &mut Vec<XmlChildElem>, name: &str, attrs: Vec<(String, String)>) {
-    let raw_xml = render_empty_tag(name, &attrs);
-    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
-        existing.attrs = attrs;
-        existing.raw_xml = raw_xml;
-    } else {
-        let rank = rpr_rank(name);
-        let pos = children
-            .iter()
-            .position(|c| rpr_rank(&c.name) > rank)
-            .unwrap_or(children.len());
-        children.insert(
-            pos,
-            XmlChildElem {
-                name: name.to_string(),
-                attrs,
-                raw_xml,
-            },
-        );
-    }
-}
-
-pub(crate) fn ppr_rank(name: &str) -> u8 {
-    match name {
-        "w:pStyle" => 1,
-        "w:keepNext" => 2,
-        "w:keepLines" => 3,
-        "w:pageBreakBefore" => 4,
-        "w:framePr" => 5,
-        "w:widowControl" => 6,
-        "w:numPr" => 9,
-        "w:suppressLineNumbers" => 10,
-        "w:pBdr" => 11,
-        "w:shd" => 12,
-        "w:tabs" => 13,
-        "w:suppressAutoHyphens" => 14,
-        "w:kinsoku" => 15,
-        "w:wordWrap" => 16,
-        "w:overflowPunct" => 17,
-        "w:topLinePunct" => 18,
-        "w:autoSpaceDE" => 19,
-        "w:autoSpaceDN" => 20,
-        "w:bidi" => 21,
-        "w:adjustRightInd" => 22,
-        "w:snapToGrid" => 23,
-        "w:spacing" => 24,
-        "w:ind" => 25,
-        "w:contextualSpacing" => 26,
-        "w:mirrorIndents" => 27,
-        "w:suppressOverlap" => 28,
-        "w:jc" => 29,
-        "w:textDirection" => 30,
-        "w:textAlignment" => 31,
-        "w:textboxTightWrap" => 32,
-        "w:outlineLvl" => 33,
-        "w:divId" => 34,
-        "w:cnfStyle" => 35,
-        "w:rPr" => 40,
-        "w:sectPr" => 45,
-        "w:pPrChange" => 48,
-        _ => 36,
-    }
-}
-
-fn upsert_ppr_child(children: &mut Vec<XmlChildElem>, name: &str, attrs: Vec<(String, String)>) {
-    let raw_xml = render_empty_tag(name, &attrs);
-    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
-        existing.attrs = attrs;
-        existing.raw_xml = raw_xml;
-    } else {
-        let rank = ppr_rank(name);
-        let pos = children
-            .iter()
-            .position(|c| ppr_rank(&c.name) > rank)
-            .unwrap_or(children.len());
-        children.insert(
-            pos,
-            XmlChildElem {
-                name: name.to_string(),
-                attrs,
-                raw_xml,
-            },
-        );
-    }
-}
-
-fn sect_rank(name: &str) -> u8 {
-    match name {
-        "w:headerReference" => 1,
-        "w:footerReference" => 2,
-        "w:footnotePr" => 3,
-        "w:endnotePr" => 4,
-        "w:type" => 5,
-        "w:pgSz" => 6,
-        "w:pgMar" => 7,
-        "w:paperSrc" => 8,
-        "w:pgBorders" => 9,
-        "w:lnNumType" => 10,
-        "w:pgNumType" => 11,
-        "w:cols" => 12,
-        "w:titlePg" => 16,
-        "w:textDirection" => 17,
-        "w:docGrid" => 25,
-        "w:printerSettings" => 28,
-        "w:sectPrChange" => 30,
-        _ => 18,
-    }
-}
-
-fn upsert_sect_child(children: &mut Vec<XmlChildElem>, name: &str, attrs: Vec<(String, String)>) {
-    let raw_xml = render_empty_tag(name, &attrs);
-    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
-        existing.attrs = attrs;
-        existing.raw_xml = raw_xml;
-    } else {
-        let rank = sect_rank(name);
-        let pos = children
-            .iter()
-            .position(|c| sect_rank(&c.name) > rank)
-            .unwrap_or(children.len());
-        children.insert(
-            pos,
-            XmlChildElem {
-                name: name.to_string(),
-                attrs,
-                raw_xml,
-            },
-        );
-    }
-}
-
 /// Inspects page layout, font/size/color distribution, and per-paragraph typography.
 pub fn inspect_formatting(
     doc_xml: &str,
@@ -1321,7 +1039,7 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
     let Some(last) = spans.last() else {
         return Ok(None);
     };
-    let children = parse_direct_children(last.slice(doc_xml), "w:sectPr")?;
+    let (_, children) = parse_direct_children(last.slice(doc_xml), "w:sectPr")?;
     let mut summary = PageLayoutSummary {
         width_twips: None,
         height_twips: None,
@@ -1709,7 +1427,7 @@ pub(crate) fn patch_rpr_xml(
     existing_rpr: &str,
     spec: &TextFormatSpec,
 ) -> Result<String, ReviewError> {
-    let mut children = parse_direct_children(existing_rpr, "w:rPr")?;
+    let (_, mut children) = parse_direct_children(existing_rpr, "w:rPr")?;
     let is_super = children.iter().any(|c| {
         c.name == "w:vertAlign"
             && c.attrs
@@ -1734,31 +1452,38 @@ pub(crate) fn patch_rpr_xml(
                 upsert_attr(&mut attrs, "w:eastAsia", ea);
             }
         }
-        upsert_rpr_child(&mut children, "w:rFonts", attrs);
+        upsert_ranked_elem(&mut children, "w:rFonts", attrs, rpr_rank);
     }
 
     if let Some(pt) = spec.size_pt {
         let hp = pt_to_half_pt(pt).to_string();
-        upsert_rpr_child(
+        upsert_ranked_elem(
             &mut children,
             "w:sz",
             vec![("w:val".to_string(), hp.clone())],
+            rpr_rank,
         );
-        upsert_rpr_child(&mut children, "w:szCs", vec![("w:val".to_string(), hp)]);
+        upsert_ranked_elem(
+            &mut children,
+            "w:szCs",
+            vec![("w:val".to_string(), hp)],
+            rpr_rank,
+        );
     }
 
     if let Some(ref color) = spec.color {
-        upsert_rpr_child(
+        upsert_ranked_elem(
             &mut children,
             "w:color",
             vec![("w:val".to_string(), color.clone())],
+            rpr_rank,
         );
     }
 
     if let Some(b) = spec.bold {
         if b {
-            upsert_rpr_child(&mut children, "w:b", Vec::new());
-            upsert_rpr_child(&mut children, "w:bCs", Vec::new());
+            upsert_ranked_elem(&mut children, "w:b", Vec::new(), rpr_rank);
+            upsert_ranked_elem(&mut children, "w:bCs", Vec::new(), rpr_rank);
         } else {
             children.retain(|c| c.name != "w:b" && c.name != "w:bCs");
         }
@@ -1766,8 +1491,8 @@ pub(crate) fn patch_rpr_xml(
 
     if let Some(i) = spec.italic {
         if i {
-            upsert_rpr_child(&mut children, "w:i", Vec::new());
-            upsert_rpr_child(&mut children, "w:iCs", Vec::new());
+            upsert_ranked_elem(&mut children, "w:i", Vec::new(), rpr_rank);
+            upsert_ranked_elem(&mut children, "w:iCs", Vec::new(), rpr_rank);
         } else {
             children.retain(|c| c.name != "w:i" && c.name != "w:iCs");
         }
@@ -1775,11 +1500,12 @@ pub(crate) fn patch_rpr_xml(
 
     if let Some(caps) = spec.caps {
         match caps {
-            Some(true) => upsert_rpr_child(&mut children, "w:caps", Vec::new()),
-            Some(false) => upsert_rpr_child(
+            Some(true) => upsert_ranked_elem(&mut children, "w:caps", Vec::new(), rpr_rank),
+            Some(false) => upsert_ranked_elem(
                 &mut children,
                 "w:caps",
                 vec![("w:val".to_string(), "0".to_string())],
+                rpr_rank,
             ),
             None => children.retain(|c| c.name != "w:caps"),
         }
@@ -1788,10 +1514,11 @@ pub(crate) fn patch_rpr_xml(
     if let Some(ref u) = spec.underline {
         match u {
             Some(val) => {
-                upsert_rpr_child(
+                upsert_ranked_elem(
                     &mut children,
                     "w:u",
                     vec![("w:val".to_string(), val.clone())],
+                    rpr_rank,
                 );
             }
             None => children.retain(|c| c.name != "w:u"),
@@ -1801,10 +1528,11 @@ pub(crate) fn patch_rpr_xml(
     if let Some(ref hl) = spec.highlight {
         match hl {
             Some(val) => {
-                upsert_rpr_child(
+                upsert_ranked_elem(
                     &mut children,
                     "w:highlight",
                     vec![("w:val".to_string(), val.clone())],
+                    rpr_rank,
                 );
             }
             None => children.retain(|c| c.name != "w:highlight"),
@@ -1929,23 +1657,24 @@ fn patch_ppr_xml_with_opts(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
         ));
     }
-    let mut children = parse_direct_children(existing_ppr, "w:pPr")?;
+    let (_, mut children) = parse_direct_children(existing_ppr, "w:pPr")?;
 
     if clear_tabs {
         children.retain(|c| c.name != "w:tabs");
     }
 
     if let Some(ref st) = spec.set_style {
-        upsert_ppr_child(
+        upsert_ranked_elem(
             &mut children,
             "w:pStyle",
             vec![("w:val".to_string(), st.clone())],
+            ppr_rank,
         );
     }
 
     if let Some(kn) = spec.keep_next {
         if kn {
-            upsert_ppr_child(&mut children, "w:keepNext", Vec::new());
+            upsert_ranked_elem(&mut children, "w:keepNext", Vec::new(), ppr_rank);
         } else {
             children.retain(|c| c.name != "w:keepNext");
         }
@@ -1953,17 +1682,18 @@ fn patch_ppr_xml_with_opts(
 
     if let Some(kl) = spec.keep_lines {
         if kl {
-            upsert_ppr_child(&mut children, "w:keepLines", Vec::new());
+            upsert_ranked_elem(&mut children, "w:keepLines", Vec::new(), ppr_rank);
         } else {
             children.retain(|c| c.name != "w:keepLines");
         }
     }
 
     let set_on_off = |children: &mut Vec<XmlChildElem>, tag: &str, val: bool| {
-        upsert_ppr_child(
+        upsert_ranked_elem(
             children,
             tag,
             vec![("w:val".to_string(), if val { "1" } else { "0" }.to_string())],
+            ppr_rank,
         );
     };
 
@@ -2013,7 +1743,7 @@ fn patch_ppr_xml_with_opts(
             let twips = (sa * 20.0).round().max(0.0) as u32;
             upsert_attr(&mut attrs, "w:after", &twips.to_string());
         }
-        upsert_ppr_child(&mut children, "w:spacing", attrs);
+        upsert_ranked_elem(&mut children, "w:spacing", attrs, ppr_rank);
     }
 
     if spec.first_line.is_some()
@@ -2080,14 +1810,15 @@ fn patch_ppr_xml_with_opts(
                 }
             }
         }
-        upsert_ppr_child(&mut children, "w:ind", attrs);
+        upsert_ranked_elem(&mut children, "w:ind", attrs, ppr_rank);
     }
 
     if let Some(al) = spec.align {
-        upsert_ppr_child(
+        upsert_ranked_elem(
             &mut children,
             "w:jc",
             vec![("w:val".to_string(), al.as_w_val().to_string())],
+            ppr_rank,
         );
     }
 
@@ -2099,10 +1830,11 @@ fn patch_ppr_xml_with_opts(
                         "invalid outline_lvl {lvl} (expected 0..=9; use 9 to clear heading level)"
                     )));
                 }
-                upsert_ppr_child(
+                upsert_ranked_elem(
                     &mut children,
                     "w:outlineLvl",
                     vec![("w:val".to_string(), lvl.to_string())],
+                    ppr_rank,
                 );
             }
             None => children.retain(|c| c.name != "w:outlineLvl"),
@@ -2377,11 +2109,7 @@ pub(crate) fn patch_sect_pr_xml(
     existing_sect: &str,
     spec: &PageLayoutSpec,
 ) -> Result<String, ReviewError> {
-    let open_tag = existing_sect
-        .find('>')
-        .map(|i| existing_sect[..=i].to_string())
-        .unwrap_or_else(|| "<w:sectPr>".to_string());
-    let mut children = parse_direct_children(existing_sect, "w:sectPr")?;
+    let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
 
     if spec.paper.is_some() || spec.orientation.is_some() {
         let mut attrs = children
@@ -2433,7 +2161,7 @@ pub(crate) fn patch_sect_pr_xml(
         }
         upsert_attr(&mut attrs, "w:w", &w.to_string());
         upsert_attr(&mut attrs, "w:h", &h.to_string());
-        upsert_sect_child(&mut children, "w:pgSz", attrs);
+        upsert_ranked_elem(&mut children, "w:pgSz", attrs, sect_rank);
     }
 
     if spec.margin_top.is_some()
@@ -2462,7 +2190,7 @@ pub(crate) fn patch_sect_pr_xml(
         if let Some(g) = spec.margin_gutter {
             upsert_attr(&mut attrs, "w:gutter", &g.to_string());
         }
-        upsert_sect_child(&mut children, "w:pgMar", attrs);
+        upsert_ranked_elem(&mut children, "w:pgMar", attrs, sect_rank);
     }
 
     if let Some(ln) = spec.line_numbers {
@@ -2482,7 +2210,7 @@ pub(crate) fn patch_sect_pr_xml(
                     .unwrap_or_default();
                 upsert_attr(&mut attrs, "w:countBy", "1");
                 upsert_attr(&mut attrs, "w:restart", restart);
-                upsert_sect_child(&mut children, "w:lnNumType", attrs);
+                upsert_ranked_elem(&mut children, "w:lnNumType", attrs, sect_rank);
             }
         }
     }
@@ -2516,7 +2244,7 @@ pub(crate) fn patch_sect_pr_xml(
                 attrs.retain(|(k, _)| k != "w:sep");
             }
         }
-        upsert_sect_child(&mut children, "w:cols", attrs);
+        upsert_ranked_elem(&mut children, "w:cols", attrs, sect_rank);
     }
 
     if spec.doc_grid.is_some() || spec.lines_per_page.is_some() || spec.chars_per_line.is_some() {
@@ -2647,16 +2375,11 @@ pub(crate) fn patch_sect_pr_xml(
         if let Some(cs) = char_space {
             upsert_attr(&mut attrs, "w:charSpace", &cs.to_string());
         }
-        upsert_sect_child(&mut children, "w:docGrid", attrs);
+        upsert_ranked_elem(&mut children, "w:docGrid", attrs, sect_rank);
     }
 
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
-    if open_tag.ends_with("/>") {
-        let base_open = format!("{}>", open_tag.trim_end_matches("/>"));
-        Ok(format!("{base_open}{inner}</w:sectPr>"))
-    } else {
-        Ok(format!("{open_tag}{inner}</w:sectPr>"))
-    }
+    Ok(format!("{open_tag}{inner}</w:sectPr>"))
 }
 
 /// Applies an opinionated, lossless academic typography preset.
@@ -4947,5 +4670,50 @@ mod tests {
         assert!(!insp.font_counts.contains_key("Comic Sans MS"));
         assert!(!insp.font_counts.contains_key("KaiTi"));
         assert!(!insp.font_counts.contains_key("FallbackFont"));
+    }
+
+    #[test]
+    fn format_page_inserts_doc_grid_after_all_preceding_sect_pr_elements() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr>"#,
+            r#"<w:pgSz w:w="11906" w:h="16838"/>"#,
+            r#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#,
+            r#"<w:formProt w:val="0"/>"#,
+            r#"<w:vAlign w:val="top"/>"#,
+            r#"<w:noEndnote/>"#,
+            r#"<w:bidi/>"#,
+            r#"<w:rtlGutter/>"#,
+            r#"<w:printerSettings r:id="rId9"/>"#,
+            r#"<w:customUnknown/>"#,
+            r#"</w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (updated, rep) = format_page(
+            doc,
+            &PageLayoutSpec {
+                doc_grid: Some(DocGridKind::Lines),
+                lines_per_page: Some(40),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+
+        let pos = |tag: &str| {
+            updated
+                .find(tag)
+                .unwrap_or_else(|| panic!("missing {tag} in {updated}"))
+        };
+        let doc_grid_pos = pos("<w:docGrid ");
+        assert!(pos("<w:formProt ") < doc_grid_pos, "{updated}");
+        assert!(pos("<w:vAlign ") < doc_grid_pos, "{updated}");
+        assert!(pos("<w:noEndnote/>") < doc_grid_pos, "{updated}");
+        assert!(pos("<w:bidi/>") < doc_grid_pos, "{updated}");
+        assert!(pos("<w:rtlGutter/>") < doc_grid_pos, "{updated}");
+        assert!(doc_grid_pos < pos("<w:printerSettings "), "{updated}");
+        assert!(doc_grid_pos < pos("<w:customUnknown/>"), "{updated}");
     }
 }

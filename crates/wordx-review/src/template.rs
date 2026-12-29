@@ -10,6 +10,7 @@ use wordx_span::{
     verify_well_formed_xml,
 };
 
+use crate::ooxml_props::rpr_rank;
 use crate::track::{build_run_with_rpr_xml, emit_cluster_slice};
 use crate::{ReviewError, TrackChangeBuilder};
 
@@ -585,54 +586,6 @@ fn parse_template_rich_markup(input: &str) -> Vec<RichPiece> {
     pieces
 }
 
-fn rpr_child_order(name: &str) -> usize {
-    const ORDER: &[&str] = &[
-        "w:rStyle",
-        "w:rFonts",
-        "w:b",
-        "w:bCs",
-        "w:i",
-        "w:iCs",
-        "w:caps",
-        "w:smallCaps",
-        "w:strike",
-        "w:dstrike",
-        "w:outline",
-        "w:shadow",
-        "w:emboss",
-        "w:imprint",
-        "w:noProof",
-        "w:snapToGrid",
-        "w:vanish",
-        "w:webHidden",
-        "w:color",
-        "w:spacing",
-        "w:w",
-        "w:kern",
-        "w:position",
-        "w:sz",
-        "w:szCs",
-        "w:highlight",
-        "w:u",
-        "w:effect",
-        "w:bdr",
-        "w:shd",
-        "w:fitText",
-        "w:vertAlign",
-        "w:rtl",
-        "w:cs",
-        "w:em",
-        "w:lang",
-        "w:eastAsianLayout",
-        "w:specVanish",
-        "w:oMath",
-    ];
-    if name == "w:rPrChange" {
-        return ORDER.len() + 1;
-    }
-    ORDER.iter().position(|&t| t == name).unwrap_or(ORDER.len())
-}
-
 fn scan_rpr_direct_children(
     rpr_xml: &str,
 ) -> Option<(bool, usize, usize, Vec<(String, ByteSpan)>)> {
@@ -807,10 +760,10 @@ fn merge_rpr_with_inline(
             (raw.to_string(), raw_close_start)
         };
 
-    let insert_pos = |rank: usize| {
+    let insert_pos = |rank: u8| {
         children
             .iter()
-            .filter(|(n, _)| rpr_child_order(n) > rank)
+            .filter(|(n, _)| rpr_rank(n) > rank)
             .map(|(_, sp)| sp.start)
             .min()
             .unwrap_or(close_start)
@@ -818,20 +771,20 @@ fn merge_rpr_with_inline(
 
     let mut edits: Vec<(usize, usize, usize, String)> = Vec::new();
     if bold {
-        let pos_b = insert_pos(rpr_child_order("w:b"));
+        let pos_b = insert_pos(rpr_rank("w:b"));
         queue_on_off_rpr_edit(&out, &children, "w:b", pos_b, 0, &mut edits);
         let pos_bcs = if children.iter().any(|(n, _)| n == "w:b") {
-            insert_pos(rpr_child_order("w:bCs"))
+            insert_pos(rpr_rank("w:bCs"))
         } else {
             pos_b
         };
         queue_on_off_rpr_edit(&out, &children, "w:bCs", pos_bcs, 1, &mut edits);
     }
     if italic {
-        let pos_i = insert_pos(rpr_child_order("w:i"));
+        let pos_i = insert_pos(rpr_rank("w:i"));
         queue_on_off_rpr_edit(&out, &children, "w:i", pos_i, 2, &mut edits);
         let pos_ics = if children.iter().any(|(n, _)| n == "w:i") {
-            insert_pos(rpr_child_order("w:iCs"))
+            insert_pos(rpr_rank("w:iCs"))
         } else {
             pos_i
         };
@@ -849,8 +802,8 @@ fn merge_rpr_with_inline(
             }
         } else {
             edits.push((
-                insert_pos(rpr_child_order("w:vertAlign")),
-                insert_pos(rpr_child_order("w:vertAlign")),
+                insert_pos(rpr_rank("w:vertAlign")),
+                insert_pos(rpr_rank("w:vertAlign")),
                 4,
                 format!(r#"<w:vertAlign w:val="{va}"/>"#),
             ));

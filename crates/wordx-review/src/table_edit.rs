@@ -14,6 +14,7 @@ use crate::layout::{
     find_body_section_slots, section_usable_width_twips_at_offset,
     section_usable_width_twips_for_table,
 };
+use crate::ooxml_props::{parse_raw_children, ppr_rank, upsert_ranked_child};
 use crate::rich::compile_inline_xml;
 use crate::{ReviewError, TrackChangeBuilder};
 
@@ -268,7 +269,7 @@ fn plan_tr_pr_marker_patch(
 ) -> Result<Option<(ByteSpan, String)>, ReviewError> {
     let (tr_open_end, tr_pr_span) = find_row_tr_pr_span(row_xml)?;
     let mut children = if let Some(sp) = tr_pr_span {
-        parse_tc_pr_direct_children(sp.slice(row_xml))?
+        parse_raw_children(sp.slice(row_xml))?.1
     } else {
         Vec::new()
     };
@@ -1551,7 +1552,7 @@ pub fn table_style_preset(
 
     let mut patches = PatchSet::new();
     let mut tbl_children = if let Some(sp) = tbl_pr_span {
-        parse_tc_pr_direct_children(sp.slice(doc_xml))?
+        parse_raw_children(sp.slice(doc_xml))?.1
     } else {
         Vec::new()
     };
@@ -1579,7 +1580,7 @@ pub fn table_style_preset(
                 continue;
             }
             let mut tr_children = if let Some(sp) = tr_pr_span {
-                parse_tc_pr_direct_children(sp.slice(doc_xml))?
+                parse_raw_children(sp.slice(doc_xml))?.1
             } else {
                 Vec::new()
             };
@@ -1777,24 +1778,6 @@ fn tc_pr_child_rank(name: &str) -> u8 {
     }
 }
 
-fn upsert_ranked_child(
-    children: &mut Vec<(String, String)>,
-    name: &str,
-    raw_xml: String,
-    rank_fn: fn(&str) -> u8,
-) {
-    if let Some((_, existing)) = children.iter_mut().find(|(n, _)| n == name) {
-        *existing = raw_xml;
-    } else {
-        let rank = rank_fn(name);
-        let pos = children
-            .iter()
-            .position(|(n, _)| rank_fn(n) > rank)
-            .unwrap_or(children.len());
-        children.insert(pos, (name.to_string(), raw_xml));
-    }
-}
-
 fn render_pr_container(tag_name: &str, children: &[(String, String)]) -> String {
     if children.is_empty() {
         String::new()
@@ -1813,53 +1796,6 @@ fn read_attr_str(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<Str
         }
     }
     None
-}
-
-fn parse_tc_pr_direct_children(tc_pr_xml: &str) -> Result<Vec<(String, String)>, ReviewError> {
-    let mut reader = Reader::from_str(tc_pr_xml);
-    reader.config_mut().trim_text(false);
-    let mut depth = 0usize;
-    let mut children = Vec::new();
-    let mut child_start = 0usize;
-    let mut child_name = String::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                if depth == 1 {
-                    child_start = ev_start;
-                    child_name = e.name().as_ref().to_string();
-                }
-                depth += 1;
-            }
-            Event::Empty(ref e) => {
-                if depth == 1 {
-                    children.push((
-                        e.name().as_ref().to_string(),
-                        tc_pr_xml[ev_start..ev_end].to_string(),
-                    ));
-                }
-            }
-            Event::End(_) => {
-                if depth == 2 {
-                    children.push((
-                        std::mem::take(&mut child_name),
-                        tc_pr_xml[child_start..ev_end].to_string(),
-                    ));
-                }
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    Ok(children)
 }
 
 fn extract_cell_tc_pr_children(
@@ -1915,7 +1851,7 @@ fn extract_cell_tc_pr_children(
     }
 
     let children = if let Some(sp) = tc_pr_span {
-        parse_tc_pr_direct_children(sp.slice(doc_xml))?
+        parse_raw_children(sp.slice(doc_xml))?.1
     } else {
         Vec::new()
     };
@@ -2131,12 +2067,12 @@ fn patch_paragraph_h_align(
     }
 
     if let Some(sp) = ppr_span {
-        let mut children = parse_tc_pr_direct_children(sp.slice(doc_xml))?;
+        let mut children = parse_raw_children(sp.slice(doc_xml))?.1;
         upsert_ranked_child(
             &mut children,
             "w:jc",
             format!(r#"<w:jc w:val="{jc_val}"/>"#),
-            crate::format::ppr_rank,
+            ppr_rank,
         );
         patches.replace(sp, render_pr_container("w:pPr", &children));
     } else if let Some(open_end) = p_open_end {
@@ -2250,7 +2186,7 @@ pub fn table_set_props(
     let mut row_tr_children: Vec<Vec<(String, String)>> = Vec::with_capacity(rows.len());
     for (_, tr_pr_sp) in &row_pr_slots {
         if let Some(sp) = tr_pr_sp {
-            row_tr_children.push(parse_tc_pr_direct_children(sp.slice(doc_xml))?);
+            row_tr_children.push(parse_raw_children(sp.slice(doc_xml))?.1);
         } else {
             row_tr_children.push(Vec::new());
         }
@@ -2322,7 +2258,7 @@ pub fn table_set_props(
     //    in strict ECMA-376 CT_TblPr child rank order.
     if spec.cell_margins.is_some() || spec.preset.is_some() || table_scoped_h_align.is_some() {
         let mut tbl_children = if let Some(sp) = tbl_pr_span {
-            parse_tc_pr_direct_children(sp.slice(doc_xml))?
+            parse_raw_children(sp.slice(doc_xml))?.1
         } else {
             Vec::new()
         };
@@ -2365,7 +2301,7 @@ pub fn table_set_props(
             let mut mar_children = if let Some((_, existing_mar)) =
                 tbl_children.iter().find(|(n, _)| n == "w:tblCellMar")
             {
-                parse_tc_pr_direct_children(existing_mar)?
+                parse_raw_children(existing_mar)?.1
             } else {
                 Vec::new()
             };
@@ -4163,7 +4099,7 @@ pub fn table_set_col_widths(
     let mut patches = PatchSet::new();
     let total_width: u32 = col_widths.iter().sum();
     let mut tbl_children = if let Some(sp) = tbl_pr_span {
-        parse_tc_pr_direct_children(sp.slice(doc_xml))?
+        parse_raw_children(sp.slice(doc_xml))?.1
     } else {
         Vec::new()
     };
