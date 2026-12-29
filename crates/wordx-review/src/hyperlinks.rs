@@ -1104,6 +1104,110 @@ pub fn validate_hyperlinks(doc_xml: &str, rels_xml: &str) -> Vec<BrokenHyperlink
     broken
 }
 
+/// Validates `<w:hyperlink>` items captured by [`crate::validate_scan::PartValidationScan`]
+/// against `rels_xml`, producing identical [`BrokenHyperlink`] diagnostics to
+/// [`validate_hyperlinks`] without re-parsing the XML part.
+pub fn validate_hyperlinks_from_scan(
+    scan: &crate::validate_scan::PartValidationScan,
+    rels_xml: &str,
+) -> Vec<BrokenHyperlink> {
+    if scan.quick_xml_error.is_some() {
+        return Vec::new();
+    }
+    let Ok(rels) = parse_rels_map(rels_xml) else {
+        return Vec::new();
+    };
+
+    let mut broken = Vec::new();
+    for item in &scan.hyperlinks {
+        let Some(ref rid) = item.r_id else {
+            let missing_anchor = item.anchor.as_deref().is_none_or(|a| a.trim().is_empty());
+            if missing_anchor {
+                let reason = if item.anchor.is_some() {
+                    "<w:hyperlink> has an empty w:anchor attribute and no r:id".to_string()
+                } else {
+                    "<w:hyperlink> is missing both r:id and w:anchor attributes".to_string()
+                };
+                broken.push(BrokenHyperlink {
+                    index: item.index,
+                    r_id: String::new(),
+                    text: item.text.clone(),
+                    para_idx: item.para_idx,
+                    reason,
+                });
+            }
+            continue;
+        };
+        if rid.trim().is_empty() {
+            broken.push(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason: "empty r:id attribute on <w:hyperlink>".to_string(),
+            });
+            continue;
+        }
+        match rels.get(rid) {
+            None => broken.push(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason: format!("relationship '{rid}' missing from word/_rels/document.xml.rels"),
+            }),
+            Some(entry) if entry.target.trim().is_empty() => broken.push(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason: format!("relationship '{rid}' has an empty Target"),
+            }),
+            Some(entry)
+                if entry
+                    .rel_type
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty() && !t.trim().ends_with("/hyperlink")) =>
+            {
+                let t = entry.rel_type.as_deref().unwrap_or_default().trim();
+                broken.push(BrokenHyperlink {
+                    index: item.index,
+                    r_id: rid.clone(),
+                    text: item.text.clone(),
+                    para_idx: item.para_idx,
+                    reason: format!(
+                        "relationship '{rid}' has non-hyperlink Type '{t}' (cannot be referenced by <w:hyperlink>)"
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+    broken
+}
+
+/// Checks pre-collected `<w:hyperlink r:id="...">` IDs against `rels_xml` and returns the
+/// first non-hyperlink relationship `Type` error message, if any.
+pub fn find_non_hyperlink_rel_error(hyperlink_r_ids: &[String], rels_xml: &str) -> Option<String> {
+    if hyperlink_r_ids.is_empty() {
+        return None;
+    }
+    let rels = parse_rels_map(rels_xml).ok()?;
+    for rid in hyperlink_r_ids {
+        if let Some(entry) = rels.get(rid)
+            && let Some(t) = entry.rel_type.as_deref()
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !trimmed.ends_with("/hyperlink") {
+                return Some(format!(
+                    "relationship '{rid}' has non-hyperlink Type '{trimmed}' (cannot be referenced by <w:hyperlink>)"
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewError> {
     let mut map = HashMap::new();
     if rels_xml.trim().is_empty() {
