@@ -677,184 +677,119 @@
     }
   }
 
-  function createMotionController() {
-    var reducedMQ = window.matchMedia
-      ? window.matchMedia('(prefers-reduced-motion: reduce)')
-      : null;
-    var reducedMotion = !!(reducedMQ && reducedMQ.matches);
+  var reducedMQ = window.matchMedia
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
 
-    var widgets = {
-      stage: {
-        userPaused: false,
-        hovered: false,
-        focused: false,
-        lastAppliedPaused: null,
-        buttonId: 'stage-status',
-        containerId: 'hero-stage',
-        pauseKey: 'stage.pause',
-        resumeKey: 'stage.resume',
-        pauseAriaKey: 'stage.pauseAria',
-        resumeAriaKey: 'stage.resumeAria',
-        apply: function (paused) {
-          applyStagePlayback(paused);
-        }
-      },
-      marquee: {
-        userPaused: false,
-        hovered: false,
-        focused: false,
-        lastAppliedPaused: null,
-        buttonId: 'marquee-toggle',
-        containerId: 'marquee-band',
-        pauseKey: 'marquee.pause',
-        resumeKey: 'marquee.resume',
-        pauseAriaKey: 'marquee.pauseAria',
-        resumeAriaKey: 'marquee.resumeAria',
-        apply: function (paused) {
-          var band = document.getElementById('marquee-band');
-          if (band) {
-            band.classList.toggle('is-paused', paused);
-          }
-        }
-      }
-    };
-
-    function isExplicitlyPaused(name) {
-      var w = widgets[name];
-      return !!(w && (reducedMotion || w.userPaused));
+  var motionWidgets = {
+    stage: {
+      containerId: 'hero-stage',
+      buttonId: 'stage-status',
+      userPaused: !!(reducedMQ && reducedMQ.matches),
+      hovered: false,
+      focused: false,
+      paused: null
+    },
+    marquee: {
+      containerId: 'marquee-band',
+      buttonId: 'marquee-toggle',
+      userPaused: !!(reducedMQ && reducedMQ.matches),
+      hovered: false,
+      focused: false,
+      paused: null
     }
+  };
 
-    function isPaused(name) {
-      var w = widgets[name];
-      return !!(w && (reducedMotion || w.userPaused || w.hovered || w.focused));
-    }
-
-    function updateButton(name) {
-      var w = widgets[name];
-      if (!w) {
-        return;
-      }
-      var btn = document.getElementById(w.buttonId);
-      if (!btn) {
-        return;
-      }
-      var dict = I18N[state.lang] || I18N.en;
-      var explicitPaused = isExplicitlyPaused(name);
-      btn.setAttribute('aria-pressed', explicitPaused ? 'true' : 'false');
-      btn.setAttribute('aria-label', dict[explicitPaused ? w.resumeAriaKey : w.pauseAriaKey]);
-
-      var iconEl = btn.querySelector('.motion-toggle__icon');
-      var labelEl = btn.querySelector('.motion-toggle__label');
-      if (iconEl) {
-        iconEl.textContent = explicitPaused ? '▶' : '❚❚';
-      }
-      if (labelEl) {
-        labelEl.textContent = dict[explicitPaused ? w.resumeKey : w.pauseKey];
-      }
-    }
-
-    function syncWidget(name, forceApply) {
-      var w = widgets[name];
-      if (!w) {
-        return;
-      }
-      var paused = isPaused(name);
-      if (forceApply || w.lastAppliedPaused !== paused) {
-        w.lastAppliedPaused = paused;
-        w.apply(paused);
-      }
-      updateButton(name);
-    }
-
-    function syncAll(forceApply) {
-      syncWidget('stage', forceApply);
-      syncWidget('marquee', forceApply);
-    }
-
-    function toggle(name) {
-      var w = widgets[name];
-      if (!w) {
-        return;
-      }
-      if (reducedMotion) {
-        syncWidget(name, false);
-        return;
-      }
-      w.userPaused = !w.userPaused;
-      if (!w.userPaused) {
-        w.hovered = false;
-        w.focused = false;
-      }
-      syncWidget(name, false);
-    }
-
-    function bindWidget(name) {
-      var w = widgets[name];
-      var container = document.getElementById(w.containerId);
-      var btn = document.getElementById(w.buttonId);
-
-      if (container) {
-        container.addEventListener('mouseenter', function () {
-          w.hovered = true;
-          syncWidget(name, false);
-        });
-        container.addEventListener('mouseleave', function () {
-          w.hovered = false;
-          syncWidget(name, false);
-        });
-        container.addEventListener('focusin', function () {
-          w.focused = true;
-          syncWidget(name, false);
-        });
-        container.addEventListener('focusout', function (ev) {
-          if (ev.relatedTarget && container.contains(ev.relatedTarget)) {
-            return;
-          }
-          w.focused = false;
-          syncWidget(name, false);
-        });
-      }
-
-      if (btn) {
-        btn.addEventListener('click', function () {
-          toggle(name);
-        });
-      }
-    }
-
-    function handleReducedMotionChange(ev) {
-      reducedMotion = !!(ev && typeof ev.matches === 'boolean' ? ev.matches : (reducedMQ && reducedMQ.matches));
-      syncAll(false);
-    }
-
-    function initController() {
-      bindWidget('stage');
-      bindWidget('marquee');
-
-      if (reducedMQ) {
-        if (typeof reducedMQ.addEventListener === 'function') {
-          reducedMQ.addEventListener('change', handleReducedMotionChange);
-        } else if (typeof reducedMQ.addListener === 'function') {
-          reducedMQ.addListener(handleReducedMotionChange);
-        }
-      }
-
-      syncAll(true);
-    }
-
-    return {
-      init: initController,
-      isPaused: isPaused,
-      isExplicitlyPaused: isExplicitlyPaused,
-      toggle: toggle,
-      syncLanguage: function () {
-        updateButton('stage');
-        updateButton('marquee');
-      }
-    };
+  function isMotionPaused(name) {
+    var w = motionWidgets[name];
+    return !!(w && (w.userPaused || w.hovered || w.focused));
   }
 
-  var motionController = createMotionController();
+  function updateMotionButton(name) {
+    var w = motionWidgets[name];
+    var btn = w && document.getElementById(w.buttonId);
+    if (!btn) {
+      return;
+    }
+    var dict = I18N[state.lang] || I18N.en;
+    var paused = w.userPaused;
+    btn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+    btn.setAttribute('aria-label', dict[name + (paused ? '.resumeAria' : '.pauseAria')]);
+    var iconEl = btn.querySelector('.motion-toggle__icon');
+    var labelEl = btn.querySelector('.motion-toggle__label');
+    if (iconEl) {
+      iconEl.textContent = paused ? '▶' : '❚❚';
+    }
+    if (labelEl) {
+      labelEl.textContent = dict[name + (paused ? '.resume' : '.pause')];
+    }
+  }
+
+  function syncMotionWidget(name, force) {
+    var w = motionWidgets[name];
+    if (!w) {
+      return;
+    }
+    var container = document.getElementById(w.containerId);
+    if (container) {
+      container.classList.toggle('is-user-playing', !w.userPaused);
+    }
+    var paused = isMotionPaused(name);
+    if (force || w.paused !== paused) {
+      w.paused = paused;
+      if (name === 'stage') {
+        applyStagePlayback(paused);
+      } else if (container) {
+        container.classList.toggle('is-paused', paused);
+      }
+    }
+    updateMotionButton(name);
+  }
+
+  function initMotionControls() {
+    Object.keys(motionWidgets).forEach(function (name) {
+      var w = motionWidgets[name];
+      var container = document.getElementById(w.containerId);
+      var btn = document.getElementById(w.buttonId);
+      if (container) {
+        container.addEventListener('mouseenter', function () { w.hovered = true; syncMotionWidget(name); });
+        container.addEventListener('mouseleave', function () { w.hovered = false; syncMotionWidget(name); });
+        container.addEventListener('focusin', function () { w.focused = true; syncMotionWidget(name); });
+        container.addEventListener('focusout', function (ev) {
+          if (!ev.relatedTarget || !container.contains(ev.relatedTarget)) {
+            w.focused = false;
+            syncMotionWidget(name);
+          }
+        });
+      }
+      if (btn) {
+        btn.addEventListener('click', function () {
+          w.userPaused = !w.userPaused;
+          if (!w.userPaused) {
+            w.hovered = false;
+            w.focused = false;
+          }
+          syncMotionWidget(name);
+        });
+      }
+      syncMotionWidget(name, true);
+    });
+
+    if (reducedMQ) {
+      var onReducedChange = function (ev) {
+        var reduced = !!(ev ? ev.matches : reducedMQ.matches);
+        Object.keys(motionWidgets).forEach(function (name) {
+          motionWidgets[name].userPaused = reduced;
+          syncMotionWidget(name);
+        });
+      };
+      if (typeof reducedMQ.addEventListener === 'function') {
+        reducedMQ.addEventListener('change', onReducedChange);
+      } else if (typeof reducedMQ.addListener === 'function') {
+        reducedMQ.addListener(onReducedChange);
+      }
+    }
+  }
 
   function renderMarquee() {
     var track = document.getElementById('marquee-track');
@@ -916,7 +851,8 @@
       }
     }
 
-    motionController.syncLanguage();
+    updateMotionButton('stage');
+    updateMotionButton('marquee');
 
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
@@ -1412,14 +1348,14 @@
       zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
     }
 
-    /* Shared Motion Controller (Hero Stage & Marquee) */
-    motionController.init();
+    /* Motion Controls (Hero Stage & Marquee) */
+    initMotionControls();
 
     var stageBtns = document.querySelectorAll('.stage-preset-btn[data-stage]');
     for (var s = 0; s < stageBtns.length; s++) {
       (function (btn, idx) {
         btn.addEventListener('click', function () {
-          renderStage(idx, !motionController.isPaused('stage'));
+          renderStage(idx, !isMotionPaused('stage'));
         });
         btn.addEventListener('keydown', function (ev) {
           if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
@@ -1427,7 +1363,7 @@
             var dir = ev.key === 'ArrowRight' ? 1 : -1;
             var nextIdx = (idx + dir + stageBtns.length) % stageBtns.length;
             stageBtns[nextIdx].focus();
-            renderStage(nextIdx, !motionController.isPaused('stage'));
+            renderStage(nextIdx, !isMotionPaused('stage'));
           }
         });
       })(stageBtns[s], s);

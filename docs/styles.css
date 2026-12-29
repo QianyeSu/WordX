@@ -1602,10 +1602,13 @@ html[data-ruler-scrub="on"] {
     scroll-behavior: auto;
   }
 
-  .marquee-track,
-  .stage-progress.is-running,
+  .marquee-band:not(.is-user-playing) .marquee-track,
+  .stage-shell:not(.is-user-playing) .stage-progress.is-running {
+    animation-play-state: paused;
+  }
+
   .stage-animate {
-    animation: none !important;
+    animation: none;
   }
 
   .odo-strip,
