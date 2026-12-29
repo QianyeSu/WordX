@@ -4641,103 +4641,14 @@ fn infer_toc_heading_level_from_style(raw: &str) -> Option<u8> {
     None
 }
 
-/// Returns `Some(Some(1..=9))` if `<w:outlineLvl w:val="0..=8"/>` is set on `<w:pPr>`,
-/// `Some(None)` if explicitly suppressed (`w:val="9"`), or `None` if absent.
-fn extract_inline_outline_override(para_xml: &str) -> Option<Option<u8>> {
-    if !para_xml.contains("outlineLvl") {
-        return None;
-    }
-    let mut reader = Reader::from_str(para_xml);
-    let mut p_depth = 0usize;
-    let mut ppr_depth = 0usize;
-    let mut ppr_change_depth = 0usize;
-    let mut sect_pr_change_depth = 0usize;
-    let mut fallback_depth = 0usize;
-    let mut txbx_depth = 0usize;
-    let mut del_depth = 0usize;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "mc:Fallback" => fallback_depth += 1,
-                "w:txbxContent" if fallback_depth == 0 => txbx_depth += 1,
-                "w:del" | "w:moveFrom" if fallback_depth == 0 && txbx_depth == 0 => del_depth += 1,
-                "w:pPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
-                    ppr_change_depth += 1;
-                }
-                "w:sectPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
-                    sect_pr_change_depth += 1;
-                }
-                _ if fallback_depth > 0
-                    || txbx_depth > 0
-                    || del_depth > 0
-                    || ppr_change_depth > 0
-                    || sect_pr_change_depth > 0 => {}
-                "w:p" => p_depth += 1,
-                "w:pPr" if p_depth == 1 => ppr_depth += 1,
-                "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 => {
-                    if let Some(v) =
-                        attr_str_val(e, &["w:val", "val"]).and_then(|s| s.trim().parse::<u8>().ok())
-                    {
-                        return Some(if v <= 8 { Some(v + 1) } else { None });
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e))
-                if fallback_depth == 0
-                    && txbx_depth == 0
-                    && del_depth == 0
-                    && ppr_change_depth == 0
-                    && sect_pr_change_depth == 0
-                    && p_depth == 1
-                    && ppr_depth == 1
-                    && e.name().as_ref() == "w:outlineLvl" =>
-            {
-                if let Some(v) =
-                    attr_str_val(e, &["w:val", "val"]).and_then(|s| s.trim().parse::<u8>().ok())
-                {
-                    return Some(if v <= 8 { Some(v + 1) } else { None });
-                }
-            }
-            Ok(Event::End(ref e)) => match e.name().as_ref() {
-                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
-                "w:txbxContent" if fallback_depth == 0 => txbx_depth = txbx_depth.saturating_sub(1),
-                "w:del" | "w:moveFrom" if fallback_depth == 0 && txbx_depth == 0 => {
-                    del_depth = del_depth.saturating_sub(1);
-                }
-                "w:pPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
-                    ppr_change_depth = ppr_change_depth.saturating_sub(1);
-                }
-                "w:sectPrChange" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
-                    sect_pr_change_depth = sect_pr_change_depth.saturating_sub(1);
-                }
-                _ if fallback_depth > 0
-                    || txbx_depth > 0
-                    || del_depth > 0
-                    || ppr_change_depth > 0
-                    || sect_pr_change_depth > 0 => {}
-                "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
-                    ppr_depth -= 1;
-                    if ppr_depth == 0 {
-                        break;
-                    }
-                }
-                "w:p" => p_depth = p_depth.saturating_sub(1),
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    None
-}
-
 fn resolve_para_toc_outline_level(
     doc_xml: &str,
     para: &wordx_span::ParagraphSpan,
     styles_cat: Option<&crate::styles::StylesRuntimeCatalog>,
 ) -> Option<u8> {
-    if let Some(explicit) = extract_inline_outline_override(para.span.slice(doc_xml)) {
+    if let Some(explicit) =
+        crate::stats::extract_inline_outline_lvl_override(para.span.slice(doc_xml))
+    {
         return explicit;
     }
     let sid = para.style.as_deref()?;

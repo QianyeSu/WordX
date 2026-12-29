@@ -15,6 +15,10 @@ use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::footnotes::NoteKind;
 use crate::format::{AlignKind, FormatReport, PageLayoutSpec, format_page, patch_sect_pr_xml};
+use crate::ooxml_props::{
+    XmlChildElem, parse_direct_children, render_empty_tag, sect_rank, upsert_attr,
+    upsert_ranked_elem,
+};
 
 /// Page margins (in twips) extracted from a `<w:sectPr>` element.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,175 +97,10 @@ impl PageNumberFormat {
 }
 
 #[derive(Debug, Clone)]
-struct SectChild {
-    name: String,
-    attrs: Vec<(String, String)>,
-    raw_xml: String,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct SectPrSlot {
     pub(crate) span: ByteSpan,
     pub(crate) is_body_trailing: bool,
     pub(crate) para_idx: Option<usize>,
-}
-
-/// ECMA-376 `CT_SectPr` child element ordering rank.
-fn sect_child_rank(name: &str) -> u8 {
-    match name {
-        "w:headerReference" => 1,
-        "w:footerReference" => 2,
-        "w:footnotePr" => 3,
-        "w:endnotePr" => 4,
-        "w:type" => 5,
-        "w:pgSz" => 6,
-        "w:pgMar" => 7,
-        "w:paperSrc" => 8,
-        "w:pgBorders" => 9,
-        "w:lnNumType" => 10,
-        "w:pgNumType" => 11,
-        "w:cols" => 12,
-        "w:formProt" => 13,
-        "w:vAlign" => 14,
-        "w:noEndnote" => 15,
-        "w:titlePg" => 16,
-        "w:textDirection" => 17,
-        "w:bidi" => 18,
-        "w:rtlGutter" => 19,
-        "w:docGrid" => 20,
-        "w:printerSettings" => 21,
-        "w:sectPrChange" => 30,
-        _ => 25,
-    }
-}
-
-fn render_empty_tag(name: &str, attrs: &[(String, String)]) -> String {
-    if attrs.is_empty() {
-        format!("<{name}/>")
-    } else {
-        let joined: Vec<String> = attrs
-            .iter()
-            .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(v)))
-            .collect();
-        format!("<{name} {}/>", joined.join(" "))
-    }
-}
-
-fn upsert_attr(attrs: &mut Vec<(String, String)>, key: &str, val: &str) {
-    if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == key) {
-        *existing = val.to_string();
-    } else {
-        attrs.push((key.to_string(), val.to_string()));
-    }
-}
-
-fn upsert_sect_child(children: &mut Vec<SectChild>, name: &str, attrs: Vec<(String, String)>) {
-    let raw_xml = render_empty_tag(name, &attrs);
-    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
-        existing.attrs = attrs;
-        existing.raw_xml = raw_xml;
-    } else {
-        let rank = sect_child_rank(name);
-        let pos = children
-            .iter()
-            .position(|c| sect_child_rank(&c.name) > rank)
-            .unwrap_or(children.len());
-        children.insert(
-            pos,
-            SectChild {
-                name: name.to_string(),
-                attrs,
-                raw_xml,
-            },
-        );
-    }
-}
-
-fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), ReviewError> {
-    let mut reader = Reader::from_str(sect_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut open_tag = "<w:sectPr>".to_string();
-    let mut children = Vec::new();
-    let mut depth = 0usize;
-    let mut child_start = 0usize;
-    let mut child_name = String::new();
-    let mut child_attrs: Vec<(String, String)> = Vec::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                if depth == 0 {
-                    open_tag = sect_xml[ev_start..ev_end].to_string();
-                } else if depth == 1 {
-                    child_start = ev_start;
-                    child_name = e.name().as_ref().to_string();
-                    child_attrs = e
-                        .attributes()
-                        .flatten()
-                        .filter_map(|a| {
-                            let k = a.key.as_ref().to_string();
-                            let v = a
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()?
-                                .into_owned();
-                            Some((k, v))
-                        })
-                        .collect();
-                }
-                depth += 1;
-            }
-            Event::Empty(ref e) => {
-                if depth == 0 && e.name().as_ref() == "w:sectPr" {
-                    open_tag = sect_xml[ev_start..ev_end]
-                        .trim_end_matches("/>")
-                        .trim_end()
-                        .to_string()
-                        + ">";
-                    break;
-                } else if depth == 1 {
-                    let name = e.name().as_ref().to_string();
-                    let attrs = e
-                        .attributes()
-                        .flatten()
-                        .filter_map(|a| {
-                            let k = a.key.as_ref().to_string();
-                            let v = a
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()?
-                                .into_owned();
-                            Some((k, v))
-                        })
-                        .collect();
-                    children.push(SectChild {
-                        name,
-                        attrs,
-                        raw_xml: sect_xml[ev_start..ev_end].to_string(),
-                    });
-                }
-            }
-            Event::End(_) => {
-                if depth == 2 {
-                    children.push(SectChild {
-                        name: std::mem::take(&mut child_name),
-                        attrs: std::mem::take(&mut child_attrs),
-                        raw_xml: sect_xml[child_start..ev_end].to_string(),
-                    });
-                }
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-
-    Ok((open_tag, children))
 }
 
 #[derive(Default)]
@@ -459,7 +298,7 @@ fn parse_section_info(
     slot: &SectPrSlot,
     sect_xml: &str,
 ) -> Result<SectionInfo, ReviewError> {
-    let (_, children) = parse_sect_children(sect_xml)?;
+    let (_, children) = parse_direct_children(sect_xml, "w:sectPr")?;
     let mut width_twips = None;
     let mut height_twips = None;
     let mut orient_attr: Option<String> = None;
@@ -775,12 +614,13 @@ pub(crate) fn build_typed_sect_pr(
     base_sect_xml: &str,
     sect_type: Option<&str>,
 ) -> Result<String, ReviewError> {
-    let (open_tag, mut children) = parse_sect_children(base_sect_xml)?;
+    let (open_tag, mut children) = parse_direct_children(base_sect_xml, "w:sectPr")?;
     if let Some(ty) = sect_type {
-        upsert_sect_child(
+        upsert_ranked_elem(
             &mut children,
             "w:type",
             vec![("w:val".to_string(), ty.to_string())],
+            sect_rank,
         );
     }
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
@@ -788,7 +628,7 @@ pub(crate) fn build_typed_sect_pr(
 }
 
 fn build_sect_pr_without_type(base_sect_xml: &str) -> Result<String, ReviewError> {
-    let (open_tag, mut children) = parse_sect_children(base_sect_xml)?;
+    let (open_tag, mut children) = parse_direct_children(base_sect_xml, "w:sectPr")?;
     children.retain(|c| c.name != "w:type");
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
     Ok(format!("{open_tag}{inner}</w:sectPr>"))
@@ -878,7 +718,7 @@ pub fn insert_section_break(
 }
 
 fn build_oriented_sect_pr(base_sect_xml: &str, landscape: bool) -> Result<String, ReviewError> {
-    let (open_tag, mut children) = parse_sect_children(base_sect_xml)?;
+    let (open_tag, mut children) = parse_direct_children(base_sect_xml, "w:sectPr")?;
 
     // Ensure section break starts on a new page (remove continuous type if present).
     children.retain(|c| c.name != "w:type");
@@ -901,7 +741,7 @@ fn build_oriented_sect_pr(base_sect_xml: &str, landscape: bool) -> Result<String
         upsert_attr(&mut pg_attrs, "w:h", &long_side.to_string());
         pg_attrs.retain(|(k, _)| k != "w:orient");
     }
-    upsert_sect_child(&mut children, "w:pgSz", pg_attrs);
+    upsert_ranked_elem(&mut children, "w:pgSz", pg_attrs, sect_rank);
 
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
     Ok(format!("{open_tag}{inner}</w:sectPr>"))
@@ -1048,11 +888,11 @@ pub fn set_section_page_numbers(
     })?;
 
     let existing_sect = slot.span.slice(doc_xml);
-    let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+    let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
 
     if let Some(tp) = title_pg {
         if tp {
-            upsert_sect_child(&mut children, "w:titlePg", Vec::new());
+            upsert_ranked_elem(&mut children, "w:titlePg", Vec::new(), sect_rank);
         } else {
             children.retain(|c| c.name != "w:titlePg");
         }
@@ -1070,7 +910,7 @@ pub fn set_section_page_numbers(
         if let Some(start) = restart_at {
             upsert_attr(&mut attrs, "w:start", &start.to_string());
         }
-        upsert_sect_child(&mut children, "w:pgNumType", attrs);
+        upsert_ranked_elem(&mut children, "w:pgNumType", attrs, sect_rank);
     }
 
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
@@ -1331,7 +1171,7 @@ fn extract_hf_text_preview(part_xml: &str) -> Option<String> {
 }
 
 fn upsert_sect_hf_ref(
-    children: &mut Vec<SectChild>,
+    children: &mut Vec<XmlChildElem>,
     slot: HeaderFooterSlot,
     kind: HeaderFooterKind,
     r_id: &str,
@@ -1350,14 +1190,14 @@ fn upsert_sect_hf_ref(
         existing.attrs = attrs;
         existing.raw_xml = raw_xml;
     } else {
-        let rank = sect_child_rank(tag_name);
+        let rank = sect_rank(tag_name);
         let pos = children
             .iter()
-            .position(|c| sect_child_rank(&c.name) > rank)
+            .position(|c| sect_rank(&c.name) > rank)
             .unwrap_or(children.len());
         children.insert(
             pos,
-            SectChild {
+            XmlChildElem {
                 name: tag_name.to_string(),
                 attrs,
                 raw_xml,
@@ -1711,7 +1551,7 @@ pub fn list_headers_footers(
 
     for (sec_idx, slot) in slots.iter().enumerate() {
         let sect_xml = slot.span.slice(doc_xml);
-        let (_, children) = parse_sect_children(sect_xml)?;
+        let (_, children) = parse_direct_children(sect_xml, "w:sectPr")?;
         let mut title_pg = false;
         let mut refs = Vec::new();
 
@@ -1839,7 +1679,7 @@ pub fn set_header_footer(
     })?;
 
     let existing_sect = sect_slot.span.slice(doc_xml);
-    let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+    let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
     let (rels_map, _) = parse_doc_rels_map(rels_xml)?;
 
     let existing_ref_rid = children
@@ -1907,7 +1747,7 @@ pub fn set_header_footer(
     };
     if let Some(tp) = want_title_pg {
         if tp {
-            upsert_sect_child(&mut children, "w:titlePg", Vec::new());
+            upsert_ranked_elem(&mut children, "w:titlePg", Vec::new(), sect_rank);
         } else {
             children.retain(|c| c.name != "w:titlePg");
         }
@@ -2009,7 +1849,7 @@ pub fn unlink_header_footer(
     let slots = find_body_section_slots(doc_xml)?;
     let sect_slot = &slots[section_idx];
     let existing_sect = sect_slot.span.slice(doc_xml);
-    let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+    let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
     let (rels_map, _) = parse_doc_rels_map(rels_xml)?;
 
     let (rel_target, new_part_path) =
@@ -2043,7 +1883,7 @@ pub fn unlink_header_footer(
 
     upsert_sect_hf_ref(&mut children, slot, kind, &new_r_id);
     if kind == HeaderFooterKind::First {
-        upsert_sect_child(&mut children, "w:titlePg", Vec::new());
+        upsert_ranked_elem(&mut children, "w:titlePg", Vec::new(), sect_rank);
     }
 
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
@@ -2294,19 +2134,19 @@ fn build_note_pr_xml(
     Ok(format!("<{tag_name}>{inner}</{tag_name}>"))
 }
 
-fn upsert_sect_raw_child(children: &mut Vec<SectChild>, name: &str, raw_xml: String) {
+fn upsert_sect_raw_child(children: &mut Vec<XmlChildElem>, name: &str, raw_xml: String) {
     if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
         existing.attrs.clear();
         existing.raw_xml = raw_xml;
     } else {
-        let rank = sect_child_rank(name);
+        let rank = sect_rank(name);
         let pos = children
             .iter()
-            .position(|c| sect_child_rank(&c.name) > rank)
+            .position(|c| sect_rank(&c.name) > rank)
             .unwrap_or(children.len());
         children.insert(
             pos,
-            SectChild {
+            XmlChildElem {
                 name: name.to_string(),
                 attrs: Vec::new(),
                 raw_xml,
@@ -2609,7 +2449,8 @@ pub fn set_note_props(
             NoteKind::Footnote => "w:footnotePr",
             NoteKind::Endnote => "w:endnotePr",
         };
-        let (open_tag, mut children) = parse_sect_children(sect_slot.span.slice(doc_xml))?;
+        let (open_tag, mut children) =
+            parse_direct_children(sect_slot.span.slice(doc_xml), "w:sectPr")?;
         let existing_raw = children
             .iter()
             .find(|c| c.name == tag_name)
@@ -2957,7 +2798,7 @@ fn upsert_watermark_in_header_xml(
     Ok(Some(out))
 }
 
-fn sect_has_title_pg(children: &[SectChild]) -> bool {
+fn sect_has_title_pg(children: &[XmlChildElem]) -> bool {
     children.iter().any(|c| {
         c.name == "w:titlePg"
             && match attr_str(&c.attrs, "w:val") {
@@ -2970,7 +2811,7 @@ fn sect_has_title_pg(children: &[SectChild]) -> bool {
     })
 }
 
-fn find_sect_header_rid(children: &[SectChild], kind: HeaderFooterKind) -> Option<String> {
+fn find_sect_header_rid(children: &[XmlChildElem], kind: HeaderFooterKind) -> Option<String> {
     children
         .iter()
         .find(|c| {
@@ -3040,7 +2881,7 @@ pub fn apply_watermark(
     for &sec_idx in &target_indices {
         let sect_slot = &slots[sec_idx];
         let existing_sect = sect_slot.span.slice(doc_xml);
-        let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+        let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
 
         if spec.clear {
             let rids: Vec<String> = children
@@ -3265,7 +3106,7 @@ pub fn set_page_border(
     for &sec_idx in &target_indices {
         let slot = &slots[sec_idx];
         let existing_sect = slot.span.slice(doc_xml);
-        let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+        let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
         if spec.clear {
             let prev_len = children.len();
             children.retain(|c| c.name != "w:pgBorders");
@@ -3274,12 +3115,12 @@ pub fn set_page_border(
             }
         } else {
             children.retain(|c| c.name != "w:pgBorders");
-            children.push(SectChild {
+            children.push(XmlChildElem {
                 name: "w:pgBorders".to_string(),
                 attrs: vec![("w:offsetFrom".to_string(), offset_from.to_string())],
                 raw_xml: borders_xml.clone(),
             });
-            children.sort_by_key(|c| sect_child_rank(&c.name));
+            children.sort_by_key(|c| sect_rank(&c.name));
         }
         let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
         patches.replace(slot.span, format!("{open_tag}{inner}</w:sectPr>"));
@@ -3358,7 +3199,7 @@ fn collect_section_continuity_from_slots(
 
     for (section_idx, slot) in slots.iter().enumerate() {
         let sect_xml = slot.span.slice(doc_xml);
-        let (_, children) = parse_sect_children(sect_xml)?;
+        let (_, children) = parse_direct_children(sect_xml, "w:sectPr")?;
 
         let mut width_twips = None;
         let mut height_twips = None;
