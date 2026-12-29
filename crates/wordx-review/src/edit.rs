@@ -2193,10 +2193,13 @@ pub fn edit_replace_text_with_opts(
     Ok((updated, rep.base))
 }
 
-/// Same as [`edit_replace_text_with_opts`], honoring [`ReplaceTextOptions`]
-/// (including `preserve_vert_align`) and returning [`ReplaceTextReport`] with
-/// structured `<w:vertAlign>` diagnostic warnings.
-pub fn edit_replace_text_detailed(
+/// Appends replacement patches for a single paragraph into `patches` and advances
+/// `next_rev_id` without immediately applying `patches` to `doc_xml`.
+///
+/// Returns `(report, needs_math_ns)` where `needs_math_ns` indicates whether the
+/// caller should invoke `wordx_span::ensure_part_xmlns` for `xmlns:m` after applying.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_replace_text_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
     selector: &ParaSelector,
@@ -2204,23 +2207,25 @@ pub fn edit_replace_text_detailed(
     new_text: &str,
     replace_all: bool,
     opts: &ReplaceTextOptions,
-) -> Result<(String, ReplaceTextReport), ReviewError> {
+    patches: &mut PatchSet,
+    next_rev_id: &mut u64,
+) -> Result<(ReplaceTextReport, bool), ReviewError> {
     if old_text.is_empty() {
         return Err(ReviewError::Edit("old_text cannot be empty".to_string()));
     }
 
     let para = resolve_paragraph(index, selector)?;
     let mut tb = if opts.base.track_changes {
-        Some(TrackChangeBuilder::new(
+        Some(TrackChangeBuilder::from_next_id(
             &opts.base.author,
             opts.base.resolved_date(),
-            index.revision_stats.max_id,
+            *next_rev_id,
         ))
     } else {
         None
     };
 
-    let mut patches = PatchSet::new();
+    let patch_start_len = patches.len();
     let mut tracker = VertAlignTracker::default();
     let count = replace_in_para_span_detailed(
         doc_xml,
@@ -2233,7 +2238,7 @@ pub fn edit_replace_text_detailed(
         opts.base.word_diff,
         opts.preserve_vert_align,
         tb.as_mut(),
-        &mut patches,
+        patches,
         &mut tracker,
     )?;
 
@@ -2244,19 +2249,19 @@ pub fn edit_replace_text_detailed(
         )));
     }
 
-    let updated = patches.apply(doc_xml)?;
-    let needs_math_ns = updated.contains("<m:oMath")
+    if let Some(tb) = tb {
+        *next_rev_id = tb.next_id();
+    }
+
+    let appended_has_math = patches.ops()[patch_start_len..]
+        .iter()
+        .any(|op| op.replacement.contains("<m:oMath"));
+    let needs_math_ns = appended_has_math
+        || !index.math_spans.is_empty()
         || (!contains_barrier_token(old_text)
             && replacement_contains_math(new_text, opts.base.mode)?);
-    let updated = if needs_math_ns {
-        wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
-            .map_err(|e| ReviewError::Xml(e.to_string()))?
-    } else {
-        updated
-    };
     let warnings = tracker.into_warnings(para.index, opts.base.mode == RichMode::Plain);
     Ok((
-        updated,
         ReplaceTextReport {
             base: EditReport {
                 action: "replace_text".to_string(),
@@ -2266,7 +2271,44 @@ pub fn edit_replace_text_detailed(
             },
             warnings,
         },
+        needs_math_ns,
     ))
+}
+
+/// Same as [`edit_replace_text_with_opts`], honoring [`ReplaceTextOptions`]
+/// (including `preserve_vert_align`) and returning [`ReplaceTextReport`] with
+/// structured `<w:vertAlign>` diagnostic warnings.
+pub fn edit_replace_text_detailed(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    selector: &ParaSelector,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    opts: &ReplaceTextOptions,
+) -> Result<(String, ReplaceTextReport), ReviewError> {
+    let mut patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let (rep, needs_math_ns) = edit_replace_text_into_patches(
+        doc_xml,
+        index,
+        selector,
+        old_text,
+        new_text,
+        replace_all,
+        opts,
+        &mut patches,
+        &mut next_rev_id,
+    )?;
+
+    let updated = patches.apply(doc_xml)?;
+    let updated = if needs_math_ns || updated.contains("<m:oMath") {
+        wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+    } else {
+        updated
+    };
+    Ok((updated, rep))
 }
 
 #[allow(clippy::too_many_arguments)]

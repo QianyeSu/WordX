@@ -8,7 +8,7 @@ use wordx_span::{
     verify_well_formed_xml,
 };
 
-use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text, resolve_paragraph};
+use crate::edit::{EditOptions, EditReport, ParaSelector, resolve_paragraph};
 use crate::format::normalize_color;
 use crate::layout::{
     find_body_section_slots, section_usable_width_twips_at_offset,
@@ -304,11 +304,13 @@ fn plan_tr_pr_marker_patch(
     Ok(Some((span, rendered)))
 }
 
-/// Replaces the text content of logical cell `(row_idx, col_idx)` in `table_idx`,
-/// resolving `col_idx` with `<w:gridSpan>` awareness while preserving `<w:tcPr>` borders/widths
-/// and the first paragraph's `<w:pPr>` + `<w:rPr>`. Multi-line values (`\n`) produce one styled
-/// paragraph per line.
-pub fn table_set_cell(
+/// Appends cell replacement patches for logical cell `(row_idx, col_idx)` in
+/// `table_idx` into `patches` and advances `next_rev_id` without immediately
+/// applying `patches` to `doc_xml`.
+///
+/// Returns `(report, needs_math_ns)`.
+#[allow(clippy::too_many_arguments)]
+pub fn table_set_cell_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
     table_idx: usize,
@@ -316,7 +318,9 @@ pub fn table_set_cell(
     col_idx: usize,
     text: &str,
     opts: &EditOptions,
-) -> Result<(String, EditReport), ReviewError> {
+    patches: &mut PatchSet,
+    next_rev_id: &mut u64,
+) -> Result<(EditReport, bool), ReviewError> {
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
         ReviewError::Edit(format!(
             "table index {table_idx} out of range (0..{})",
@@ -338,10 +342,10 @@ pub fn table_set_cell(
 
     let date_iso = opts.resolved_date();
     let mut tb = if opts.track_changes {
-        Some(TrackChangeBuilder::new(
+        Some(TrackChangeBuilder::from_next_id(
             &opts.author,
             &date_iso,
-            index.revision_stats.max_id,
+            *next_rev_id,
         ))
     } else {
         None
@@ -349,23 +353,57 @@ pub fn table_set_cell(
 
     let rebuilt_paras =
         build_cell_paragraphs_xml(doc_xml, cell, text, opts, &date_iso, tb.as_mut())?;
+    let needs_math_ns = rebuilt_paras.contains("<m:") || !index.math_spans.is_empty();
 
-    let mut patches = PatchSet::new();
-    patch_cell_paragraphs_preserving_nested_tables(&mut patches, doc_xml, cell, 0, rebuilt_paras);
-
-    let mut updated = patches.apply(doc_xml)?;
-    if updated.contains("<m:") {
-        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
+    if let Some(tb) = tb {
+        *next_rev_id = tb.next_id();
     }
+
+    patch_cell_paragraphs_preserving_nested_tables(patches, doc_xml, cell, 0, rebuilt_paras);
+
     Ok((
-        updated,
         EditReport {
             action: "table_set_cell".to_string(),
             para_idx: table_idx,
             replacements: 1,
             track_changes: opts.track_changes,
         },
+        needs_math_ns,
     ))
+}
+
+/// Replaces the text content of logical cell `(row_idx, col_idx)` in `table_idx`,
+/// resolving `col_idx` with `<w:gridSpan>` awareness while preserving `<w:tcPr>` borders/widths
+/// and the first paragraph's `<w:pPr>` + `<w:rPr>`. Multi-line values (`\n`) produce one styled
+/// paragraph per line.
+pub fn table_set_cell(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    table_idx: usize,
+    row_idx: usize,
+    col_idx: usize,
+    text: &str,
+    opts: &EditOptions,
+) -> Result<(String, EditReport), ReviewError> {
+    let mut patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let (rep, needs_math_ns) = table_set_cell_into_patches(
+        doc_xml,
+        index,
+        table_idx,
+        row_idx,
+        col_idx,
+        text,
+        opts,
+        &mut patches,
+        &mut next_rev_id,
+    )?;
+
+    let mut updated = patches.apply(doc_xml)?;
+    if needs_math_ns || updated.contains("<m:") {
+        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
+    }
+    Ok((updated, rep))
 }
 
 /// Appends a new row to `table_idx` by cloning the last `<w:tr>`'s exact border,
@@ -4231,17 +4269,23 @@ pub fn table_set_col_widths(
     Ok(patches.apply(doc_xml)?)
 }
 
-/// Toggles either a modern Word `<w:sdt>` `<w14:checkbox>` content control OR a
-/// Unicode checkbox (`□` U+2610 / `☑` U+2611) matching `label`.
-pub fn toggle_checkbox(
+/// Appends checkbox toggle patches into `patches` and advances `next_rev_id`
+/// without immediately applying `patches` to `doc_xml`.
+///
+/// Returns `(report, needs_math_ns)`.
+pub fn toggle_checkbox_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
     label: &str,
     checked: bool,
     opts: &EditOptions,
-) -> Result<(String, EditReport), ReviewError> {
-    if let Some((updated, rep)) = try_toggle_w14_checkbox(doc_xml, index, label, checked, opts)? {
-        return Ok((updated, rep));
+    patches: &mut PatchSet,
+    next_rev_id: &mut u64,
+) -> Result<(EditReport, bool), ReviewError> {
+    if let Some(rep) =
+        try_toggle_w14_checkbox_into_patches(doc_xml, index, label, checked, opts, patches)?
+    {
+        return Ok((rep, false));
     }
 
     let matches: Vec<usize> = index
@@ -4282,33 +4326,74 @@ pub fn toggle_checkbox(
         let replaced = format!("{new_box}{}", &snippet[target_box.len_utf8()..]);
         let mut plain_opts = opts.clone();
         plain_opts.mode = crate::rich::RichMode::Plain;
-        return edit_replace_text(
+        let rt_opts = crate::edit::ReplaceTextOptions {
+            base: plain_opts,
+            include_sdt: false,
+            preserve_vert_align: false,
+        };
+        let (rep, needs_math_ns) = crate::edit::edit_replace_text_into_patches(
             doc_xml,
             index,
             &ParaSelector::Index(p_idx),
             snippet,
             &replaced,
             false,
-            &plain_opts,
-        );
+            &rt_opts,
+            patches,
+            next_rev_id,
+        )?;
+        return Ok((rep.base, needs_math_ns));
     }
 
     // Already in desired state?
     if before.rfind(new_box).is_some() {
         return Ok((
-            doc_xml.to_string(),
             EditReport {
                 action: "checkbox".to_string(),
                 para_idx: p_idx,
                 replacements: 0,
                 track_changes: opts.track_changes,
             },
+            false,
         ));
     }
 
     Err(ReviewError::Edit(format!(
         "could not locate checkbox immediately preceding '{label}' in p{p_idx}"
     )))
+}
+
+/// Toggles either a modern Word `<w:sdt>` `<w14:checkbox>` content control OR a
+/// Unicode checkbox (`□` U+2610 / `☑` U+2611) matching `label`.
+pub fn toggle_checkbox(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    label: &str,
+    checked: bool,
+    opts: &EditOptions,
+) -> Result<(String, EditReport), ReviewError> {
+    let mut patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let (rep, needs_math_ns) = toggle_checkbox_into_patches(
+        doc_xml,
+        index,
+        label,
+        checked,
+        opts,
+        &mut patches,
+        &mut next_rev_id,
+    )?;
+    if patches.is_empty() {
+        return Ok((doc_xml.to_string(), rep));
+    }
+    let updated = patches.apply(doc_xml)?;
+    let updated = if needs_math_ns || (rep.action == "replace_text" && updated.contains("<m:oMath"))
+    {
+        ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?
+    } else {
+        updated
+    };
+    Ok((updated, rep))
 }
 
 struct SdtCheckboxMatch {
@@ -4329,13 +4414,14 @@ struct ParaSdtCheckbox {
     text_end: usize,
 }
 
-fn try_toggle_w14_checkbox(
+fn try_toggle_w14_checkbox_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
     label: &str,
     checked: bool,
     opts: &EditOptions,
-) -> Result<Option<(String, EditReport)>, ReviewError> {
+    patches: &mut PatchSet,
+) -> Result<Option<EditReport>, ReviewError> {
     let mut matches: Vec<SdtCheckboxMatch> = Vec::new();
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
@@ -4633,7 +4719,6 @@ fn try_toggle_w14_checkbox(
     }
 
     let m = &matches[0];
-    let mut patches = PatchSet::new();
     let new_val = if checked { "1" } else { "0" };
     let new_glyph = if checked { "\u{2612}" } else { "\u{2610}" };
 
@@ -4661,22 +4746,19 @@ fn try_toggle_w14_checkbox(
         }
     }
 
-    let updated = patches.apply(doc_xml)?;
-    Ok(Some((
-        updated,
-        EditReport {
-            action: "w14_checkbox".to_string(),
-            para_idx: m.para_idx,
-            replacements: 1,
-            track_changes: opts.track_changes,
-        },
-    )))
+    Ok(Some(EditReport {
+        action: "w14_checkbox".to_string(),
+        para_idx: m.para_idx,
+        replacements: 1,
+        track_changes: opts.track_changes,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::RichMode;
+    use crate::edit::edit_replace_text;
 
     #[test]
     fn toggles_w14_checkbox_sdt_control() {
