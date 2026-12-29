@@ -201,10 +201,11 @@ pub fn parse_custom_properties(
             Event::End(ref e) => {
                 if e.local_name().as_ref() == "property" {
                     if prop_depth == 1 {
-                        if let Some((name, is_zot, buf)) = active.take() {
-                            if !is_zot && !name.is_empty() {
-                                custom.insert(name, buf);
-                            }
+                        if let Some((name, is_zot, buf)) = active.take()
+                            && !is_zot
+                            && !name.is_empty()
+                        {
+                            custom.insert(name, buf);
                         }
                         val_depth = 0;
                     } else if prop_depth > 1 {

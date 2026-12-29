@@ -228,12 +228,11 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                     "w:p" => {
                         if let Some(c) = current.as_mut() {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == "w14:paraId"
-                                    || attr.key.local_name().as_ref() == "paraId"
+                                if (attr.key.as_ref() == "w14:paraId"
+                                    || attr.key.local_name().as_ref() == "paraId")
+                                    && c.para_id.is_none()
                                 {
-                                    if c.para_id.is_none() {
-                                        c.para_id = Some(crate::sanitize::attr_str(&attr));
-                                    }
+                                    c.para_id = Some(crate::sanitize::attr_str(&attr));
                                 }
                             }
                             if !c.text.is_empty() && !c.text.ends_with('\n') {
@@ -256,16 +255,15 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                     if let Some(c) = current.as_mut() {
                         c.text.push('\n');
                     }
-                } else if qn == "w:p" {
-                    if let Some(c) = current.as_mut() {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "w14:paraId"
-                                || attr.key.local_name().as_ref() == "paraId"
-                            {
-                                if c.para_id.is_none() {
-                                    c.para_id = Some(crate::sanitize::attr_str(&attr));
-                                }
-                            }
+                } else if qn == "w:p"
+                    && let Some(c) = current.as_mut()
+                {
+                    for attr in e.attributes().flatten() {
+                        if (attr.key.as_ref() == "w14:paraId"
+                            || attr.key.local_name().as_ref() == "paraId")
+                            && c.para_id.is_none()
+                        {
+                            c.para_id = Some(crate::sanitize::attr_str(&attr));
                         }
                     }
                 }
@@ -276,10 +274,10 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                 }
             }
             Ok(Event::GeneralRef(ref e)) if in_text && fallback_depth == 0 && del_depth == 0 => {
-                if let Some(c) = current.as_mut() {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        c.text.push_str(&t);
-                    }
+                if let Some(c) = current.as_mut()
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    c.text.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -361,13 +359,13 @@ pub fn parse_comments_full(
             })
             .collect();
         for item in &mut items {
-            if let Some(ref pid) = item.para_id {
-                if let Some((done, parent_pid)) = ext_map.get(&pid.to_ascii_uppercase()) {
-                    item.resolved = *done;
-                    item.parent_id = parent_pid
-                        .as_ref()
-                        .and_then(|pp| para_to_id.get(pp).cloned());
-                }
+            if let Some(ref pid) = item.para_id
+                && let Some((done, parent_pid)) = ext_map.get(&pid.to_ascii_uppercase())
+            {
+                item.resolved = *done;
+                item.parent_id = parent_pid
+                    .as_ref()
+                    .and_then(|pp| para_to_id.get(pp).cloned());
             }
         }
     }
@@ -616,11 +614,12 @@ pub fn export_comments_threads(
         let mut visited = HashSet::new();
         visited.insert(cur);
         while let Some(item) = by_id.get(cur) {
-            if let Some(ref pid) = item.parent_id {
-                if by_id.contains_key(pid.as_str()) && visited.insert(pid.as_str()) {
-                    cur = pid.as_str();
-                    continue;
-                }
+            if let Some(ref pid) = item.parent_id
+                && by_id.contains_key(pid.as_str())
+                && visited.insert(pid.as_str())
+            {
+                cur = pid.as_str();
+                continue;
             }
             break;
         }
@@ -659,19 +658,19 @@ pub fn export_comments_threads(
 
     for item in &items {
         let root_id = resolve_root_id(&item.id);
-        if root_id != item.id {
-            if let Some(thread) = threads_map.get_mut(&root_id) {
-                thread.replies.push(CommentReplyItem {
-                    id: item.id.clone(),
-                    author: item.author.clone(),
-                    date: item.date.clone(),
-                    initials: item.initials.clone(),
-                    text: item.text.clone(),
-                    para_id: item.para_id.clone(),
-                    resolved: item.resolved,
-                    parent_id: item.parent_id.clone().unwrap_or_else(|| root_id.clone()),
-                });
-            }
+        if root_id != item.id
+            && let Some(thread) = threads_map.get_mut(&root_id)
+        {
+            thread.replies.push(CommentReplyItem {
+                id: item.id.clone(),
+                author: item.author.clone(),
+                date: item.date.clone(),
+                initials: item.initials.clone(),
+                text: item.text.clone(),
+                para_id: item.para_id.clone(),
+                resolved: item.resolved,
+                parent_id: item.parent_id.clone().unwrap_or_else(|| root_id.clone()),
+            });
         }
     }
 
@@ -811,11 +810,11 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                         }
                     }
                     "w:commentRangeEnd" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id") {
-                            if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
-                                let (_, p_idx, txt) = active_ranges.remove(pos);
-                                ranges.insert(id, (p_idx, txt));
-                            }
+                        if let Some(id) = attr_decoded(e, "w:id")
+                            && let Some(pos) = active_ranges.iter().position(|r| r.0 == id)
+                        {
+                            let (_, p_idx, txt) = active_ranges.remove(pos);
+                            ranges.insert(id, (p_idx, txt));
                         }
                     }
                     "w:commentReference" if del_depth == 0 => {
@@ -841,11 +840,11 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                         }
                     }
                     "w:commentRangeEnd" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id") {
-                            if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
-                                let (_, p_idx, txt) = active_ranges.remove(pos);
-                                ranges.insert(id, (p_idx, txt));
-                            }
+                        if let Some(id) = attr_decoded(e, "w:id")
+                            && let Some(pos) = active_ranges.iter().position(|r| r.0 == id)
+                        {
+                            let (_, p_idx, txt) = active_ranges.remove(pos);
+                            ranges.insert(id, (p_idx, txt));
                         }
                     }
                     "w:commentReference" if del_depth == 0 => {
@@ -867,11 +866,11 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                 }
             }
             Ok(Event::GeneralRef(ref e)) if in_text && del_depth == 0 && fallback_depth == 0 => {
-                if !active_ranges.is_empty() {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        for (_, _, buf) in &mut active_ranges {
-                            buf.push_str(&t);
-                        }
+                if !active_ranges.is_empty()
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    for (_, _, buf) in &mut active_ranges {
+                        buf.push_str(&t);
                     }
                 }
             }
@@ -1429,45 +1428,44 @@ pub fn resolve_comment(
                     entry_attrs.push((k, v));
                 }
 
-                if let Some(ref pid) = entry_para_id {
-                    if target_para_ids.contains(pid) {
-                        if pid == &root_pid {
-                            found_root = true;
-                        }
-                        let existing_done = entry_attrs
-                            .iter()
-                            .find(|(k, _)| k == "w15:done" || k.ends_with(":done") || k == "done")
-                            .map(|(_, v)| v.as_str());
-                        if existing_done != Some(desired_done) {
-                            let mut replaced_done = false;
-                            let mut rebuilt = format!("<{qname}");
-                            for (k, v) in &entry_attrs {
-                                let val = if k == "w15:done" || k.ends_with(":done") || k == "done"
-                                {
-                                    replaced_done = true;
-                                    desired_done
-                                } else {
-                                    v.as_str()
-                                };
-                                rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(val)));
-                            }
-                            if !replaced_done {
-                                rebuilt.push_str(&format!(r#" w15:done="{desired_done}""#));
-                            }
-                            if is_self_closing {
-                                rebuilt.push_str("/>");
+                if let Some(ref pid) = entry_para_id
+                    && target_para_ids.contains(pid)
+                {
+                    if pid == &root_pid {
+                        found_root = true;
+                    }
+                    let existing_done = entry_attrs
+                        .iter()
+                        .find(|(k, _)| k == "w15:done" || k.ends_with(":done") || k == "done")
+                        .map(|(_, v)| v.as_str());
+                    if existing_done != Some(desired_done) {
+                        let mut replaced_done = false;
+                        let mut rebuilt = format!("<{qname}");
+                        for (k, v) in &entry_attrs {
+                            let val = if k == "w15:done" || k.ends_with(":done") || k == "done" {
+                                replaced_done = true;
+                                desired_done
                             } else {
-                                rebuilt.push('>');
-                            }
-                            patches.replace(
-                                ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                },
-                                rebuilt,
-                            );
-                            any_changed = true;
+                                v.as_str()
+                            };
+                            rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(val)));
                         }
+                        if !replaced_done {
+                            rebuilt.push_str(&format!(r#" w15:done="{desired_done}""#));
+                        }
+                        if is_self_closing {
+                            rebuilt.push_str("/>");
+                        } else {
+                            rebuilt.push('>');
+                        }
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            },
+                            rebuilt,
+                        );
+                        any_changed = true;
                     }
                 }
             }
@@ -1918,13 +1916,14 @@ fn delete_comments_in_comments_xml(
                 }
             }
             Event::Empty(ref e) => {
-                if e.name().as_ref() == "w:comment" && deleting_start.is_none() {
-                    if attr_val_by_name(e, "w:id").is_some_and(|id| deleted_ids.contains(&id)) {
-                        patches.delete(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                    }
+                if e.name().as_ref() == "w:comment"
+                    && deleting_start.is_none()
+                    && attr_val_by_name(e, "w:id").is_some_and(|id| deleted_ids.contains(&id))
+                {
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
                 }
             }
             Event::End(_) => {
@@ -2004,13 +2003,11 @@ fn update_comments_ext_on_delete(
                                 rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(v)));
                             }
                         }
-                        if !wrote_parent {
-                            if let Some(gp) = new_parent {
-                                rebuilt.push_str(&format!(
-                                    r#" w15:paraIdParent="{}""#,
-                                    escape_xml_attr(gp)
-                                ));
-                            }
+                        if !wrote_parent && let Some(gp) = new_parent {
+                            rebuilt.push_str(&format!(
+                                r#" w15:paraIdParent="{}""#,
+                                escape_xml_attr(gp)
+                            ));
                         }
                         if is_empty {
                             rebuilt.push_str("/>");
@@ -2068,10 +2065,10 @@ fn collect_durable_ids_for_para_ids(
                         _ => {}
                     }
                 }
-                if para_id.is_some_and(|p| para_ids.contains(&p)) {
-                    if let Some(did) = durable_id {
-                        durable_ids.insert(did);
-                    }
+                if para_id.is_some_and(|p| para_ids.contains(&p))
+                    && let Some(did) = durable_id
+                {
+                    durable_ids.insert(did);
                 }
             }
             Ok(_) => {}
@@ -2311,19 +2308,19 @@ pub(crate) fn insert_before_closing_or_expand(
         patches.insert_at(close, fragment);
         return Ok(patches.apply(xml)?);
     }
-    if let Some(open_pos) = xml.find(open_prefix) {
-        if let Some(rel_end) = xml[open_pos..].find("/>") {
-            let slash_pos = open_pos + rel_end;
-            let tag_name = close_tag.trim_start_matches("</").trim_end_matches('>');
-            patches.replace(
-                ByteSpan {
-                    start: slash_pos,
-                    end: slash_pos + 2,
-                },
-                format!(">{fragment}</{tag_name}>"),
-            );
-            return Ok(patches.apply(xml)?);
-        }
+    if let Some(open_pos) = xml.find(open_prefix)
+        && let Some(rel_end) = xml[open_pos..].find("/>")
+    {
+        let slash_pos = open_pos + rel_end;
+        let tag_name = close_tag.trim_start_matches("</").trim_end_matches('>');
+        patches.replace(
+            ByteSpan {
+                start: slash_pos,
+                end: slash_pos + 2,
+            },
+            format!(">{fragment}</{tag_name}>"),
+        );
+        return Ok(patches.apply(xml)?);
     }
     Err(ReviewError::Xml(format!(
         "missing {close_tag} in {part_label}"

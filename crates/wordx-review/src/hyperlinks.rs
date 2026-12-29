@@ -238,10 +238,10 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                 }
             }
             Ok(Event::GeneralRef(ref e)) if in_t => {
-                if let Some(ref mut link) = active {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        link.text.push_str(&t);
-                    }
+                if let Some(ref mut link) = active
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    link.text.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -491,10 +491,10 @@ pub fn update_hyperlink(
         ));
     }
     validate_external_hyperlink_url(opts.new_url)?;
-    if let Some(nt) = opts.new_text {
-        if nt.is_empty() {
-            return Err(ReviewError::Edit("new_text cannot be empty".into()));
-        }
+    if let Some(nt) = opts.new_text
+        && nt.is_empty()
+    {
+        return Err(ReviewError::Edit("new_text cannot be empty".into()));
     }
 
     let mut reader = Reader::from_str(rels_xml);
@@ -593,12 +593,10 @@ pub fn update_hyperlink(
     }
 
     if matched_r_ids.is_empty() {
-        if non_hyperlink_rid_hit {
-            if let Some(want_rid) = r_id {
-                return Err(ReviewError::Edit(format!(
-                    "relationship '{want_rid}' is not an external hyperlink relationship"
-                )));
-            }
+        if non_hyperlink_rid_hit && let Some(want_rid) = r_id {
+            return Err(ReviewError::Edit(format!(
+                "relationship '{want_rid}' is not an external hyperlink relationship"
+            )));
         }
         let selector_desc = match (r_id, old_url) {
             (Some(rid), Some(u)) => format!("r_id='{rid}' and old_url='{u}'"),
@@ -867,13 +865,13 @@ fn collect_hyperlink_text_patches(
                         "w:del" | "w:moveFrom" => outer_del_depth += 1,
                         "w:hyperlink" => {
                             let (r_id, _) = extract_hyperlink_attrs(e);
-                            if let Some(rid) = r_id {
-                                if let Some(old_target) = matched_rels.get(&rid) {
-                                    active = Some(ActiveMatchedHyperlink::new(
-                                        old_target.clone(),
-                                        outer_del_depth,
-                                    ));
-                                }
+                            if let Some(rid) = r_id
+                                && let Some(old_target) = matched_rels.get(&rid)
+                            {
+                                active = Some(ActiveMatchedHyperlink::new(
+                                    old_target.clone(),
+                                    outer_del_depth,
+                                ));
                             }
                         }
                         _ => {}
@@ -921,34 +919,31 @@ fn collect_hyperlink_text_patches(
                     }
                 } else if qn.as_ref() == "w:hyperlink" {
                     let (r_id, _) = extract_hyperlink_attrs(e);
-                    if let Some(rid) = r_id {
-                        if matched_rels.contains_key(&rid) {
-                            hyperlinks_matched += 1;
-                        }
+                    if let Some(rid) = r_id
+                        && matched_rels.contains_key(&rid)
+                    {
+                        hyperlinks_matched += 1;
                     }
                 }
             }
             Event::Text(ref e) => {
-                if fallback_depth == 0 {
-                    if let Some(ref mut h) = active {
-                        if h.active_t_start.is_some() {
-                            let content = e.xml10_content();
-                            h.combined_text.push_str(&content);
-                            h.active_t_text.push_str(&content);
-                        }
-                    }
+                if fallback_depth == 0
+                    && let Some(ref mut h) = active
+                    && h.active_t_start.is_some()
+                {
+                    let content = e.xml10_content();
+                    h.combined_text.push_str(&content);
+                    h.active_t_text.push_str(&content);
                 }
             }
             Event::GeneralRef(ref e) => {
-                if fallback_depth == 0 {
-                    if let Some(ref mut h) = active {
-                        if h.active_t_start.is_some() {
-                            if let Ok(t) = wordx_span::decode_general_ref(e) {
-                                h.combined_text.push_str(&t);
-                                h.active_t_text.push_str(&t);
-                            }
-                        }
-                    }
+                if fallback_depth == 0
+                    && let Some(ref mut h) = active
+                    && h.active_t_start.is_some()
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    h.combined_text.push_str(&t);
+                    h.active_t_text.push_str(&t);
                 }
             }
             Event::End(ref e) => {
@@ -1198,18 +1193,18 @@ fn append_external_hyperlink_rel(
         patches.insert_at(close, tag);
         return Ok((patches.apply(rels_xml)?, r_id));
     }
-    if let Some(open_pos) = rels_xml.find("<Relationships") {
-        if let Some(rel_end) = rels_xml[open_pos..].find("/>") {
-            let slash_pos = open_pos + rel_end;
-            patches.replace(
-                ByteSpan {
-                    start: slash_pos,
-                    end: slash_pos + 2,
-                },
-                format!(">{tag}</Relationships>"),
-            );
-            return Ok((patches.apply(rels_xml)?, r_id));
-        }
+    if let Some(open_pos) = rels_xml.find("<Relationships")
+        && let Some(rel_end) = rels_xml[open_pos..].find("/>")
+    {
+        let slash_pos = open_pos + rel_end;
+        patches.replace(
+            ByteSpan {
+                start: slash_pos,
+                end: slash_pos + 2,
+            },
+            format!(">{tag}</Relationships>"),
+        );
+        return Ok((patches.apply(rels_xml)?, r_id));
     }
     Err(ReviewError::Xml(
         "missing </Relationships> in word/_rels/document.xml.rels".into(),

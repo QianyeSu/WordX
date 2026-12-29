@@ -1378,10 +1378,10 @@ fn overlay_run_style(default_style: &RunStyle, base_rpr: Option<&str>) -> RunSty
                 }
                 "w:sz" => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "w:val" {
-                            if let Ok(v) = a.value.parse::<u16>() {
-                                style.size_half_pt = v;
-                            }
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.parse::<u16>()
+                        {
+                            style.size_half_pt = v;
                         }
                     }
                 }
@@ -3016,10 +3016,10 @@ fn parse_barrier_pattern(input: &str) -> BarrierPattern {
             ("{{FIELD}}", BarrierToken::Field),
             ("{{BARRIER}}", BarrierToken::Any),
         ] {
-            if let Some(pos) = rest.find(marker) {
-                if earliest.is_none_or(|(best_pos, _, _)| pos < best_pos) {
-                    earliest = Some((pos, marker.len(), tok));
-                }
+            if let Some(pos) = rest.find(marker)
+                && earliest.is_none_or(|(best_pos, _, _)| pos < best_pos)
+            {
+                earliest = Some((pos, marker.len(), tok));
             }
         }
         match earliest {
@@ -3761,21 +3761,21 @@ fn apply_barrier_aware_replace(
                         flat_start,
                         flat_end,
                     } = *sp
+                        && flat_end > m_start
+                        && flat_start < m_end
                     {
-                        if flat_end > m_start && flat_start < m_end {
-                            if m_start > flat_start || m_end < flat_end {
-                                let kind_name = match barriers[barrier_idx].kind {
-                                    BarrierKind::Math => "math",
-                                    BarrierKind::Field => "field",
-                                    BarrierKind::Other => "barrier",
-                                };
-                                return Err(ReviewError::Edit(format!(
-                                    "cannot partially slice protected {kind_name} barrier '{}' when replacing '{old_text}'; include the full barrier or use {{{{MATH}}}}/{{{{FIELD}}}} placeholders",
-                                    barriers[barrier_idx].visible_text,
-                                )));
-                            }
-                            touched_barriers.push((g_pos, barrier_idx, flat_start, flat_end));
+                        if m_start > flat_start || m_end < flat_end {
+                            let kind_name = match barriers[barrier_idx].kind {
+                                BarrierKind::Math => "math",
+                                BarrierKind::Field => "field",
+                                BarrierKind::Other => "barrier",
+                            };
+                            return Err(ReviewError::Edit(format!(
+                                "cannot partially slice protected {kind_name} barrier '{}' when replacing '{old_text}'; include the full barrier or use {{{{MATH}}}}/{{{{FIELD}}}} placeholders",
+                                barriers[barrier_idx].visible_text,
+                            )));
                         }
+                        touched_barriers.push((g_pos, barrier_idx, flat_start, flat_end));
                     }
                 }
 

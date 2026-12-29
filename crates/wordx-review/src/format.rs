@@ -701,16 +701,14 @@ fn parse_direct_children(
                     });
                 }
             }
-            Event::End(_) => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 1 {
-                        children.push(XmlChildElem {
-                            name: std::mem::take(&mut cur_name),
-                            attrs: std::mem::take(&mut cur_attrs),
-                            raw_xml: container_xml[cur_start..ev_end].to_string(),
-                        });
-                    }
+            Event::End(_) if depth > 0 => {
+                depth -= 1;
+                if depth == 1 {
+                    children.push(XmlChildElem {
+                        name: std::mem::take(&mut cur_name),
+                        attrs: std::mem::take(&mut cur_attrs),
+                        raw_xml: container_xml[cur_start..ev_end].to_string(),
+                    });
                 }
             }
             _ => {}
@@ -1098,31 +1096,30 @@ fn apply_scanned_rpr_elem(
                 if matches!(
                     a.key.as_ref(),
                     "w:ascii" | "w:hAnsi" | "w:eastAsia" | "w:cs"
-                ) {
-                    if let Ok(val) = wordx_span::decode_attr_value(&a) {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            push_uniq(run_fonts, trimmed.to_string());
-                        }
+                ) && let Ok(val) = wordx_span::decode_attr_value(&a)
+                {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        push_uniq(run_fonts, trimmed.to_string());
                     }
                 }
             }
         }
         "w:sz" => {
             for a in e.attributes().flatten() {
-                if a.key.as_ref() == "w:val" {
-                    if let Ok(hp) = a.value.parse::<f32>() {
-                        *run_sz = Some(hp / 2.0);
-                    }
+                if a.key.as_ref() == "w:val"
+                    && let Ok(hp) = a.value.parse::<f32>()
+                {
+                    *run_sz = Some(hp / 2.0);
                 }
             }
         }
         "w:color" => {
             for a in e.attributes().flatten() {
-                if a.key.as_ref() == "w:val" {
-                    if let Ok(val) = wordx_span::decode_attr_value(&a) {
-                        *run_color = Some(val.into_owned());
-                    }
+                if a.key.as_ref() == "w:val"
+                    && let Ok(val) = wordx_span::decode_attr_value(&a)
+                {
+                    *run_color = Some(val.into_owned());
                 }
             }
         }
@@ -2131,10 +2128,10 @@ fn find_inline_outline_lvl_spans(
 
     let parse_lvl = |e: &quick_xml::events::BytesStart<'_>| -> Option<u8> {
         for a in e.attributes().flatten() {
-            if a.key.as_ref() == "w:val" {
-                if let Ok(v) = a.value.trim().parse::<u8>() {
-                    return Some(v);
-                }
+            if a.key.as_ref() == "w:val"
+                && let Ok(v) = a.value.trim().parse::<u8>()
+            {
+                return Some(v);
             }
         }
         None
@@ -2173,16 +2170,15 @@ fn find_inline_outline_lvl_spans(
                     && p_depth == 1
                     && ppr_depth == 1
                     && e.name().as_ref() == "w:outlineLvl"
+                    && let Some(lvl) = parse_lvl(e)
                 {
-                    if let Some(lvl) = parse_lvl(e) {
-                        out.push((
-                            ByteSpan {
-                                start: para_start + ev_start,
-                                end: para_start + ev_end,
-                            },
-                            lvl,
-                        ));
-                    }
+                    out.push((
+                        ByteSpan {
+                            start: para_start + ev_start,
+                            end: para_start + ev_end,
+                        },
+                        lvl,
+                    ));
                 }
             }
             Event::End(ref e) => {
@@ -3051,10 +3047,10 @@ pub fn audit_font_table(
                 Event::Empty(e) => (e, true),
                 Event::End(ref e) => {
                     let qn = e.name();
-                    if font_local_name(qn.as_ref()) == "font" {
-                        if let Some(entry) = cur_font.take() {
-                            declared_fonts.push(entry);
-                        }
+                    if font_local_name(qn.as_ref()) == "font"
+                        && let Some(entry) = cur_font.take()
+                    {
+                        declared_fonts.push(entry);
                     }
                     continue;
                 }
@@ -3736,14 +3732,14 @@ pub fn clean_unused_fonts_in_font_table(
                         },
                         embed_rel_ids: Vec::new(),
                     });
-                } else if let Some(ref mut entry) = cur_entry {
-                    if matches!(
+                } else if let Some(ref mut entry) = cur_entry
+                    && matches!(
                         ln,
                         "embedRegular" | "embedBold" | "embedItalic" | "embedBoldItalic"
-                    ) && let Some(rid) = extract_embed_rid(e)
-                    {
-                        entry.embed_rel_ids.push(rid);
-                    }
+                    )
+                    && let Some(rid) = extract_embed_rid(e)
+                {
+                    entry.embed_rel_ids.push(rid);
                 }
             }
             Event::Start(ref e) => {

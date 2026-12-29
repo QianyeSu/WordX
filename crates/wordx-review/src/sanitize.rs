@@ -254,10 +254,10 @@ fn collect_element_texts(xml: &str) -> Result<Vec<(String, String)>, ReviewError
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
-                if let Some((_, buf)) = stack.last_mut() {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        buf.push_str(&t);
-                    }
+                if let Some((_, buf)) = stack.last_mut()
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
+                {
+                    buf.push_str(&t);
                 }
             }
             Ok(Event::End(_)) => {
@@ -705,10 +705,11 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                         pending_child_patches: Vec::new(),
                     });
                 } else if qname.as_ref() == "w:rPr" {
-                    if let Some(top_run) = run_stack.last_mut() {
-                        if depth == top_run.depth + 1 && top_run.rpr_depth == 0 {
-                            top_run.rpr_depth = depth;
-                        }
+                    if let Some(top_run) = run_stack.last_mut()
+                        && depth == top_run.depth + 1
+                        && top_run.rpr_depth == 0
+                    {
+                        top_run.rpr_depth = depth;
                     }
                     if ppr_depth > 0 && ppr_rpr_depth == 0 {
                         // Direct or nested inside <w:pPr>; track innermost <w:pPr><w:rPr>
@@ -788,27 +789,29 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                 let qname = e.name();
                 let local = e.local_name();
 
-                if let Some((v_start, v_depth, target_run)) = pending_vanish {
-                    if depth == v_depth && is_vanish_tag(local.as_ref()) {
-                        let span = ByteSpan {
-                            start: v_start,
-                            end: ev_end,
-                        };
-                        if let Some(run_idx) = target_run {
-                            if let Some(run) = run_stack.get_mut(run_idx) {
-                                run.vanish_spans.push(span);
-                            }
-                        } else {
-                            emit_or_defer(span, &mut run_stack);
+                if let Some((v_start, v_depth, target_run)) = pending_vanish
+                    && depth == v_depth
+                    && is_vanish_tag(local.as_ref())
+                {
+                    let span = ByteSpan {
+                        start: v_start,
+                        end: ev_end,
+                    };
+                    if let Some(run_idx) = target_run {
+                        if let Some(run) = run_stack.get_mut(run_idx) {
+                            run.vanish_spans.push(span);
                         }
-                        pending_vanish = None;
+                    } else {
+                        emit_or_defer(span, &mut run_stack);
                     }
+                    pending_vanish = None;
                 }
 
-                if let Some(top_run) = run_stack.last_mut() {
-                    if top_run.rpr_depth == depth && qname.as_ref() == "w:rPr" {
-                        top_run.rpr_depth = 0;
-                    }
+                if let Some(top_run) = run_stack.last_mut()
+                    && top_run.rpr_depth == depth
+                    && qname.as_ref() == "w:rPr"
+                {
+                    top_run.rpr_depth = 0;
                 }
                 if ppr_rpr_depth == depth && qname.as_ref() == "w:rPr" {
                     ppr_rpr_depth = 0;
@@ -1201,12 +1204,13 @@ fn percent_decode_uri(input: &str) -> String {
 fn resolve_rel_target_no_frag(owner_part: &str, no_frag: &str) -> String {
     let clean = no_frag.replace('\\', "/");
     let mut segs: Vec<&str> = Vec::new();
-    if !clean.starts_with('/') && !owner_part.is_empty() {
-        if let Some((dir, _)) = owner_part.rsplit_once('/') {
-            for s in dir.split('/') {
-                if !s.is_empty() {
-                    segs.push(s);
-                }
+    if !clean.starts_with('/')
+        && !owner_part.is_empty()
+        && let Some((dir, _)) = owner_part.rsplit_once('/')
+    {
+        for s in dir.split('/') {
+            if !s.is_empty() {
+                segs.push(s);
             }
         }
     }
@@ -2024,13 +2028,13 @@ pub fn strip_security_refs_in_xml(
                         other_refs_stripped += 1;
                         pending_hlink = None;
                     }
-                } else if lname.as_ref() == "hyperlink" {
-                    if hyperlink_unwrap_stack.pop() == Some(true) {
-                        patches.delete(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                    }
+                } else if lname.as_ref() == "hyperlink"
+                    && hyperlink_unwrap_stack.pop() == Some(true)
+                {
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -2131,15 +2135,16 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
                 }
             }
             Event::End(ref e) => {
-                if let Some((del_start, tag_name, del_depth)) = pending_delete {
-                    if depth == del_depth && e.local_name().as_ref() == tag_name {
-                        patches.delete(ByteSpan {
-                            start: del_start,
-                            end: ev_end,
-                        });
-                        changed += 1;
-                        pending_delete = None;
-                    }
+                if let Some((del_start, tag_name, del_depth)) = pending_delete
+                    && depth == del_depth
+                    && e.local_name().as_ref() == tag_name
+                {
+                    patches.delete(ByteSpan {
+                        start: del_start,
+                        end: ev_end,
+                    });
+                    changed += 1;
+                    pending_delete = None;
                 }
                 depth = depth.saturating_sub(1);
             }

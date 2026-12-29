@@ -679,13 +679,13 @@ fn lcs_anchors_rec(
         // 1. Patience LCS on unique common anchors.
         let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
         for (i_rel, &h) in hash_a[a_lo..a_hi].iter().enumerate() {
-            if counts_a.get(&h) == Some(&1) {
-                if let Some(&(1, head_j_rel, _)) = map_b.get(&h) {
-                    let i = a_lo + i_rel;
-                    let j = b_lo + head_j_rel;
-                    if para_exact_eq(a[i], b[j]) {
-                        unique_pairs.push((i, j));
-                    }
+            if counts_a.get(&h) == Some(&1)
+                && let Some(&(1, head_j_rel, _)) = map_b.get(&h)
+            {
+                let i = a_lo + i_rel;
+                let j = b_lo + head_j_rel;
+                if para_exact_eq(a[i], b[j]) {
+                    unique_pairs.push((i, j));
                 }
             }
         }
@@ -742,10 +742,14 @@ fn lcs_anchors_rec(
                 j_probes += 1;
                 j_rel = next_b[j_rel];
 
-                if let Some((_, bsa, bea, bsb, beb)) = best_block {
-                    if i >= bsa && i < bea && j >= bsb && j < beb && (i - bsa) == (j - bsb) {
-                        continue;
-                    }
+                if let Some((_, bsa, bea, bsb, beb)) = best_block
+                    && i >= bsa
+                    && i < bea
+                    && j >= bsb
+                    && j < beb
+                    && (i - bsa) == (j - bsb)
+                {
+                    continue;
                 }
                 if !para_exact_eq(a[i], b[j]) {
                     continue;
@@ -1832,20 +1836,19 @@ where
     for i in 0..merged.len() {
         let prev_is_edit = i > 0 && !matches!(merged[i - 1], DiffSpan::Equal { .. });
         let next_is_edit = i + 1 < merged.len() && !matches!(merged[i + 1], DiffSpan::Equal { .. });
-        if prev_is_edit && next_is_edit {
-            if let DiffSpan::Equal {
+        if prev_is_edit
+            && next_is_edit
+            && let DiffSpan::Equal {
                 old_start,
                 old_end,
                 new_start,
                 new_end,
             } = merged[i]
-            {
-                if is_old_whitespace(&old_toks[old_start..old_end]) {
-                    expanded.push(DiffSpan::Delete { old_start, old_end });
-                    expanded.push(DiffSpan::Insert { new_start, new_end });
-                    continue;
-                }
-            }
+            && is_old_whitespace(&old_toks[old_start..old_end])
+        {
+            expanded.push(DiffSpan::Delete { old_start, old_end });
+            expanded.push(DiffSpan::Insert { new_start, new_end });
+            continue;
         }
         expanded.push(merged[i].clone());
     }
@@ -2181,23 +2184,23 @@ fn build_inserted_paragraph_xml(
                     hyperlink_depth -= 1;
                     continue;
                 }
-                if qn.as_ref() == "w:r" {
-                    if let Some(rs) = run_start.take() {
-                        let run_xml = &para_xml[rs..ev_end];
-                        if run_fld_begin {
-                            flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
-                            complex_field_depth += 1;
-                            body.push_str(run_xml);
-                        } else if run_fld_end {
-                            flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
-                            complex_field_depth = complex_field_depth.saturating_sub(1);
-                            body.push_str(run_xml);
-                        } else if complex_field_depth > 0 || run_has_protected {
-                            flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
-                            body.push_str(run_xml);
-                        } else {
-                            buffered_runs.push_str(run_xml);
-                        }
+                if qn.as_ref() == "w:r"
+                    && let Some(rs) = run_start.take()
+                {
+                    let run_xml = &para_xml[rs..ev_end];
+                    if run_fld_begin {
+                        flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                        complex_field_depth += 1;
+                        body.push_str(run_xml);
+                    } else if run_fld_end {
+                        flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                        complex_field_depth = complex_field_depth.saturating_sub(1);
+                        body.push_str(run_xml);
+                    } else if complex_field_depth > 0 || run_has_protected {
+                        flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                        body.push_str(run_xml);
+                    } else {
+                        buffered_runs.push_str(run_xml);
                     }
                 }
             }

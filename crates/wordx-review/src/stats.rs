@@ -575,10 +575,9 @@ pub(crate) fn extract_inline_outline_lvl_override(para_xml: &str) -> Option<Opti
                     && ppr_depth == 1
                     && ppr_change_depth == 0
                     && e.name().as_ref() == "w:outlineLvl"
+                    && let Some(res) = parse_lvl(e)
                 {
-                    if let Some(res) = parse_lvl(e) {
-                        return Some(res);
-                    }
+                    return Some(res);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -1545,18 +1544,18 @@ pub fn sync_app_xml_stats(app_xml: Option<&str>, stats: &DocStatsReport) -> Stri
                 let local = e.local_name().as_ref().to_string();
                 if local == "Properties" {
                     close_props_offset = Some(ev_start);
-                } else if let Some((idx, content_start)) = active {
-                    if targets[idx].0 == local {
-                        patches.replace(
-                            ByteSpan {
-                                start: content_start,
-                                end: ev_start,
-                            },
-                            targets[idx].1.clone(),
-                        );
-                        seen[idx] = true;
-                        active = None;
-                    }
+                } else if let Some((idx, content_start)) = active
+                    && targets[idx].0 == local
+                {
+                    patches.replace(
+                        ByteSpan {
+                            start: content_start,
+                            end: ev_start,
+                        },
+                        targets[idx].1.clone(),
+                    );
+                    seen[idx] = true;
+                    active = None;
                 }
             }
             _ => {}

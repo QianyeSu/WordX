@@ -203,10 +203,10 @@ struct MergeState {
 
 fn read_attr_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(v.into_owned());
-            }
+        if attr.key.as_ref() == key
+            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        {
+            return Some(v.into_owned());
         }
     }
     None
@@ -672,10 +672,11 @@ fn strip_orphan_comment_markers(xml: &str) -> Result<String, ReviewError> {
                     } else {
                         patches.delete(sp);
                     }
-                } else if let Some(cur) = run_stack.last_mut() {
-                    if cur.child_depth == 0 && qn_str != "w:rPr" {
-                        cur.has_other_content = true;
-                    }
+                } else if let Some(cur) = run_stack.last_mut()
+                    && cur.child_depth == 0
+                    && qn_str != "w:rPr"
+                {
+                    cur.has_other_content = true;
                 }
             }
             Event::End(ref e) => {
@@ -889,20 +890,19 @@ fn collect_fragment_usage(xml: &str, usage: &mut PartUsage) -> Result<(), Review
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let qn = e.name().as_ref().to_string();
                 for attr in e.attributes().flatten() {
-                    if is_rid_attr_name(attr.key.as_ref()) {
-                        if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                            usage.rids.insert(v.into_owned());
-                        }
+                    if is_rid_attr_name(attr.key.as_ref())
+                        && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    {
+                        usage.rids.insert(v.into_owned());
                     }
                 }
                 match qn.as_str() {
                     "w:numId" => {
                         if let Some(v) =
                             read_attr_unescaped(e, "w:val").and_then(|s| s.parse::<u64>().ok())
+                            && v > 0
                         {
-                            if v > 0 {
-                                usage.num_ids.insert(v);
-                            }
+                            usage.num_ids.insert(v);
                         }
                     }
                     "w:pStyle" | "w:rStyle" | "w:tblStyle" | "w:styleLink" | "w:numStyleLink" => {
@@ -913,19 +913,17 @@ fn collect_fragment_usage(xml: &str, usage: &mut PartUsage) -> Result<(), Review
                     "w:footnoteReference" => {
                         if let Some(v) =
                             read_attr_unescaped(e, "w:id").and_then(|s| s.parse::<i64>().ok())
+                            && v > 0
                         {
-                            if v > 0 {
-                                usage.footnote_ids.insert(v);
-                            }
+                            usage.footnote_ids.insert(v);
                         }
                     }
                     "w:endnoteReference" => {
                         if let Some(v) =
                             read_attr_unescaped(e, "w:id").and_then(|s| s.parse::<i64>().ok())
+                            && v > 0
                         {
-                            if v > 0 {
-                                usage.endnote_ids.insert(v);
-                            }
+                            usage.endnote_ids.insert(v);
                         }
                     }
                     _ => {}
@@ -1155,13 +1153,13 @@ fn parse_notes_entries(notes_xml: &str, kind: NoteKind) -> Result<Vec<NoteEntry>
             }
             Event::End(_) if depth > 0 => {
                 depth -= 1;
-                if depth == 0 {
-                    if let Some(id) = cur_id.take() {
-                        out.push(NoteEntry {
-                            id,
-                            raw_xml: notes_xml[start..ev_end].to_string(),
-                        });
-                    }
+                if depth == 0
+                    && let Some(id) = cur_id.take()
+                {
+                    out.push(NoteEntry {
+                        id,
+                        raw_xml: notes_xml[start..ev_end].to_string(),
+                    });
                 }
             }
             _ => {}
@@ -1380,18 +1378,17 @@ fn remap_style_xml(
             }
             "w:numId" => {
                 for attr in scan_tag_attributes(tag) {
-                    if attr.name == "w:val" {
-                        if let Ok(old_num) = tag[attr.val_start..attr.val_end].parse::<u64>() {
-                            if let Some(&new_num) = num_id_map.get(&old_num) {
-                                patches.replace(
-                                    ByteSpan {
-                                        start: ev_start + attr.val_start,
-                                        end: ev_start + attr.val_end,
-                                    },
-                                    new_num.to_string(),
-                                );
-                            }
-                        }
+                    if attr.name == "w:val"
+                        && let Ok(old_num) = tag[attr.val_start..attr.val_end].parse::<u64>()
+                        && let Some(&new_num) = num_id_map.get(&old_num)
+                    {
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start + attr.val_start,
+                                end: ev_start + attr.val_end,
+                            },
+                            new_num.to_string(),
+                        );
                     }
                 }
             }
@@ -1543,10 +1540,10 @@ fn remap_xml_fragment(
                             }
                         }
                         Some("end") => {
-                            if let Some(finished) = field_stack.pop() {
-                                if !bm_name_map.is_empty() {
-                                    rewrite_field_runs(&finished.runs, bm_name_map, &mut patches);
-                                }
+                            if let Some(finished) = field_stack.pop()
+                                && !bm_name_map.is_empty()
+                            {
+                                rewrite_field_runs(&finished.runs, bm_name_map, &mut patches);
                             }
                         }
                         _ => {}
@@ -1571,10 +1568,10 @@ fn remap_xml_fragment(
 
                     match qn.as_str() {
                         "w:numId" if attr.name == "w:val" => {
-                            if let Ok(old_n) = raw_val.parse::<u64>() {
-                                if let Some(&new_n) = num_id_map.get(&old_n) {
-                                    patches.replace(val_span, new_n.to_string());
-                                }
+                            if let Ok(old_n) = raw_val.parse::<u64>()
+                                && let Some(&new_n) = num_id_map.get(&old_n)
+                            {
+                                patches.replace(val_span, new_n.to_string());
                             }
                         }
                         "w:pStyle" | "w:rStyle" | "w:tblStyle" if attr.name == "w:val" => {
@@ -1598,10 +1595,10 @@ fn remap_xml_fragment(
                             } else if attr.name == "w:name" {
                                 let decoded = read_attr_unescaped(e, "w:name")
                                     .unwrap_or_else(|| raw_val.to_string());
-                                if let Some(target_name) = bm_name_map.get(&decoded) {
-                                    if target_name != &decoded {
-                                        patches.replace(val_span, escape_xml_attr(target_name));
-                                    }
+                                if let Some(target_name) = bm_name_map.get(&decoded)
+                                    && target_name != &decoded
+                                {
+                                    patches.replace(val_span, escape_xml_attr(target_name));
                                 }
                             }
                         }
@@ -1636,17 +1633,17 @@ fn remap_xml_fragment(
                             }
                         }
                         "w:footnoteReference" if attr.name == "w:id" => {
-                            if let Ok(old_id) = raw_val.parse::<i64>() {
-                                if let Some(&new_id) = footnote_id_map.get(&old_id) {
-                                    patches.replace(val_span, new_id.to_string());
-                                }
+                            if let Ok(old_id) = raw_val.parse::<i64>()
+                                && let Some(&new_id) = footnote_id_map.get(&old_id)
+                            {
+                                patches.replace(val_span, new_id.to_string());
                             }
                         }
                         "w:endnoteReference" if attr.name == "w:id" => {
-                            if let Ok(old_id) = raw_val.parse::<i64>() {
-                                if let Some(&new_id) = endnote_id_map.get(&old_id) {
-                                    patches.replace(val_span, new_id.to_string());
-                                }
+                            if let Ok(old_id) = raw_val.parse::<i64>()
+                                && let Some(&new_id) = endnote_id_map.get(&old_id)
+                            {
+                                patches.replace(val_span, new_id.to_string());
                             }
                         }
                         _ if local == "docPr"
@@ -1675,10 +1672,11 @@ fn remap_xml_fragment(
                             patches.replace(val_span, new_id);
                         }
                         _ => {
-                            if let Some((tag_name, new_nid)) = note_self_id {
-                                if qn == tag_name && attr.name == "w:id" {
-                                    patches.replace(val_span, new_nid.to_string());
-                                }
+                            if let Some((tag_name, new_nid)) = note_self_id
+                                && qn == tag_name
+                                && attr.name == "w:id"
+                            {
+                                patches.replace(val_span, new_nid.to_string());
                             }
                         }
                     }
@@ -1774,12 +1772,11 @@ fn find_bookmark_target_span(instr: &str) -> Option<(usize, usize, &str)> {
         let mut iter = tokens.iter().skip(1);
         while let Some(tok) = iter.next() {
             if !tok.is_quoted && tok.unquoted.eq_ignore_ascii_case("\\l") {
-                if let Some(target) = iter.next() {
-                    if (target.is_quoted || !target.unquoted.starts_with('\\'))
-                        && !target.unquoted.is_empty()
-                    {
-                        return Some((target.val_start, target.val_end, target.unquoted));
-                    }
+                if let Some(target) = iter.next()
+                    && (target.is_quoted || !target.unquoted.starts_with('\\'))
+                    && !target.unquoted.is_empty()
+                {
+                    return Some((target.val_start, target.val_end, target.unquoted));
                 }
                 return None;
             }
@@ -2539,16 +2536,15 @@ fn init_merge_state<B: MergePackageWrite>(
     for entry in &existing_entries {
         if (entry.starts_with("word/header") || entry.starts_with("word/footer"))
             && entry.ends_with(".xml")
+            && let Ok(xml) = base_pkg.read_part_string(entry)
         {
-            if let Ok(xml) = base_pkg.read_part_string(entry) {
-                scan_base_doc_ids(
-                    &xml,
-                    &mut max_bookmark_id,
-                    &mut used_bookmark_names,
-                    &mut max_rev_id,
-                )?;
-                docpr_xml_owned.push(xml);
-            }
+            scan_base_doc_ids(
+                &xml,
+                &mut max_bookmark_id,
+                &mut used_bookmark_names,
+                &mut max_rev_id,
+            )?;
+            docpr_xml_owned.push(xml);
         }
     }
     let mut xml_refs: Vec<&str> = Vec::with_capacity(3 + docpr_xml_owned.len());
@@ -2673,10 +2669,10 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
 
         let mut usage = PartUsage::default();
         collect_fragment_usage(raw_part_body, &mut usage)?;
-        if opts.break_kind == MergeBreakKind::Section {
-            if let Some(ref sxml) = raw_part_sect {
-                collect_fragment_usage(sxml, &mut usage)?;
-            }
+        if opts.break_kind == MergeBreakKind::Section
+            && let Some(ref sxml) = raw_part_sect
+        {
+            collect_fragment_usage(sxml, &mut usage)?;
         }
 
         let part_doc_rels = if part_pkg.has_part("word/_rels/document.xml.rels") {
@@ -2747,10 +2743,10 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             for n in &part_num_list {
                 if usage.num_ids.contains(&n.id) && scanned_num_ids.insert(n.id) {
                     collect_fragment_usage(&n.raw_xml, &mut usage)?;
-                    if let Some(abs_id) = n.abstract_id {
-                        if let Some(abs_def) = abs_by_id.get(&abs_id) {
-                            collect_fragment_usage(&abs_def.raw_xml, &mut usage)?;
-                        }
+                    if let Some(abs_id) = n.abstract_id
+                        && let Some(abs_def) = abs_by_id.get(&abs_id)
+                    {
+                        collect_fragment_usage(&abs_def.raw_xml, &mut usage)?;
                     }
                 }
             }
@@ -2797,19 +2793,19 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                         collect_fragment_usage(&entry.raw_xml, &mut su)?;
                         for nid in su.num_ids {
                             usage.num_ids.insert(nid);
-                            if scanned_num_ids.insert(nid) {
-                                if let Some(n) = num_by_id.get(&nid) {
-                                    let mut nu = PartUsage::default();
-                                    collect_fragment_usage(&n.raw_xml, &mut nu)?;
-                                    if let Some(abs_id) = n.abstract_id {
-                                        if let Some(abs_def) = abs_by_id.get(&abs_id) {
-                                            collect_fragment_usage(&abs_def.raw_xml, &mut nu)?;
-                                        }
-                                    }
-                                    for sref in nu.style_ids {
-                                        if needed_ids.insert(sref.clone()) {
-                                            queue.push(sref);
-                                        }
+                            if scanned_num_ids.insert(nid)
+                                && let Some(n) = num_by_id.get(&nid)
+                            {
+                                let mut nu = PartUsage::default();
+                                collect_fragment_usage(&n.raw_xml, &mut nu)?;
+                                if let Some(abs_id) = n.abstract_id
+                                    && let Some(abs_def) = abs_by_id.get(&abs_id)
+                                {
+                                    collect_fragment_usage(&abs_def.raw_xml, &mut nu)?;
+                                }
+                                for sref in nu.style_ids {
+                                    if needed_ids.insert(sref.clone()) {
+                                        queue.push(sref);
                                     }
                                 }
                             }
@@ -2991,10 +2987,10 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
         // hyperlinks or field instructions so forward and cross-part links remap reliably.
         let mut fragments_for_bm: Vec<&str> = Vec::new();
         fragments_for_bm.push(raw_part_body);
-        if opts.break_kind == MergeBreakKind::Section {
-            if let Some(ref sxml) = raw_part_sect {
-                fragments_for_bm.push(sxml.as_str());
-            }
+        if opts.break_kind == MergeBreakKind::Section
+            && let Some(ref sxml) = raw_part_sect
+        {
+            fragments_for_bm.push(sxml.as_str());
         }
         for (hf_xml, _) in prefetched_hfs.values() {
             fragments_for_bm.push(hf_xml.as_str());
@@ -3311,18 +3307,18 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
     if let Some(ref fxml) = state.base_footnotes_xml {
         base_pkg.set_part_string("word/footnotes.xml", fxml);
     }
-    if state.base_footnotes_rels_dirty {
-        if let Some(ref fn_rels) = state.base_footnotes_rels_xml {
-            base_pkg.set_part_string("word/_rels/footnotes.xml.rels", fn_rels);
-        }
+    if state.base_footnotes_rels_dirty
+        && let Some(ref fn_rels) = state.base_footnotes_rels_xml
+    {
+        base_pkg.set_part_string("word/_rels/footnotes.xml.rels", fn_rels);
     }
     if let Some(ref exml) = state.base_endnotes_xml {
         base_pkg.set_part_string("word/endnotes.xml", exml);
     }
-    if state.base_endnotes_rels_dirty {
-        if let Some(ref en_rels) = state.base_endnotes_rels_xml {
-            base_pkg.set_part_string("word/_rels/endnotes.xml.rels", en_rels);
-        }
+    if state.base_endnotes_rels_dirty
+        && let Some(ref en_rels) = state.base_endnotes_rels_xml
+    {
+        base_pkg.set_part_string("word/_rels/endnotes.xml.rels", en_rels);
     }
 
     let report = MergeReport {

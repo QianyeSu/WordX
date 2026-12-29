@@ -84,10 +84,10 @@ where
     let used_into: HashSet<usize> = from_to_into_para.values().copied().collect();
     let mut into_by_pid: HashMap<(bool, String), usize> = HashMap::new();
     for p in &into_idx.paragraphs {
-        if !used_into.contains(&p.index) {
-            if let Some(pid) = norm_para_id(p.para_id.as_deref()) {
-                into_by_pid.entry((p.in_textbox, pid)).or_insert(p.index);
-            }
+        if !used_into.contains(&p.index)
+            && let Some(pid) = norm_para_id(p.para_id.as_deref())
+        {
+            into_by_pid.entry((p.in_textbox, pid)).or_insert(p.index);
         }
     }
     for p in &from_idx.paragraphs {
@@ -541,14 +541,13 @@ fn extract_revision_authors(para_xml: &str) -> Result<Vec<String>, ReviewError> 
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let name = e.name();
                 let qn = name.as_ref();
-                if is_revision_id_element(qn)
-                    || matches!(qn, "w:moveFromRangeStart" | "w:moveToRangeStart")
+                if (is_revision_id_element(qn)
+                    || matches!(qn, "w:moveFromRangeStart" | "w:moveToRangeStart"))
+                    && let Some(val) = attr_decoded(e, "w:author")
                 {
-                    if let Some(val) = attr_decoded(e, "w:author") {
-                        let trimmed = val.trim().to_string();
-                        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
-                            authors.push(trimmed);
-                        }
+                    let trimmed = val.trim().to_string();
+                    if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                        authors.push(trimmed);
                     }
                 }
             }
@@ -575,12 +574,11 @@ fn collect_comment_ids_in_xml(para_xml: &str) -> Result<Vec<String>, ReviewError
                 if matches!(
                     qn,
                     "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
-                ) {
-                    if let Some(val) = attr_decoded(e, "w:id") {
-                        if !val.is_empty() && seen.insert(val.clone()) {
-                            ids.push(val);
-                        }
-                    }
+                ) && let Some(val) = attr_decoded(e, "w:id")
+                    && !val.is_empty()
+                    && seen.insert(val.clone())
+                {
+                    ids.push(val);
                 }
             }
             Err(e) => return Err(ReviewError::Xml(e.to_string())),
@@ -817,14 +815,13 @@ fn build_splice_context<B: MergePackageRead, R2: MergePackageRead>(
         scan_doc_para_ids_and_bookmarks(into_doc_xml)?;
     let mut next_doc_pr_id = next_doc_pr_id(into_doc_xml);
     for part in into_pkg.part_names() {
-        if ((part.starts_with("word/header") || part.starts_with("word/footer"))
+        if (((part.starts_with("word/header") || part.starts_with("word/footer"))
             && part.ends_with(".xml"))
             || part == "word/footnotes.xml"
-            || part == "word/endnotes.xml"
+            || part == "word/endnotes.xml")
+            && let Ok(xml) = into_pkg.read_part_string(&part)
         {
-            if let Ok(xml) = into_pkg.read_part_string(&part) {
-                next_doc_pr_id = next_doc_pr_id.max(crate::figure::next_doc_pr_id(&xml));
-            }
+            next_doc_pr_id = next_doc_pr_id.max(crate::figure::next_doc_pr_id(&xml));
         }
     }
 
@@ -1145,12 +1142,11 @@ fn prepare_spliced_paragraph<B: MergePackageWrite, R2: MergePackageRead>(
                             assigned
                         };
                         patches.replace(val_span, new_id);
-                    } else if is_rid_attr_name(attr.name) {
-                        if let Some(new_rid) =
+                    } else if is_rid_attr_name(attr.name)
+                        && let Some(new_rid) =
                             remap_spliced_rel_id(&decoded, into_pkg, from_pkg, ctx)?
-                        {
-                            patches.replace(val_span, escape_xml_attr(&new_rid));
-                        }
+                    {
+                        patches.replace(val_span, escape_xml_attr(&new_rid));
                     }
                 }
             }

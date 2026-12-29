@@ -351,10 +351,11 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                                 let rid = decode_attr_value(&attr)
                                     .map(|c| c.into_owned())
                                     .unwrap_or_else(|_| attr.value.to_string());
-                                if let Some((_, target)) = doc_rels_map.get(&rid) {
-                                    if pkg.has_part(target) && seen_parts.insert(target.clone()) {
-                                        ordered.push((target.clone(), Some(rid), current_para));
-                                    }
+                                if let Some((_, target)) = doc_rels_map.get(&rid)
+                                    && pkg.has_part(target)
+                                    && seen_parts.insert(target.clone())
+                                {
+                                    ordered.push((target.clone(), Some(rid), current_para));
                                 }
                             }
                         }
@@ -372,10 +373,11 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                                 let rid = decode_attr_value(&attr)
                                     .map(|c| c.into_owned())
                                     .unwrap_or_else(|_| attr.value.to_string());
-                                if let Some((_, target)) = doc_rels_map.get(&rid) {
-                                    if pkg.has_part(target) && seen_parts.insert(target.clone()) {
-                                        ordered.push((target.clone(), Some(rid), current_para));
-                                    }
+                                if let Some((_, target)) = doc_rels_map.get(&rid)
+                                    && pkg.has_part(target)
+                                    && seen_parts.insert(target.clone())
+                                {
+                                    ordered.push((target.clone(), Some(rid), current_para));
                                 }
                             }
                         }
@@ -605,10 +607,8 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
                     } else {
                         paras.push(s.into_owned());
                     }
-                } else if in_c_v {
-                    if let Some(last) = cache_vals.last_mut() {
-                        last.push_str(&s);
-                    }
+                } else if in_c_v && let Some(last) = cache_vals.last_mut() {
+                    last.push_str(&s);
                 }
             }
             Event::GeneralRef(ref g) => {
@@ -619,10 +619,8 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
                     } else {
                         paras.push(s);
                     }
-                } else if in_c_v {
-                    if let Some(last) = cache_vals.last_mut() {
-                        last.push_str(&s);
-                    }
+                } else if in_c_v && let Some(last) = cache_vals.last_mut() {
+                    last.push_str(&s);
                 }
             }
             Event::CData(ref c) => {
@@ -633,10 +631,8 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
                     } else {
                         paras.push(s.to_string());
                     }
-                } else if in_c_v {
-                    if let Some(last) = cache_vals.last_mut() {
-                        last.push_str(s);
-                    }
+                } else if in_c_v && let Some(last) = cache_vals.last_mut() {
+                    last.push_str(s);
                 }
             }
             _ => {}
@@ -1866,11 +1862,11 @@ fn resolve_sheet_path_for_name(
                     if first_sheet_rid.is_none() {
                         first_sheet_rid = rid.clone();
                     }
-                    if let (Some(wanted), Some(found_name)) = (sheet_name, name.as_deref()) {
-                        if found_name == wanted || found_name.eq_ignore_ascii_case(wanted) {
-                            sheet_rid = rid;
-                            break;
-                        }
+                    if let (Some(wanted), Some(found_name)) = (sheet_name, name.as_deref())
+                        && (found_name == wanted || found_name.eq_ignore_ascii_case(wanted))
+                    {
+                        sheet_rid = rid;
+                        break;
                     }
                 }
                 _ => {}
@@ -1879,15 +1875,15 @@ fn resolve_sheet_path_for_name(
     }
 
     let wanted_rid = sheet_rid.or(first_sheet_rid);
-    if let Some(rid) = wanted_rid {
-        if xlsx.has_part("xl/_rels/workbook.xml.rels") {
-            let rels_xml = xlsx.read_part_string("xl/_rels/workbook.xml.rels")?;
-            for rel in parse_relationships(&rels_xml)? {
-                if rel.id == rid {
-                    let resolved = resolve_rel_target("xl/workbook.xml", &rel.target);
-                    if xlsx.has_part(&resolved) {
-                        return Ok(resolved);
-                    }
+    if let Some(rid) = wanted_rid
+        && xlsx.has_part("xl/_rels/workbook.xml.rels")
+    {
+        let rels_xml = xlsx.read_part_string("xl/_rels/workbook.xml.rels")?;
+        for rel in parse_relationships(&rels_xml)? {
+            if rel.id == rid {
+                let resolved = resolve_rel_target("xl/workbook.xml", &rel.target);
+                if xlsx.has_part(&resolved) {
+                    return Ok(resolved);
                 }
             }
         }
@@ -2015,15 +2011,16 @@ pub fn update_xlsx_worksheet_cells(
                     let extra_attrs =
                         rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &["r", "spans"])?;
                     cur_row = Some((r_num, extra_attrs, BTreeMap::new(), 1));
-                } else if let Some((_, _, _, ref mut next_col)) = cur_row {
-                    if elem_stack.len() == sheet_data_depth + 2 && ln == "c" {
-                        let col = attr_val(e, "r")?
-                            .and_then(|ref_str| parse_cell_coord(&ref_str).map(|(_, _, c, _, _)| c))
-                            .unwrap_or(*next_col);
-                        *next_col = col + 1;
-                        let open_tag = sheet_xml[ev_start..ev_end].to_string();
-                        cur_cell = Some((col, open_tag, ev_start));
-                    }
+                } else if let Some((_, _, _, ref mut next_col)) = cur_row
+                    && elem_stack.len() == sheet_data_depth + 2
+                    && ln == "c"
+                {
+                    let col = attr_val(e, "r")?
+                        .and_then(|ref_str| parse_cell_coord(&ref_str).map(|(_, _, c, _, _)| c))
+                        .unwrap_or(*next_col);
+                    *next_col = col + 1;
+                    let open_tag = sheet_xml[ev_start..ev_end].to_string();
+                    cur_cell = Some((col, open_tag, ev_start));
                 }
             }
             Event::Empty(ref e) => {
@@ -2055,21 +2052,22 @@ pub fn update_xlsx_worksheet_cells(
                         extra_attrs,
                         cells: BTreeMap::new(),
                     });
-                } else if let Some((_, _, ref mut cells, ref mut next_col)) = cur_row {
-                    if elem_stack.len() == sheet_data_depth + 1 && ln == "c" {
-                        let col = attr_val(e, "r")?
-                            .and_then(|ref_str| parse_cell_coord(&ref_str).map(|(_, _, c, _, _)| c))
-                            .unwrap_or(*next_col);
-                        *next_col = col + 1;
-                        let raw = sheet_xml[ev_start..ev_end].to_string();
-                        cells.insert(
-                            col,
-                            ExistingSheetCell {
-                                open_tag: raw.clone(),
-                                raw_xml: raw,
-                            },
-                        );
-                    }
+                } else if let Some((_, _, ref mut cells, ref mut next_col)) = cur_row
+                    && elem_stack.len() == sheet_data_depth + 1
+                    && ln == "c"
+                {
+                    let col = attr_val(e, "r")?
+                        .and_then(|ref_str| parse_cell_coord(&ref_str).map(|(_, _, c, _, _)| c))
+                        .unwrap_or(*next_col);
+                    *next_col = col + 1;
+                    let raw = sheet_xml[ev_start..ev_end].to_string();
+                    cells.insert(
+                        col,
+                        ExistingSheetCell {
+                            open_tag: raw.clone(),
+                            raw_xml: raw,
+                        },
+                    );
                 }
             }
             Event::End(ref e) => {
@@ -2218,12 +2216,12 @@ where
             }
         }
     }
-    if let Some(ref cats) = spec.categories {
-        if cats.is_empty() {
-            return Err(ReviewError::Edit(
-                "--categories must contain at least one label".to_string(),
-            ));
-        }
+    if let Some(ref cats) = spec.categories
+        && cats.is_empty()
+    {
+        return Err(ReviewError::Edit(
+            "--categories must contain at least one label".to_string(),
+        ));
     }
 
     let discovered = discover_charts(pkg)?;
@@ -2267,15 +2265,15 @@ where
             if let Some(ref str_ref) = t_block.str_ref {
                 let new_cache = build_str_cache_xml(c_pfx, std::slice::from_ref(new_title));
                 replace_cache_in_ref(&mut patches, c_pfx, str_ref, new_cache);
-                if let Some(ref f) = str_ref.formula {
-                    if let Some(rng) = parse_excel_formula(f) {
-                        xlsx_updates.push(XlsxCellUpdate {
-                            sheet_name: rng.sheet_name,
-                            col: rng.start_col,
-                            row: rng.start_row,
-                            value: XlsxCellValue::Text(new_title.clone()),
-                        });
-                    }
+                if let Some(ref f) = str_ref.formula
+                    && let Some(rng) = parse_excel_formula(f)
+                {
+                    xlsx_updates.push(XlsxCellUpdate {
+                        sheet_name: rng.sheet_name,
+                        col: rng.start_col,
+                        row: rng.start_row,
+                        value: XlsxCellValue::Text(new_title.clone()),
+                    });
                 }
             } else if let Some(tx_sp) = t_block.tx_span {
                 need_a_xmlns = true;
@@ -2452,15 +2450,14 @@ where
                         .iter()
                         .filter_map(|c| trim_ascii(c).parse::<f64>().ok())
                         .collect();
-                    if let (Some(f), Some(f_sp)) = (&cache.formula, cache.formula_span) {
-                        if let Some(rng) = parse_excel_formula(f) {
-                            if let Some(resized) = rng.resized_formula(cats.len()) {
-                                patches.replace(
-                                    f_sp,
-                                    format!("<{c_pfx}f>{}</{c_pfx}f>", escape_xml_text(&resized)),
-                                );
-                            }
-                        }
+                    if let (Some(f), Some(f_sp)) = (&cache.formula, cache.formula_span)
+                        && let Some(rng) = parse_excel_formula(f)
+                        && let Some(resized) = rng.resized_formula(cats.len())
+                    {
+                        patches.replace(
+                            f_sp,
+                            format!("<{c_pfx}f>{}</{c_pfx}f>", escape_xml_text(&resized)),
+                        );
                     }
                     let nc_xml =
                         build_num_cache_xml(c_pfx, cache.format_code_xml.as_deref(), &nums);
@@ -2477,15 +2474,14 @@ where
                 } else if cache.kind == "strLit" || cache.kind == "numLit" {
                     patches.replace(cache.container_span, build_str_lit_xml(c_pfx, cats));
                 } else {
-                    if let (Some(f), Some(f_sp)) = (&cache.formula, cache.formula_span) {
-                        if let Some(rng) = parse_excel_formula(f) {
-                            if let Some(resized) = rng.resized_formula(cats.len()) {
-                                patches.replace(
-                                    f_sp,
-                                    format!("<{c_pfx}f>{}</{c_pfx}f>", escape_xml_text(&resized)),
-                                );
-                            }
-                        }
+                    if let (Some(f), Some(f_sp)) = (&cache.formula, cache.formula_span)
+                        && let Some(rng) = parse_excel_formula(f)
+                        && let Some(resized) = rng.resized_formula(cats.len())
+                    {
+                        patches.replace(
+                            f_sp,
+                            format!("<{c_pfx}f>{}</{c_pfx}f>", escape_xml_text(&resized)),
+                        );
                     }
                     let sc_xml = if cache.kind == "multiLvlStrRef" {
                         build_multi_lvl_str_cache_xml(c_pfx, cats)
@@ -2617,15 +2613,14 @@ where
                     build_num_lit_xml(c_pfx, cache.format_code_xml.as_deref(), vals),
                 );
             } else {
-                if let (Some(f), Some(f_sp)) = (&cache.formula, cache.formula_span) {
-                    if let Some(rng) = parse_excel_formula(f) {
-                        if let Some(resized) = rng.resized_formula(vals.len()) {
-                            patches.replace(
-                                f_sp,
-                                format!("<{c_pfx}f>{}</{c_pfx}f>", escape_xml_text(&resized)),
-                            );
-                        }
-                    }
+                if let (Some(f), Some(f_sp)) = (&cache.formula, cache.formula_span)
+                    && let Some(rng) = parse_excel_formula(f)
+                    && let Some(resized) = rng.resized_formula(vals.len())
+                {
+                    patches.replace(
+                        f_sp,
+                        format!("<{c_pfx}f>{}</{c_pfx}f>", escape_xml_text(&resized)),
+                    );
                 }
                 let nc_xml = build_num_cache_xml(c_pfx, cache.format_code_xml.as_deref(), vals);
                 replace_cache_in_ref(&mut patches, c_pfx, cache, nc_xml);
@@ -2713,31 +2708,32 @@ where
 
     let mut xlsx_sheet_path = None;
     let mut xlsx_cells_updated = 0usize;
-    if let Some(ref xlsx_path) = target.embedded_xlsx {
-        if !xlsx_updates.is_empty() && pkg.has_part(xlsx_path) {
-            let raw_xlsx = pkg.read_part_bytes(xlsx_path)?;
-            let mut xlsx_pkg = open_xlsx(&raw_xlsx)?;
+    if let Some(ref xlsx_path) = target.embedded_xlsx
+        && !xlsx_updates.is_empty()
+        && pkg.has_part(xlsx_path)
+    {
+        let raw_xlsx = pkg.read_part_bytes(xlsx_path)?;
+        let mut xlsx_pkg = open_xlsx(&raw_xlsx)?;
 
-            // Group updates by resolved worksheet path.
-            let mut by_sheet: BTreeMap<String, Vec<XlsxCellUpdate>> = BTreeMap::new();
-            for upd in xlsx_updates {
-                let sheet_part =
-                    resolve_sheet_path_for_name(xlsx_pkg.as_ref(), upd.sheet_name.as_deref())?;
-                by_sheet.entry(sheet_part).or_default().push(upd);
-            }
-            for (sheet_part, cell_upds) in by_sheet {
-                let sheet_xml = xlsx_pkg.read_part_string(&sheet_part)?;
-                let (new_sheet_xml, cnt) = update_xlsx_worksheet_cells(&sheet_xml, &cell_upds)?;
-                xlsx_pkg.set_part_string(&sheet_part, &new_sheet_xml);
-                if xlsx_sheet_path.is_none() {
-                    xlsx_sheet_path = Some(sheet_part);
-                }
-                xlsx_cells_updated += cnt;
-            }
-
-            let new_xlsx_bytes = xlsx_pkg.into_bytes()?;
-            pkg.set_part_bytes(xlsx_path, new_xlsx_bytes);
+        // Group updates by resolved worksheet path.
+        let mut by_sheet: BTreeMap<String, Vec<XlsxCellUpdate>> = BTreeMap::new();
+        for upd in xlsx_updates {
+            let sheet_part =
+                resolve_sheet_path_for_name(xlsx_pkg.as_ref(), upd.sheet_name.as_deref())?;
+            by_sheet.entry(sheet_part).or_default().push(upd);
         }
+        for (sheet_part, cell_upds) in by_sheet {
+            let sheet_xml = xlsx_pkg.read_part_string(&sheet_part)?;
+            let (new_sheet_xml, cnt) = update_xlsx_worksheet_cells(&sheet_xml, &cell_upds)?;
+            xlsx_pkg.set_part_string(&sheet_part, &new_sheet_xml);
+            if xlsx_sheet_path.is_none() {
+                xlsx_sheet_path = Some(sheet_part);
+            }
+            xlsx_cells_updated += cnt;
+        }
+
+        let new_xlsx_bytes = xlsx_pkg.into_bytes()?;
+        pkg.set_part_bytes(xlsx_path, new_xlsx_bytes);
     }
 
     Ok(ChartUpdateReport {

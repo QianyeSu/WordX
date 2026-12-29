@@ -1519,14 +1519,14 @@ fn compile_hf_inline(line: &str) -> String {
 fn build_header_footer_paragraphs_xml(spec: &SetHeaderFooterSpec) -> String {
     let mut raw_text = spec.text.clone().unwrap_or_default();
 
-    if let Some(ref st) = spec.style_ref {
-        if !raw_text.to_ascii_uppercase().contains("{{STYLEREF:") {
-            let token = format!("{{{{STYLEREF:{}}}}}", st.trim());
-            if raw_text.is_empty() {
-                raw_text = token;
-            } else {
-                raw_text = format!("{token} {raw_text}");
-            }
+    if let Some(ref st) = spec.style_ref
+        && !raw_text.to_ascii_uppercase().contains("{{STYLEREF:")
+    {
+        let token = format!("{{{{STYLEREF:{}}}}}", st.trim());
+        if raw_text.is_empty() {
+            raw_text = token;
+        } else {
+            raw_text = format!("{token} {raw_text}");
         }
     }
 
@@ -1951,30 +1951,29 @@ pub fn unlink_header_footer(
     let existing_ref = refs.iter().find(|r| r.kind == kind).cloned();
 
     // Already unlinked (unique to this section)? Return idempotent no-op.
-    if let Some(ref er) = existing_ref {
-        if !er.shared {
-            if let Some(ref pp) = er.part_path {
-                let existing_xml = match part_contents.get(pp) {
-                    Some(xml) => xml.clone(),
-                    None => wrap_new_header_footer_xml(slot, "<w:p/>")?,
-                };
-                return Ok(UnlinkHeaderFooterResult {
-                    section_idx,
-                    slot,
-                    kind,
-                    old_r_id: Some(er.r_id.clone()),
-                    old_part_path: Some(pp.clone()),
-                    new_r_id: er.r_id.clone(),
-                    new_part_path: pp.clone(),
-                    cloned_rels_part: None,
-                    updated_doc_xml: doc_xml.to_string(),
-                    new_part_xml: existing_xml,
-                    updated_content_types_xml: None,
-                    updated_rels_xml: None,
-                    updated_settings_xml: None,
-                });
-            }
-        }
+    if let Some(ref er) = existing_ref
+        && !er.shared
+        && let Some(ref pp) = er.part_path
+    {
+        let existing_xml = match part_contents.get(pp) {
+            Some(xml) => xml.clone(),
+            None => wrap_new_header_footer_xml(slot, "<w:p/>")?,
+        };
+        return Ok(UnlinkHeaderFooterResult {
+            section_idx,
+            slot,
+            kind,
+            old_r_id: Some(er.r_id.clone()),
+            old_part_path: Some(pp.clone()),
+            new_r_id: er.r_id.clone(),
+            new_part_path: pp.clone(),
+            cloned_rels_part: None,
+            updated_doc_xml: doc_xml.to_string(),
+            new_part_xml: existing_xml,
+            updated_content_types_xml: None,
+            updated_rels_xml: None,
+            updated_settings_xml: None,
+        });
     }
 
     let slots = find_body_section_slots(doc_xml)?;
@@ -2831,17 +2830,18 @@ fn find_watermark_para_spans(
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 1 && e.name().as_ref() == "w:p" {
-                    if let Some(ps) = cur_p_start.take() {
-                        let slice = &hdr_xml[ps..ev_end];
-                        if slice.contains("PowerPlusWaterMarkObject")
-                            || slice.contains("WaterMarkObject")
-                        {
-                            wm_spans.push(ByteSpan {
-                                start: ps,
-                                end: ev_end,
-                            });
-                        }
+                if depth == 1
+                    && e.name().as_ref() == "w:p"
+                    && let Some(ps) = cur_p_start.take()
+                {
+                    let slice = &hdr_xml[ps..ev_end];
+                    if slice.contains("PowerPlusWaterMarkObject")
+                        || slice.contains("WaterMarkObject")
+                    {
+                        wm_spans.push(ByteSpan {
+                            start: ps,
+                            end: ev_end,
+                        });
                     }
                 }
             }
@@ -2916,11 +2916,11 @@ fn upsert_watermark_in_header_xml(
         if !open_raw.contains("xmlns:o=") {
             ns_extra.push_str(r#" xmlns:o="urn:schemas-microsoft-com:office:office""#);
         }
-        if !ns_extra.is_empty() {
-            if let Some(rel_gt) = open_raw.rfind('>') {
-                let pos = open_sp.start + rel_gt;
-                out = format!("{}{ns_extra}{}", &out[..pos], &out[pos..]);
-            }
+        if !ns_extra.is_empty()
+            && let Some(rel_gt) = open_raw.rfind('>')
+        {
+            let pos = open_sp.start + rel_gt;
+            out = format!("{}{ns_extra}{}", &out[..pos], &out[pos..]);
         }
     }
 
@@ -3029,14 +3029,14 @@ pub fn apply_watermark(
                     sec_touched = true;
                     continue;
                 }
-                if let Some(prev_xml) = part_contents.get(&part_path) {
-                    if let Some(cleaned) = upsert_watermark_in_header_xml(prev_xml, None)? {
-                        updated_parts.insert(part_path.clone(), cleaned);
-                        if !updated_header_parts.contains(&part_path) {
-                            updated_header_parts.push(part_path);
-                        }
-                        sec_touched = true;
+                if let Some(prev_xml) = part_contents.get(&part_path)
+                    && let Some(cleaned) = upsert_watermark_in_header_xml(prev_xml, None)?
+                {
+                    updated_parts.insert(part_path.clone(), cleaned);
+                    if !updated_header_parts.contains(&part_path) {
+                        updated_header_parts.push(part_path);
                     }
+                    sec_touched = true;
                 }
             }
             if sec_touched {

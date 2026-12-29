@@ -178,17 +178,20 @@ fn handle_wt_text(
             snippet: t.chars().take(60).collect(),
         });
     }
-    if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 {
-        if let Some(st) = cjk {
-            let n_cjk = t.chars().filter(|&c| is_cjk_char(c)).count();
-            if n_cjk > 0 {
-                st.total_cjk_chars += n_cjk;
-                if in_run && !run_has_east_asia {
-                    st.cjk_runs_missing_east_asia += 1;
-                    if st.first_missing_snippet.is_empty() {
-                        st.first_missing_para = p_stack.last().copied();
-                        st.first_missing_snippet = t.chars().take(60).collect();
-                    }
+    if is_doc
+        && ppr_depth == 0
+        && math_depth == 0
+        && del_depth == 0
+        && let Some(st) = cjk
+    {
+        let n_cjk = t.chars().filter(|&c| is_cjk_char(c)).count();
+        if n_cjk > 0 {
+            st.total_cjk_chars += n_cjk;
+            if in_run && !run_has_east_asia {
+                st.cjk_runs_missing_east_asia += 1;
+                if st.first_missing_snippet.is_empty() {
+                    st.first_missing_para = p_stack.last().copied();
+                    st.first_missing_snippet = t.chars().take(60).collect();
                 }
             }
         }
@@ -331,12 +334,10 @@ fn scan_xml_spacing_and_rfonts(
                             | "w:endnoteReference"
                             | "w:pgNum"
                     )
-                {
-                    if let Some(cur_run) =
+                    && let Some(cur_run) =
                         active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
-                    {
-                        cur_run.has_visible_content = true;
-                    }
+                {
+                    cur_run.has_visible_content = true;
                 }
             }
             Ok(Event::Text(ref e)) if fallback_depth == 0 => {
@@ -351,10 +352,8 @@ fn scan_xml_spacing_and_rfonts(
                     if let Ok(t) = wordx_span::decode_general_ref(e) {
                         wt_buf.push_str(&t);
                     }
-                } else if in_del_text {
-                    if let Ok(t) = wordx_span::decode_general_ref(e) {
-                        del_text_buf.push_str(&t);
-                    }
+                } else if in_del_text && let Ok(t) = wordx_span::decode_general_ref(e) {
+                    del_text_buf.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -365,15 +364,16 @@ fn scan_xml_spacing_and_rfonts(
                     match qn.as_ref() {
                         "w:t" if check_spacing || is_doc => {
                             if in_wt && !wt_buf.is_empty() {
-                                if is_doc && !wt_buf.trim().is_empty() {
-                                    if let Some(cur_run) = active_run_mut(
+                                if is_doc
+                                    && !wt_buf.trim().is_empty()
+                                    && let Some(cur_run) = active_run_mut(
                                         &mut run_stack,
                                         &p_stack,
                                         ppr_depth,
                                         math_depth,
-                                    ) {
-                                        cur_run.has_visible_content = true;
-                                    }
+                                    )
+                                {
+                                    cur_run.has_visible_content = true;
                                 }
                                 if check_spacing || (is_doc && cjk.is_some()) {
                                     let active = active_run_mut(
@@ -405,22 +405,22 @@ fn scan_xml_spacing_and_rfonts(
                             has_preserve = false;
                         }
                         "w:delText" if is_doc => {
-                            if in_del_text && !del_text_buf.trim().is_empty() {
-                                if let Some(cur_run) =
+                            if in_del_text
+                                && !del_text_buf.trim().is_empty()
+                                && let Some(cur_run) =
                                     active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
-                                {
-                                    cur_run.has_visible_content = true;
-                                }
+                            {
+                                cur_run.has_visible_content = true;
                             }
                             in_del_text = false;
                             del_text_buf.clear();
                         }
                         "w:r" if is_doc && ppr_depth == 0 && math_depth == 0 => {
-                            if let Some(finished) = run_stack.pop() {
-                                if finished.has_visible_content {
-                                    for slots in finished.rfonts_entries {
-                                        commit_rfonts_slots(slots, finished.para_idx, acc);
-                                    }
+                            if let Some(finished) = run_stack.pop()
+                                && finished.has_visible_content
+                            {
+                                for slots in finished.rfonts_entries {
+                                    commit_rfonts_slots(slots, finished.para_idx, acc);
                                 }
                             }
                         }
@@ -1156,16 +1156,17 @@ pub fn lint_document_with_settings(
                 }
                 if let Some(re) = re_ascii_neg
                     && let Some(cap) = re.captures(text)
+                    && let Some(m) = cap.get(1)
                 {
-                    if let Some(m) = cap.get(1) {
-                        issues.push(LintIssue {
-                            code: "W005".to_string(),
-                            severity: LintSeverity::Warning,
-                            para_idx: Some(p.index),
-                            message: "ASCII hyphen '-' used for negative number; use Minus Sign '−' (U+2212)".to_string(),
-                            snippet: m.as_str().to_string(),
-                        });
-                    }
+                    issues.push(LintIssue {
+                        code: "W005".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: Some(p.index),
+                        message:
+                            "ASCII hyphen '-' used for negative number; use Minus Sign '−' (U+2212)"
+                                .to_string(),
+                        snippet: m.as_str().to_string(),
+                    });
                 }
             }
 
@@ -1632,11 +1633,12 @@ pub fn lint_word_windows_refusal_parts(
         }
     }
 
-    if let (Some(cxml), Some(nxml)) = (custom_xml, numbering_xml) {
-        if has_mark_as_final_true(cxml) {
-            let pic_bullets = count_num_pic_bullets(nxml);
-            if pic_bullets >= 2 {
-                issues.push(LintIssue {
+    if let (Some(cxml), Some(nxml)) = (custom_xml, numbering_xml)
+        && has_mark_as_final_true(cxml)
+    {
+        let pic_bullets = count_num_pic_bullets(nxml);
+        if pic_bullets >= 2 {
+            issues.push(LintIssue {
                     code: "WIN_MARK_FINAL_PIC_BULLET".to_string(),
                     severity: LintSeverity::Error,
                     para_idx: None,
@@ -1645,7 +1647,6 @@ pub fn lint_word_windows_refusal_parts(
                     ),
                     snippet: format!("_MarkAsFinal=true, numPicBullet={pic_bullets}"),
                 });
-            }
         }
     }
 
@@ -1683,13 +1684,14 @@ pub fn lint_submission_package_parts(
     let mut issues = Vec::new();
 
     // SUB003: Check word/comments.xml when document.xml didn't already surface comment anchors.
-    if let Some(cxml) = comments_xml {
-        if index.comment_refs.is_empty() && !index.paragraphs.iter().any(|p| p.has_comments) {
-            if let Ok(items) = crate::comments::parse_comments_full(cxml, doc_xml, comments_ext_xml)
-            {
-                if !items.is_empty() {
-                    let unresolved = items.iter().filter(|c| !c.resolved).count();
-                    issues.push(LintIssue {
+    if let Some(cxml) = comments_xml
+        && index.comment_refs.is_empty()
+        && !index.paragraphs.iter().any(|p| p.has_comments)
+        && let Ok(items) = crate::comments::parse_comments_full(cxml, doc_xml, comments_ext_xml)
+        && !items.is_empty()
+    {
+        let unresolved = items.iter().filter(|c| !c.resolved).count();
+        issues.push(LintIssue {
                         code: "SUB003".to_string(),
                         severity: LintSeverity::Error,
                         para_idx: items.iter().find_map(|c| c.para_idx),
@@ -1703,9 +1705,6 @@ pub fn lint_submission_package_parts(
                             .map(|c| format!("{}: {}", c.author, c.text).chars().take(100).collect())
                             .unwrap_or_default(),
                     });
-                }
-            }
-        }
     }
 
     // SUB004: Author / Company / LastModifiedBy PII metadata in core.xml / app.xml.
@@ -3923,22 +3922,21 @@ fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
                         e.name().as_ref(),
                         "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH" | "w:insideV"
                     )
+                    && let Some(v) = read_xml_attr(e, "w:val")
                 {
-                    if let Some(v) = read_xml_attr(e, "w:val") {
-                        let low = v.trim().to_ascii_lowercase();
-                        if !low.is_empty() && low != "none" && low != "nil" {
-                            has_real_border = true;
-                        }
+                    let low = v.trim().to_ascii_lowercase();
+                    if !low.is_empty() && low != "none" && low != "nil" {
+                        has_real_border = true;
                     }
                 }
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
                 "w:tblBorders" => in_tbl_borders = false,
                 "w:style" => {
-                    if let Some(id) = cur_table_id.take() {
-                        if has_real_border {
-                            out.insert(id.to_ascii_lowercase());
-                        }
+                    if let Some(id) = cur_table_id.take()
+                        && has_real_border
+                    {
+                        out.insert(id.to_ascii_lowercase());
                     }
                     in_tbl_borders = false;
                     has_real_border = false;
@@ -4251,14 +4249,12 @@ fn check_format_numbering_and_layout_rules(
                         }
                     }
                     "w:fldSimple" => {
-                        if let Some(p_idx) = p_stack.last().copied() {
-                            if read_xml_attr(e, "w:instr")
+                        if let Some(p_idx) = p_stack.last().copied()
+                            && read_xml_attr(e, "w:instr")
                                 .is_some_and(|s| s.contains("ZOTERO_BIBL"))
-                            {
-                                if let Some(info) = para_scans.get_mut(&p_idx) {
-                                    info.in_zotero_bibl_field = true;
-                                }
-                            }
+                            && let Some(info) = para_scans.get_mut(&p_idx)
+                        {
+                            info.in_zotero_bibl_field = true;
                         }
                     }
                     "m:oMath" | "m:oMathPara" => math_depth += 1,
@@ -4338,10 +4334,12 @@ fn check_format_numbering_and_layout_rules(
                     {
                         if let Some(v) = read_xml_attr(e, "w:val") {
                             let low = v.trim().to_ascii_lowercase();
-                            if !low.is_empty() && low != "none" && low != "nil" {
-                                if let Some(t) = tbl_stack.last_mut() {
-                                    t.any_real_border = true;
-                                }
+                            if !low.is_empty()
+                                && low != "none"
+                                && low != "nil"
+                                && let Some(t) = tbl_stack.last_mut()
+                            {
+                                t.any_real_border = true;
                             }
                         }
                     }
@@ -4373,12 +4371,11 @@ fn check_format_numbering_and_layout_rules(
                                     if let Some(w) = fld_wait_instr.last_mut() {
                                         *w = false;
                                     }
-                                    if fld_stack.last().copied() == Some(true) {
-                                        if let Some(&p_idx) = p_stack.last() {
-                                            if let Some(info) = para_scans.get_mut(&p_idx) {
-                                                info.in_zotero_bibl_field = true;
-                                            }
-                                        }
+                                    if fld_stack.last().copied() == Some(true)
+                                        && let Some(&p_idx) = p_stack.last()
+                                        && let Some(info) = para_scans.get_mut(&p_idx)
+                                    {
+                                        info.in_zotero_bibl_field = true;
                                     }
                                 }
                                 "end" => {
@@ -4513,14 +4510,14 @@ fn check_format_numbering_and_layout_rules(
                     }
                     "wp:posOffset" if in_pos_offset => {
                         in_pos_offset = false;
-                        if let Ok(val) = pos_offset_buf.trim().parse::<i64>() {
-                            if val < 0 {
-                                pending_neg_anchors.push((
-                                    p_stack.last().copied(),
-                                    val,
-                                    cur_anchor_axis,
-                                ));
-                            }
+                        if let Ok(val) = pos_offset_buf.trim().parse::<i64>()
+                            && val < 0
+                        {
+                            pending_neg_anchors.push((
+                                p_stack.last().copied(),
+                                val,
+                                cur_anchor_axis,
+                            ));
                         }
                         pos_offset_buf.clear();
                     }
@@ -4529,10 +4526,9 @@ fn check_format_numbering_and_layout_rules(
                         in_instr = false;
                         if instr_buf.contains("ZOTERO_BIBL")
                             && fld_wait_instr.last().copied() == Some(true)
+                            && let Some(flag) = fld_stack.last_mut()
                         {
-                            if let Some(flag) = fld_stack.last_mut() {
-                                *flag = true;
-                            }
+                            *flag = true;
                         }
                         instr_buf.clear();
                     }
@@ -4945,29 +4941,29 @@ fn check_format_numbering_and_layout_rules(
                             .or_else(|| style_eff.as_ref().and_then(|s| s.color.as_deref()));
 
                         let mut diffs: Vec<String> = Vec::new();
-                        if let (Some(hf), Some(lf)) = (head_font, lvl_eff_font) {
-                            if !hf.eq_ignore_ascii_case(lf) {
-                                diffs.push(format!("font '{lf}' != '{hf}'"));
-                            }
+                        if let (Some(hf), Some(lf)) = (head_font, lvl_eff_font)
+                            && !hf.eq_ignore_ascii_case(lf)
+                        {
+                            diffs.push(format!("font '{lf}' != '{hf}'"));
                         }
-                        if let (Some(hea), Some(lea)) = (head_ea, lvl_eff_ea) {
-                            if !hea.eq_ignore_ascii_case(lea) {
-                                diffs.push(format!("eastAsia '{lea}' != '{hea}'"));
-                            }
+                        if let (Some(hea), Some(lea)) = (head_ea, lvl_eff_ea)
+                            && !hea.eq_ignore_ascii_case(lea)
+                        {
+                            diffs.push(format!("eastAsia '{lea}' != '{hea}'"));
                         }
-                        if let (Some(hs), Some(ls)) = (head_size, lvl_eff_size) {
-                            if hs != ls {
-                                diffs.push(format!(
-                                    "size {}pt != {}pt",
-                                    ls as f32 / 2.0,
-                                    hs as f32 / 2.0
-                                ));
-                            }
+                        if let (Some(hs), Some(ls)) = (head_size, lvl_eff_size)
+                            && hs != ls
+                        {
+                            diffs.push(format!(
+                                "size {}pt != {}pt",
+                                ls as f32 / 2.0,
+                                hs as f32 / 2.0
+                            ));
                         }
-                        if let (Some(hc), Some(lc)) = (head_color, lvl_eff_color) {
-                            if !hc.eq_ignore_ascii_case(lc) {
-                                diffs.push(format!("color #{lc} != #{hc}"));
-                            }
+                        if let (Some(hc), Some(lc)) = (head_color, lvl_eff_color)
+                            && !hc.eq_ignore_ascii_case(lc)
+                        {
+                            diffs.push(format!("color #{lc} != #{hc}"));
                         }
                         if !diffs.is_empty() {
                             issues.push(LintIssue {
@@ -4989,14 +4985,16 @@ fn check_format_numbering_and_layout_rules(
 
     // If Bibliography style exists in styles.xml without snapToGrid="0" while docGrid linePitch is active,
     // flag even when no Bibliography paragraphs have been populated yet.
-    if any_active_line_pitch && !any_bib_para_flagged {
-        if let Some(ref cat) = styles_cat {
-            for sid in cat.styles.keys() {
-                let info = cat.resolve(sid);
-                let is_bib = is_bibliography_style_name(sid)
-                    || info.name.as_deref().is_some_and(is_bibliography_style_name);
-                if is_bib && info.snap_to_grid != Some(false) {
-                    issues.push(LintIssue {
+    if any_active_line_pitch
+        && !any_bib_para_flagged
+        && let Some(ref cat) = styles_cat
+    {
+        for sid in cat.styles.keys() {
+            let info = cat.resolve(sid);
+            let is_bib = is_bibliography_style_name(sid)
+                || info.name.as_deref().is_some_and(is_bibliography_style_name);
+            if is_bib && info.snap_to_grid != Some(false) {
+                issues.push(LintIssue {
                         code: "CJK_LAYOUT_DRIFT".to_string(),
                         severity: LintSeverity::Warning,
                         para_idx: None,
@@ -5005,17 +5003,16 @@ fn check_format_numbering_and_layout_rules(
                         ),
                         snippet: sid.clone(),
                     });
-                }
             }
         }
     }
 
     // 6. TOC_STYLE_DRIFT: when document contains a TOC field and styles.xml defines TOC 1..3,
     // verify right-aligned dot-leader <w:tabs> and portable (non-OS-specific) fonts.
-    if let Some(sxml) = styles_xml {
-        if has_toc_field(index) {
-            audit_toc_styles(sxml, issues);
-        }
+    if let Some(sxml) = styles_xml
+        && has_toc_field(index)
+    {
+        audit_toc_styles(sxml, issues);
     }
 }
 
