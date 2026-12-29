@@ -519,7 +519,10 @@ fn bench_multipart_media_package_lifecycle() {
     {
         let file = std::fs::File::create(&docx_path).unwrap();
         let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "manual benchmark fixture builds a 200-part .docx on disk"
+        )]
         let mut w = ZipWriter::new(buf);
         let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);

@@ -182,6 +182,7 @@ pub fn decode_xml_bytes_to_string(part: &str, bytes: Vec<u8>) -> Result<String, 
 type FileZipArchive = ZipArchive<BufReader<fs::File>>;
 type BytesZipArchive = ZipArchive<Cursor<Arc<[u8]>>>;
 
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileFingerprint {
     len: u64,
@@ -192,6 +193,7 @@ struct FileFingerprint {
     ino: u64,
 }
 
+#[cfg(not(windows))]
 impl FileFingerprint {
     fn from_metadata(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
@@ -218,10 +220,95 @@ fn open_zip_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, PkgError
     Ok(ZipArchive::new(reader)?)
 }
 
+#[cfg(not(windows))]
+struct FileArchiveSlot(Mutex<Option<(FileZipArchive, FileFingerprint)>>);
+
+#[cfg(not(windows))]
+impl FileArchiveSlot {
+    fn new(initial: Option<(FileZipArchive, FileFingerprint)>) -> Self {
+        Self(Mutex::new(initial))
+    }
+
+    fn empty() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn release(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    fn with_archive<T>(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&mut FileZipArchive) -> Result<T, PkgError>,
+    ) -> Result<T, PkgError> {
+        let current_fp = match fs::metadata(path) {
+            Ok(meta) => FileFingerprint::from_metadata(&meta),
+            Err(err) => {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+                return Err(err.into());
+            }
+        };
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_reopen = match guard.as_ref() {
+            Some((_, cached_fp)) => *cached_fp != current_fp,
+            None => true,
+        };
+        if needs_reopen {
+            *guard = None;
+            let raw_file = fs::File::open(path)?;
+            let fp = FileFingerprint::from_metadata(&raw_file.metadata()?);
+            let ar = open_zip_archive(BufReader::new(raw_file))?;
+            *guard = Some((ar, fp));
+        }
+        let Some((archive, _)) = guard.as_mut() else {
+            return Err(PkgError::Io(std::io::Error::other(
+                "retained ZIP archive handle unexpectedly empty",
+            )));
+        };
+        f(archive)
+    }
+}
+
+#[cfg(windows)]
+struct FileArchiveSlot;
+
+#[cfg(windows)]
+impl FileArchiveSlot {
+    fn empty() -> Self {
+        Self
+    }
+
+    fn is_open(&self) -> bool {
+        false
+    }
+
+    fn release(&self) {}
+
+    fn with_archive<T>(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&mut FileZipArchive) -> Result<T, PkgError>,
+    ) -> Result<T, PkgError> {
+        // On Windows, retaining an open `fs::File` handle across `DocxPackage`'s lifetime
+        // blocks `ReplaceFileW` / `MoveFileExW` and delete-then-recreate when another
+        // `DocxPackage` instance, subprocess, or `restore_session_backup` targets the same path.
+        // Open for the duration of this operation and drop immediately on return.
+        let mut ar = open_zip_archive(BufReader::new(fs::File::open(path)?))?;
+        f(&mut ar)
+    }
+}
+
 enum PackageSource {
     File {
         path: PathBuf,
-        archive: Mutex<Option<(FileZipArchive, FileFingerprint)>>,
+        archive: FileArchiveSlot,
     },
     Bytes {
         bytes: Arc<[u8]>,
@@ -233,7 +320,7 @@ impl fmt::Debug for PackageSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File { path, archive } => {
-                let open = archive.lock().map(|g| g.is_some()).unwrap_or(false);
+                let open = archive.is_open();
                 f.debug_struct("File")
                     .field("path", path)
                     .field("archive_open", &open)
@@ -255,7 +342,7 @@ impl Clone for PackageSource {
         match self {
             Self::File { path, .. } => Self::File {
                 path: path.clone(),
-                archive: Mutex::new(None),
+                archive: FileArchiveSlot::empty(),
             },
             Self::Bytes { bytes, .. } => Self::Bytes {
                 bytes: Arc::clone(bytes),
@@ -268,35 +355,10 @@ impl Clone for PackageSource {
 impl PackageSource {
     fn with_file_archive<T>(
         path: &Path,
-        slot: &Mutex<Option<(FileZipArchive, FileFingerprint)>>,
+        slot: &FileArchiveSlot,
         f: impl FnOnce(&mut FileZipArchive) -> Result<T, PkgError>,
     ) -> Result<T, PkgError> {
-        let current_fp = match fs::metadata(path) {
-            Ok(meta) => FileFingerprint::from_metadata(&meta),
-            Err(err) => {
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = None;
-                return Err(err.into());
-            }
-        };
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let needs_reopen = match guard.as_ref() {
-            Some((_, cached_fp)) => *cached_fp != current_fp,
-            None => true,
-        };
-        if needs_reopen {
-            *guard = None;
-            let raw_file = fs::File::open(path)?;
-            let fp = FileFingerprint::from_metadata(&raw_file.metadata()?);
-            let ar = open_zip_archive(BufReader::new(raw_file))?;
-            *guard = Some((ar, fp));
-        }
-        let Some((archive, _)) = guard.as_mut() else {
-            return Err(PkgError::Io(std::io::Error::other(
-                "retained ZIP archive handle unexpectedly empty",
-            )));
-        };
-        f(archive)
+        slot.with_archive(path, f)
     }
 
     fn with_bytes_archive<T>(
@@ -317,17 +379,14 @@ impl PackageSource {
 
     fn release_file_archive(&self) {
         if let Self::File { archive, .. } = self {
-            let mut guard = archive.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
+            archive.release();
         }
     }
 
     #[cfg(test)]
     fn has_open_archive(&self) -> bool {
         match self {
-            Self::File { archive, .. } => {
-                archive.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-            }
+            Self::File { archive, .. } => archive.is_open(),
             Self::Bytes { archive, .. } => {
                 archive.lock().unwrap_or_else(|e| e.into_inner()).is_some()
             }
@@ -1495,13 +1554,21 @@ impl DocxPackage {
     ) -> Result<Self, PkgError> {
         let path = path.as_ref().to_path_buf();
         let raw_file = fs::File::open(&path)?;
+        #[cfg(not(windows))]
         let fingerprint = FileFingerprint::from_metadata(&raw_file.metadata()?);
         let file = BufReader::new(raw_file);
         let indexed = open_archive_with_limits(file, &limits)?;
+        #[cfg(not(windows))]
+        let archive_slot = FileArchiveSlot::new(indexed.archive.map(|ar| (ar, fingerprint)));
+        #[cfg(windows)]
+        let archive_slot = {
+            drop(indexed.archive);
+            FileArchiveSlot::empty()
+        };
         Ok(Self {
             source: PackageSource::File {
                 path,
-                archive: Mutex::new(indexed.archive.map(|ar| (ar, fingerprint))),
+                archive: archive_slot,
             },
             raw_entry_names: indexed.raw_entry_names,
             has_non_normalized_names: indexed.has_non_normalized_names,
@@ -3882,8 +3949,16 @@ mod tests {
         TEST_ARCHIVE_OPEN_COUNT.with(|c| c.set(0));
         let pkg = DocxPackage::open(&path).unwrap();
         assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 1);
-        assert!(pkg.source.has_open_archive());
-        assert!(format!("{pkg:?}").contains("archive_open: true"));
+        #[cfg(not(windows))]
+        {
+            assert!(pkg.source.has_open_archive());
+            assert!(format!("{pkg:?}").contains("archive_open: true"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(!pkg.source.has_open_archive());
+            assert!(format!("{pkg:?}").contains("archive_open: false"));
+        }
 
         let cloned = pkg.clone();
         assert!(!cloned.source.has_open_archive());
@@ -3892,20 +3967,26 @@ mod tests {
         assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 1);
         assert!(!cloned.source.has_open_archive());
 
-        // Reading a part on the cloned package lazily reopens once and retains the handle.
+        // Reading a part on the cloned package lazily reopens once and (on Unix) retains the handle.
         assert_eq!(
             cloned.read_part_string("word/styles.xml").unwrap(),
             "<w:styles/>"
         );
         assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 2);
+        #[cfg(not(windows))]
         assert!(cloned.source.has_open_archive());
+        #[cfg(windows)]
+        assert!(!cloned.source.has_open_archive());
         assert!(
             cloned
                 .read_part_string("word/document.xml")
                 .unwrap()
                 .contains("<w:document>")
         );
+        #[cfg(not(windows))]
         assert_eq!(TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()), 2);
+        #[cfg(windows)]
+        assert!(!cloned.source.has_open_archive());
     }
 
     #[test]
@@ -3960,11 +4041,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rep.sha256_after, sha256_file_hex(&path).unwrap());
+        #[cfg(not(windows))]
         assert_eq!(
             TEST_ARCHIVE_OPEN_COUNT.with(|c| c.get()),
             1,
             "full file-backed lifecycle must perform exactly 1 ZipArchive::new call"
         );
+        #[cfg(windows)]
+        assert!(!pkg.source.has_open_archive());
 
         // 2. Bytes-backed package: open + read M parts + query sizes + save_to_bytes() = 1 open.
         TEST_ARCHIVE_OPEN_COUNT.with(|c| c.set(0));
@@ -3999,7 +4083,10 @@ mod tests {
         fs::write(&path, &docx_bytes).unwrap();
 
         let mut pkg = DocxPackage::open(&path).unwrap();
+        #[cfg(not(windows))]
         assert!(pkg.source.has_open_archive());
+        #[cfg(windows)]
+        assert!(!pkg.source.has_open_archive());
 
         // First in-place save must release the retained File handle before atomic replacement.
         pkg.set_part_string(
@@ -4027,7 +4114,10 @@ mod tests {
             pkg.read_part_string("word/footer1.xml").unwrap(),
             "<w:ftr>Footer v1</w:ftr>"
         );
+        #[cfg(not(windows))]
         assert!(pkg.source.has_open_archive());
+        #[cfg(windows)]
+        assert!(!pkg.source.has_open_archive());
 
         // Second in-place save on the same package succeeds and updates disk content.
         pkg.set_part_string(
