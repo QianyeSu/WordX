@@ -1,0 +1,101 @@
+#!/bin/sh
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$staged_files" ]; then
+  exit 0
+fi
+
+require_tool() {
+  tool_name="$1"
+  reason="$2"
+  hint="$3"
+  if ! command -v "$tool_name" >/dev/null 2>&1; then
+    printf "pre-commit: required tool '%s' not found in PATH (needed to %s). %s\n" \
+      "$tool_name" "$reason" "$hint" >&2
+    exit 1
+  fi
+}
+
+check_rust_fmt=0
+check_guardrails=0
+check_hook_syntax=0
+checked_node=0
+checked_python=0
+
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+
+  case "$path" in
+    *.rs)
+      check_rust_fmt=1
+      ;;
+    docs/app.js | npm/wordx/bin/wordx.js)
+      if [ "$checked_node" -eq 0 ]; then
+        require_tool "node" "check JavaScript syntax" "Install Node.js or ensure 'node' is on your PATH."
+        checked_node=1
+      fi
+      if ! node --check "$path"; then
+        printf "pre-commit: JavaScript syntax check failed for '%s'. Fix the syntax error and re-stage.\n" "$path" >&2
+        exit 1
+      fi
+      ;;
+    *.py)
+      if [ "$checked_python" -eq 0 ]; then
+        require_tool "python3" "check Python syntax" "Install Python 3 or ensure 'python3' is on your PATH."
+        checked_python=1
+      fi
+      if ! PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), filename=sys.argv[1])' "$path"; then
+        printf "pre-commit: Python syntax check failed for '%s'. Fix the syntax error and re-stage.\n" "$path" >&2
+        exit 1
+      fi
+      ;;
+    .githooks/pre-commit)
+      check_hook_syntax=1
+      ;;
+  esac
+
+  case "$path" in
+    crates/* | docs/* | npm/* | tools/* | .github/*)
+      check_guardrails=1
+      ;;
+  esac
+done <<EOF
+$staged_files
+EOF
+
+if [ "$check_hook_syntax" -eq 1 ]; then
+  if ! sh -n .githooks/pre-commit; then
+    printf "pre-commit: Shell syntax check failed for '.githooks/pre-commit'. Fix the syntax error and re-stage.\n" >&2
+    exit 1
+  fi
+fi
+
+if [ "$check_rust_fmt" -eq 1 ]; then
+  require_tool "cargo" "check Rust formatting" "Install the Rust toolchain (rustup/cargo) or ensure 'cargo' is on your PATH."
+  if ! cargo fmt --all -- --check; then
+    printf "pre-commit: Rust formatting check failed. Run 'cargo fmt --all' and re-stage your changes.\n" >&2
+    exit 1
+  fi
+fi
+
+if [ "$check_guardrails" -eq 1 ]; then
+  if [ "$checked_python" -eq 0 ]; then
+    require_tool "python3" "run repository guardrails" "Install Python 3 or ensure 'python3' is on your PATH."
+    checked_python=1
+  fi
+  if [ "${WORDX_PRECOMMIT_CPD:-0}" = "1" ]; then
+    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5; then
+      printf "pre-commit: CI guardrails (with CPD) failed. Fix the reported issues above and re-stage.\n" >&2
+      exit 1
+    fi
+  else
+    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py; then
+      printf "pre-commit: CI guardrails failed. Fix the reported issues above and re-stage.\n" >&2
+      exit 1
+    fi
+  fi
+fi
