@@ -442,12 +442,11 @@ fn find_z64_eocd<R: Read + Seek>(
     locator64_abs: u64,
 ) -> Result<Option<(u64, u64, u64, u64)>, PkgError> {
     // 1. Standard 56-byte ZIP64 EOCD immediately preceding the locator (works for any SFX offset).
-    if let Some(abutting) = locator64_abs.checked_sub(56) {
-        if abutting >= z64_rel_off {
-            if let Some(found) = try_read_z64_eocd_at(reader, abutting, locator64_abs, true)? {
-                return Ok(Some(found));
-            }
-        }
+    if let Some(abutting) = locator64_abs.checked_sub(56)
+        && abutting >= z64_rel_off
+        && let Some(found) = try_read_z64_eocd_at(reader, abutting, locator64_abs, true)?
+    {
+        return Ok(Some(found));
     }
     // 2. Zero-offset (non-SFX) direct lookup.
     if let Some(found) = try_read_z64_eocd_at(reader, z64_rel_off, locator64_abs, false)? {
@@ -531,10 +530,11 @@ fn find_cd_abs_offset<R: Read + Seek>(
     if cd_size == 0 {
         return Ok(cd_offset_rel.min(eocd_abs));
     }
-    if let Some(abutting) = eocd_abs.checked_sub(cd_size) {
-        if abutting >= cd_offset_rel && probe_cd_start_valid(reader, abutting, eocd_abs, cd_size)? {
-            return Ok(abutting);
-        }
+    if let Some(abutting) = eocd_abs.checked_sub(cd_size)
+        && abutting >= cd_offset_rel
+        && probe_cd_start_valid(reader, abutting, eocd_abs, cd_size)?
+    {
+        return Ok(abutting);
     }
     if cd_offset_rel.saturating_add(cd_size) <= eocd_abs
         && probe_cd_start_valid(reader, cd_offset_rel, eocd_abs, cd_size)?
@@ -768,10 +768,10 @@ fn decode_cd_entry_name<'a>(raw_name: &'a [u8], extra: &'a [u8]) -> Cow<'a, str>
             if block[0] == 1 {
                 let expected_crc = u32::from_le_bytes([block[1], block[2], block[3], block[4]]);
                 let actual_crc = *name_crc.get_or_insert_with(|| crc32_ieee(raw_name));
-                if expected_crc == actual_crc {
-                    if let Ok(unicode_name) = std::str::from_utf8(&block[5..]) {
-                        return Cow::Borrowed(unicode_name);
-                    }
+                if expected_crc == actual_crc
+                    && let Ok(unicode_name) = std::str::from_utf8(&block[5..])
+                {
+                    return Cow::Borrowed(unicode_name);
                 }
             }
         }
@@ -1938,22 +1938,21 @@ impl DocxPackage {
             }
         }
 
-        if let PackageSource::File(ref src) = self.source {
-            if sha256_before.is_some()
-                && canonical_same_existing_file(src, dest)
-                && !self.has_effective_changes()?
-            {
-                let sha256_after = sha256_before.clone().unwrap_or_default();
-                return Ok(SaveReport {
-                    destination: dest.to_path_buf(),
-                    backup_path: None,
-                    bytes_written: 0,
-                    raw_copied_entries: 0,
-                    rewritten_entries: 0,
-                    sha256_before,
-                    sha256_after,
-                });
-            }
+        if let PackageSource::File(ref src) = self.source
+            && sha256_before.is_some()
+            && canonical_same_existing_file(src, dest)
+            && !self.has_effective_changes()?
+        {
+            let sha256_after = sha256_before.clone().unwrap_or_default();
+            return Ok(SaveReport {
+                destination: dest.to_path_buf(),
+                backup_path: None,
+                bytes_written: 0,
+                raw_copied_entries: 0,
+                rewritten_entries: 0,
+                sha256_before,
+                sha256_after,
+            });
         }
 
         let wants_backup = opts.session_backup && sha256_before.is_some();
