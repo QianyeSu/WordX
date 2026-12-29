@@ -146,23 +146,6 @@ pub(super) fn has_mark_as_final_true(custom_xml: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
 }
 
-/// Detects OOXML structural triggers that cause Microsoft Word for Windows to refuse
-/// opening the document:
-/// - `<w:footnotePr>` / `<w:endnotePr>` when `word/footnotes.xml` / `word/endnotes.xml` is missing.
-/// - `_MarkAsFinal=true` in `docProps/custom.xml` combined with `>= 2` `<w:numPicBullet>`
-///   elements in `word/numbering.xml`.
-/// - Nested `<w:sdt>` inside `<w:sdtContent>` (checked on `extra_story_parts`, and on
-///   `doc_xml` when `check_doc_nested_sdt` is `true`).
-pub(super) fn parse_w_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    for a in e.attributes().flatten() {
-        if a.key.as_ref() == "w:val" {
-            let v = a.value.trim().to_ascii_lowercase();
-            return !matches!(v.as_str(), "0" | "false" | "off");
-        }
-    }
-    true
-}
-
 pub(super) fn check_pagination_rules_with_scan(
     index: &DocumentIndex,
     styles_info: &StylesPaginationInfo,
@@ -213,21 +196,8 @@ fn hidden_caps_unit_panel_regex() -> Option<&'static Regex> {
     .as_ref()
 }
 
-pub(super) fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for a in e.attributes().flatten() {
-        if a.key.as_ref() == key {
-            return Some(
-                wordx_span::decode_attr_value(&a)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| a.value.to_string()),
-            );
-        }
-    }
-    None
-}
-
 pub(super) fn parse_xml_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    match read_xml_attr(e, "w:val") {
+    match wordx_span::attr_value_lossy(e, "w:val") {
         None => true,
         Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),

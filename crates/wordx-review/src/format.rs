@@ -2654,15 +2654,6 @@ pub fn is_safe_standard_font(name: &str) -> bool {
         || lower.starts_with("noto")
 }
 
-#[inline]
-fn font_local_name(raw: &str) -> &str {
-    if let Some(pos) = raw.rfind(':') {
-        &raw[pos + 1..]
-    } else {
-        raw
-    }
-}
-
 fn parse_font_rels_targets(
     rels_xml: &str,
 ) -> Result<BTreeMap<String, (String, bool)>, ReviewError> {
@@ -2677,14 +2668,14 @@ fn parse_font_rels_targets(
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let qn = e.name();
-                if font_local_name(qn.as_ref()) != "Relationship" {
+                if wordx_span::xml_local_name(qn.as_ref()) != "Relationship" {
                     continue;
                 }
                 let mut id = None;
                 let mut target = None;
                 let mut target_mode = None;
                 for attr in e.attributes().flatten() {
-                    let k = font_local_name(attr.key.as_ref());
+                    let k = wordx_span::xml_local_name(attr.key.as_ref());
                     let v = wordx_span::decode_attr_value(&attr)
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| attr.value.to_string());
@@ -2738,7 +2729,7 @@ fn collect_used_rfonts(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
                 if fallback_depth > 0 {
                     continue;
                 }
-                let ln = font_local_name(qn.as_ref());
+                let ln = wordx_span::xml_local_name(qn.as_ref());
                 if matches!(ln, "rPrChange" | "pPrChange") {
                     pr_change_depth += 1;
                     continue;
@@ -2762,7 +2753,7 @@ fn collect_used_rfonts(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
             }
             Event::Empty(ref e) if fallback_depth == 0 && pr_change_depth == 0 => {
                 let qn = e.name();
-                if font_local_name(qn.as_ref()) == "rFonts" {
+                if wordx_span::xml_local_name(qn.as_ref()) == "rFonts" {
                     for attr in e.attributes().flatten() {
                         if matches!(
                             attr.key.as_ref(),
@@ -2784,7 +2775,10 @@ fn collect_used_rfonts(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
                 if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                 } else if fallback_depth == 0
-                    && matches!(font_local_name(qn.as_ref()), "rPrChange" | "pPrChange")
+                    && matches!(
+                        wordx_span::xml_local_name(qn.as_ref()),
+                        "rPrChange" | "pPrChange"
+                    )
                 {
                     pr_change_depth = pr_change_depth.saturating_sub(1);
                 }
@@ -2860,7 +2854,7 @@ pub(crate) fn audit_font_table_with_used_rfonts(
                 Event::Empty(e) => (e, true),
                 Event::End(ref e) => {
                     let qn = e.name();
-                    if font_local_name(qn.as_ref()) == "font" {
+                    if wordx_span::xml_local_name(qn.as_ref()) == "font" {
                         if let Some(entry) = cur_font.take() {
                             declared_fonts.push(entry);
                         }
@@ -2870,11 +2864,11 @@ pub(crate) fn audit_font_table_with_used_rfonts(
                 _ => continue,
             };
             let qn = e.name();
-            let ln = font_local_name(qn.as_ref());
+            let ln = wordx_span::xml_local_name(qn.as_ref());
             if ln == "font" && cur_font.is_none() {
                 let mut font_name = String::new();
                 for attr in e.attributes().flatten() {
-                    if font_local_name(attr.key.as_ref()) == "name" {
+                    if wordx_span::xml_local_name(attr.key.as_ref()) == "name" {
                         font_name = wordx_span::decode_attr_value(&attr)
                             .map(|c| c.trim().to_string())
                             .unwrap_or_else(|_| attr.value.trim().to_string());
@@ -2907,7 +2901,7 @@ pub(crate) fn audit_font_table_with_used_rfonts(
                 match ln {
                     "altName" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == "val" {
+                            if wordx_span::xml_local_name(attr.key.as_ref()) == "val" {
                                 entry.alt_name = Some(
                                     wordx_span::decode_attr_value(&attr)
                                         .map(|c| c.trim().to_string())
@@ -2918,7 +2912,7 @@ pub(crate) fn audit_font_table_with_used_rfonts(
                     }
                     "charset" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == "val" {
+                            if wordx_span::xml_local_name(attr.key.as_ref()) == "val" {
                                 entry.charset = Some(
                                     wordx_span::decode_attr_value(&attr)
                                         .map(|c| c.trim().to_string())
@@ -2929,7 +2923,7 @@ pub(crate) fn audit_font_table_with_used_rfonts(
                     }
                     "family" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == "val" {
+                            if wordx_span::xml_local_name(attr.key.as_ref()) == "val" {
                                 entry.family = Some(
                                     wordx_span::decode_attr_value(&attr)
                                         .map(|c| c.trim().to_string())
@@ -2940,7 +2934,7 @@ pub(crate) fn audit_font_table_with_used_rfonts(
                     }
                     "pitch" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == "val" {
+                            if wordx_span::xml_local_name(attr.key.as_ref()) == "val" {
                                 entry.pitch = Some(
                                     wordx_span::decode_attr_value(&attr)
                                         .map(|c| c.trim().to_string())
@@ -2961,7 +2955,7 @@ pub(crate) fn audit_font_table_with_used_rfonts(
                         let mut subsetted = false;
                         for attr in e.attributes().flatten() {
                             let ak = attr.key.as_ref();
-                            let aln = font_local_name(ak);
+                            let aln = wordx_span::xml_local_name(ak);
                             let decoded = wordx_span::decode_attr_value(&attr)
                                 .map(|c| c.trim().to_string())
                                 .unwrap_or_else(|_| attr.value.trim().to_string());
@@ -3111,7 +3105,10 @@ pub fn replace_font_in_xml(
                 if fallback_depth > 0 {
                     continue;
                 }
-                if matches!(font_local_name(qn.as_ref()), "rPrChange" | "pPrChange") {
+                if matches!(
+                    wordx_span::xml_local_name(qn.as_ref()),
+                    "rPrChange" | "pPrChange"
+                ) {
                     pr_change_depth += 1;
                     continue;
                 }
@@ -3131,7 +3128,10 @@ pub fn replace_font_in_xml(
                 if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                 } else if fallback_depth == 0
-                    && matches!(font_local_name(qn.as_ref()), "rPrChange" | "pPrChange")
+                    && matches!(
+                        wordx_span::xml_local_name(qn.as_ref()),
+                        "rPrChange" | "pPrChange"
+                    )
                 {
                     pr_change_depth = pr_change_depth.saturating_sub(1);
                 }
@@ -3140,7 +3140,7 @@ pub fn replace_font_in_xml(
             _ => continue,
         };
         let qn = e.name();
-        if font_local_name(qn.as_ref()) != "rFonts" {
+        if wordx_span::xml_local_name(qn.as_ref()) != "rFonts" {
             continue;
         }
 
@@ -3269,7 +3269,8 @@ pub fn replace_font_in_font_table(
         match ev {
             Event::Eof => break,
             Event::Empty(ref e)
-                if cur_font.is_none() && font_local_name(e.name().as_ref()) == "font" =>
+                if cur_font.is_none()
+                    && wordx_span::xml_local_name(e.name().as_ref()) == "font" =>
             {
                 let mut attrs = Vec::new();
                 let mut font_name = String::new();
@@ -3278,7 +3279,7 @@ pub fn replace_font_in_font_table(
                     let v = wordx_span::decode_attr_value(&attr)
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| attr.value.to_string());
-                    if font_local_name(&k) == "name" {
+                    if wordx_span::xml_local_name(&k) == "name" {
                         font_name = v.clone();
                     }
                     attrs.push((k, v));
@@ -3297,7 +3298,7 @@ pub fn replace_font_in_font_table(
                 });
             }
             Event::Start(ref e) => {
-                if cur_font.is_none() && font_local_name(e.name().as_ref()) == "font" {
+                if cur_font.is_none() && wordx_span::xml_local_name(e.name().as_ref()) == "font" {
                     let mut attrs = Vec::new();
                     let mut font_name = String::new();
                     for attr in e.attributes().flatten() {
@@ -3305,7 +3306,7 @@ pub fn replace_font_in_font_table(
                         let v = wordx_span::decode_attr_value(&attr)
                             .map(|c| c.into_owned())
                             .unwrap_or_else(|_| attr.value.to_string());
-                        if font_local_name(&k) == "name" {
+                        if wordx_span::xml_local_name(&k) == "name" {
                             font_name = v.clone();
                         }
                         attrs.push((k, v));
@@ -3359,7 +3360,7 @@ pub fn replace_font_in_font_table(
         } else {
             let mut new_attrs = decl.attrs;
             for (k, v) in &mut new_attrs {
-                if font_local_name(k) == "name" {
+                if wordx_span::xml_local_name(k) == "name" {
                     *v = to.to_string();
                 }
             }
@@ -3418,7 +3419,7 @@ fn collect_referenced_fonts_from_xml(
             _ => continue,
         };
         let qn = e.name();
-        let ln = font_local_name(qn.as_ref());
+        let ln = wordx_span::xml_local_name(qn.as_ref());
         match ln {
             "rFonts" => {
                 for attr in e.attributes().flatten() {
@@ -3438,7 +3439,7 @@ fn collect_referenced_fonts_from_xml(
             }
             "altName" => {
                 for attr in e.attributes().flatten() {
-                    if font_local_name(attr.key.as_ref()) == "val" {
+                    if wordx_span::xml_local_name(attr.key.as_ref()) == "val" {
                         let decoded = wordx_span::decode_attr_value(&attr)
                             .map(|c| c.into_owned())
                             .unwrap_or_else(|_| attr.value.to_string());
@@ -3451,7 +3452,7 @@ fn collect_referenced_fonts_from_xml(
             }
             "latin" | "ea" | "cs" | "font" => {
                 for attr in e.attributes().flatten() {
-                    if font_local_name(attr.key.as_ref()) == "typeface" {
+                    if wordx_span::xml_local_name(attr.key.as_ref()) == "typeface" {
                         let decoded = wordx_span::decode_attr_value(&attr)
                             .map(|c| c.into_owned())
                             .unwrap_or_else(|_| attr.value.to_string());
@@ -3503,7 +3504,7 @@ pub fn clean_unused_fonts_in_font_table(
     let extract_embed_rid = |e: &quick_xml::events::BytesStart<'_>| -> Option<String> {
         for attr in e.attributes().flatten() {
             let ak = attr.key.as_ref();
-            if ak == "r:id" || font_local_name(ak) == "id" {
+            if ak == "r:id" || wordx_span::xml_local_name(ak) == "id" {
                 let decoded = wordx_span::decode_attr_value(&attr)
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|_| attr.value.to_string());
@@ -3527,11 +3528,11 @@ pub fn clean_unused_fonts_in_font_table(
             Event::Eof => break,
             Event::Empty(ref e) => {
                 let qn = e.name();
-                let ln = font_local_name(qn.as_ref());
+                let ln = wordx_span::xml_local_name(qn.as_ref());
                 if cur_entry.is_none() && ln == "font" {
                     let mut font_name = String::new();
                     for attr in e.attributes().flatten() {
-                        if font_local_name(attr.key.as_ref()) == "name" {
+                        if wordx_span::xml_local_name(attr.key.as_ref()) == "name" {
                             font_name = wordx_span::decode_attr_value(&attr)
                                 .map(|c| c.trim().to_string())
                                 .unwrap_or_else(|_| attr.value.trim().to_string());
@@ -3557,11 +3558,11 @@ pub fn clean_unused_fonts_in_font_table(
             }
             Event::Start(ref e) => {
                 let qn = e.name();
-                let ln = font_local_name(qn.as_ref());
+                let ln = wordx_span::xml_local_name(qn.as_ref());
                 if cur_entry.is_none() && ln == "font" {
                     let mut font_name = String::new();
                     for attr in e.attributes().flatten() {
-                        if font_local_name(attr.key.as_ref()) == "name" {
+                        if wordx_span::xml_local_name(attr.key.as_ref()) == "name" {
                             font_name = wordx_span::decode_attr_value(&attr)
                                 .map(|c| c.trim().to_string())
                                 .unwrap_or_else(|_| attr.value.trim().to_string());

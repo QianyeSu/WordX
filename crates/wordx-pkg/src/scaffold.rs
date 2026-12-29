@@ -1,6 +1,7 @@
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
+use wordx_span::xml_local_name;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -1078,10 +1079,6 @@ fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgErr
     }
     out.push_str(&doc_xml[body_end..]);
     Ok(out)
-}
-
-fn xml_local_name(qname: &str) -> &str {
-    qname.split_once(':').map_or(qname, |(_, local)| local)
 }
 
 fn xml_tag_prefix(qname: &str) -> Option<&str> {

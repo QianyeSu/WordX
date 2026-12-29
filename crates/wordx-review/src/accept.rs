@@ -446,7 +446,7 @@ fn extract_rev_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     let mut author = String::new();
     let mut date = String::new();
     for attr in e.attributes().flatten() {
-        let v = crate::sanitize::attr_str(&attr);
+        let v = wordx_span::decode_attr_lossy(&attr);
         match attr.key.as_ref() {
             "w:id" => id = v,
             "w:author" => author = v,
@@ -3471,7 +3471,7 @@ fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
                 "w:tag" => {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "w:val" {
-                            let v = crate::sanitize::attr_str(&attr);
+                            let v = wordx_span::decode_attr_lossy(&attr);
                             if v.contains("ZOTERO")
                                 || v.contains("MENDELEY")
                                 || v.contains("CITATION")
@@ -3895,7 +3895,12 @@ where
                     let attrs: Vec<(String, String)> = e
                         .attributes()
                         .flatten()
-                        .map(|a| (a.key.as_ref().to_string(), crate::sanitize::attr_str(&a)))
+                        .map(|a| {
+                            (
+                                a.key.as_ref().to_string(),
+                                wordx_span::decode_attr_lossy(&a),
+                            )
+                        })
                         .collect();
                     if pred(&attrs) {
                         deleting = Some((ev_start, depth));
@@ -3906,7 +3911,12 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), crate::sanitize::attr_str(&a)))
+                    .map(|a| {
+                        (
+                            a.key.as_ref().to_string(),
+                            wordx_span::decode_attr_lossy(&a),
+                        )
+                    })
                     .collect();
                 if pred(&attrs) {
                     patches.delete(ByteSpan {
@@ -3986,7 +3996,7 @@ fn is_review_markup_hex(raw: &str) -> bool {
 fn is_hyperlink_rstyle(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == "val"
-            && crate::sanitize::attr_str(&attr)
+            && wordx_span::decode_attr_lossy(&attr)
                 .trim()
                 .eq_ignore_ascii_case("Hyperlink")
         {
@@ -3999,7 +4009,7 @@ fn is_hyperlink_rstyle(e: &quick_xml::events::BytesStart<'_>) -> bool {
 fn color_val_is_review_markup(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == "val" {
-            return is_review_markup_hex(&crate::sanitize::attr_str(&attr));
+            return is_review_markup_hex(&wordx_span::decode_attr_lossy(&attr));
         }
     }
     false

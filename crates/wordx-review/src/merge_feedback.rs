@@ -11,16 +11,15 @@ use wordx_span::{
 use crate::ReviewError;
 use crate::accept::strip_comments_from_document_xml;
 use crate::comments::{
-    alloc_unique_hex_id, attr_decoded, collect_hex_ids, derive_initials,
-    ensure_comments_in_content_types, ensure_comments_in_rels, ensure_w14_ns_on_comments,
-    find_open_tag_end, insert_before_closing_or_expand, parse_comments_full,
-    sync_root_xmlns_and_ignorable,
+    alloc_unique_hex_id, collect_hex_ids, derive_initials, ensure_comments_in_content_types,
+    ensure_comments_in_rels, ensure_w14_ns_on_comments, find_open_tag_end,
+    insert_before_closing_or_expand, parse_comments_full, sync_root_xmlns_and_ignorable,
 };
 use crate::figure::{ensure_image_content_type, next_doc_pr_id, next_media_paths};
 use crate::merge::{
     MergePackageRead, MergePackageWrite, RelRecord, is_revision_id_element, parse_rels,
 };
-use crate::sanitize::{attr_str, resolve_rel_target, scan_tag_attributes};
+use crate::sanitize::{resolve_rel_target, scan_tag_attributes};
 
 /// Options controlling 3-way co-author feedback merging.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,7 +543,7 @@ fn extract_revision_authors(para_xml: &str) -> Result<Vec<String>, ReviewError> 
                 if is_revision_id_element(qn)
                     || matches!(qn, "w:moveFromRangeStart" | "w:moveToRangeStart")
                 {
-                    if let Some(val) = attr_decoded(e, "w:author") {
+                    if let Some(val) = wordx_span::attr_value_lossy(e, "w:author") {
                         let trimmed = val.trim().to_string();
                         if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
                             authors.push(trimmed);
@@ -576,7 +575,7 @@ fn collect_comment_ids_in_xml(para_xml: &str) -> Result<Vec<String>, ReviewError
                     qn,
                     "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
                 ) {
-                    if let Some(val) = attr_decoded(e, "w:id") {
+                    if let Some(val) = wordx_span::attr_value_lossy(e, "w:id") {
                         if !val.is_empty() && seen.insert(val.clone()) {
                             ids.push(val);
                         }
@@ -632,7 +631,7 @@ fn scan_comment_marker_locations(
                     "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
                         if del_depth == 0 =>
                     {
-                        if let Some(id) = attr_decoded(e, "w:id")
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
                             let entry = map.entry(id).or_default();
@@ -663,7 +662,7 @@ fn scan_comment_marker_locations(
                     "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
                         if del_depth == 0 =>
                     {
-                        if let Some(id) = attr_decoded(e, "w:id")
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
                             let entry = map.entry(id).or_default();
@@ -771,7 +770,9 @@ fn scan_doc_para_ids_and_bookmarks(
                         if attr.key.as_ref() == "w14:paraId"
                             || attr.key.local_name().as_ref() == "paraId"
                         {
-                            let upper = attr_str(&attr).trim().to_ascii_uppercase();
+                            let upper = wordx_span::decode_attr_lossy(&attr)
+                                .trim()
+                                .to_ascii_uppercase();
                             if !upper.is_empty() {
                                 para_ids.insert(upper);
                             }
@@ -779,12 +780,12 @@ fn scan_doc_para_ids_and_bookmarks(
                     }
                 }
                 "w:bookmarkStart" => {
-                    if let Some(id) = attr_decoded(e, "w:id")
+                    if let Some(id) = wordx_span::attr_value_lossy(e, "w:id")
                         && let Ok(n) = id.trim().parse::<i64>()
                     {
                         max_bm_id = max_bm_id.max(n);
                     }
-                    if let Some(name) = attr_decoded(e, "w:name") {
+                    if let Some(name) = wordx_span::attr_value_lossy(e, "w:name") {
                         let clean = name.trim();
                         if !clean.is_empty() {
                             bm_names.insert(clean.to_lowercase());
@@ -792,7 +793,7 @@ fn scan_doc_para_ids_and_bookmarks(
                     }
                 }
                 "w:bookmarkEnd" => {
-                    if let Some(id) = attr_decoded(e, "w:id")
+                    if let Some(id) = wordx_span::attr_value_lossy(e, "w:id")
                         && let Ok(n) = id.trim().parse::<i64>()
                     {
                         max_bm_id = max_bm_id.max(n);
@@ -1048,7 +1049,12 @@ fn prepare_spliced_paragraph<B: MergePackageWrite, R2: MergePackageRead>(
                 let decoded_attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), attr_str(&a)))
+                    .map(|a| {
+                        (
+                            a.key.as_ref().to_string(),
+                            wordx_span::decode_attr_lossy(&a),
+                        )
+                    })
                     .collect();
                 let decoded_for = |attr_name: &str, raw: &str| -> String {
                     decoded_attrs
@@ -1198,7 +1204,7 @@ fn preallocate_spliced_bookmark_names(
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
                     if e.name().as_ref() == "w:bookmarkStart" =>
                 {
-                    if let Some(name) = attr_decoded(e, "w:name") {
+                    if let Some(name) = wordx_span::attr_value_lossy(e, "w:name") {
                         let clean = name.trim();
                         if !clean.is_empty() {
                             alloc_bookmark_name_mapping(ctx, clean);

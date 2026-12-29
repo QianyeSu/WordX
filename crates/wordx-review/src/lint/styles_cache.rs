@@ -7,7 +7,6 @@ use super::fonts::{
     FontAccum, MojibakeAccum, commit_rfonts_slots, detect_mojibake_font, extract_rfonts_slots,
 };
 use super::record_styles_xml_scan;
-use super::rules::{parse_w_on_off, read_xml_attr};
 
 #[derive(Default)]
 pub(super) struct StylePaginationNode {
@@ -193,16 +192,16 @@ impl StylesPaginationScanner {
                     "w:pPrDefault" if self.in_doc_defaults => self.in_ppr_default = true,
                     "w:pPr" if self.in_ppr_default => self.in_default_ppr = true,
                     "w:keepNext" if self.in_default_ppr => {
-                        self.info.default_keep_next = Some(parse_w_on_off(e));
+                        self.info.default_keep_next = Some(wordx_span::parse_on_off_raw(e));
                     }
                     "w:widowControl" if self.in_default_ppr => {
-                        self.info.default_widow_control = Some(parse_w_on_off(e));
+                        self.info.default_widow_control = Some(wordx_span::parse_on_off_raw(e));
                     }
                     "w:style" => {
-                        let is_para =
-                            read_xml_attr(e, "w:type").is_none_or(|t| t.trim() == "paragraph");
+                        let is_para = wordx_span::attr_value_lossy(e, "w:type")
+                            .is_none_or(|t| t.trim() == "paragraph");
                         self.cur_style_id = if is_para {
-                            read_xml_attr(e, "w:styleId")
+                            wordx_span::attr_value_lossy(e, "w:styleId")
                         } else {
                             None
                         };
@@ -210,28 +209,28 @@ impl StylesPaginationScanner {
                         self.in_style_ppr = false;
                     }
                     "w:name" if self.cur_style_id.is_some() && !self.in_style_ppr => {
-                        if let Some(v) = read_xml_attr(e, "w:val") {
+                        if let Some(v) = wordx_span::attr_value_lossy(e, "w:val") {
                             self.cur_node.name = Some(v);
                         }
                     }
                     "w:basedOn" if self.cur_style_id.is_some() && !self.in_style_ppr => {
-                        if let Some(v) = read_xml_attr(e, "w:val") {
+                        if let Some(v) = wordx_span::attr_value_lossy(e, "w:val") {
                             self.cur_node.based_on = Some(v);
                         }
                     }
                     "w:pPr" if self.cur_style_id.is_some() => self.in_style_ppr = true,
                     "w:outlineLvl" if self.in_style_ppr => {
-                        if let Some(v) =
-                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                        if let Some(v) = wordx_span::attr_value_lossy(e, "w:val")
+                            .and_then(|s| s.trim().parse::<u8>().ok())
                         {
                             self.cur_node.outline_lvl = Some(v);
                         }
                     }
                     "w:keepNext" if self.in_style_ppr => {
-                        self.cur_node.keep_next = Some(parse_w_on_off(e));
+                        self.cur_node.keep_next = Some(wordx_span::parse_on_off_raw(e));
                     }
                     "w:widowControl" if self.in_style_ppr => {
-                        self.cur_node.widow_control = Some(parse_w_on_off(e));
+                        self.cur_node.widow_control = Some(wordx_span::parse_on_off_raw(e));
                     }
                     _ => {}
                 }
@@ -242,40 +241,40 @@ impl StylesPaginationScanner {
                 }
                 match e.name().as_ref() {
                     "w:keepNext" if self.in_default_ppr => {
-                        self.info.default_keep_next = Some(parse_w_on_off(e));
+                        self.info.default_keep_next = Some(wordx_span::parse_on_off_raw(e));
                     }
                     "w:widowControl" if self.in_default_ppr => {
-                        self.info.default_widow_control = Some(parse_w_on_off(e));
+                        self.info.default_widow_control = Some(wordx_span::parse_on_off_raw(e));
                     }
                     "w:style" => {
-                        let is_para =
-                            read_xml_attr(e, "w:type").is_none_or(|t| t.trim() == "paragraph");
-                        if is_para && let Some(id) = read_xml_attr(e, "w:styleId") {
+                        let is_para = wordx_span::attr_value_lossy(e, "w:type")
+                            .is_none_or(|t| t.trim() == "paragraph");
+                        if is_para && let Some(id) = wordx_span::attr_value_lossy(e, "w:styleId") {
                             self.info.styles.insert(id, StylePaginationNode::default());
                         }
                     }
                     "w:name" if self.cur_style_id.is_some() && !self.in_style_ppr => {
-                        if let Some(v) = read_xml_attr(e, "w:val") {
+                        if let Some(v) = wordx_span::attr_value_lossy(e, "w:val") {
                             self.cur_node.name = Some(v);
                         }
                     }
                     "w:basedOn" if self.cur_style_id.is_some() && !self.in_style_ppr => {
-                        if let Some(v) = read_xml_attr(e, "w:val") {
+                        if let Some(v) = wordx_span::attr_value_lossy(e, "w:val") {
                             self.cur_node.based_on = Some(v);
                         }
                     }
                     "w:outlineLvl" if self.in_style_ppr => {
-                        if let Some(v) =
-                            read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                        if let Some(v) = wordx_span::attr_value_lossy(e, "w:val")
+                            .and_then(|s| s.trim().parse::<u8>().ok())
                         {
                             self.cur_node.outline_lvl = Some(v);
                         }
                     }
                     "w:keepNext" if self.in_style_ppr => {
-                        self.cur_node.keep_next = Some(parse_w_on_off(e));
+                        self.cur_node.keep_next = Some(wordx_span::parse_on_off_raw(e));
                     }
                     "w:widowControl" if self.in_style_ppr => {
-                        self.cur_node.widow_control = Some(parse_w_on_off(e));
+                        self.cur_node.widow_control = Some(wordx_span::parse_on_off_raw(e));
                     }
                     _ => {}
                 }
@@ -333,7 +332,7 @@ pub(super) struct BorderedTableStylesScanner {
 
 impl BorderedTableStylesScanner {
     fn is_real_border(e: &BytesStart<'_>) -> bool {
-        read_xml_attr(e, "w:val").is_some_and(|v| {
+        wordx_span::attr_value_lossy(e, "w:val").is_some_and(|v| {
             let low = v.trim().to_ascii_lowercase();
             !low.is_empty() && low != "none" && low != "nil"
         })
@@ -352,9 +351,10 @@ impl BorderedTableStylesScanner {
                     return;
                 }
                 if qname == "w:style" {
-                    let is_tbl = read_xml_attr(e, "w:type").as_deref() == Some("table");
+                    let is_tbl =
+                        wordx_span::attr_value_lossy(e, "w:type").as_deref() == Some("table");
                     self.cur_tbl_id = if is_tbl {
-                        read_xml_attr(e, "w:styleId")
+                        wordx_span::attr_value_lossy(e, "w:styleId")
                     } else {
                         None
                     };
@@ -443,25 +443,25 @@ impl TocStylesScanner {
         east_asia: &mut Option<String>,
         cs: &mut Option<String>,
     ) {
-        if let Some(v) = read_xml_attr(e, "w:ascii") {
+        if let Some(v) = wordx_span::attr_value_lossy(e, "w:ascii") {
             let t = v.trim();
             if !t.is_empty() && ascii.is_none() {
                 *ascii = Some(t.to_string());
             }
         }
-        if let Some(v) = read_xml_attr(e, "w:hAnsi") {
+        if let Some(v) = wordx_span::attr_value_lossy(e, "w:hAnsi") {
             let t = v.trim();
             if !t.is_empty() && hansi.is_none() {
                 *hansi = Some(t.to_string());
             }
         }
-        if let Some(v) = read_xml_attr(e, "w:eastAsia") {
+        if let Some(v) = wordx_span::attr_value_lossy(e, "w:eastAsia") {
             let t = v.trim();
             if !t.is_empty() && east_asia.is_none() {
                 *east_asia = Some(t.to_string());
             }
         }
-        if let Some(v) = read_xml_attr(e, "w:cs") {
+        if let Some(v) = wordx_span::attr_value_lossy(e, "w:cs") {
             let t = v.trim();
             if !t.is_empty() && cs.is_none() {
                 *cs = Some(t.to_string());
@@ -470,7 +470,7 @@ impl TocStylesScanner {
     }
 
     fn record_tab(e: &BytesStart<'_>, node: &mut TocStyleNode) {
-        let val = read_xml_attr(e, "w:val")
+        let val = wordx_span::attr_value_lossy(e, "w:val")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
@@ -478,11 +478,11 @@ impl TocStylesScanner {
             node.clears_tabs = true;
             return;
         }
-        let leader = read_xml_attr(e, "w:leader")
+        let leader = wordx_span::attr_value_lossy(e, "w:leader")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let pos_ok = read_xml_attr(e, "w:pos")
+        let pos_ok = wordx_span::attr_value_lossy(e, "w:pos")
             .and_then(|v| v.trim().parse::<i64>().ok())
             .is_some_and(|p| p > 0);
         if val == "right" && leader == "dot" && pos_ok {
@@ -533,8 +533,8 @@ impl TocStylesScanner {
                 } else if qname == "w:style" && !self.in_style {
                     self.in_style = true;
                     self.style_depth = 1;
-                    self.cur_id = read_xml_attr(e, "w:styleId").unwrap_or_default();
-                    self.cur_is_para = read_xml_attr(e, "w:type")
+                    self.cur_id = wordx_span::attr_value_lossy(e, "w:styleId").unwrap_or_default();
+                    self.cur_is_para = wordx_span::attr_value_lossy(e, "w:type")
                         .is_none_or(|t| t.trim().eq_ignore_ascii_case("paragraph"));
                     self.cur_node = TocStyleNode::default();
                     self.in_style_ppr = false;
@@ -544,8 +544,12 @@ impl TocStylesScanner {
                     self.style_depth += 1;
                     if self.style_depth == 2 {
                         match qname {
-                            "w:name" => self.cur_node.name = read_xml_attr(e, "w:val"),
-                            "w:basedOn" => self.cur_node.based_on = read_xml_attr(e, "w:val"),
+                            "w:name" => {
+                                self.cur_node.name = wordx_span::attr_value_lossy(e, "w:val")
+                            }
+                            "w:basedOn" => {
+                                self.cur_node.based_on = wordx_span::attr_value_lossy(e, "w:val")
+                            }
                             "w:pPr" => self.in_style_ppr = true,
                             "w:rPr" => self.in_style_rpr = true,
                             _ => {}
@@ -584,8 +588,12 @@ impl TocStylesScanner {
                 } else if self.in_style {
                     if self.style_depth == 1 {
                         match qname {
-                            "w:name" => self.cur_node.name = read_xml_attr(e, "w:val"),
-                            "w:basedOn" => self.cur_node.based_on = read_xml_attr(e, "w:val"),
+                            "w:name" => {
+                                self.cur_node.name = wordx_span::attr_value_lossy(e, "w:val")
+                            }
+                            "w:basedOn" => {
+                                self.cur_node.based_on = wordx_span::attr_value_lossy(e, "w:val")
+                            }
                             _ => {}
                         }
                     } else if self.in_style_tabs && self.style_depth == 3 && qname == "w:tab" {

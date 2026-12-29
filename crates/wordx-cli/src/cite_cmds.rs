@@ -45,7 +45,9 @@ use wordx_span::{
     verify_well_formed_xml,
 };
 
-use crate::commands::{CommitOptions, commit_package, decode_attr_owned};
+use wordx_span::decode_attr_lossy;
+
+use crate::commands::{CommitOptions, commit_package};
 use crate::format_cmds::{FormatBibStyleOptions, apply_format_bib_style_full};
 use crate::output::{
     WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
@@ -97,7 +99,7 @@ fn strip_heading_props_from_ppr(ppr_xml: &str) -> String {
                         }
                         "pStyle" => e.attributes().flatten().any(|a| {
                             a.key.as_ref() == "w:val" && {
-                                let v = decode_attr_owned(&a).to_ascii_lowercase();
+                                let v = decode_attr_lossy(&a).to_ascii_lowercase();
                                 v.starts_with("heading")
                                     || v == "title"
                                     || v == "subtitle"
@@ -120,7 +122,7 @@ fn strip_heading_props_from_ppr(ppr_xml: &str) -> String {
                         }
                         "pStyle" => e.attributes().flatten().any(|a| {
                             a.key.as_ref() == "w:val" && {
-                                let v = decode_attr_owned(&a).to_ascii_lowercase();
+                                let v = decode_attr_lossy(&a).to_ascii_lowercase();
                                 v.starts_with("heading")
                                     || v == "title"
                                     || v == "subtitle"
@@ -866,7 +868,7 @@ fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan
                 let mut id_match = false;
                 let mut is_separator = false;
                 for attr in e.attributes().flatten() {
-                    let val = decode_attr_owned(&attr);
+                    let val = decode_attr_lossy(&attr);
                     if attr.key.as_ref() == "w:id" && val == id_str {
                         id_match = true;
                     } else if attr.key.as_ref() == "w:type" {
@@ -926,7 +928,7 @@ fn find_enclosing_note_id(xml: &str, part_path: &str, para_span: ByteSpan) -> Op
                 let mut id_val = None;
                 for attr in e.attributes().flatten() {
                     if attr.key.as_ref() == "w:id" {
-                        id_val = decode_attr_owned(&attr).trim().parse::<u64>().ok();
+                        id_val = decode_attr_lossy(&attr).trim().parse::<u64>().ok();
                     }
                 }
                 active = Some((ev_start, id_val));

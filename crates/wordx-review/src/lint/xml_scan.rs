@@ -10,8 +10,7 @@ use super::fonts::{
     extract_rfonts_slots, is_cjk_char,
 };
 use super::rules::{
-    has_truthy_dirty_attr, is_non_100_width_scale, is_nonzero_char_spacing, parse_w_on_off,
-    parse_xml_on_off, read_xml_attr,
+    has_truthy_dirty_attr, is_non_100_width_scale, is_nonzero_char_spacing, parse_xml_on_off,
 };
 use super::styles_cache::StylesLintCache;
 use super::{LintIssue, LintProfile, LintSeverity, record_doc_xml_scan, record_styles_xml_scan};
@@ -622,11 +621,11 @@ impl InlineParaPaginationScanner {
             return;
         };
         match e.name().as_ref() {
-            "w:keepNext" => inline.keep_next = Some(parse_w_on_off(e)),
-            "w:widowControl" => inline.widow_control = Some(parse_w_on_off(e)),
+            "w:keepNext" => inline.keep_next = Some(wordx_span::parse_on_off_raw(e)),
+            "w:widowControl" => inline.widow_control = Some(wordx_span::parse_on_off_raw(e)),
             "w:outlineLvl" => {
-                if let Some(lvl) =
-                    read_xml_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok())
+                if let Some(lvl) = wordx_span::attr_value_lossy(e, "w:val")
+                    .and_then(|s| s.trim().parse::<u8>().ok())
                 {
                     inline.outline_lvl = Some(lvl);
                 }
@@ -782,7 +781,7 @@ fn apply_scan_leaf_props(
         "w:outlineLvl" if ppr_depth == 1 && ppr_change_depth == 0 => {
             if let (Some(&p_idx), Some(lvl)) = (
                 p_stack.last(),
-                read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                wordx_span::attr_value_lossy(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
             ) && let Some(info) = para_scans.get_mut(&p_idx)
             {
                 info.inline_outline_lvl = Some(lvl);
@@ -791,7 +790,7 @@ fn apply_scan_leaf_props(
         "w:numId" if ppr_depth == 1 && ppr_change_depth == 0 && numpr_depth > 0 => {
             if let (Some(&p_idx), Some(nid)) = (
                 p_stack.last(),
-                read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
+                wordx_span::attr_value_lossy(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
             ) && let Some(info) = para_scans.get_mut(&p_idx)
             {
                 info.inline_num_id = Some(nid);
@@ -800,7 +799,7 @@ fn apply_scan_leaf_props(
         "w:ilvl" if ppr_depth == 1 && ppr_change_depth == 0 && numpr_depth > 0 => {
             if let (Some(&p_idx), Some(ilvl)) = (
                 p_stack.last(),
-                read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                wordx_span::attr_value_lossy(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
             ) && let Some(info) = para_scans.get_mut(&p_idx)
             {
                 info.inline_ilvl = Some(ilvl);
@@ -818,14 +817,15 @@ fn apply_scan_leaf_props(
         }
         "w:rFonts" if in_run_rpr && rpr_change_depth == 0 => {
             if let Some(r) = cur_run.as_mut() {
-                if let Some(f) = read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
+                if let Some(f) = wordx_span::attr_value_lossy(e, "w:ascii")
+                    .or_else(|| wordx_span::attr_value_lossy(e, "w:hAnsi"))
                 {
                     let t = f.trim();
                     if !t.is_empty() {
                         r.font_ascii = Some(t.to_string());
                     }
                 }
-                if let Some(ea) = read_xml_attr(e, "w:eastAsia") {
+                if let Some(ea) = wordx_span::attr_value_lossy(e, "w:eastAsia") {
                     let t = ea.trim();
                     if !t.is_empty() {
                         r.font_east_asia = Some(t.to_string());
@@ -835,13 +835,13 @@ fn apply_scan_leaf_props(
         }
         "w:sz" if in_run_rpr && rpr_change_depth == 0 => {
             if let Some(r) = cur_run.as_mut() {
-                r.size_half_pt =
-                    read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok());
+                r.size_half_pt = wordx_span::attr_value_lossy(e, "w:val")
+                    .and_then(|v| v.trim().parse::<u32>().ok());
             }
         }
         "w:color" if in_run_rpr && rpr_change_depth == 0 => {
             if let Some(r) = cur_run.as_mut()
-                && let Some(c) = read_xml_attr(e, "w:val")
+                && let Some(c) = wordx_span::attr_value_lossy(e, "w:val")
             {
                 let t = c.trim();
                 if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
@@ -850,7 +850,7 @@ fn apply_scan_leaf_props(
             }
         }
         "w:spacing" if in_run_rpr && rpr_change_depth == 0 => {
-            if let Some(v) = read_xml_attr(e, "w:val")
+            if let Some(v) = wordx_span::attr_value_lossy(e, "w:val")
                 && is_nonzero_char_spacing(&v)
                 && let Some(r) = cur_run.as_mut()
             {
@@ -858,7 +858,7 @@ fn apply_scan_leaf_props(
             }
         }
         "w:w" if in_run_rpr && rpr_change_depth == 0 => {
-            if let Some(v) = read_xml_attr(e, "w:val")
+            if let Some(v) = wordx_span::attr_value_lossy(e, "w:val")
                 && is_non_100_width_scale(&v)
                 && let Some(r) = cur_run.as_mut()
             {
@@ -1038,9 +1038,9 @@ impl<'a> FormatLayoutScanner<'a> {
                         self.fmt_run_depth += 1;
                     }
                     "w:docGrid" if self.sect_pr_change_depth == 0 && self.fmt_sect_depth == 1 => {
-                        let is_default = read_xml_attr(e, "w:type")
+                        let is_default = wordx_span::attr_value_lossy(e, "w:type")
                             .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
-                        let has_pitch = read_xml_attr(e, "w:linePitch")
+                        let has_pitch = wordx_span::attr_value_lossy(e, "w:linePitch")
                             .and_then(|v| v.trim().parse::<u64>().ok())
                             .is_some_and(|p| p > 0);
                         if !is_default && has_pitch {
@@ -1090,15 +1090,15 @@ impl<'a> FormatLayoutScanner<'a> {
                         self.fmt_sect_depth += 1;
                     }
                     "w:lnNumType" if self.fmt_sect_depth == 1 && self.sect_pr_change_depth == 0 => {
-                        let count_zero =
-                            read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
+                        let count_zero = wordx_span::attr_value_lossy(e, "w:countBy")
+                            .is_some_and(|v| v.trim() == "0");
                         if !count_zero {
                             self.cur_sect_has_linenum = true;
                         }
                     }
                     "w:fldSimple" => {
                         if let Some(p_idx) = self.p_stack.last().copied()
-                            && read_xml_attr(e, "w:instr")
+                            && wordx_span::attr_value_lossy(e, "w:instr")
                                 .is_some_and(|s| s.contains("ZOTERO_BIBL"))
                             && let Some(info) = self.para_scans.get_mut(&p_idx)
                         {
@@ -1148,9 +1148,9 @@ impl<'a> FormatLayoutScanner<'a> {
                     }
                 }
                 "w:docGrid" if self.sect_pr_change_depth == 0 && self.fmt_sect_depth == 1 => {
-                    let is_default = read_xml_attr(e, "w:type")
+                    let is_default = wordx_span::attr_value_lossy(e, "w:type")
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
-                    let has_pitch = read_xml_attr(e, "w:linePitch")
+                    let has_pitch = wordx_span::attr_value_lossy(e, "w:linePitch")
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .is_some_and(|p| p > 0);
                     if !is_default && has_pitch {
@@ -1159,7 +1159,7 @@ impl<'a> FormatLayoutScanner<'a> {
                 }
                 "w:tblStyle" if self.tbl_pr_depth > 0 => {
                     if let Some(t) = self.tbl_stack.last_mut() {
-                        t.tbl_style = read_xml_attr(e, "w:val");
+                        t.tbl_style = wordx_span::attr_value_lossy(e, "w:val");
                     }
                 }
                 "w:tblBorders" if self.tbl_pr_depth > 0 => {
@@ -1170,7 +1170,7 @@ impl<'a> FormatLayoutScanner<'a> {
                 "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH" | "w:insideV"
                     if self.tbl_borders_depth > 0 =>
                 {
-                    if let Some(v) = read_xml_attr(e, "w:val") {
+                    if let Some(v) = wordx_span::attr_value_lossy(e, "w:val") {
                         let low = v.trim().to_ascii_lowercase();
                         if !low.is_empty()
                             && low != "none"
@@ -1182,13 +1182,14 @@ impl<'a> FormatLayoutScanner<'a> {
                     }
                 }
                 "w:lnNumType" if self.fmt_sect_depth == 1 && self.sect_pr_change_depth == 0 => {
-                    let count_zero = read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
+                    let count_zero = wordx_span::attr_value_lossy(e, "w:countBy")
+                        .is_some_and(|v| v.trim() == "0");
                     if !count_zero {
                         self.cur_sect_has_linenum = true;
                     }
                 }
                 "w:fldChar" => {
-                    if let Some(kind) = read_xml_attr(e, "w:fldCharType") {
+                    if let Some(kind) = wordx_span::attr_value_lossy(e, "w:fldCharType") {
                         match kind.as_str() {
                             "begin" => {
                                 self.fld_stack.push(false);

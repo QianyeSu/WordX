@@ -75,6 +75,78 @@ pub fn decode_attr_value<'a>(
     attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
 }
 
+/// Normalizes and unescapes an XML attribute value using XML 1.0 rules,
+/// falling back to the raw attribute text on decode error.
+#[inline]
+pub fn decode_attr_lossy(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    decode_attr_value(attr)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| attr.value.to_string())
+}
+
+/// Looks up an attribute by exact key name on a `BytesStart` tag, decoding it with
+/// XML 1.0 rules and falling back to the raw attribute text on decode error.
+pub fn attr_value_lossy(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key {
+            return Some(decode_attr_lossy(&attr));
+        }
+    }
+    None
+}
+
+/// Looks up an attribute by exact key name on a `BytesStart` tag, decoding it with
+/// XML 1.0 rules and returning `None` if decoding fails.
+pub fn attr_value_strict(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key
+            && let Ok(v) = decode_attr_value(&attr)
+        {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_on_off_disabled_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off")
+}
+
+/// Parses an OOXML `CT_OnOff` element's `w:val` attribute using strict XML 1.0 decoding.
+///
+/// Missing `w:val` (or a value that fails XML decoding) is treated as `true`.
+/// Trimmed case-insensitive `"0"`, `"false"`, or `"off"` is treated as `false`.
+pub fn parse_on_off_strict(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    match attr_value_strict(e, "w:val") {
+        None => true,
+        Some(v) => !is_on_off_disabled_value(&v),
+    }
+}
+
+/// Parses an OOXML `CT_OnOff` element's raw `w:val` attribute without XML entity decoding.
+///
+/// Missing `w:val` is treated as `true`.
+/// Trimmed case-insensitive `"0"`, `"false"`, or `"off"` is treated as `false`.
+pub fn parse_on_off_raw(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == "w:val" {
+            return !is_on_off_disabled_value(attr.value.as_ref());
+        }
+    }
+    true
+}
+
+/// Extracts the local name from an XML QName by returning the substring after the last `':'`.
+#[inline]
+pub fn xml_local_name(qname: &str) -> &str {
+    match qname.rfind(':') {
+        Some(pos) => &qname[pos + 1..],
+        None => qname,
+    }
+}
+
 /// Decodes raw text bytes (UTF-8, UTF-8 BOM, UTF-16LE BOM, or UTF-16BE BOM)
 /// into a UTF-8 `String` without retaining leading BOM characters.
 pub fn decode_text_bytes_to_string(bytes: &[u8]) -> Result<String, String> {
@@ -407,5 +479,92 @@ mod tests {
         std::fs::write(&path_u8, &utf8_bom).unwrap();
         assert_eq!(read_text_file_bom_aware(&path_le).unwrap(), sample);
         assert_eq!(read_text_file_bom_aware(&path_u8).unwrap(), sample);
+    }
+
+    fn first_start_event(xml: &str) -> quick_xml::events::BytesStart<'static> {
+        let mut reader = quick_xml::Reader::from_str(xml);
+        loop {
+            match reader.read_event().unwrap() {
+                quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) => {
+                    return e.into_owned();
+                }
+                quick_xml::events::Event::Eof => panic!("expected start/empty XML tag"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_xml_attributes_lossy_and_strict_with_distinct_error_behavior() {
+        let valid = first_start_event(r#"<w:t w:val="A &amp; B&#x20;C"/>"#);
+        let attr = valid.attributes().next().unwrap().unwrap();
+        assert_eq!(decode_attr_lossy(&attr), "A & B C");
+        assert_eq!(
+            attr_value_lossy(&valid, "w:val").as_deref(),
+            Some("A & B C")
+        );
+        assert_eq!(
+            attr_value_strict(&valid, "w:val").as_deref(),
+            Some("A & B C")
+        );
+        assert_eq!(attr_value_lossy(&valid, "w:missing"), None);
+        assert_eq!(attr_value_strict(&valid, "w:missing"), None);
+
+        let malformed = first_start_event(r#"<w:t w:val="bad &unknown; entity"/>"#);
+        let bad_attr = malformed.attributes().next().unwrap().unwrap();
+        assert!(decode_attr_value(&bad_attr).is_err());
+        assert_eq!(decode_attr_lossy(&bad_attr), "bad &unknown; entity");
+        assert_eq!(
+            attr_value_lossy(&malformed, "w:val").as_deref(),
+            Some("bad &unknown; entity")
+        );
+        assert_eq!(attr_value_strict(&malformed, "w:val"), None);
+    }
+
+    #[test]
+    fn parses_ooxml_on_off_strict_and_raw_variants() {
+        let missing = first_start_event("<w:b/>");
+        assert!(parse_on_off_strict(&missing));
+        assert!(parse_on_off_raw(&missing));
+
+        for disabled in [
+            "0", " 0 ", "false", "FALSE", " False ", "off", "OFF", "\tOff\n",
+        ] {
+            let xml = format!(r#"<w:b w:val="{disabled}"/>"#);
+            let ev = first_start_event(&xml);
+            assert!(!parse_on_off_strict(&ev), "strict failed for {disabled:?}");
+            assert!(!parse_on_off_raw(&ev), "raw failed for {disabled:?}");
+        }
+
+        for enabled in ["1", "true", "on", "yes", ""] {
+            let xml = format!(r#"<w:b w:val="{enabled}"/>"#);
+            let ev = first_start_event(&xml);
+            assert!(parse_on_off_strict(&ev), "strict failed for {enabled:?}");
+            assert!(parse_on_off_raw(&ev), "raw failed for {enabled:?}");
+        }
+
+        // Encoded '0' (&#x30;) is decoded to "0" by strict variant (false),
+        // while raw variant inspects raw attribute bytes without decoding (true).
+        let encoded_zero = first_start_event(r#"<w:b w:val="&#x30;"/>"#);
+        assert!(!parse_on_off_strict(&encoded_zero));
+        assert!(parse_on_off_raw(&encoded_zero));
+
+        // Malformed entity fails strict decoding -> None -> true, and raw text != 0/false/off -> true.
+        let malformed = first_start_event(r#"<w:b w:val="&bad;"/>"#);
+        assert!(parse_on_off_strict(&malformed));
+        assert!(parse_on_off_raw(&malformed));
+    }
+
+    #[test]
+    fn extracts_xml_local_name_for_single_and_multi_colon_qnames() {
+        assert_eq!(xml_local_name("document"), "document");
+        assert_eq!(xml_local_name("w:document"), "document");
+        assert_eq!(xml_local_name("r:Relationship"), "Relationship");
+        assert_eq!(xml_local_name("Override"), "Override");
+        // Multi-colon edge case: rfind(':') returns the segment after the last colon.
+        assert_eq!(xml_local_name("a:b:c"), "c");
+        assert_eq!(xml_local_name(""), "");
+        assert_eq!(xml_local_name("w:"), "");
+        assert_eq!(xml_local_name(":local"), "local");
     }
 }

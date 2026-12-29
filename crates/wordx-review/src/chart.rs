@@ -151,15 +151,6 @@ struct RelEntry {
     target: String,
 }
 
-#[inline]
-fn local_name(raw: &str) -> &str {
-    if let Some(pos) = raw.rfind(':') {
-        &raw[pos + 1..]
-    } else {
-        raw
-    }
-}
-
 fn trim_ascii(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_ascii_whitespace())
 }
@@ -227,14 +218,14 @@ fn parse_relationships(rels_xml: &str) -> Result<Vec<RelEntry>, ReviewError> {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let qname = e.name();
-                if local_name(qname.as_ref()) != "Relationship" {
+                if wordx_span::xml_local_name(qname.as_ref()) != "Relationship" {
                     continue;
                 }
                 let mut id = None;
                 let mut rel_type = None;
                 let mut target = None;
                 for attr in e.attributes().flatten() {
-                    let k = local_name(attr.key.as_ref());
+                    let k = wordx_span::xml_local_name(attr.key.as_ref());
                     let v = decode_attr_value(&attr)
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| attr.value.to_string());
@@ -335,7 +326,7 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                 Event::Eof => break,
                 Event::Start(ref e) => {
                     let qname = e.name();
-                    let ln = local_name(qname.as_ref());
+                    let ln = wordx_span::xml_local_name(qname.as_ref());
                     if ln == "body" {
                         body_depth += 1;
                     } else if body_depth > 0 && ln == "p" {
@@ -346,7 +337,8 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                         para_depth += 1;
                     } else if ln == "chart" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "r:id" || local_name(attr.key.as_ref()) == "id"
+                            if attr.key.as_ref() == "r:id"
+                                || wordx_span::xml_local_name(attr.key.as_ref()) == "id"
                             {
                                 let rid = decode_attr_value(&attr)
                                     .map(|c| c.into_owned())
@@ -362,12 +354,13 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                 }
                 Event::Empty(ref e) => {
                     let qname = e.name();
-                    let ln = local_name(qname.as_ref());
+                    let ln = wordx_span::xml_local_name(qname.as_ref());
                     if body_depth > 0 && ln == "p" && para_depth == 0 {
                         next_para += 1;
                     } else if ln == "chart" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "r:id" || local_name(attr.key.as_ref()) == "id"
+                            if attr.key.as_ref() == "r:id"
+                                || wordx_span::xml_local_name(attr.key.as_ref()) == "id"
                             {
                                 let rid = decode_attr_value(&attr)
                                     .map(|c| c.into_owned())
@@ -383,7 +376,7 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                 }
                 Event::End(ref e) => {
                     let qname = e.name();
-                    let ln = local_name(qname.as_ref());
+                    let ln = wordx_span::xml_local_name(qname.as_ref());
                     if ln == "p" && para_depth > 0 {
                         para_depth -= 1;
                         if para_depth == 0 {
@@ -478,7 +471,7 @@ fn attr_val<'a>(
     target_local: &str,
 ) -> Result<Option<String>, ReviewError> {
     for attr in e.attributes().flatten() {
-        if local_name(attr.key.as_ref()) == target_local {
+        if wordx_span::xml_local_name(attr.key.as_ref()) == target_local {
             let decoded = decode_attr_value(&attr)
                 .map_err(|err| ReviewError::Xml(format!("XML attribute unescape error: {err}")))?;
             return Ok(Some(decoded.into_owned()));
@@ -572,7 +565,7 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qname = e.name();
-                match local_name(qname.as_ref()) {
+                match wordx_span::xml_local_name(qname.as_ref()) {
                     "p" => {
                         in_p = true;
                         cur_para.clear();
@@ -587,7 +580,7 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
             }
             Event::End(ref e) => {
                 let qname = e.name();
-                match local_name(qname.as_ref()) {
+                match wordx_span::xml_local_name(qname.as_ref()) {
                     "p" if in_p => {
                         in_p = false;
                         paras.push(std::mem::take(&mut cur_para));
@@ -677,7 +670,7 @@ fn parse_rich_preservation(rich_xml: &str) -> Result<ParsedRichBlock, ReviewErro
             Event::Eof => break,
             Event::Empty(ref e) => {
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
                 if capture.is_none() {
                     if ln == "bodyPr" && body_pr.is_none() {
                         body_pr = Some(rich_xml[ev_start..ev_end].to_string());
@@ -695,7 +688,7 @@ fn parse_rich_preservation(rich_xml: &str) -> Result<ParsedRichBlock, ReviewErro
                     *depth += 1;
                 } else {
                     let qname = e.name();
-                    let ln = local_name(qname.as_ref());
+                    let ln = wordx_span::xml_local_name(qname.as_ref());
                     let tag = match ln {
                         "bodyPr" if body_pr.is_none() => Some("bodyPr"),
                         "lstStyle" if lst_style.is_none() => Some("lstStyle"),
@@ -776,7 +769,7 @@ fn parse_cache_container(
             Event::Start(ref e) => {
                 depth += 1;
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
 
                 if depth == 2 && container_kind.is_none() {
                     if matches!(
@@ -826,7 +819,7 @@ fn parse_cache_container(
             }
             Event::Empty(ref e) => {
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
                 if (depth == 1 || container_kind.is_some())
                     && matches!(ln, "strCache" | "numCache" | "multiLvlStrCache")
                     && cache_span.is_none()
@@ -865,7 +858,7 @@ fn parse_cache_container(
             }
             Event::End(ref e) => {
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
                 if ln == "v" && in_v {
                     in_v = false;
                     if let Some(idx) = cur_pt_idx {
@@ -990,7 +983,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
             Event::Start(ref e) => {
                 let qname = e.name();
                 let full_name = qname.as_ref().to_string();
-                let ln = local_name(qname.as_ref()).to_string();
+                let ln = wordx_span::xml_local_name(qname.as_ref()).to_string();
 
                 if elem_stack.is_empty() && ln == "chartSpace" {
                     chart_prefix = if let Some(pos) = full_name.find(':') {
@@ -1083,7 +1076,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
             }
             Event::Empty(ref e) => {
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
                 let full_name = qname.as_ref().to_string();
 
                 if chart_depth > 0 && elem_stack.len() == chart_depth {
@@ -1166,7 +1159,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
             }
             Event::End(ref e) => {
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
                 let cur_depth = elem_stack.len();
 
                 if chart_depth > 0 && cur_depth == chart_depth + 1 && ln == "autoTitleDeleted" {
@@ -1789,7 +1782,7 @@ fn ensure_drawingml_a_xmlns(xml: String, a_pfx: &str) -> Result<String, ReviewEr
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let qn = e.name();
-                if local_name(qn.as_ref()) == "chartSpace" {
+                if wordx_span::xml_local_name(qn.as_ref()) == "chartSpace" {
                     let ev_end = reader.buffer_position() as usize;
                     let is_empty = xml[..ev_end].ends_with("/>");
                     chart_space_end = Some(if is_empty {
@@ -1840,13 +1833,15 @@ fn resolve_sheet_path_for_name(
                 Event::Eof => break,
                 Event::Start(ref e) | Event::Empty(ref e) => {
                     let qname = e.name();
-                    if local_name(qname.as_ref()) != "sheet" {
+                    if wordx_span::xml_local_name(qname.as_ref()) != "sheet" {
                         continue;
                     }
                     let name = attr_val(e, "name")?;
                     let mut rid = None;
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "r:id" || local_name(attr.key.as_ref()) == "id" {
+                        if attr.key.as_ref() == "r:id"
+                            || wordx_span::xml_local_name(attr.key.as_ref()) == "id"
+                        {
                             let val = decode_attr_value(&attr)
                                 .map(|c| c.into_owned())
                                 .unwrap_or_else(|_| attr.value.to_string());
@@ -1912,7 +1907,7 @@ fn rebuild_attrs_without(raw_open_tag: &str, skip_keys: &[&str]) -> Result<Strin
                 let mut out = String::new();
                 for attr in e.attributes().flatten() {
                     let key_str = attr.key.as_ref();
-                    let ln = local_name(key_str);
+                    let ln = wordx_span::xml_local_name(key_str);
                     if skip_keys.contains(&ln) {
                         continue;
                     }
@@ -1985,7 +1980,7 @@ pub fn update_xlsx_worksheet_cells(
             Event::Start(ref e) => {
                 let qname = e.name();
                 let full_name = qname.as_ref().to_string();
-                let ln = local_name(qname.as_ref()).to_string();
+                let ln = wordx_span::xml_local_name(qname.as_ref()).to_string();
                 elem_stack.push(ln.clone());
 
                 if ln == "sheetData" && sheet_data_start.is_none() {
@@ -2021,7 +2016,7 @@ pub fn update_xlsx_worksheet_cells(
             Event::Empty(ref e) => {
                 let qname = e.name();
                 let full_name = qname.as_ref().to_string();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
                 if ln == "sheetData" && sheet_data_span.is_none() {
                     sheet_pfx = if let Some(pos) = full_name.find(':') {
                         format!("{}:", &full_name[..pos])
@@ -2066,7 +2061,7 @@ pub fn update_xlsx_worksheet_cells(
             }
             Event::End(ref e) => {
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = wordx_span::xml_local_name(qname.as_ref());
                 let cur_depth = elem_stack.len();
 
                 if cur_depth == sheet_data_depth + 2 && ln == "c" {
@@ -2422,7 +2417,7 @@ where
                         || ser
                             .cat_tag_name
                             .as_deref()
-                            .is_some_and(|t| local_name(t) == "xVal"));
+                            .is_some_and(|t| wordx_span::xml_local_name(t) == "xVal"));
                 if cache.kind == "numRef" && !all_numeric {
                     // Convert <c:numRef> to <c:strRef> cleanly so string categories are schema-valid.
                     let formula_str = cache.formula.as_deref().and_then(|f| {

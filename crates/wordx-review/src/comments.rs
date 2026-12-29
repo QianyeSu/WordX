@@ -188,7 +188,7 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
         };
         for attr in e.attributes().flatten() {
             let k = attr.key.as_ref();
-            let v = crate::sanitize::attr_str(&attr);
+            let v = wordx_span::decode_attr_lossy(&attr);
             match k {
                 "w:id" => item.id = v,
                 "w:author" => item.author = v,
@@ -232,7 +232,7 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                                     || attr.key.local_name().as_ref() == "paraId"
                                 {
                                     if c.para_id.is_none() {
-                                        c.para_id = Some(crate::sanitize::attr_str(&attr));
+                                        c.para_id = Some(wordx_span::decode_attr_lossy(&attr));
                                     }
                                 }
                             }
@@ -263,7 +263,7 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                                 || attr.key.local_name().as_ref() == "paraId"
                             {
                                 if c.para_id.is_none() {
-                                    c.para_id = Some(crate::sanitize::attr_str(&attr));
+                                    c.para_id = Some(wordx_span::decode_attr_lossy(&attr));
                                 }
                             }
                         }
@@ -805,13 +805,13 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                     "w:del" | "w:moveFrom" => del_depth += 1,
                     "w:t" if del_depth == 0 => in_text = true,
                     "w:commentRangeStart" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id") {
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id") {
                             let p_idx = para_stack.last().copied().unwrap_or(0);
                             active_ranges.push((id, p_idx, String::new()));
                         }
                     }
                     "w:commentRangeEnd" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id") {
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id") {
                             if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
                                 let (_, p_idx, txt) = active_ranges.remove(pos);
                                 ranges.insert(id, (p_idx, txt));
@@ -819,7 +819,7 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                         }
                     }
                     "w:commentReference" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id")
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
                             ref_paras.entry(id).or_insert(p_idx);
@@ -835,13 +835,13 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                 match e.name().as_ref() {
                     "w:p" => next_para_idx += 1,
                     "w:commentRangeStart" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id") {
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id") {
                             let p_idx = para_stack.last().copied().unwrap_or(0);
                             active_ranges.push((id, p_idx, String::new()));
                         }
                     }
                     "w:commentRangeEnd" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id") {
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id") {
                             if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
                                 let (_, p_idx, txt) = active_ranges.remove(pos);
                                 ranges.insert(id, (p_idx, txt));
@@ -849,7 +849,7 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
                         }
                     }
                     "w:commentReference" if del_depth == 0 => {
-                        if let Some(id) = attr_decoded(e, "w:id")
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id")
                             && let Some(&p_idx) = para_stack.last()
                         {
                             ref_paras.entry(id).or_insert(p_idx);
@@ -1704,7 +1704,9 @@ pub(crate) fn strip_comment_markers_in_doc_xml(
     let id_matches = |e: &quick_xml::events::BytesStart<'_>| -> bool {
         match filter_ids {
             None => true,
-            Some(ids) => attr_decoded(e, "w:id").is_some_and(|id| ids.contains(&id)),
+            Some(ids) => {
+                wordx_span::attr_value_lossy(e, "w:id").is_some_and(|id| ids.contains(&id))
+            }
         }
     };
 
@@ -1912,7 +1914,7 @@ fn delete_comments_in_comments_xml(
                 if e.name().as_ref() == "w:comment" {
                     if deleting_start.is_some() {
                         nested_depth += 1;
-                    } else if attr_val_by_name(e, "w:id")
+                    } else if wordx_span::attr_value_lossy(e, "w:id")
                         .is_some_and(|id| deleted_ids.contains(&id))
                     {
                         deleting_start = Some(ev_start);
@@ -1924,7 +1926,9 @@ fn delete_comments_in_comments_xml(
             }
             Event::Empty(ref e) => {
                 if e.name().as_ref() == "w:comment" && deleting_start.is_none() {
-                    if attr_val_by_name(e, "w:id").is_some_and(|id| deleted_ids.contains(&id)) {
+                    if wordx_span::attr_value_lossy(e, "w:id")
+                        .is_some_and(|id| deleted_ids.contains(&id))
+                    {
                         patches.delete(ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -2063,12 +2067,18 @@ fn collect_durable_ids_for_para_ids(
                 for attr in e.attributes().flatten() {
                     match attr.key.local_name().as_ref() {
                         "paraId" => {
-                            para_id =
-                                Some(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase())
+                            para_id = Some(
+                                wordx_span::decode_attr_lossy(&attr)
+                                    .trim()
+                                    .to_ascii_uppercase(),
+                            )
                         }
                         "durableId" => {
-                            durable_id =
-                                Some(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase())
+                            durable_id = Some(
+                                wordx_span::decode_attr_lossy(&attr)
+                                    .trim()
+                                    .to_ascii_uppercase(),
+                            )
                         }
                         _ => {}
                     }
@@ -2117,8 +2127,11 @@ fn delete_elements_by_attr(
                 let mut attr_val: Option<String> = None;
                 for attr in e.attributes().flatten() {
                     if attr.key.local_name().as_ref() == attr_local {
-                        attr_val =
-                            Some(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase());
+                        attr_val = Some(
+                            wordx_span::decode_attr_lossy(&attr)
+                                .trim()
+                                .to_ascii_uppercase(),
+                        );
                     }
                 }
                 if attr_val.is_some_and(|v| deleted_values.contains(&v)) {
@@ -2163,19 +2176,6 @@ fn delete_entries_in_comments_extensible_xml(
     )
 }
 
-pub(crate) fn attr_decoded(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            return Some(crate::sanitize::attr_str(&attr));
-        }
-    }
-    None
-}
-
-fn attr_val_by_name(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    attr_decoded(e, key)
-}
-
 /// Ensures `[Content_Types].xml` idempotently declares `/word/comments.xml`,
 /// `/word/commentsExtended.xml`, and `/word/commentsIds.xml`.
 pub fn ensure_comments_in_content_types(ct_xml: &str) -> Result<(String, bool), ReviewError> {
@@ -2190,7 +2190,7 @@ pub fn ensure_comments_in_content_types(ct_xml: &str) -> Result<(String, bool), 
                 if e.local_name().as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "PartName" {
-                            existing_parts.insert(crate::sanitize::attr_str(&attr));
+                            existing_parts.insert(wordx_span::decode_attr_lossy(&attr));
                         }
                     }
                 }
@@ -2243,7 +2243,7 @@ pub fn ensure_comments_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewE
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        let val = crate::sanitize::attr_str(&attr);
+                        let val = wordx_span::decode_attr_lossy(&attr);
                         match attr.key.as_ref() {
                             "Id" => {
                                 if let Some(num) =
@@ -2389,7 +2389,7 @@ pub(crate) fn sync_root_xmlns_and_ignorable(
         if let Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) = reader.read_event() {
             for attr in e.attributes().flatten() {
                 let k = attr.key.as_ref();
-                let v = crate::sanitize::attr_str(&attr);
+                let v = wordx_span::decode_attr_lossy(&attr);
                 if k == "xmlns" || k.starts_with("xmlns:") {
                     xmlns.push((k.to_string(), v));
                 } else if k == "mc:Ignorable" {
@@ -2493,8 +2493,11 @@ pub(crate) fn collect_hex_ids(xml: &str, used_hex: &mut HashSet<String>) {
                 for attr in e.attributes().flatten() {
                     let lname = attr.key.local_name();
                     if matches!(lname.as_ref(), "paraId" | "paraIdParent" | "durableId") {
-                        used_hex
-                            .insert(crate::sanitize::attr_str(&attr).trim().to_ascii_uppercase());
+                        used_hex.insert(
+                            wordx_span::decode_attr_lossy(&attr)
+                                .trim()
+                                .to_ascii_uppercase(),
+                        );
                     }
                 }
             }

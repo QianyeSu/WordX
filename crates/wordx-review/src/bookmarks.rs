@@ -8,7 +8,7 @@ use wordx_span::{
 };
 
 use crate::ReviewError;
-use crate::comments::{attr_decoded, find_open_tag_end};
+use crate::comments::find_open_tag_end;
 use crate::edit::{ParaSelector, resolve_paragraph};
 
 /// A Word bookmark (`<w:bookmarkStart>` .. `<w:bookmarkEnd>`) parsed from `word/document.xml`.
@@ -91,8 +91,10 @@ pub fn list_bookmarks(
                         para_stack.push(idx);
                     }
                     "w:bookmarkStart" => {
-                        if let (Some(id), Some(name)) = (attr_str(e, "w:id"), attr_str(e, "w:name"))
-                        {
+                        if let (Some(id), Some(name)) = (
+                            wordx_span::attr_value_lossy(e, "w:id"),
+                            wordx_span::attr_value_lossy(e, "w:name"),
+                        ) {
                             out.push(BookmarkInfo {
                                 id,
                                 name,
@@ -103,7 +105,7 @@ pub fn list_bookmarks(
                         }
                     }
                     "w:bookmarkEnd" => {
-                        if let Some(id) = attr_str(e, "w:id") {
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id") {
                             let cur_p = para_stack.last().copied();
                             if let Some(bm) = out.iter_mut().rev().find(|b| b.id == id && !b.paired)
                             {
@@ -122,8 +124,10 @@ pub fn list_bookmarks(
                 match e.name().as_ref() {
                     "w:p" => next_para_idx += 1,
                     "w:bookmarkStart" => {
-                        if let (Some(id), Some(name)) = (attr_str(e, "w:id"), attr_str(e, "w:name"))
-                        {
+                        if let (Some(id), Some(name)) = (
+                            wordx_span::attr_value_lossy(e, "w:id"),
+                            wordx_span::attr_value_lossy(e, "w:name"),
+                        ) {
                             out.push(BookmarkInfo {
                                 id,
                                 name,
@@ -134,7 +138,7 @@ pub fn list_bookmarks(
                         }
                     }
                     "w:bookmarkEnd" => {
-                        if let Some(id) = attr_str(e, "w:id") {
+                        if let Some(id) = wordx_span::attr_value_lossy(e, "w:id") {
                             let cur_p = para_stack.last().copied();
                             if let Some(bm) = out.iter_mut().rev().find(|b| b.id == id && !b.paired)
                             {
@@ -330,13 +334,16 @@ pub fn delete_bookmark(
                 }
                 match qn.as_ref() {
                     "w:bookmarkStart" => {
-                        if let Some(bm_id) = attr_str(e, "w:id") {
-                            open_start =
-                                Some((ev_start, bm_id.trim().to_string(), attr_str(e, "w:name")));
+                        if let Some(bm_id) = wordx_span::attr_value_lossy(e, "w:id") {
+                            open_start = Some((
+                                ev_start,
+                                bm_id.trim().to_string(),
+                                wordx_span::attr_value_lossy(e, "w:name"),
+                            ));
                         }
                     }
                     "w:bookmarkEnd" => {
-                        if let Some(bm_id) = attr_str(e, "w:id") {
+                        if let Some(bm_id) = wordx_span::attr_value_lossy(e, "w:id") {
                             open_end = Some((ev_start, bm_id.trim().to_string()));
                         }
                     }
@@ -349,11 +356,11 @@ pub fn delete_bookmark(
                 }
                 match e.name().as_ref() {
                     "w:bookmarkStart" => {
-                        if let Some(bm_id) = attr_str(e, "w:id") {
+                        if let Some(bm_id) = wordx_span::attr_value_lossy(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: true,
                                 id: bm_id.trim().to_string(),
-                                name: attr_str(e, "w:name"),
+                                name: wordx_span::attr_value_lossy(e, "w:name"),
                                 span: ByteSpan {
                                     start: ev_start,
                                     end: ev_end,
@@ -362,7 +369,7 @@ pub fn delete_bookmark(
                         }
                     }
                     "w:bookmarkEnd" => {
-                        if let Some(bm_id) = attr_str(e, "w:id") {
+                        if let Some(bm_id) = wordx_span::attr_value_lossy(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: false,
                                 id: bm_id.trim().to_string(),
@@ -658,10 +665,10 @@ fn validate_handle_start(
     open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
     issues: &mut Vec<BookmarkIssue>,
 ) {
-    let Some(id) = attr_str(e, "w:id") else {
+    let Some(id) = wordx_span::attr_value_lossy(e, "w:id") else {
         return;
     };
-    let name = attr_str(e, "w:name");
+    let name = wordx_span::attr_value_lossy(e, "w:name");
     if !seen_start_ids.insert(id.clone()) {
         issues.push(BookmarkIssue {
             kind: "duplicate_id".to_string(),
@@ -680,7 +687,7 @@ fn validate_handle_end(
     open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
     issues: &mut Vec<BookmarkIssue>,
 ) {
-    let Some(id) = attr_str(e, "w:id") else {
+    let Some(id) = wordx_span::attr_value_lossy(e, "w:id") else {
         return;
     };
     if let Some(pos) = open_starts.iter().rposition(|(sid, _, _)| *sid == id) {
@@ -708,7 +715,7 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
                 if matches!(e.name().as_ref(), "w:bookmarkStart" | "w:bookmarkEnd") =>
             {
-                if let Some(val) = attr_str(e, "w:id") {
+                if let Some(val) = wordx_span::attr_value_lossy(e, "w:id") {
                     if let Ok(n) = val.trim().parse::<u64>() {
                         max_id = max_id.max(n);
                         saw_any = true;
@@ -720,10 +727,6 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
         }
     }
     Ok(if saw_any { max_id + 1 } else { 1 })
-}
-
-fn attr_str(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    attr_decoded(e, key)
 }
 
 #[cfg(test)]
