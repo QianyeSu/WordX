@@ -455,3 +455,100 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5 --cpd-summary "$GITHUB_STEP_SUMMARY"
+
+  ci-required:
+    needs:
+      - changes
+      - rust-quality
+      - rust-clippy-cross-os
+      - test-and-smoke
+      - msrv
+      - docs-check
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify required CI job results
+        shell: bash
+        env:
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_CHECK_RESULT: ${{ needs.docs-check.result }}
+          RUST_QUALITY_RESULT: ${{ needs.rust-quality.result }}
+          RUST_CLIPPY_CROSS_OS_RESULT: ${{ needs.rust-clippy-cross-os.result }}
+          TEST_AND_SMOKE_RESULT: ${{ needs.test-and-smoke.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+        run: |
+          set -euo pipefail
+
+          echo "Required CI gate summary (rust=${RUST_REQUIRED:-<empty>}):"
+          echo "  changes: ${CHANGES_RESULT:-<empty>}"
+          echo "  docs-check: ${DOCS_CHECK_RESULT:-<empty>}"
+          echo "  rust-quality: ${RUST_QUALITY_RESULT:-<empty>}"
+          echo "  rust-clippy-cross-os: ${RUST_CLIPPY_CROSS_OS_RESULT:-<empty>}"
+          echo "  test-and-smoke: ${TEST_AND_SMOKE_RESULT:-<empty>}"
+          echo "  msrv: ${MSRV_RESULT:-<empty>}"
+
+          errors=()
+
+          check_always_required() {
+            local job_name="$1"
+            local job_result="$2"
+            if [ "${job_result}" != "success" ]; then
+              errors+=("${job_name}: expected 'success', got '${job_result:-<empty>}'")
+            fi
+          }
+
+          check_rust_job() {
+            local job_name="$1"
+            local job_result="$2"
+            if [ "${RUST_REQUIRED}" = "true" ]; then
+              if [ "${job_result}" != "success" ]; then
+                errors+=("${job_name}: expected 'success' (rust=true), got '${job_result:-<empty>}'")
+              fi
+            elif [ "${RUST_REQUIRED}" = "false" ]; then
+              if [ "${job_result}" != "skipped" ] && [ "${job_result}" != "success" ]; then
+                errors+=("${job_name}: expected 'skipped' or 'success' (rust=false), got '${job_result:-<empty>}'")
+              fi
+            fi
+          }
+
+          check_always_required "changes" "${CHANGES_RESULT}"
+          check_always_required "docs-check" "${DOCS_CHECK_RESULT}"
+
+          if [ "${RUST_REQUIRED}" != "true" ] && [ "${RUST_REQUIRED}" != "false" ]; then
+            errors+=("changes.outputs.rust: expected 'true' or 'false', got '${RUST_REQUIRED:-<empty>}'")
+          else
+            check_rust_job "rust-quality" "${RUST_QUALITY_RESULT}"
+            check_rust_job "rust-clippy-cross-os" "${RUST_CLIPPY_CROSS_OS_RESULT}"
+            check_rust_job "test-and-smoke" "${TEST_AND_SMOKE_RESULT}"
+            check_rust_job "msrv" "${MSRV_RESULT}"
+          fi
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### CI Required Gate"
+              echo ""
+              echo "- \`changes.outputs.rust\`: \`${RUST_REQUIRED:-<empty>}\`"
+              echo ""
+              echo "| Job | Result |"
+              echo "| --- | --- |"
+              echo "| \`changes\` | \`${CHANGES_RESULT:-<empty>}\` |"
+              echo "| \`docs-check\` | \`${DOCS_CHECK_RESULT:-<empty>}\` |"
+              echo "| \`rust-quality\` | \`${RUST_QUALITY_RESULT:-<empty>}\` |"
+              echo "| \`rust-clippy-cross-os\` | \`${RUST_CLIPPY_CROSS_OS_RESULT:-<empty>}\` |"
+              echo "| \`test-and-smoke\` | \`${TEST_AND_SMOKE_RESULT:-<empty>}\` |"
+              echo "| \`msrv\` | \`${MSRV_RESULT:-<empty>}\` |"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ "${#errors[@]}" -gt 0 ]; then
+            echo ""
+            echo "::error::CI required gate failed:"
+            for err in "${errors[@]}"; do
+              echo "  - ${err}"
+            done
+            exit 1
+          fi
+
+          echo "CI_REQUIRED_OK rust=${RUST_REQUIRED}"
