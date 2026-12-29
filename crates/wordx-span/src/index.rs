@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
@@ -219,6 +221,11 @@ pub struct DocumentIndex {
     pub drawing_count: usize,
     #[serde(default)]
     pub textboxes: Vec<TextboxSpan>,
+    /// Sparse sorted table of `(para_span.start, cf_sep_stack)` snapshots for
+    /// `<w:p>` elements outside `<mc:Fallback>` that open inside one or more
+    /// cross-paragraph complex fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incoming_complex_fields: Vec<(usize, Vec<bool>)>,
 }
 
 #[derive(Debug)]
@@ -1275,6 +1282,7 @@ fn handle_bookmark_tag(
     ev_end: usize,
     p_stack: &[ActivePara],
     bookmarks: &mut Vec<BookmarkSpan>,
+    open_bookmarks: &mut HashMap<String, Vec<usize>>,
 ) -> bool {
     match qname {
         "w:bookmarkStart" => {
@@ -1288,6 +1296,8 @@ fn handle_bookmark_tag(
                 }
             }
             if let (Some(id), Some(name)) = (bm_id, bm_name) {
+                let bm_idx = bookmarks.len();
+                open_bookmarks.entry(id.clone()).or_default().push(bm_idx);
                 bookmarks.push(BookmarkSpan {
                     id,
                     name,
@@ -1305,15 +1315,13 @@ fn handle_bookmark_tag(
             for attr in e.attributes().flatten() {
                 if attr.key.as_ref() == "w:id" {
                     let id = attr_str(&attr);
-                    if let Some(bm) = bookmarks
-                        .iter_mut()
-                        .rev()
-                        .find(|b| b.id == id && b.end_span.is_none())
-                    {
-                        bm.end_span = Some(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
+                    if let Some(bm_idx) = open_bookmarks.get_mut(&id).and_then(Vec::pop) {
+                        if let Some(bm) = bookmarks.get_mut(bm_idx) {
+                            bm.end_span = Some(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                        }
                     }
                 }
             }
@@ -1713,8 +1721,7 @@ impl FieldParseState {
         for idx in run.begin_field_indices {
             if let Some(af) = self.field_stack.iter_mut().rev().find(|f| f.index == idx) {
                 af.begin_run_span = run_span;
-            }
-            if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
+            } else if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
                 f.begin_run_span = run_span;
                 f.full_span.start = run_span.start;
             }
@@ -1722,8 +1729,7 @@ impl FieldParseState {
         for idx in run.sep_field_indices {
             if let Some(af) = self.field_stack.iter_mut().rev().find(|f| f.index == idx) {
                 af.separate_run_span = Some(run_span);
-            }
-            if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
+            } else if let Some(f) = self.fields.iter_mut().rev().find(|f| f.index == idx) {
                 f.separate_run_span = Some(run_span);
             }
         }
@@ -1742,6 +1748,28 @@ impl FieldParseState {
 }
 
 impl DocumentIndex {
+    /// Returns the precomputed incoming complex field separator stack (`begin`..`end`)
+    /// active at the opening `<w:p>` tag at `para_start`.
+    ///
+    /// Returns `&[]` in `O(1)` when no cross-paragraph complex fields exist, and
+    /// performs an `O(log K)` binary search over the sparse table otherwise.
+    #[inline]
+    pub fn incoming_complex_fields(&self, para_start: usize) -> &[bool] {
+        if self.incoming_complex_fields.is_empty() {
+            return &[];
+        }
+        match self
+            .incoming_complex_fields
+            .binary_search_by_key(&para_start, |&(start, _)| start)
+        {
+            Ok(idx) => self
+                .incoming_complex_fields
+                .get(idx)
+                .map_or(&[], |(_, stack)| stack.as_slice()),
+            Err(_) => &[],
+        }
+    }
+
     /// Parses `word/document.xml` in a single zero-copy forward pass and records
     /// exact UTF-8 byte intervals without modifying or re-serializing anything.
     pub fn parse(xml: &str) -> Result<Self, SpanError> {
@@ -1788,8 +1816,11 @@ impl DocumentIndex {
         let mut rev_tracker = RevisionTracker::default();
         let mut comment_refs = Vec::new();
         let mut bookmarks: Vec<BookmarkSpan> = Vec::new();
+        let mut open_bookmarks: HashMap<String, Vec<usize>> = HashMap::new();
         let mut drawing_count = 0usize;
         let mut textboxes: Vec<TextboxSpan> = Vec::new();
+        let mut incoming_complex_fields: Vec<(usize, Vec<bool>)> = Vec::new();
+        let mut cf_tracker = crate::segments::ComplexFieldScopeTracker::new();
 
         let mut p_stack: Vec<ActivePara> = Vec::new();
         let mut tbl_stack: Vec<ActiveTable> = Vec::new();
@@ -1858,6 +1889,8 @@ impl DocumentIndex {
                         fb_tracker.handle_start(qname, e, ev_start);
                         continue;
                     }
+
+                    cf_tracker.handle_start(qname, e);
 
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
@@ -2008,6 +2041,10 @@ impl DocumentIndex {
                             }
                         }
                         "w:p" => {
+                            let incoming_cf = cf_tracker.current_stack();
+                            if !incoming_cf.is_empty() {
+                                incoming_complex_fields.push((ev_start, incoming_cf.to_vec()));
+                            }
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -2224,6 +2261,7 @@ impl DocumentIndex {
                                 ev_end,
                                 &p_stack,
                                 &mut bookmarks,
+                                &mut open_bookmarks,
                             ) {
                                 handle_doc_inline_char_tag(
                                     qname,
@@ -2253,6 +2291,8 @@ impl DocumentIndex {
                         );
                         continue;
                     }
+
+                    cf_tracker.handle_empty(qname, e);
 
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
@@ -2365,6 +2405,10 @@ impl DocumentIndex {
                             last_choice_tb_idx = Some(tb_idx);
                         }
                         "w:p" => {
+                            let incoming_cf = cf_tracker.current_stack();
+                            if !incoming_cf.is_empty() {
+                                incoming_complex_fields.push((ev_start, incoming_cf.to_vec()));
+                            }
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -2598,6 +2642,7 @@ impl DocumentIndex {
                                 ev_end,
                                 &p_stack,
                                 &mut bookmarks,
+                                &mut open_bookmarks,
                             ) {
                                 handle_doc_inline_char_tag(
                                     qname,
@@ -2678,6 +2723,8 @@ impl DocumentIndex {
                         fb_tracker.handle_end(qname, ev_end, &mut ac_stack, &mut textboxes);
                         continue;
                     }
+
+                    cf_tracker.handle_end(qname);
 
                     match qname {
                         "mc:AlternateContent" => {
@@ -3019,6 +3066,7 @@ impl DocumentIndex {
                 bookmarks,
                 drawing_count,
                 textboxes,
+                incoming_complex_fields,
             },
             hyperlink_r_ids,
         ))
