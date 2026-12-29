@@ -133,6 +133,27 @@ pre {
   font-family: var(--font-mono);
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.scroll-region {
+  min-width: 0;
+}
+
+.scroll-region:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: -2px;
+}
+
 /* ==========================================================================
    HUD Typography & Architectural Rail
    ========================================================================== */
@@ -1036,6 +1057,15 @@ pre {
   font-size: 13.5px;
 }
 
+.data-table__caption {
+  caption-side: top;
+  text-align: left;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+}
+
 .data-table th,
 .data-table td {
   padding: 13px 16px;
@@ -1044,20 +1074,27 @@ pre {
   white-space: nowrap;
 }
 
-.data-table tr:last-child td {
+.data-table tbody tr:last-child th,
+.data-table tbody tr:last-child td {
   border-bottom: none;
 }
 
-.data-table th {
+.data-table thead th {
   color: var(--faint);
   background: var(--bg);
   font-weight: 500;
 }
 
-.data-table th.col-wordx {
+.data-table thead th.col-wordx {
   color: var(--app-ink);
   background: var(--accent-soft);
   font-weight: 700;
+}
+
+.data-table tbody th {
+  color: var(--ink);
+  background: transparent;
+  font-weight: 400;
 }
 
 .data-table td.col-wordx {
@@ -1118,6 +1155,8 @@ pre {
   color: var(--ink-strong);
   overflow-x: auto;
   white-space: nowrap;
+  padding: 4px 6px;
+  margin: -4px -6px;
 }
 
 .install-alt {
