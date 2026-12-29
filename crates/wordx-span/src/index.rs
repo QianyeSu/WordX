@@ -219,6 +219,11 @@ pub struct DocumentIndex {
     pub drawing_count: usize,
     #[serde(default)]
     pub textboxes: Vec<TextboxSpan>,
+    /// Sparse sorted table of `(para_span.start, cf_sep_stack)` snapshots for
+    /// `<w:p>` elements outside `<mc:Fallback>` that open inside one or more
+    /// cross-paragraph complex fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incoming_complex_fields: Vec<(usize, Vec<bool>)>,
 }
 
 #[derive(Debug)]
@@ -1742,6 +1747,28 @@ impl FieldParseState {
 }
 
 impl DocumentIndex {
+    /// Returns the precomputed incoming complex field separator stack (`begin`..`end`)
+    /// active at the opening `<w:p>` tag at `para_start`.
+    ///
+    /// Returns `&[]` in `O(1)` when no cross-paragraph complex fields exist, and
+    /// performs an `O(log K)` binary search over the sparse table otherwise.
+    #[inline]
+    pub fn incoming_complex_fields(&self, para_start: usize) -> &[bool] {
+        if self.incoming_complex_fields.is_empty() {
+            return &[];
+        }
+        match self
+            .incoming_complex_fields
+            .binary_search_by_key(&para_start, |&(start, _)| start)
+        {
+            Ok(idx) => self
+                .incoming_complex_fields
+                .get(idx)
+                .map_or(&[], |(_, stack)| stack.as_slice()),
+            Err(_) => &[],
+        }
+    }
+
     /// Parses `word/document.xml` in a single zero-copy forward pass and records
     /// exact UTF-8 byte intervals without modifying or re-serializing anything.
     pub fn parse(xml: &str) -> Result<Self, SpanError> {
@@ -1764,6 +1791,8 @@ impl DocumentIndex {
         let mut bookmarks: Vec<BookmarkSpan> = Vec::new();
         let mut drawing_count = 0usize;
         let mut textboxes: Vec<TextboxSpan> = Vec::new();
+        let mut incoming_complex_fields: Vec<(usize, Vec<bool>)> = Vec::new();
+        let mut cf_tracker = crate::segments::ComplexFieldScopeTracker::new();
 
         let mut p_stack: Vec<ActivePara> = Vec::new();
         let mut tbl_stack: Vec<ActiveTable> = Vec::new();
@@ -1818,6 +1847,8 @@ impl DocumentIndex {
                         fb_tracker.handle_start(qname, e, ev_start);
                         continue;
                     }
+
+                    cf_tracker.handle_start(qname, e);
 
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
@@ -1954,6 +1985,10 @@ impl DocumentIndex {
                             }
                         }
                         "w:p" => {
+                            let incoming_cf = cf_tracker.current_stack();
+                            if !incoming_cf.is_empty() {
+                                incoming_complex_fields.push((ev_start, incoming_cf.to_vec()));
+                            }
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -2200,6 +2235,8 @@ impl DocumentIndex {
                         continue;
                     }
 
+                    cf_tracker.handle_empty(qname, e);
+
                     if !found_root && is_root_part_tag(qname) {
                         found_root = true;
                         record_root_open_tag(
@@ -2298,6 +2335,10 @@ impl DocumentIndex {
                             last_choice_tb_idx = Some(tb_idx);
                         }
                         "w:p" => {
+                            let incoming_cf = cf_tracker.current_stack();
+                            if !incoming_cf.is_empty() {
+                                incoming_complex_fields.push((ev_start, incoming_cf.to_vec()));
+                            }
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -2611,6 +2652,8 @@ impl DocumentIndex {
                         fb_tracker.handle_end(qname, ev_end, &mut ac_stack, &mut textboxes);
                         continue;
                     }
+
+                    cf_tracker.handle_end(qname);
 
                     match qname {
                         "mc:AlternateContent" => {
@@ -2948,6 +2991,7 @@ impl DocumentIndex {
             bookmarks,
             drawing_count,
             textboxes,
+            incoming_complex_fields,
         })
     }
 }

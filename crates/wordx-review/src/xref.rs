@@ -8,8 +8,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, FieldSpan, PatchSet, RunBuilder, escape_xml_attr,
-    escape_xml_text, extract_editable_clusters, extract_para_style_template, space_preserve_attr,
-    verify_well_formed_xml,
+    escape_xml_text, extract_editable_clusters_with_context, extract_para_style_template,
+    space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::edit::{ParaSelector, resolve_paragraph};
@@ -3316,7 +3316,12 @@ pub fn sync_equations_auto_with_opts(
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -3907,7 +3912,12 @@ pub fn link_equation_xrefs_with_opts(
                     if blk.seq_field_idx.is_some() {
                         continue;
                     }
-                    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+                    let clusters = extract_editable_clusters_with_context(
+                        doc_xml,
+                        para.span,
+                        false,
+                        index.incoming_complex_fields(para.span.start),
+                    )?;
                     let bm_name = eq_to_bm[&blk_key.norm_key()].clone();
                     if let Some(first_cluster) = clusters.first() {
                         let hay = &first_cluster.combined_text;
@@ -4000,7 +4010,12 @@ pub fn link_equation_xrefs_with_opts(
         {
             continue;
         }
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -7113,7 +7128,12 @@ fn sync_fig_or_table_mentions(
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -7261,7 +7281,12 @@ fn link_caption_xrefs_core(
                 if blk.seq_field_idx.is_some() {
                     continue;
                 }
-                let clusters = extract_editable_clusters(doc_xml, para.span)?;
+                let clusters = extract_editable_clusters_with_context(
+                    doc_xml,
+                    para.span,
+                    false,
+                    index.incoming_complex_fields(para.span.start),
+                )?;
                 if let Some(first_cluster) = clusters.first() {
                     if first_cluster.runs.is_empty() {
                         continue;
@@ -7317,7 +7342,12 @@ fn link_caption_xrefs_core(
         {
             continue;
         }
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -8688,7 +8718,12 @@ pub fn renumber_cross_doc_mentions(
         }
 
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
