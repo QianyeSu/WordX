@@ -1,7 +1,7 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::{ByteSpan, PatchSet, SpanError, escape_xml_attr};
+use crate::{ByteSpan, PatchSet, SpanError, decode_attr_lossy, escape_xml_attr};
 
 /// Character-level style attributes extracted from a paragraph's runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,12 +28,6 @@ impl Default for RunStyle {
 pub struct ParaStyleTemplate {
     pub p_pr_xml: String,
     pub run_style: RunStyle,
-}
-
-fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    crate::decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
 }
 
 /// Strips `<w:ins>`/`<w:del>`/`<w:moveFrom>`/`<w:moveTo>` and optionally `<w:pPrChange>`/`<w:sectPr>`
@@ -210,13 +204,13 @@ fn apply_rpr_style_elem(
             for a in e.attributes().flatten() {
                 match a.key.as_ref() {
                     "w:ascii" | "w:hAnsi" => {
-                        let v = attr_str(&a);
+                        let v = decode_attr_lossy(&a);
                         if !v.is_empty() {
                             candidate_style.font = v;
                         }
                     }
                     "w:eastAsia" => {
-                        let v = attr_str(&a);
+                        let v = decode_attr_lossy(&a);
                         if !v.is_empty() {
                             ea = Some(v);
                         }
@@ -231,7 +225,7 @@ fn apply_rpr_style_elem(
         "w:sz" => {
             for a in e.attributes().flatten() {
                 if a.key.as_ref() == "w:val"
-                    && let Ok(v) = attr_str(&a).trim().parse::<u16>()
+                    && let Ok(v) = decode_attr_lossy(&a).trim().parse::<u16>()
                 {
                     candidate_style.size_half_pt = v;
                 }
@@ -240,7 +234,7 @@ fn apply_rpr_style_elem(
         "w:color" => {
             for a in e.attributes().flatten() {
                 if a.key.as_ref() == "w:val" {
-                    let v = attr_str(&a);
+                    let v = decode_attr_lossy(&a);
                     if !v.eq_ignore_ascii_case("auto") && !v.is_empty() {
                         candidate_style.color = Some(v);
                     }
@@ -250,7 +244,7 @@ fn apply_rpr_style_elem(
         "w:vertAlign" => {
             for a in e.attributes().flatten() {
                 if a.key.as_ref() == "w:val" {
-                    let val = attr_str(&a);
+                    let val = decode_attr_lossy(&a);
                     let trimmed = val.trim();
                     if trimmed.eq_ignore_ascii_case("superscript")
                         || trimmed.eq_ignore_ascii_case("subscript")

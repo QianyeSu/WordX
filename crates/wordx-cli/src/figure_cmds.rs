@@ -23,7 +23,9 @@ use wordx_review::{
 };
 use wordx_span::{DocumentIndex, ensure_update_fields};
 
-use crate::commands::{CommitOptions, commit_package, decode_attr_owned};
+use wordx_span::decode_attr_lossy;
+
+use crate::commands::{CommitOptions, commit_package};
 use crate::output::{
     WriteHashes, emit_write_json, emit_write_json_with_hashes, escape_terminal_text,
 };
@@ -47,7 +49,7 @@ fn rid_referenced_outside_drawing(
         if let quick_xml::events::Event::Start(ref e) | quick_xml::events::Event::Empty(ref e) = ev
             && e.attributes().flatten().any(|a| {
                 let k = a.key.as_ref();
-                (k.starts_with("r:") || k == "o:relid") && decode_attr_owned(&a).trim() == rid
+                (k.starts_with("r:") || k == "o:relid") && decode_attr_lossy(&a).trim() == rid
             })
         {
             return true;
@@ -100,7 +102,7 @@ fn rels_target_reference_count_in_pkg(pkg: &DocxPackage, media_part: &str) -> us
                     if e.local_name().as_ref() == "Relationship"
                         && e.attributes().flatten().any(|a| {
                             a.key.as_ref() == "Target"
-                                && resolve_rels_target_part(&owner, &decode_attr_owned(&a))
+                                && resolve_rels_target_part(&owner, &decode_attr_lossy(&a))
                                     == norm_part
                         }) =>
                 {
@@ -1987,7 +1989,10 @@ mod tests {
     #[test]
     fn apply_figure_audit_matches_per_part_reads_with_single_batch_zip_access() {
         use wordx_pkg::SaveOptions;
-        use wordx_review::{FigureAuditOptions, FigureSourceStatus, audit_figures_with_sources};
+        use wordx_review::{
+            FigureAuditExtendedOptions, FigureAuditOptions, FigureSourceStatus,
+            audit_figures_with_opts,
+        };
 
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_figure_audit_batch_test");
@@ -2066,15 +2071,15 @@ mod tests {
         let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
         let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
         let candidates = scan_source_dir_candidates(&src_dir).unwrap();
-        let per_part_report = audit_figures_with_sources(
+        let per_part_report = audit_figures_with_opts(
             &doc_xml,
             rels_xml.as_deref(),
             Some(redact_home_path(&src_dir.display().to_string())),
             Some(&candidates),
-            &FigureAuditOptions {
+            &FigureAuditExtendedOptions::from(&FigureAuditOptions {
                 min_dpi: 300.0,
                 require_opaque: true,
-            },
+            }),
             |part| pkg.read_part_bytes(part).ok(),
             sha256_hex,
         )

@@ -103,94 +103,96 @@ pub(crate) struct SectPrSlot {
     pub(crate) para_idx: Option<usize>,
 }
 
-pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, ReviewError> {
-    let mut reader = Reader::from_str(doc_xml);
-    reader.config_mut().trim_text(false);
+#[derive(Default)]
+pub(crate) struct BodySectionSlotScanner {
+    slots: Vec<SectPrSlot>,
+    in_body: bool,
+    tbl_depth: usize,
+    p_depth: usize,
+    ppr_depth: usize,
+    ppr_change_depth: usize,
+    sect_change_depth: usize,
+    next_para_idx: usize,
+    cur_top_para_idx: Option<usize>,
+    sect_depth: usize,
+    sect_start: usize,
+    sect_is_trailing: bool,
+    sect_para_idx: Option<usize>,
+    mc_fallback_depth: usize,
+}
 
-    let mut slots = Vec::new();
-    let mut in_body = false;
-    let mut tbl_depth = 0usize;
-    let mut p_depth = 0usize;
-    let mut ppr_depth = 0usize;
-    let mut ppr_change_depth = 0usize;
-    let mut sect_change_depth = 0usize;
-    let mut next_para_idx = 0usize;
-    let mut cur_top_para_idx: Option<usize> = None;
+impl BodySectionSlotScanner {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
 
-    let mut sect_depth = 0usize;
-    let mut sect_start = 0usize;
-    let mut sect_is_trailing = false;
-    let mut sect_para_idx = None;
-    let mut mc_fallback_depth = 0usize;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
+    pub(crate) fn on_event(&mut self, ev: &Event<'_>, ev_start: usize, ev_end: usize) {
         match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
+            Event::Start(e) => {
                 let qn = e.name();
                 if qn.as_ref() == "mc:Fallback" {
-                    mc_fallback_depth += 1;
-                    continue;
+                    self.mc_fallback_depth += 1;
+                    return;
                 }
-                if mc_fallback_depth > 0 {
-                    continue;
+                if self.mc_fallback_depth > 0 {
+                    return;
                 }
                 match qn.as_ref() {
-                    "w:body" => in_body = true,
-                    "w:tbl" if in_body => tbl_depth += 1,
-                    "w:p" if in_body => {
-                        if p_depth == 0 {
-                            cur_top_para_idx = Some(next_para_idx);
+                    "w:body" => self.in_body = true,
+                    "w:tbl" if self.in_body => self.tbl_depth += 1,
+                    "w:p" if self.in_body => {
+                        if self.p_depth == 0 {
+                            self.cur_top_para_idx = Some(self.next_para_idx);
                         }
-                        next_para_idx += 1;
-                        p_depth += 1;
+                        self.next_para_idx += 1;
+                        self.p_depth += 1;
                     }
-                    "w:pPr" if in_body && p_depth > 0 && ppr_change_depth == 0 => ppr_depth += 1,
-                    "w:pPrChange" => ppr_change_depth += 1,
-                    "w:sectPrChange" => sect_change_depth += 1,
-                    "w:sectPr" if in_body && sect_change_depth == 0 && ppr_change_depth == 0 => {
-                        if sect_depth == 0 {
-                            sect_start = ev_start;
-                            sect_is_trailing = p_depth == 0 && tbl_depth == 0;
-                            sect_para_idx = if ppr_depth > 0 {
-                                cur_top_para_idx
+                    "w:pPr" if self.in_body && self.p_depth > 0 && self.ppr_change_depth == 0 => {
+                        self.ppr_depth += 1;
+                    }
+                    "w:pPrChange" => self.ppr_change_depth += 1,
+                    "w:sectPrChange" => self.sect_change_depth += 1,
+                    "w:sectPr"
+                        if self.in_body
+                            && self.sect_change_depth == 0
+                            && self.ppr_change_depth == 0 =>
+                    {
+                        if self.sect_depth == 0 {
+                            self.sect_start = ev_start;
+                            self.sect_is_trailing = self.p_depth == 0 && self.tbl_depth == 0;
+                            self.sect_para_idx = if self.ppr_depth > 0 {
+                                self.cur_top_para_idx
                             } else {
                                 None
                             };
                         }
-                        sect_depth += 1;
+                        self.sect_depth += 1;
                     }
                     _ => {}
                 }
             }
-            Event::Empty(ref e) => {
-                if mc_fallback_depth > 0 {
-                    continue;
+            Event::Empty(e) => {
+                if self.mc_fallback_depth > 0 {
+                    return;
                 }
                 match e.name().as_ref() {
-                    "w:p" if in_body => {
-                        next_para_idx += 1;
+                    "w:p" if self.in_body => {
+                        self.next_para_idx += 1;
                     }
                     "w:sectPr"
-                        if in_body
-                            && sect_change_depth == 0
-                            && ppr_change_depth == 0
-                            && sect_depth == 0 =>
+                        if self.in_body
+                            && self.sect_change_depth == 0
+                            && self.ppr_change_depth == 0
+                            && self.sect_depth == 0 =>
                     {
-                        slots.push(SectPrSlot {
+                        self.slots.push(SectPrSlot {
                             span: ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             },
-                            is_body_trailing: p_depth == 0 && tbl_depth == 0,
-                            para_idx: if ppr_depth > 0 {
-                                cur_top_para_idx
+                            is_body_trailing: self.p_depth == 0 && self.tbl_depth == 0,
+                            para_idx: if self.ppr_depth > 0 {
+                                self.cur_top_para_idx
                             } else {
                                 None
                             },
@@ -199,47 +201,51 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                     _ => {}
                 }
             }
-            Event::End(ref e) => {
+            Event::End(e) => {
                 let qn = e.name();
                 if qn.as_ref() == "mc:Fallback" {
-                    mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
-                    continue;
+                    self.mc_fallback_depth = self.mc_fallback_depth.saturating_sub(1);
+                    return;
                 }
-                if mc_fallback_depth > 0 {
-                    continue;
+                if self.mc_fallback_depth > 0 {
+                    return;
                 }
                 match qn.as_ref() {
                     "w:sectPr"
-                        if in_body
-                            && sect_change_depth == 0
-                            && ppr_change_depth == 0
-                            && sect_depth > 0 =>
+                        if self.in_body
+                            && self.sect_change_depth == 0
+                            && self.ppr_change_depth == 0
+                            && self.sect_depth > 0 =>
                     {
-                        sect_depth -= 1;
-                        if sect_depth == 0 {
-                            slots.push(SectPrSlot {
+                        self.sect_depth -= 1;
+                        if self.sect_depth == 0 {
+                            self.slots.push(SectPrSlot {
                                 span: ByteSpan {
-                                    start: sect_start,
+                                    start: self.sect_start,
                                     end: ev_end,
                                 },
-                                is_body_trailing: sect_is_trailing,
-                                para_idx: sect_para_idx,
+                                is_body_trailing: self.sect_is_trailing,
+                                para_idx: self.sect_para_idx,
                             });
                         }
                     }
-                    "w:sectPrChange" => sect_change_depth = sect_change_depth.saturating_sub(1),
-                    "w:pPrChange" => ppr_change_depth = ppr_change_depth.saturating_sub(1),
-                    "w:pPr" if in_body && ppr_change_depth == 0 => {
-                        ppr_depth = ppr_depth.saturating_sub(1);
+                    "w:sectPrChange" => {
+                        self.sect_change_depth = self.sect_change_depth.saturating_sub(1);
                     }
-                    "w:p" if in_body => {
-                        p_depth = p_depth.saturating_sub(1);
-                        if p_depth == 0 {
-                            cur_top_para_idx = None;
+                    "w:pPrChange" => {
+                        self.ppr_change_depth = self.ppr_change_depth.saturating_sub(1);
+                    }
+                    "w:pPr" if self.in_body && self.ppr_change_depth == 0 => {
+                        self.ppr_depth = self.ppr_depth.saturating_sub(1);
+                    }
+                    "w:p" if self.in_body => {
+                        self.p_depth = self.p_depth.saturating_sub(1);
+                        if self.p_depth == 0 {
+                            self.cur_top_para_idx = None;
                         }
                     }
-                    "w:tbl" if in_body => tbl_depth = tbl_depth.saturating_sub(1),
-                    "w:body" => in_body = false,
+                    "w:tbl" if self.in_body => self.tbl_depth = self.tbl_depth.saturating_sub(1),
+                    "w:body" => self.in_body = false,
                     _ => {}
                 }
             }
@@ -247,7 +253,30 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
         }
     }
 
-    Ok(slots)
+    pub(crate) fn finish(self) -> Vec<SectPrSlot> {
+        self.slots
+    }
+}
+
+pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, ReviewError> {
+    crate::lint::record_doc_xml_scan();
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+    let mut scanner = BodySectionSlotScanner::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        if matches!(ev, Event::Eof) {
+            break;
+        }
+        scanner.on_event(&ev, ev_start, ev_end);
+    }
+
+    Ok(scanner.finish())
 }
 
 fn attr_u32(attrs: &[(String, String)], key: &str) -> Option<u32> {
@@ -3161,10 +3190,10 @@ fn has_inheritable_hf_ref(sec: &SectionContinuityInfo) -> bool {
             .any(|k| *k != HeaderFooterKind::First)
 }
 
-fn collect_section_continuity_with_snippets(
+fn collect_section_continuity_from_slots(
     doc_xml: &str,
+    slots: &[SectPrSlot],
 ) -> Result<Vec<(SectionContinuityInfo, String)>, ReviewError> {
-    let slots = find_body_section_slots(doc_xml)?;
     let mut out = Vec::with_capacity(slots.len());
     let mut prev_effective_fmt = "decimal".to_string();
 
@@ -3272,7 +3301,8 @@ fn collect_section_continuity_with_snippets(
 pub fn inspect_section_continuity(
     doc_xml: &str,
 ) -> Result<Vec<SectionContinuityInfo>, ReviewError> {
-    Ok(collect_section_continuity_with_snippets(doc_xml)?
+    let slots = find_body_section_slots(doc_xml)?;
+    Ok(collect_section_continuity_from_slots(doc_xml, &slots)?
         .into_iter()
         .map(|(info, _)| info)
         .collect())
@@ -3297,7 +3327,15 @@ pub fn inspect_section_continuity(
 pub fn audit_section_page_numbering(
     doc_xml: &str,
 ) -> Result<Vec<PageNumberContinuityIssue>, ReviewError> {
-    let entries = collect_section_continuity_with_snippets(doc_xml)?;
+    let slots = find_body_section_slots(doc_xml)?;
+    audit_section_page_numbering_with_slots(doc_xml, &slots)
+}
+
+pub(crate) fn audit_section_page_numbering_with_slots(
+    doc_xml: &str,
+    slots: &[SectPrSlot],
+) -> Result<Vec<PageNumberContinuityIssue>, ReviewError> {
+    let entries = collect_section_continuity_from_slots(doc_xml, slots)?;
     if entries.len() <= 1 {
         return Ok(Vec::new());
     }

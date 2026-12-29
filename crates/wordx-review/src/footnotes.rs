@@ -9,9 +9,7 @@ use wordx_span::{
 };
 
 use crate::ReviewError;
-use crate::comments::{
-    attr_decoded, insert_before_closing_or_expand, sync_root_xmlns_and_ignorable,
-};
+use crate::comments::{insert_before_closing_or_expand, sync_root_xmlns_and_ignorable};
 use crate::edit::{ParaSelector, resolve_paragraph};
 
 const FOOTNOTES_REL_TYPE: &str =
@@ -248,7 +246,7 @@ pub fn list_notes(
                     let mut id_val: Option<i64> = None;
                     let mut is_separator = false;
                     for attr in e.attributes().flatten() {
-                        let val = crate::sanitize::attr_str(&attr);
+                        let val = wordx_span::decode_attr_lossy(&attr);
                         match attr.key.as_ref() {
                             "w:id" => {
                                 id_val = val.trim().parse::<i64>().ok();
@@ -554,7 +552,7 @@ fn extract_source_notes_for_convert(
                 let mut id_val: Option<i64> = None;
                 let mut is_separator = false;
                 for attr in e.attributes().flatten() {
-                    let val = crate::sanitize::attr_str(&attr);
+                    let val = wordx_span::decode_attr_lossy(&attr);
                     match attr.key.as_ref() {
                         "w:id" => {
                             id_val = val.trim().parse::<i64>().ok();
@@ -746,7 +744,7 @@ fn rewrite_doc_note_refs(
         for attr in e.attributes().flatten() {
             if attr.key.as_ref() != "w:id" {
                 let k = attr.key.as_ref();
-                let v = crate::sanitize::attr_str(&attr);
+                let v = wordx_span::decode_attr_lossy(&attr);
                 extra_attrs.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(&v)));
             }
         }
@@ -1053,7 +1051,7 @@ pub fn ensure_notes_in_content_types(
                 if e.local_name().as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "PartName"
-                            && crate::sanitize::attr_str(&attr) == target_part
+                            && wordx_span::decode_attr_lossy(&attr) == target_part
                         {
                             return Ok((ct_xml.to_string(), false));
                         }
@@ -1090,7 +1088,7 @@ pub fn ensure_notes_in_rels(rels_xml: &str, kind: NoteKind) -> Result<(String, b
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        let owned = crate::sanitize::attr_str(&attr);
+                        let owned = wordx_span::decode_attr_lossy(&attr);
                         let val = owned.as_str();
                         match attr.key.as_ref() {
                             "Id" => {
@@ -1306,7 +1304,7 @@ fn delete_note_body(
 
     let is_separator_note = |e: &quick_xml::events::BytesStart<'_>| -> bool {
         e.attributes().flatten().any(|a| {
-            let val = crate::sanitize::attr_str(&a);
+            let val = wordx_span::decode_attr_lossy(&a);
             match a.key.as_ref() {
                 "w:type" => matches!(
                     val.trim(),
@@ -1602,7 +1600,7 @@ fn delete_note_refs_in_doc(
 }
 
 fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<u64> {
-    attr_decoded(e, key).and_then(|v| {
+    wordx_span::attr_value_lossy(e, key).and_then(|v| {
         v.trim()
             .parse::<i64>()
             .ok()
@@ -1612,7 +1610,7 @@ fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<u64> {
 }
 
 fn attr_matches(e: &quick_xml::events::BytesStart<'_>, key: &str, expected: &str) -> bool {
-    attr_decoded(e, key).is_some_and(|v| v == expected)
+    wordx_span::attr_value_lossy(e, key).is_some_and(|v| v == expected)
 }
 
 #[cfg(test)]

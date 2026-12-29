@@ -1,6 +1,7 @@
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
+use wordx_span::xml_local_name;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -546,8 +547,10 @@ pub fn build_scaffold_bytes_with_core(
 
     let mut buf = Cursor::new(Vec::new());
     {
-        // Scaffold builder assembling a fresh .docx ZIP package in memory.
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "scaffold builder assembling a fresh .docx ZIP package in memory"
+        )]
         let mut writer = ZipWriter::new(&mut buf);
         let zopts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let entries: [(&str, &[u8]); 7] = [
@@ -1075,10 +1078,6 @@ fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgErr
     }
     out.push_str(&doc_xml[body_end..]);
     Ok(out)
-}
-
-fn xml_local_name(qname: &str) -> &str {
-    qname.split_once(':').map_or(qname, |(_, local)| local)
 }
 
 fn xml_tag_prefix(qname: &str) -> Option<&str> {

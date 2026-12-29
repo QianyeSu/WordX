@@ -10,6 +10,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use wordx_span::xml_local_name;
 
 use crate::CiteError;
 use crate::bib_sync::PreviewCiteStyle;
@@ -529,13 +530,6 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
     })
 }
 
-fn local_name(raw: &str) -> &str {
-    match raw.rfind(':') {
-        Some(pos) => &raw[pos + 1..],
-        None => raw,
-    }
-}
-
 pub(crate) fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String {
     if let Some(p) = file_path
         && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
@@ -649,7 +643,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
         match xml_reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                let ln = local_name(e.name().as_ref()).to_string();
+                let ln = xml_local_name(e.name().as_ref()).to_string();
                 if !seen_style_root {
                     if ln != "style" {
                         return Err(CiteError::BibParse(format!(
@@ -658,7 +652,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                     }
                     seen_style_root = true;
                     for a in e.attributes().flatten() {
-                        match local_name(a.key.as_ref()) {
+                        match xml_local_name(a.key.as_ref()) {
                             "default-locale" => {
                                 if let Ok(v) =
                                     a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -696,7 +690,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                             }
                             "category" => {
                                 for a in e.attributes().flatten() {
-                                    match local_name(a.key.as_ref()) {
+                                    match xml_local_name(a.key.as_ref()) {
                                         "citation-format" => {
                                             if let Ok(v) = a.normalized_value(
                                                 quick_xml::XmlVersion::Implicit1_0,
@@ -725,7 +719,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                                 let mut rel_is_parent = false;
                                 let mut href_val: Option<String> = None;
                                 for a in e.attributes().flatten() {
-                                    match local_name(a.key.as_ref()) {
+                                    match xml_local_name(a.key.as_ref()) {
                                         "rel" => {
                                             if let Ok(v) = a.normalized_value(
                                                 quick_xml::XmlVersion::Implicit1_0,
@@ -759,10 +753,10 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
             }
             Ok(Event::Empty(ref e)) => {
                 if in_info && info_depth == 1 {
-                    match local_name(e.name().as_ref()) {
+                    match xml_local_name(e.name().as_ref()) {
                         "category" => {
                             for a in e.attributes().flatten() {
-                                match local_name(a.key.as_ref()) {
+                                match xml_local_name(a.key.as_ref()) {
                                     "citation-format" => {
                                         if let Ok(v) =
                                             a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -791,7 +785,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                             let mut rel_is_parent = false;
                             let mut href_val: Option<String> = None;
                             for a in e.attributes().flatten() {
-                                match local_name(a.key.as_ref()) {
+                                match xml_local_name(a.key.as_ref()) {
                                     "rel" => {
                                         if let Ok(v) =
                                             a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -840,7 +834,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
             }
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
-                let ln = local_name(qname.as_ref());
+                let ln = xml_local_name(qname.as_ref());
                 if in_info {
                     if let Some(ref tag) = active_tag
                         && info_depth == 2
@@ -1394,8 +1388,10 @@ fn write_csl_bytes_atomic(
             f.write_all(bytes)?;
             f.sync_all()?;
         }
-        // Same-directory atomic POSIX rename after temp .csl write + sync_all().
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "same-directory atomic POSIX rename after temp .csl write + sync_all()"
+        )]
         let rename_res = fs::rename(&tmp_path, &dest_path);
         if let Err(err) = rename_res {
             let _ = fs::remove_file(&tmp_path);

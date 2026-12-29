@@ -137,13 +137,6 @@ pub struct MediaAuditReport {
     pub orphaned_media_rels: Vec<(String, String, String)>,
 }
 
-#[inline]
-pub(crate) fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    wordx_span::decode_attr_value(attr)
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| attr.value.to_string())
-}
-
 pub(crate) struct ScannedAttr<'a> {
     pub(crate) name: &'a str,
     pub(crate) ws_start: usize,
@@ -621,7 +614,7 @@ fn is_vanish_tag(local: &str) -> bool {
 fn is_on_off_tag_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == "val" {
-            let val = attr_str(&attr);
+            let val = wordx_span::decode_attr_lossy(&attr);
             return !crate::is_bytes_disabled_on_off(val.as_bytes());
         }
     }
@@ -895,7 +888,12 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), attr_str(&a)))
+                    .map(|a| {
+                        (
+                            a.key.as_ref().to_string(),
+                            wordx_span::decode_attr_lossy(&a),
+                        )
+                    })
                     .collect();
                 if pred(&attrs) {
                     patches.delete(ByteSpan {
@@ -909,7 +907,12 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (a.key.as_ref().to_string(), attr_str(&a)))
+                    .map(|a| {
+                        (
+                            a.key.as_ref().to_string(),
+                            wordx_span::decode_attr_lossy(&a),
+                        )
+                    })
                     .collect();
                 if pred(&attrs) {
                     pending_start = Some(ev_start);
@@ -956,7 +959,7 @@ pub fn find_duplicate_docpr_ids(
                     if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == "id" {
-                                let id = attr_str(&attr).trim().to_string();
+                                let id = wordx_span::decode_attr_lossy(&attr).trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -971,7 +974,7 @@ pub fn find_duplicate_docpr_ids(
                     if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == "id" {
-                                let id = attr_str(&attr).trim().to_string();
+                                let id = wordx_span::decode_attr_lossy(&attr).trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -1066,7 +1069,7 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                 Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == "docPr" => {
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == "id" {
-                            let id = attr_str(&attr).trim().to_string();
+                            let id = wordx_span::decode_attr_lossy(&attr).trim().to_string();
                             if !id.is_empty() {
                                 if let Ok(n) = id.parse::<u32>() {
                                     max_u32_id = max_u32_id.max(n);
@@ -1111,7 +1114,7 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                         e.attributes()
                             .flatten()
                             .find(|a| a.key.local_name().as_ref() == "id")
-                            .map(|a| attr_str(&a).trim().to_string())
+                            .map(|a| wordx_span::decode_attr_lossy(&a).trim().to_string())
                     } else {
                         None
                     }
@@ -1122,7 +1125,7 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                         e.attributes()
                             .flatten()
                             .find(|a| a.key.local_name().as_ref() == "id")
-                            .map(|a| attr_str(&a).trim().to_string())
+                            .map(|a| wordx_span::decode_attr_lossy(&a).trim().to_string())
                     } else {
                         None
                     }
@@ -1290,7 +1293,7 @@ pub fn collect_part_rel_ids(xml: &str) -> Result<BTreeSet<String>, ReviewError> 
                 for attr in e.attributes().flatten() {
                     let key = attr.key.as_ref();
                     if key.starts_with("r:") || key == "o:relid" {
-                        let decoded = attr_str(&attr);
+                        let decoded = wordx_span::decode_attr_lossy(&attr);
                         let trimmed = decoded.trim();
                         if !trimmed.is_empty() {
                             ids.insert(trimmed.to_string());
@@ -1399,14 +1402,16 @@ fn audit_media_references_with_rids(
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             "Id" => {
-                                id = Some(attr_str(&attr).trim().to_string());
+                                id = Some(wordx_span::decode_attr_lossy(&attr).trim().to_string());
                             }
                             "Target" => {
-                                target = Some(attr_str(&attr).trim().to_string());
+                                target =
+                                    Some(wordx_span::decode_attr_lossy(&attr).trim().to_string());
                             }
                             "TargetMode" => {
-                                is_external =
-                                    attr_str(&attr).trim().eq_ignore_ascii_case("External");
+                                is_external = wordx_span::decode_attr_lossy(&attr)
+                                    .trim()
+                                    .eq_ignore_ascii_case("External");
                             }
                             _ => {}
                         }
@@ -1659,11 +1664,13 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     let mut is_external = false;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            "Id" => id = attr_str(&attr).trim().to_string(),
-            "Type" => rel_type = attr_str(&attr).trim().to_string(),
-            "Target" => target = attr_str(&attr).trim().to_string(),
+            "Id" => id = wordx_span::decode_attr_lossy(&attr).trim().to_string(),
+            "Type" => rel_type = wordx_span::decode_attr_lossy(&attr).trim().to_string(),
+            "Target" => target = wordx_span::decode_attr_lossy(&attr).trim().to_string(),
             "TargetMode" => {
-                is_external = attr_str(&attr).trim().eq_ignore_ascii_case("External");
+                is_external = wordx_span::decode_attr_lossy(&attr)
+                    .trim()
+                    .eq_ignore_ascii_case("External");
             }
             _ => {}
         }
@@ -1833,7 +1840,7 @@ pub fn audit_package_security(
                     if norm == "[Content_Types].xml" {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == "ContentType" {
-                                let ct = attr_str(&attr);
+                                let ct = wordx_span::decode_attr_lossy(&attr);
                                 let lower = ct.to_ascii_lowercase();
                                 if lower.contains("vbaproject")
                                     || lower.contains("activex")
@@ -1852,7 +1859,8 @@ pub fn audit_package_security(
                         }
                     } else if norm == "word/settings.xml" && lname.as_ref() == "attachedTemplate" {
                         let r_id = e.attributes().flatten().find_map(|a| {
-                            (a.key.as_ref() == "r:id").then(|| attr_str(&a).trim().to_string())
+                            (a.key.as_ref() == "r:id")
+                                .then(|| wordx_span::decode_attr_lossy(&a).trim().to_string())
                         });
                         if let Some(ref id) = r_id {
                             saw_settings_template_rids.insert(id.clone());
@@ -1874,7 +1882,7 @@ pub fn audit_package_security(
                             if !is_rlink && !matches!(key, "r:embed" | "r:id" | "o:relid") {
                                 continue;
                             }
-                            let decoded = attr_str(&attr);
+                            let decoded = wordx_span::decode_attr_lossy(&attr);
                             let val = decoded.trim();
                             if val.is_empty() {
                                 continue;
@@ -2354,7 +2362,8 @@ pub fn strip_security_refs_in_xml(
                 if lname.as_ref() == "hyperlink" {
                     let unwrap = e.attributes().flatten().any(|a| {
                         a.key.as_ref() == "r:id"
-                            && dangerous_hyperlink_rids.contains(attr_str(&a).trim())
+                            && dangerous_hyperlink_rids
+                                .contains(wordx_span::decode_attr_lossy(&a).trim())
                     });
                     if unwrap {
                         patches.delete(ByteSpan {
@@ -2371,7 +2380,8 @@ pub fn strip_security_refs_in_xml(
                 {
                     let matches_hlink = e.attributes().flatten().any(|a| {
                         a.key.as_ref() == "r:id"
-                            && dangerous_hyperlink_rids.contains(attr_str(&a).trim())
+                            && dangerous_hyperlink_rids
+                                .contains(wordx_span::decode_attr_lossy(&a).trim())
                     });
                     if matches_hlink {
                         if is_start {
@@ -2386,7 +2396,8 @@ pub fn strip_security_refs_in_xml(
                     }
                 } else if lname.as_ref() == "control" && !control_rids.is_empty() {
                     let matches_control = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == "r:id" && control_rids.contains(attr_str(&a).trim())
+                        a.key.as_ref() == "r:id"
+                            && control_rids.contains(wordx_span::decode_attr_lossy(&a).trim())
                     });
                     if matches_control {
                         if is_start {
@@ -2403,7 +2414,12 @@ pub fn strip_security_refs_in_xml(
                     let decoded_attrs: Vec<(String, String)> = e
                         .attributes()
                         .flatten()
-                        .map(|a| (a.key.as_ref().to_string(), attr_str(&a)))
+                        .map(|a| {
+                            (
+                                a.key.as_ref().to_string(),
+                                wordx_span::decode_attr_lossy(&a),
+                            )
+                        })
                         .collect();
                     let tag = &xml[ev_start..ev_end];
                     for attr in scan_tag_attributes(tag) {
@@ -2498,7 +2514,7 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == "ContentType")
-                    .map(|a| attr_str(&a))
+                    .map(|a| wordx_span::decode_attr_lossy(&a))
                 else {
                     continue;
                 };

@@ -68,20 +68,16 @@ pub use edit_split::{SplitParaOptions, SplitParaReport, edit_split_paragraph};
 pub use figure::{
     ExtentSpan, FigureAuditEntry, FigureAuditExtendedOptions, FigureAuditIssue, FigureAuditOptions,
     FigureAuditReport, FigureCaptionOptions, FigureEntry, FigureHAlign, FigureInsertOptions,
-    FigureOverflowFixItem, FigureOverflowFixReport, FigurePropsReport, FigurePropsSpec,
-    FigurePropsUpdate, FigureSelector, FigureSourceStatus, FigureWrapMode, ImageDimensionsMeta,
-    ImageFormat, ImageInfo, PartFigureAuditEntry, PartFigureAuditReport, PartFigureEntry,
-    RenumberChange, RenumberReport, RenumberRule, SourceMediaCandidate, append_image_relationship,
-    audit_figures_in_parts, audit_figures_with_opts, audit_figures_with_sources, build_drawing_xml,
-    build_inline_drawing_xml, build_svg_drawing_xml, build_svg_drawing_xml_with_wrap,
-    compute_target_emu, compute_target_emu_with_max_width, deduplicate_drawing_name,
+    FigureOverflowFixItem, FigureOverflowFixReport, FigurePropsReport, FigurePropsUpdate,
+    FigureSelector, FigureSourceStatus, FigureWrapMode, ImageDimensionsMeta, ImageFormat,
+    ImageInfo, RenumberChange, RenumberReport, RenumberRule, SourceMediaCandidate,
+    append_image_relationship, audit_figures_with_opts, build_drawing_xml,
+    build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, deduplicate_drawing_name,
     ensure_image_content_type, ensure_svg_content_type, fix_figure_margin_overflows,
-    insert_figure_paragraph, insert_figure_paragraph_with_opts, inspect_image_dimensions,
-    list_figures, list_figures_across_parts, list_figures_in_parts, next_doc_pr_id,
-    next_doc_pr_id_across_parts, next_drawing_ids_across_parts, next_media_paths, parse_image_rels,
-    patch_drawing_dimensions, patch_figure_properties, patch_figure_props, read_image_info,
-    renumber_figures, replace_figure_media_in_drawing, resolve_part_image_rels,
-    section_textwidth_emu,
+    insert_figure_paragraph_with_opts, inspect_image_dimensions, list_figures, next_doc_pr_id,
+    next_doc_pr_id_across_parts, next_drawing_ids_across_parts, next_media_paths,
+    patch_drawing_dimensions, patch_figure_properties, read_image_info, renumber_figures,
+    replace_figure_media_in_drawing, resolve_part_image_rels, section_textwidth_emu,
 };
 pub use footnotes::{
     AddNoteResult, ConvertNotesResult, ConvertedNoteMapping, NoteItem, NoteKind, add_note,
@@ -117,10 +113,11 @@ pub use layout::{
     unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 pub use lint::{
-    FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
-    detect_mojibake_font, lint_document, lint_document_with_styles, lint_font_table_parts,
+    FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, LintXmlScan, StylesLintCache,
+    audit_document_fonts, detect_mojibake_font, lint_document, lint_document_with_scan,
+    lint_document_with_styles, lint_font_table_parts, lint_font_table_parts_with_scan,
     lint_mojibake_font_table_xml, lint_mojibake_rfonts_in_xml, lint_submission_package_parts,
-    lint_word_windows_refusal_from_scans,
+    lint_word_windows_refusal_from_scans, lint_word_windows_refusal_parts_with_scan,
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,

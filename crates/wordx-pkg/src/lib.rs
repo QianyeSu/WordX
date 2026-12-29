@@ -2038,8 +2038,10 @@ impl DocxPackage {
         };
         let mut out = Cursor::new(Vec::with_capacity(cap + 4096));
         let (raw_copied, rewritten) = {
-            // Core in-memory ZIP serializer preserving untouched media entries via raw_copy_file.
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "core in-memory ZIP serializer preserving untouched media entries via raw_copy_file"
+            )]
             let mut writer = ZipWriter::new(&mut out);
             let counts = self.write_to_zip(&mut writer)?;
             writer.finish()?;
@@ -2180,8 +2182,10 @@ impl DocxPackage {
                 .open(&tmp_path)?;
             let hashing_writer = atomic::HashingWriter::new(tmp_file);
             let buf_writer = BufWriter::with_capacity(64 * 1024, hashing_writer);
-            // Core streaming atomic ZIP writer targeting same-directory temp file before rename.
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "core streaming atomic ZIP writer targeting same-directory temp file before rename"
+            )]
             let mut zip_writer = ZipWriter::new(buf_writer);
             let (raw_copied_entries, rewritten_entries) = self.write_to_zip(&mut zip_writer)?;
             // Explicitly release the retained read handle before atomic replacement on all platforms
@@ -2285,8 +2289,10 @@ mod tests {
     fn build_sample_docx_bytes(extra_entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
         {
-            // Test fixture builder constructing synthetic .docx ZIP bytes in memory.
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture builder constructing synthetic .docx ZIP bytes in memory"
+            )]
             let mut w = ZipWriter::new(&mut buf);
             let deflated =
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);

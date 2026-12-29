@@ -6,6 +6,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use wordx_span::xml_local_name;
 
 use crate::CiteError;
 use crate::bib_sync::{PreviewCiteStyle, strip_csl_inline_html};
@@ -436,13 +437,6 @@ pub struct CslRenderedDocument {
 // CSL Parser Implementation
 // ---------------------------------------------------------------------------
 
-fn local_name(raw: &str) -> &str {
-    match raw.rfind(':') {
-        Some(pos) => &raw[pos + 1..],
-        None => raw,
-    }
-}
-
 fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> Option<String> {
     a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
         .ok()
@@ -566,7 +560,7 @@ fn read_text_element(reader: &mut Reader<&[u8]>, end_tag: &str) -> Result<String
             Ok(Event::CData(e)) => text.push_str(e.as_ref()),
             Ok(Event::End(e)) => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 && local_name(e.name().as_ref()) == end_tag {
+                if depth == 0 && xml_local_name(e.name().as_ref()) == end_tag {
                     break;
                 }
             }
@@ -598,7 +592,7 @@ fn skip_element(reader: &mut Reader<&[u8]>) -> Result<(), CiteError> {
 fn parse_date_part(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> CslDatePart {
     let mut dp = CslDatePart::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(val) = attr_str(&a) else {
             continue;
         };
@@ -624,7 +618,7 @@ fn parse_locale_section(
 ) -> Result<CslLocaleDef, CiteError> {
     let mut def = CslLocaleDef::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         if key == "lang" {
             def.lang = attr_str(&a).filter(|s| !s.trim().is_empty());
         }
@@ -633,13 +627,13 @@ fn parse_locale_section(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "locale" => break,
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "locale" => break,
             Ok(Event::Empty(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "style-options" => {
                         for a in ev.attributes().flatten() {
-                            let k = local_name(a.key.as_ref());
+                            let k = xml_local_name(a.key.as_ref());
                             if let Some(v) = attr_str(&a) {
                                 match k {
                                     "punctuation-in-quote" => {
@@ -664,11 +658,11 @@ fn parse_locale_section(
                 }
             }
             Ok(Event::Start(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "style-options" => {
                         for a in ev.attributes().flatten() {
-                            let k = local_name(a.key.as_ref());
+                            let k = xml_local_name(a.key.as_ref());
                             if let Some(v) = attr_str(&a) {
                                 match k {
                                     "punctuation-in-quote" => {
@@ -707,7 +701,7 @@ fn parse_term_attrs(ev: &BytesStart<'_>) -> (String, String) {
     let mut name = String::new();
     let mut form = "long".to_string();
     for a in ev.attributes().flatten() {
-        let k = local_name(a.key.as_ref());
+        let k = xml_local_name(a.key.as_ref());
         if let Some(v) = attr_str(&a) {
             match k {
                 "name" => name = v,
@@ -727,14 +721,14 @@ fn parse_terms_block(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "terms" => break,
-            Ok(Event::Empty(ev)) if local_name(ev.name().as_ref()) == "term" => {
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "terms" => break,
+            Ok(Event::Empty(ev)) if xml_local_name(ev.name().as_ref()) == "term" => {
                 let (name, form) = parse_term_attrs(&ev);
                 if !name.is_empty() {
                     def.terms.insert((name, form), CslTermEntry::same(""));
                 }
             }
-            Ok(Event::Start(ev)) if local_name(ev.name().as_ref()) == "term" => {
+            Ok(Event::Start(ev)) if xml_local_name(ev.name().as_ref()) == "term" => {
                 let (name, form) = parse_term_attrs(&ev);
                 let mut single = None;
                 let mut multiple = None;
@@ -742,9 +736,11 @@ fn parse_terms_block(
                 loop {
                     match reader.read_event() {
                         Ok(Event::Eof) => break,
-                        Ok(Event::End(end)) if local_name(end.name().as_ref()) == "term" => break,
+                        Ok(Event::End(end)) if xml_local_name(end.name().as_ref()) == "term" => {
+                            break;
+                        }
                         Ok(Event::Start(sub)) => {
-                            let st = local_name(sub.name().as_ref()).to_string();
+                            let st = xml_local_name(sub.name().as_ref()).to_string();
                             match st.as_str() {
                                 "single" => single = Some(read_text_element(reader, "single")?),
                                 "multiple" => {
@@ -755,7 +751,7 @@ fn parse_terms_block(
                         }
                         Ok(Event::Empty(sub)) => {
                             let sub_name = sub.name();
-                            let st = local_name(sub_name.as_ref());
+                            let st = xml_local_name(sub_name.as_ref());
                             if st == "single" {
                                 single = Some(String::new());
                             } else if st == "multiple" {
@@ -789,7 +785,7 @@ fn parse_terms_block(
                 }
             }
             Ok(Event::Start(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 warnings.push(format!("ignored <terms> child <{tag}>"));
                 skip_element(reader)?;
             }
@@ -807,7 +803,7 @@ fn parse_locale_date(
 ) -> Result<CslLocaleDateDef, CiteError> {
     let mut def = CslLocaleDateDef::default();
     for a in e.attributes().flatten() {
-        let k = local_name(a.key.as_ref());
+        let k = xml_local_name(a.key.as_ref());
         if let Some(v) = attr_str(&a) {
             match k {
                 "form" => def.form = v,
@@ -819,11 +815,11 @@ fn parse_locale_date(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "date" => break,
-            Ok(Event::Empty(ev)) if local_name(ev.name().as_ref()) == "date-part" => {
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "date" => break,
+            Ok(Event::Empty(ev)) if xml_local_name(ev.name().as_ref()) == "date-part" => {
                 def.parts.push(parse_date_part(&ev, warnings));
             }
-            Ok(Event::Start(ev)) if local_name(ev.name().as_ref()) == "date-part" => {
+            Ok(Event::Start(ev)) if xml_local_name(ev.name().as_ref()) == "date-part" => {
                 def.parts.push(parse_date_part(&ev, warnings));
                 skip_element(reader)?;
             }
@@ -843,7 +839,7 @@ fn parse_sort_block(
     let parse_key = |ev: &BytesStart<'_>, warnings: &mut Vec<String>| -> CslSortKey {
         let mut sk = CslSortKey::default();
         for a in ev.attributes().flatten() {
-            let k = local_name(a.key.as_ref()).to_string();
+            let k = xml_local_name(a.key.as_ref()).to_string();
             let Some(v) = attr_str(&a) else {
                 continue;
             };
@@ -862,11 +858,11 @@ fn parse_sort_block(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "sort" => break,
-            Ok(Event::Empty(ev)) if local_name(ev.name().as_ref()) == "key" => {
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "sort" => break,
+            Ok(Event::Empty(ev)) if xml_local_name(ev.name().as_ref()) == "key" => {
                 keys.push(parse_key(&ev, warnings));
             }
-            Ok(Event::Start(ev)) if local_name(ev.name().as_ref()) == "key" => {
+            Ok(Event::Start(ev)) if xml_local_name(ev.name().as_ref()) == "key" => {
                 keys.push(parse_key(&ev, warnings));
                 skip_element(reader)?;
             }
@@ -891,7 +887,7 @@ fn parse_text_node(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> Option<Csl
     let mut formatting = CslFormatting::default();
 
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -939,7 +935,7 @@ fn parse_text_node(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> Option<Csl
 fn parse_label_node(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> CslLabel {
     let mut lbl = CslLabel::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -964,7 +960,7 @@ fn parse_number_node(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> CslNumbe
         ..Default::default()
     };
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -984,7 +980,7 @@ fn parse_number_node(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> CslNumbe
 fn parse_name_attrs(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> CslName {
     let mut name = CslName::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1023,7 +1019,7 @@ fn parse_name_element(
             formatting: CslFormatting::default(),
         };
         for a in ev.attributes().flatten() {
-            let k = local_name(a.key.as_ref()).to_string();
+            let k = xml_local_name(a.key.as_ref()).to_string();
             let Some(v) = attr_str(&a) else {
                 continue;
             };
@@ -1042,11 +1038,11 @@ fn parse_name_element(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "name" => break,
-            Ok(Event::Empty(ev)) if local_name(ev.name().as_ref()) == "name-part" => {
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "name" => break,
+            Ok(Event::Empty(ev)) if xml_local_name(ev.name().as_ref()) == "name-part" => {
                 name.name_parts.push(parse_part(&ev, warnings));
             }
-            Ok(Event::Start(ev)) if local_name(ev.name().as_ref()) == "name-part" => {
+            Ok(Event::Start(ev)) if xml_local_name(ev.name().as_ref()) == "name-part" => {
                 name.name_parts.push(parse_part(&ev, warnings));
                 skip_element(reader)?;
             }
@@ -1061,7 +1057,7 @@ fn parse_name_element(
 fn parse_et_al(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> CslEtAl {
     let mut ea = CslEtAl::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1085,7 +1081,7 @@ fn parse_names_element(
 ) -> Result<CslNames, CiteError> {
     let mut names = CslNames::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1105,9 +1101,9 @@ fn parse_names_element(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "names" => break,
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "names" => break,
             Ok(Event::Empty(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "name" => {
                         names
@@ -1127,7 +1123,7 @@ fn parse_names_element(
                 }
             }
             Ok(Event::Start(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "name" => {
                         names
@@ -1172,7 +1168,7 @@ fn parse_date_element(
 ) -> Result<CslDate, CiteError> {
     let mut date = CslDate::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1193,11 +1189,11 @@ fn parse_date_element(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "date" => break,
-            Ok(Event::Empty(ev)) if local_name(ev.name().as_ref()) == "date-part" => {
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "date" => break,
+            Ok(Event::Empty(ev)) if xml_local_name(ev.name().as_ref()) == "date-part" => {
                 date.parts.push(parse_date_part(&ev, warnings));
             }
-            Ok(Event::Start(ev)) if local_name(ev.name().as_ref()) == "date-part" => {
+            Ok(Event::Start(ev)) if xml_local_name(ev.name().as_ref()) == "date-part" => {
                 date.parts.push(parse_date_part(&ev, warnings));
                 skip_element(reader)?;
             }
@@ -1218,7 +1214,7 @@ fn parse_condition(e: &BytesStart<'_>, warnings: &mut Vec<String>) -> CslConditi
             .collect()
     };
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1251,9 +1247,9 @@ fn parse_choose_element(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "choose" => break,
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "choose" => break,
             Ok(Event::Empty(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "if" | "else-if" => branches.push(CslChooseBranch {
                         condition: Some(parse_condition(&ev, warnings)),
@@ -1267,7 +1263,7 @@ fn parse_choose_element(
                 }
             }
             Ok(Event::Start(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "if" | "else-if" => {
                         let cond = parse_condition(&ev, warnings);
@@ -1306,9 +1302,9 @@ fn parse_nodes(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == end_tag => break,
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == end_tag => break,
             Ok(Event::Empty(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "text" => {
                         if let Some(t) = parse_text_node(&ev, warnings) {
@@ -1328,7 +1324,7 @@ fn parse_nodes(
                 }
             }
             Ok(Event::Start(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "text" => {
                         if let Some(t) = parse_text_node(&ev, warnings) {
@@ -1347,7 +1343,7 @@ fn parse_nodes(
                     "group" => {
                         let mut fmt = CslFormatting::default();
                         for a in ev.attributes().flatten() {
-                            let k = local_name(a.key.as_ref()).to_string();
+                            let k = xml_local_name(a.key.as_ref()).to_string();
                             if let Some(v) = attr_str(&a)
                                 && !try_parse_formatting_attr(&k, v, &mut fmt)
                             {
@@ -1391,7 +1387,7 @@ fn parse_layout_element(
 ) -> Result<CslLayout, CiteError> {
     let mut layout = CslLayout::default();
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1421,7 +1417,7 @@ fn parse_citation_section(
         ..Default::default()
     };
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1456,9 +1452,9 @@ fn parse_citation_section(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "citation" => break,
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "citation" => break,
             Ok(Event::Empty(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "layout" => sec
                         .layouts
@@ -1468,7 +1464,7 @@ fn parse_citation_section(
                 }
             }
             Ok(Event::Start(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "sort" => sec.sort_keys = parse_sort_block(reader, warnings)?,
                     "layout" => sec
@@ -1498,7 +1494,7 @@ fn parse_bibliography_section(
         ..Default::default()
     };
     for a in e.attributes().flatten() {
-        let key = local_name(a.key.as_ref()).to_string();
+        let key = xml_local_name(a.key.as_ref()).to_string();
         let Some(v) = attr_str(&a) else {
             continue;
         };
@@ -1521,9 +1517,9 @@ fn parse_bibliography_section(
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
-            Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "bibliography" => break,
+            Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "bibliography" => break,
             Ok(Event::Empty(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "layout" => sec
                         .layouts
@@ -1533,7 +1529,7 @@ fn parse_bibliography_section(
                 }
             }
             Ok(Event::Start(ev)) => {
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 match tag.as_str() {
                     "sort" => sec.sort_keys = parse_sort_block(reader, warnings)?,
                     "layout" => sec
@@ -1728,22 +1724,6 @@ impl CompiledCslStyle {
         )
     }
 
-    /// Parses a CSL 1.0.2 XML string and resolves `<link rel="independent-parent"/>` if `styles_dir` is given.
-    pub fn from_str_with_dir(xml: &str, styles_dir: Option<&Path>) -> Result<Self, CiteError> {
-        let parsed = Self::parse_xml_with_path(xml, None)?;
-        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, styles_dir.is_none())
-    }
-
-    /// Parses a CSL 1.0.2 XML string inside a sandbox, disabling ambient host Zotero
-    /// `styles_dir` fallback even when `styles_dir` is `None`.
-    pub fn from_str_with_dir_sandboxed(
-        xml: &str,
-        styles_dir: Option<&Path>,
-    ) -> Result<Self, CiteError> {
-        let parsed = Self::parse_xml_with_path(xml, None)?;
-        Self::resolve_dependent_parent(parsed, styles_dir, None, 0, false)
-    }
-
     fn parse_xml_with_path(xml: &str, file_path: Option<&Path>) -> Result<Self, CiteError> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
@@ -1769,7 +1749,7 @@ impl CompiledCslStyle {
             match reader.read_event() {
                 Ok(Event::Eof) => break,
                 Ok(Event::Start(ev)) => {
-                    let tag = local_name(ev.name().as_ref()).to_string();
+                    let tag = xml_local_name(ev.name().as_ref()).to_string();
                     if !seen_style {
                         if tag != "style" {
                             return Err(CiteError::BibParse(format!(
@@ -1778,7 +1758,7 @@ impl CompiledCslStyle {
                         }
                         seen_style = true;
                         for a in ev.attributes().flatten() {
-                            let key = local_name(a.key.as_ref()).to_string();
+                            let key = xml_local_name(a.key.as_ref()).to_string();
                             let Some(v) = attr_str(&a) else {
                                 continue;
                             };
@@ -1845,7 +1825,7 @@ impl CompiledCslStyle {
                         "macro" => {
                             let mut name = String::new();
                             for a in ev.attributes().flatten() {
-                                if local_name(a.key.as_ref()) == "name"
+                                if xml_local_name(a.key.as_ref()) == "name"
                                     && let Some(v) = attr_str(&a)
                                 {
                                     name = v;
@@ -1875,7 +1855,7 @@ impl CompiledCslStyle {
                     }
                 }
                 Ok(Event::Empty(ev)) if seen_style => {
-                    let tag = local_name(ev.name().as_ref()).to_string();
+                    let tag = xml_local_name(ev.name().as_ref()).to_string();
                     match tag.as_str() {
                         "citation" => {
                             citation =
@@ -1893,7 +1873,7 @@ impl CompiledCslStyle {
                         _ => warnings.push(format!("ignored empty <style> child <{tag}>")),
                     }
                 }
-                Ok(Event::End(ev)) if local_name(ev.name().as_ref()) == "style" => break,
+                Ok(Event::End(ev)) if xml_local_name(ev.name().as_ref()) == "style" => break,
                 Err(err) => {
                     return Err(CiteError::BibParse(format!("malformed CSL XML: {err}")));
                 }
@@ -1982,7 +1962,7 @@ fn parse_info_section(
             Ok(Event::Eof) => break,
             Ok(Event::Start(ev)) => {
                 depth += 1;
-                let tag = local_name(ev.name().as_ref()).to_string();
+                let tag = xml_local_name(ev.name().as_ref()).to_string();
                 if depth == 2 {
                     match tag.as_str() {
                         "id" | "title" => {
@@ -1991,7 +1971,7 @@ fn parse_info_section(
                         }
                         "category" => {
                             for a in ev.attributes().flatten() {
-                                if local_name(a.key.as_ref()) == "citation-format"
+                                if xml_local_name(a.key.as_ref()) == "citation-format"
                                     && let Some(v) = attr_str(&a)
                                     && !v.trim().is_empty()
                                 {
@@ -2006,10 +1986,10 @@ fn parse_info_section(
             }
             Ok(Event::Empty(ev)) if depth == 1 => {
                 let ev_name = ev.name();
-                let tag = local_name(ev_name.as_ref());
+                let tag = xml_local_name(ev_name.as_ref());
                 if tag == "category" {
                     for a in ev.attributes().flatten() {
-                        if local_name(a.key.as_ref()) == "citation-format"
+                        if xml_local_name(a.key.as_ref()) == "citation-format"
                             && let Some(v) = attr_str(&a)
                             && !v.trim().is_empty()
                         {
@@ -2028,7 +2008,7 @@ fn parse_info_section(
             }
             Ok(Event::End(ev)) => {
                 let ev_name = ev.name();
-                let tag = local_name(ev_name.as_ref());
+                let tag = xml_local_name(ev_name.as_ref());
                 if depth == 2
                     && let Some(ref active) = active_tag
                     && active == tag
@@ -2058,7 +2038,7 @@ fn extract_parent_link(ev: &BytesStart<'_>, independent_parent: &mut Option<Stri
     let mut is_parent = false;
     let mut href = None;
     for a in ev.attributes().flatten() {
-        let k = local_name(a.key.as_ref());
+        let k = xml_local_name(a.key.as_ref());
         if let Some(v) = attr_str(&a) {
             if k == "rel" && v.trim().eq_ignore_ascii_case("independent-parent") {
                 is_parent = true;

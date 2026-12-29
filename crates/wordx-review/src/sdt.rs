@@ -759,10 +759,10 @@ fn apply_sdt_pr_element(
 ) {
     let lname = e.local_name();
     match lname.as_ref() {
-        "id" => *id = attr_val(e, "w:val"),
-        "tag" => *tag = attr_val(e, "w:val"),
-        "alias" => *alias = attr_val(e, "w:val"),
-        "lock" => *lock = attr_val(e, "w:val"),
+        "id" => *id = wordx_span::attr_value_lossy(e, "w:val"),
+        "tag" => *tag = wordx_span::attr_value_lossy(e, "w:val"),
+        "alias" => *alias = wordx_span::attr_value_lossy(e, "w:val"),
+        "lock" => *lock = wordx_span::attr_value_lossy(e, "w:val"),
         "dataBinding" => *has_data_binding = true,
         "checkbox" => *explicit_kind = Some(SdtKind::Checkbox),
         "citation" | "bibliography" => *explicit_kind = Some(SdtKind::Citation),
@@ -772,19 +772,6 @@ fn apply_sdt_pr_element(
         "richText" if explicit_kind.is_none() => *explicit_kind = Some(SdtKind::RichText),
         _ => {}
     }
-}
-
-fn attr_val(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == key {
-            return Some(
-                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| attr.value.to_string()),
-            );
-        }
-    }
-    None
 }
 
 fn make_preview(text: &str, max_chars: usize) -> String {
