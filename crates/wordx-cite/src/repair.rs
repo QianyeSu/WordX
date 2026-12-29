@@ -111,7 +111,7 @@ pub struct ModifiedLockCitation {
     pub cached_text: Option<String>,
 }
 
-/// Summary returned by `unwrap_zotero_track_hazards` and `unwrap_zotero_track_hazards_in_parts`.
+/// Summary of track-changes hazard unwrapping on an XML part.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UnwrapTrackHazardsReport {
     pub modified: bool,
@@ -119,14 +119,6 @@ pub struct UnwrapTrackHazardsReport {
     pub unwrapped: Vec<UnwrappedTrackHazard>,
     pub unrecoverable: Vec<UnrecoverableTrackHazard>,
     pub warnings: Vec<String>,
-}
-
-/// Output returned by `unwrap_zotero_track_hazards` on a single XML part.
-#[derive(Debug, Clone)]
-pub struct UnwrapTrackHazardsResult {
-    pub modified: bool,
-    pub updated_doc_xml: String,
-    pub report: UnwrapTrackHazardsReport,
 }
 
 /// Summary of `ZOTERO_PREF_*` chunk and `hasBibliography` repairs in `docProps/custom.xml`.
@@ -139,7 +131,7 @@ pub struct RepairedZoteroPrefs {
     pub has_bibliography_updated: Option<(bool, bool)>,
 }
 
-/// Complete report returned by `repair_citations_in_parts`.
+/// Complete report returned by `repair_citations_in_parts_with_options`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CiteRepairReport {
     pub parts_scanned: Vec<String>,
@@ -190,16 +182,9 @@ struct ParsedZoteroField {
 
 /// Surgically repairs corrupted Zotero RTF JSON escapes, colliding `citationID`s,
 /// empty/desynced display runs, and malformed/unindexed/oversized `ZOTERO_PREF_*`
-/// chunks + `hasBibliography` without re-serializing already valid citations.
-pub fn repair_citations_in_parts(
-    parts: &[(&str, &str)],
-    custom_xml: Option<&str>,
-) -> Result<CiteRepairResult, CiteError> {
-    repair_citations_in_parts_with_options(parts, custom_xml, RepairOptions::default())
-}
-
-/// Same as `repair_citations_in_parts`, with explicit `RepairOptions` (such as
-/// `unwrap_track_hazards` to lift intact Zotero fields out of `<w:ins>`).
+/// chunks + `hasBibliography` without re-serializing already valid citations, with
+/// explicit `RepairOptions` (such as `unwrap_track_hazards` to lift intact Zotero
+/// fields out of `<w:ins>`).
 pub fn repair_citations_in_parts_with_options(
     parts: &[(&str, &str)],
     custom_xml: Option<&str>,
@@ -1654,43 +1639,6 @@ fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) 
     find_unbalanced_endnote_run_end(xml, from, para_end, "w:t")
 }
 
-/// Safely lifts intact `ADDIN ZOTERO_ITEM` / `ADDIN ZOTERO_BIBL` fields out of
-/// `<w:ins ...>...</w:ins>` Track Changes markup via `PatchSet` while leaving
-/// CSL JSON payloads 100% byte-identical and reporting `<w:del>` hazards without
-/// silently deleting user text. Zero-touch (`modified == false`) when no wrappable
-/// hazards exist.
-pub fn unwrap_zotero_track_hazards(doc_xml: &str) -> Result<UnwrapTrackHazardsResult, CiteError> {
-    let (updated_opt, report) = unwrap_zotero_track_hazards_in_part("word/document.xml", doc_xml)?;
-    let modified = report.modified;
-    let updated_doc_xml = updated_opt.unwrap_or_else(|| doc_xml.to_string());
-    Ok(UnwrapTrackHazardsResult {
-        modified,
-        updated_doc_xml,
-        report,
-    })
-}
-
-/// Multi-part variant of `unwrap_zotero_track_hazards` across `word/document.xml`,
-/// `footnotes.xml`, `endnotes.xml`, etc. Returns only modified parts in the output Vec.
-pub fn unwrap_zotero_track_hazards_in_parts(
-    parts: &[(&str, &str)],
-) -> Result<(Vec<(String, String)>, UnwrapTrackHazardsReport), CiteError> {
-    let mut agg = UnwrapTrackHazardsReport::default();
-    let mut updated_parts = Vec::new();
-    for &(part_name, xml) in parts {
-        let (updated_opt, part_rep) = unwrap_zotero_track_hazards_in_part(part_name, xml)?;
-        agg.unwrapped.extend(part_rep.unwrapped);
-        agg.unrecoverable.extend(part_rep.unrecoverable);
-        agg.warnings.extend(part_rep.warnings);
-        if let Some(updated) = updated_opt {
-            agg.modified = true;
-            agg.parts_modified.push(part_name.to_string());
-            updated_parts.push((part_name.to_string(), updated));
-        }
-    }
-    Ok((updated_parts, agg))
-}
-
 #[derive(Debug, Clone)]
 struct RevisionElemSpan {
     is_del: bool,
@@ -2357,7 +2305,12 @@ mod tests {
         let idx_before = DocumentIndex::parse(&doc).unwrap();
         assert!(!validate_citations(&doc, &idx_before).is_ok());
 
-        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        let res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions::default(),
+        )
+        .unwrap();
         assert_eq!(res.report.rtf_escapes_repaired.len(), 1);
         assert_eq!(res.report.rtf_escapes_repaired[0].fixed_sequences, 2);
         assert!(res.report.citation_ids_reassigned.is_empty());
@@ -2405,12 +2358,13 @@ mod tests {
             escape_xml_text(&long_pref)
         );
 
-        let res = repair_citations_in_parts(
+        let res = repair_citations_in_parts_with_options(
             &[
                 ("word/document.xml", &doc),
                 ("word/footnotes.xml", &footnotes),
             ],
             Some(&broken_custom),
+            RepairOptions::default(),
         )
         .unwrap();
 
@@ -2468,7 +2422,12 @@ mod tests {
             b64 = b64_payload
         );
 
-        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], None).unwrap();
+        let res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            None,
+            RepairOptions::default(),
+        )
+        .unwrap();
         assert_eq!(res.report.endnote_fields_repaired.len(), 2);
         assert_eq!(
             res.report.endnote_fields_repaired[0].kind,
@@ -2519,26 +2478,28 @@ mod tests {
             bib = bib,
         ));
 
-        let res = unwrap_zotero_track_hazards(&doc).unwrap();
-        assert!(res.modified);
-        assert_eq!(res.report.unwrapped.len(), 2);
-        assert!(res.report.unrecoverable.is_empty());
+        let (updated_opt, report) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &doc).unwrap();
+        assert!(report.modified);
+        let updated_doc_xml = updated_opt.unwrap();
+        assert_eq!(report.unwrapped.len(), 2);
+        assert!(report.unrecoverable.is_empty());
 
         // CSL JSON and exact field XML bytes must be preserved 100% verbatim
-        assert!(res.updated_doc_xml.contains(&f1));
-        assert!(res.updated_doc_xml.contains(&bib));
+        assert!(updated_doc_xml.contains(&f1));
+        assert!(updated_doc_xml.contains(&bib));
         // User's tracked prose must still remain inside <w:ins>
-        assert!(res.updated_doc_xml.contains("Tracked lead "));
-        assert!(res.updated_doc_xml.contains(" tracked tail."));
+        assert!(updated_doc_xml.contains("Tracked lead "));
+        assert!(updated_doc_xml.contains(" tracked tail."));
 
-        let idx_after = DocumentIndex::parse(&res.updated_doc_xml).unwrap();
-        assert!(validate_citations(&res.updated_doc_xml, &idx_after).is_ok());
+        let idx_after = DocumentIndex::parse(&updated_doc_xml).unwrap();
+        assert!(validate_citations(&updated_doc_xml, &idx_after).is_ok());
         assert!(idx_after.fields.iter().all(|f| !f.in_revision));
         assert!(
             idx_after
                 .fields
                 .iter()
-                .all(|f| !contains_any_revision_tag(f.full_span.slice(&res.updated_doc_xml)))
+                .all(|f| !contains_any_revision_tag(f.full_span.slice(&updated_doc_xml)))
         );
         // Zero remaining Zotero Track Changes hazards in audit!
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_unwrap").unwrap();
@@ -2549,7 +2510,7 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
         let audit = audit_citations_in_parts(
-            &[("word/document.xml", &res.updated_doc_xml)],
+            &[("word/document.xml", &updated_doc_xml)],
             Some(&custom_bib),
             None,
             None,
@@ -2562,9 +2523,10 @@ mod tests {
         );
 
         // Idempotent zero-touch on second run
-        let res2 = unwrap_zotero_track_hazards(&res.updated_doc_xml).unwrap();
-        assert!(!res2.modified);
-        assert_eq!(res2.updated_doc_xml, res.updated_doc_xml);
+        let (updated_opt2, report2) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &updated_doc_xml).unwrap();
+        assert!(!report2.modified);
+        assert!(updated_opt2.is_none());
     }
 
     #[test]
@@ -2576,13 +2538,14 @@ mod tests {
             r#"<w:p><w:r><w:t>Keep me </w:t></w:r><w:del w:id="20" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f_del}</w:del></w:p>"#
         ));
 
-        let res = unwrap_zotero_track_hazards(&doc).unwrap();
-        assert!(!res.modified);
-        assert_eq!(res.updated_doc_xml, doc);
-        assert!(res.report.unwrapped.is_empty());
-        assert_eq!(res.report.unrecoverable.len(), 1);
+        let (updated_opt, report) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &doc).unwrap();
+        assert!(!report.modified);
+        assert!(updated_opt.is_none());
+        assert!(report.unwrapped.is_empty());
+        assert_eq!(report.unrecoverable.len(), 1);
         assert_eq!(
-            res.report.unrecoverable[0].citation_id.as_deref(),
+            report.unrecoverable[0].citation_id.as_deref(),
             Some("cidDel1")
         );
 
@@ -2618,8 +2581,12 @@ mod tests {
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_opt").unwrap();
 
         // Default options: unwrap_track_hazards == false -> does NOT unwrap <w:ins>
-        let default_res =
-            repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        let default_res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions::default(),
+        )
+        .unwrap();
         assert!(default_res.report.unwrapped_track_hazards.is_empty());
         assert_eq!(default_res.report.modified_lock_count, 1);
         assert_eq!(default_res.report.modified_lock_citations.len(), 1);
@@ -2689,7 +2656,12 @@ mod tests {
         ));
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_fldsimple").unwrap();
 
-        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        let res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions::default(),
+        )
+        .unwrap();
         assert_eq!(res.report.display_runs_normalized.len(), 1);
         assert_eq!(res.report.endnote_fields_repaired.len(), 1);
         assert_eq!(
@@ -2754,20 +2726,18 @@ mod tests {
             en_bib = en_bib,
         ));
 
-        let res = unwrap_zotero_track_hazards(&doc).unwrap();
-        assert!(res.report.modified);
-        assert_eq!(res.report.unwrapped.len(), 2);
-        assert_eq!(res.report.unwrapped[0].kind, CitationKind::EndNoteCite);
-        assert_eq!(res.report.unwrapped[1].kind, CitationKind::EndNoteReflist);
-        assert_eq!(res.report.unrecoverable.len(), 2);
+        let (updated_opt, report) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &doc).unwrap();
+        assert!(report.modified);
+        let updated_doc_xml = updated_opt.unwrap();
+        assert_eq!(report.unwrapped.len(), 2);
+        assert_eq!(report.unwrapped[0].kind, CitationKind::EndNoteCite);
+        assert_eq!(report.unwrapped[1].kind, CitationKind::EndNoteReflist);
+        assert_eq!(report.unrecoverable.len(), 2);
 
-        let audit_after = audit_citations_in_parts(
-            &[("word/document.xml", &res.updated_doc_xml)],
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let audit_after =
+            audit_citations_in_parts(&[("word/document.xml", &updated_doc_xml)], None, None, None)
+                .unwrap();
         // Only the <w:del> and corrupt fields retain track hazards.
         assert_eq!(audit_after.track_changes_hazards.len(), 2);
     }
@@ -2981,7 +2951,12 @@ mod tests {
             instr = broken_instr
         ));
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_rtf_ctrl").unwrap();
-        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        let res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions::default(),
+        )
+        .unwrap();
         assert_eq!(res.report.rtf_escapes_repaired.len(), 1);
         let repaired_doc = &res.updated_parts[0].1;
         assert!(!repaired_doc.contains('\x08'));
@@ -3011,10 +2986,11 @@ mod tests {
             f_good = f_good,
             f_del = f_del,
         ));
-        let res_blocked = unwrap_zotero_track_hazards(&doc_blocked).unwrap();
-        assert!(!res_blocked.modified);
-        assert_eq!(res_blocked.updated_doc_xml, doc_blocked);
-        assert!(res_blocked.report.unwrapped.is_empty());
+        let (updated_blocked, report_blocked) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &doc_blocked).unwrap();
+        assert!(!report_blocked.modified);
+        assert!(updated_blocked.is_none());
+        assert!(report_blocked.unwrapped.is_empty());
 
         // Case B: outer <w:ins> encloses nested <w:ins>{f_good}</w:ins> AND straddles a multi-paragraph field.
         let multi_para = format!(
@@ -3029,10 +3005,11 @@ mod tests {
             f_good = f_good,
         );
         let doc_unsplit = wrap_doc(&multi_para);
-        let res_unsplit = unwrap_zotero_track_hazards(&doc_unsplit).unwrap();
-        assert!(!res_unsplit.modified);
-        assert_eq!(res_unsplit.updated_doc_xml, doc_unsplit);
-        assert!(res_unsplit.report.unwrapped.is_empty());
+        let (updated_unsplit, report_unsplit) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &doc_unsplit).unwrap();
+        assert!(!report_unsplit.modified);
+        assert!(updated_unsplit.is_none());
+        assert!(report_unsplit.unwrapped.is_empty());
 
         // Case C: when enclosing outer <w:ins> IS cleanly split, nested <w:ins> IS unwrapped.
         let doc_clean = wrap_doc(&format!(
@@ -3045,12 +3022,14 @@ mod tests {
             ),
             f_good = f_good,
         ));
-        let res_clean = unwrap_zotero_track_hazards(&doc_clean).unwrap();
-        assert!(res_clean.modified);
-        assert_eq!(res_clean.report.unwrapped.len(), 1);
-        let idx_clean = DocumentIndex::parse(&res_clean.updated_doc_xml).unwrap();
+        let (updated_clean, report_clean) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &doc_clean).unwrap();
+        assert!(report_clean.modified);
+        let updated_clean = updated_clean.unwrap();
+        assert_eq!(report_clean.unwrapped.len(), 1);
+        let idx_clean = DocumentIndex::parse(&updated_clean).unwrap();
         assert!(idx_clean.fields.iter().all(|f| !f.in_revision));
-        assert!(validate_citations(&res_clean.updated_doc_xml, &idx_clean).is_ok());
+        assert!(validate_citations(&updated_clean, &idx_clean).is_ok());
     }
 
     #[test]
@@ -3072,7 +3051,7 @@ mod tests {
         assert!(back_to_zero.contains("hasBibliography='0'"));
         verify_well_formed_xml(&back_to_zero).unwrap();
 
-        // End-to-end via repair_citations_in_parts with single-quoted ZOTERO_PREF_1
+        // End-to-end via repair_citations_in_parts_with_options with single-quoted ZOTERO_PREF_1
         let e1 = sample_entry("K1", "Smith", "2020");
         let f1 = ZoteroLiveBuilder::build_field_xml("cidSingleQ", &[e1], "1", false).unwrap();
         let bib = build_zotero_bib_field_xml(&RunStyle::default());
@@ -3086,7 +3065,12 @@ mod tests {
             ),
             escape_xml_text(single_zero)
         );
-        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        let res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions::default(),
+        )
+        .unwrap();
         let new_custom = res.updated_custom_xml.as_deref().unwrap();
         let parsed = read_zotero_prefs(Some(new_custom)).unwrap().unwrap();
         assert_eq!(parsed.has_bibliography, Some(true));

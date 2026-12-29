@@ -426,37 +426,6 @@ fn dir_from_db_or_dir_candidate(raw: &Path) -> PathBuf {
     }
 }
 
-/// Discovers the Zotero data directory (`ZOTERO_DATA_DIR`, `WORDX_ZOTERO_DB` parent,
-/// `config_override`, `profiles.ini` -> `prefs.js`, or `~/Zotero`).
-pub fn discover_zotero_data_dir(config_override: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = env::var_os("ZOTERO_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Some(dir_from_db_or_dir_candidate(Path::new(&p)));
-    }
-    if let Some(p) = env::var_os("WORDX_ZOTERO_DB").filter(|v| !v.is_empty()) {
-        return Some(dir_from_db_or_dir_candidate(Path::new(&p)));
-    }
-    if let Some(p) = config_override {
-        return Some(dir_from_db_or_dir_candidate(p));
-    }
-    for root in default_profile_roots() {
-        let ini_path = root.join("profiles.ini");
-        if !ini_path.is_file() {
-            continue;
-        }
-        if let Ok(ini_text) = fs::read_to_string(&ini_path) {
-            for profile_dir in parse_profiles_ini(&root, &ini_text) {
-                let prefs_path = profile_dir.join("prefs.js");
-                if let Ok(prefs_text) = fs::read_to_string(&prefs_path) {
-                    if let Some(custom_dir) = parse_zotero_data_dir_from_prefs(&prefs_text) {
-                        return Some(dir_from_db_or_dir_candidate(&custom_dir));
-                    }
-                }
-            }
-        }
-    }
-    home_dir().map(|h| h.join("Zotero"))
-}
-
 /// Returns wordx's standalone CSL styles directory when Zotero Desktop is not installed:
 /// `~/.config/wordx/styles` on Unix or `%APPDATA%\wordx\styles` on Windows.
 pub fn wordx_fallback_styles_dir() -> Option<PathBuf> {
@@ -862,35 +831,6 @@ fn open_zotero_readonly_with_wal_snapshot_opt(
     Ok((conn, true, false, has_active_wal, None))
 }
 
-/// Opens a Zotero SQLite database strictly read-only, falling back to
-/// `immutable=1` if Zotero desktop holds a WAL lock or read-only directory.
-pub fn open_zotero_readonly(path: &Path) -> Result<(Connection, bool), CiteError> {
-    if !path.is_file() {
-        return Err(CiteError::ZoteroDbNotFound(path.display().to_string()));
-    }
-
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_URI
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-
-    let uri_ro = build_sqlite_ro_uri(path, false);
-    if let Ok(conn) = Connection::open_with_flags(&uri_ro, flags) {
-        let _ = conn.busy_timeout(Duration::from_millis(300));
-        if conn
-            .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
-            .is_ok()
-        {
-            return Ok((conn, false));
-        }
-    }
-
-    let uri_imm = build_sqlite_ro_uri(path, true);
-    let conn = Connection::open_with_flags(&uri_imm, flags)?;
-    let _ = conn.busy_timeout(Duration::from_millis(300));
-    conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))?;
-    Ok((conn, true))
-}
-
 #[derive(Debug, Clone)]
 struct LibraryMeta {
     library_id: i64,
@@ -1266,21 +1206,6 @@ impl ZoteroSqliteBackend {
         Ok(entries)
     }
 
-    /// Resolves keys (optionally scoped to a library) and normalizes/infers BCP-47 `language`
-    /// metadata when `auto_language` is enabled.
-    pub fn resolve_entries_with_auto_language(
-        &self,
-        keys: &[&str],
-        library: Option<&str>,
-        auto_language: bool,
-    ) -> Result<Vec<BibEntry>, CiteError> {
-        let mut entries = self.get_by_keys_in_library(keys, library)?;
-        if auto_language {
-            apply_auto_language_normalization(&mut entries);
-        }
-        Ok(entries)
-    }
-
     fn find_item_id_by_extra_citekey(&self, citekey: &str, library_id: Option<i64>) -> Option<i64> {
         let ascii_filter = citekey.is_ascii();
         let mut sql = String::from(
@@ -1445,24 +1370,6 @@ impl ZoteroSqliteBackend {
         }
 
         Ok((root_ids, has_deleted_cols))
-    }
-
-    /// Returns all non-deleted citable items belonging to a Zotero collection
-    /// (matched by collection key or case-insensitive name, including subcollections).
-    pub fn collection_entries(
-        &self,
-        collection_name_or_key: &str,
-    ) -> Result<Vec<BibEntry>, CiteError> {
-        self.collection_entries_with_library(collection_name_or_key, None)
-    }
-
-    /// Alias for [`ZoteroSqliteBackend::collection_entries_with_library`].
-    pub fn collection_entries_filtered(
-        &self,
-        collection_name_or_key: &str,
-        library: Option<&str>,
-    ) -> Result<Vec<BibEntry>, CiteError> {
-        self.collection_entries_with_library(collection_name_or_key, library)
     }
 
     /// Returns all non-deleted citable items belonging to a Zotero collection
@@ -3327,15 +3234,21 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         // 10 (ABCD1234), 13 (SUBCOL13) — excludes 12 (ATTACH01) and 11 (DELETED1)
         assert_eq!(all_keys, vec!["SUBCOL13", "ABCD1234"]);
 
-        let by_name = backend.collection_entries("adaptive paper").unwrap();
+        let by_name = backend
+            .collection_entries_with_library("adaptive paper", None)
+            .unwrap();
         let col_keys: Vec<&str> = by_name.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(col_keys, vec!["SUBCOL13", "ABCD1234"]);
 
-        let by_key = backend.collection_entries("COLSUB02").unwrap();
+        let by_key = backend
+            .collection_entries_with_library("COLSUB02", None)
+            .unwrap();
         assert_eq!(by_key.len(), 1);
         assert_eq!(by_key[0].key, "SUBCOL13");
 
-        let err = backend.collection_entries("Trashed Col").unwrap_err();
+        let err = backend
+            .collection_entries_with_library("Trashed Col", None)
+            .unwrap_err();
         assert!(err.to_string().contains("not found"));
 
         drop(backend);
@@ -3695,7 +3608,9 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             assert_eq!(found.csl_json, single.csl_json);
         }
 
-        let col = backend.collection_entries("BatchTest").unwrap();
+        let col = backend
+            .collection_entries_with_library("BatchTest", None)
+            .unwrap();
         assert_eq!(col.len(), 10);
 
         // Lookup > 420 keys across chunk boundary + extra Citation Key + normalized DOI lookup.
@@ -4044,7 +3959,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         );
 
         let usr_col = backend
-            .collection_entries_filtered("Shared Topic", Some("user"))
+            .collection_entries_with_library("Shared Topic", Some("user"))
             .unwrap();
         assert_eq!(
             usr_col.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
@@ -4090,9 +4005,10 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         );
 
         // Auto-language resolution on DB items
-        let resolved = backend
-            .resolve_entries_with_auto_language(&["USER0010", "GRPSUB21", "GRP00020"], None, true)
+        let mut resolved = backend
+            .get_by_keys_in_library(&["USER0010", "GRPSUB21", "GRP00020"], None)
             .unwrap();
+        apply_auto_language_normalization(&mut resolved);
         assert_eq!(resolved[0].csl_json["language"], "en");
         assert_eq!(resolved[1].csl_json["language"], "zh-CN");
         assert_eq!(resolved[2].csl_json["language"], "en");
@@ -4171,9 +4087,12 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             "expected active WAL > 32B, got {wal_len}"
         );
 
-        // Legacy open_zotero_readonly falls back to immutable=1 and misses the uncheckpointed item.
-        let (legacy_conn, legacy_imm) = open_zotero_readonly(&db_file).unwrap();
-        assert!(legacy_imm);
+        // A direct immutable=1 read-only connection misses the uncheckpointed WAL item.
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let uri_imm = build_sqlite_ro_uri(&db_file, true);
+        let legacy_conn = Connection::open_with_flags(&uri_imm, flags).unwrap();
         let legacy_count: i64 = legacy_conn
             .query_row(
                 "SELECT COUNT(*) FROM items WHERE key = 'UNCKPT01'",
