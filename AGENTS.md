@@ -21,6 +21,11 @@
 
 ## 3. Open-Source PR & AI-Assisted Contribution Guardrails
 - Keep every PR narrowly scoped to a single reproducible issue or cohesive feature; never submit bulk, speculative, or unverified AI-generated PRs or issue reports (see `CONTRIBUTING.md`).
+- Enable the zero-dependency tracked pre-commit hook once per clone to catch formatting, privacy-path, naming, and script syntax issues locally before push (never runs `cargo build`, `cargo check`, `cargo clippy`, or `cargo test`):
+  ```bash
+  git config core.hooksPath .githooks
+  ```
+  Run it manually against staged changes with `./.githooks/pre-commit` (set `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to opt into local Rust copy-paste duplication checks).
 - A human contributor must inspect, understand, and locally verify all changes before opening a PR:
   - `cargo fmt --all -- --check`
   - `cargo clippy --locked --workspace --all-targets -- -A clippy::all -D clippy::correctness`
