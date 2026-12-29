@@ -28,16 +28,18 @@ jobs:
 
       - id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          BASE_REF="origin/${{ github.base_ref }}"
-          if git rev-parse --verify "${BASE_REF}" >/dev/null 2>&1; then
-            CHANGED=$(git diff --name-only "${BASE_REF}...HEAD")
+          if [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD")
           else
             CHANGED=""
           fi
@@ -396,6 +398,11 @@ jobs:
         run: |
           node --check docs/app.js
           node --check npm/wordx/bin/wordx.js
+
+      - name: Check Git hook syntax
+        run: |
+          test -x .githooks/pre-commit
+          sh -n .githooks/pre-commit
 
       - name: Check release scripts, CI guardrails & npm manifest structure
         run: |
