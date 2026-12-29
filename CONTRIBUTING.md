@@ -42,7 +42,7 @@ Any code or skill contribution must respect WordX's core architectural invariant
    cargo clippy --locked --workspace --all-targets -- -A clippy::all -D clippy::correctness
    cargo test --locked --workspace
    ```
-   *(When adding or updating dependencies in `Cargo.toml`, refresh and commit `Cargo.lock`—for example via `cargo check --workspace` or `cargo update`—before running `--locked` checks. On macOS, prefer `./tools/with_ramdisk.sh cargo test --locked --release --workspace` to run builds in RAM and avoid SSD write amplification.)*
+   *(When adding or updating dependencies in `Cargo.toml`, refresh and commit `Cargo.lock`—for example via `cargo update --workspace` or `./tools/with_ramdisk.sh cargo check --workspace`—before running `--locked` checks. On macOS, prefer `./tools/with_ramdisk.sh cargo test --locked --release --workspace` to run builds in RAM and avoid SSD write amplification.)*
 
 ## Security Vulnerabilities
 
