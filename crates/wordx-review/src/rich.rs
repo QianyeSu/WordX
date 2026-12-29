@@ -18,7 +18,7 @@ pub enum RichMode {
     Markup,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InlinePiece {
     Run {
         text: String,
@@ -29,6 +29,34 @@ pub(crate) enum InlinePiece {
     },
     Math(String),
     DisplayMath(String),
+}
+
+/// Controls edge-case behavior of [`parse_inline_markup_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineMarkupConfig {
+    /// When true, empty spans (`$$$$`, `$$`, `****`, `**`, `^^`, `~~`) are rejected and
+    /// unmatched `$$` / `**` pairs are emitted verbatim instead of falling through.
+    pub(crate) reject_empty_spans: bool,
+    /// When true, backslash-escaped delimiters inside formatted spans are unescaped.
+    pub(crate) unescape_inner: bool,
+    /// When true, doubled `^^` and `~~` delimiters are emitted as literal text.
+    pub(crate) literal_double_sup_sub: bool,
+}
+
+impl InlineMarkupConfig {
+    /// Standard rich-markup parsing used by `compile_inline_xml` and `edit`.
+    pub(crate) const RICH: Self = Self {
+        reject_empty_spans: true,
+        unescape_inner: true,
+        literal_double_sup_sub: true,
+    };
+
+    /// Legacy template-value rich-markup parsing used by `template`.
+    pub(crate) const TEMPLATE: Self = Self {
+        reject_empty_spans: false,
+        unescape_inner: false,
+        literal_double_sup_sub: false,
+    };
 }
 
 pub(crate) fn compile_omml_piece(latex: &str, display: bool) -> Result<String, ReviewError> {
@@ -406,6 +434,16 @@ fn unescape_inline_text(chars: &[char]) -> String {
 }
 
 pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
+    Ok(parse_inline_markup_with_config(
+        input,
+        InlineMarkupConfig::RICH,
+    ))
+}
+
+pub(crate) fn parse_inline_markup_with_config(
+    input: &str,
+    config: InlineMarkupConfig,
+) -> Vec<InlinePiece> {
     let mut pieces = Vec::new();
     let mut plain = String::new();
     let chars: Vec<char> = input.chars().collect();
@@ -422,6 +460,14 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             });
         }
     };
+    let accept_span = |n: usize| !config.reject_empty_spans || n > 0;
+    let extract_inner = |slice: &[char]| -> String {
+        if config.unescape_inner {
+            unescape_inline_text(slice)
+        } else {
+            slice.iter().collect()
+        }
+    };
 
     while i < chars.len() {
         let c = chars[i];
@@ -432,19 +478,24 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             continue;
         }
         if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
-            if let Some(end_rel) = find_closing_double(&chars[i + 2..], '$').filter(|&n| n > 0) {
+            if let Some(end_rel) =
+                find_closing_double(&chars[i + 2..], '$').filter(|&n| accept_span(n))
+            {
                 flush_plain(&mut plain, &mut pieces);
                 let latex: String = chars[i + 2..i + 2 + end_rel].iter().collect();
                 pieces.push(InlinePiece::DisplayMath(latex));
                 i = i + 2 + end_rel + 2;
                 continue;
             }
-            plain.push_str("$$");
-            i += 2;
-            continue;
+            if config.reject_empty_spans {
+                plain.push_str("$$");
+                i += 2;
+                continue;
+            }
         }
         if c == '$'
-            && let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '$').filter(|&n| n > 0)
+            && let Some(end_rel) =
+                find_closing_unescaped(&chars[i + 1..], '$').filter(|&n| accept_span(n))
         {
             flush_plain(&mut plain, &mut pieces);
             let latex: String = chars[i + 1..i + 1 + end_rel].iter().collect();
@@ -453,9 +504,11 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             continue;
         }
         if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            if let Some(end_rel) = find_closing_double(&chars[i + 2..], '*').filter(|&n| n > 0) {
+            if let Some(end_rel) =
+                find_closing_double(&chars[i + 2..], '*').filter(|&n| accept_span(n))
+            {
                 flush_plain(&mut plain, &mut pieces);
-                let inner = unescape_inline_text(&chars[i + 2..i + 2 + end_rel]);
+                let inner = extract_inner(&chars[i + 2..i + 2 + end_rel]);
                 pieces.push(InlinePiece::Run {
                     text: inner,
                     bold: true,
@@ -466,15 +519,18 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
                 i = i + 2 + end_rel + 2;
                 continue;
             }
-            plain.push_str("**");
-            i += 2;
-            continue;
+            if config.reject_empty_spans {
+                plain.push_str("**");
+                i += 2;
+                continue;
+            }
         }
         if c == '*'
-            && let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '*').filter(|&n| n > 0)
+            && let Some(end_rel) =
+                find_closing_unescaped(&chars[i + 1..], '*').filter(|&n| accept_span(n))
         {
             flush_plain(&mut plain, &mut pieces);
-            let inner = unescape_inline_text(&chars[i + 1..i + 1 + end_rel]);
+            let inner = extract_inner(&chars[i + 1..i + 1 + end_rel]);
             pieces.push(InlinePiece::Run {
                 text: inner,
                 bold: false,
@@ -486,14 +542,16 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             continue;
         }
         if c == '^' {
-            if i + 1 < chars.len() && chars[i + 1] == '^' {
+            if config.literal_double_sup_sub && i + 1 < chars.len() && chars[i + 1] == '^' {
                 plain.push_str("^^");
                 i += 2;
                 continue;
             }
-            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '^').filter(|&n| n > 0) {
+            if let Some(end_rel) =
+                find_closing_unescaped(&chars[i + 1..], '^').filter(|&n| accept_span(n))
+            {
                 flush_plain(&mut plain, &mut pieces);
-                let inner = unescape_inline_text(&chars[i + 1..i + 1 + end_rel]);
+                let inner = extract_inner(&chars[i + 1..i + 1 + end_rel]);
                 pieces.push(InlinePiece::Run {
                     text: inner,
                     bold: false,
@@ -506,14 +564,16 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
             }
         }
         if c == '~' {
-            if i + 1 < chars.len() && chars[i + 1] == '~' {
+            if config.literal_double_sup_sub && i + 1 < chars.len() && chars[i + 1] == '~' {
                 plain.push_str("~~");
                 i += 2;
                 continue;
             }
-            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '~').filter(|&n| n > 0) {
+            if let Some(end_rel) =
+                find_closing_unescaped(&chars[i + 1..], '~').filter(|&n| accept_span(n))
+            {
                 flush_plain(&mut plain, &mut pieces);
-                let inner = unescape_inline_text(&chars[i + 1..i + 1 + end_rel]);
+                let inner = extract_inner(&chars[i + 1..i + 1 + end_rel]);
                 pieces.push(InlinePiece::Run {
                     text: inner,
                     bold: false,
@@ -530,10 +590,10 @@ pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, Revie
     }
 
     flush_plain(&mut plain, &mut pieces);
-    Ok(pieces)
+    pieces
 }
 
-fn find_closing_unescaped(slice: &[char], delim: char) -> Option<usize> {
+pub(crate) fn find_closing_unescaped(slice: &[char], delim: char) -> Option<usize> {
     let mut i = 0;
     while i < slice.len() {
         if slice[i] == '\\' && i + 1 < slice.len() {
@@ -548,7 +608,7 @@ fn find_closing_unescaped(slice: &[char], delim: char) -> Option<usize> {
     None
 }
 
-fn find_closing_double(slice: &[char], delim: char) -> Option<usize> {
+pub(crate) fn find_closing_double(slice: &[char], delim: char) -> Option<usize> {
     let mut i = 0;
     while i + 1 < slice.len() {
         if slice[i] == '\\' {
@@ -721,5 +781,279 @@ mod tests {
             delete_math_span(doc, &MathSelector::Index(3), true, "Reviewer"),
             Err(ReviewError::IllegalMathInRevision)
         ));
+    }
+
+    #[test]
+    fn parse_inline_markup_config_empty_spans_behavior() {
+        let plain_run = |s: &str| InlinePiece::Run {
+            text: s.to_string(),
+            bold: false,
+            italic: false,
+            sup: false,
+            sub: false,
+        };
+
+        // RICH mode rejects empty spans and preserves unmatched doubled delimiters verbatim.
+        assert_eq!(
+            parse_inline_markup_with_config("$$$$", InlineMarkupConfig::RICH),
+            vec![plain_run("$$$$")]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("$$", InlineMarkupConfig::RICH),
+            vec![plain_run("$$")]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("****", InlineMarkupConfig::RICH),
+            vec![plain_run("****")]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("**", InlineMarkupConfig::RICH),
+            vec![plain_run("**")]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("$$a$", InlineMarkupConfig::RICH),
+            vec![plain_run("$$a$")]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("**a*", InlineMarkupConfig::RICH),
+            vec![plain_run("**a*")]
+        );
+
+        // TEMPLATE mode accepts empty spans and lets unmatched doubled delimiters fall through.
+        assert_eq!(
+            parse_inline_markup_with_config("$$$$", InlineMarkupConfig::TEMPLATE),
+            vec![InlinePiece::DisplayMath(String::new())]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("$$", InlineMarkupConfig::TEMPLATE),
+            vec![InlinePiece::Math(String::new())]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("****", InlineMarkupConfig::TEMPLATE),
+            vec![InlinePiece::Run {
+                text: String::new(),
+                bold: true,
+                italic: false,
+                sup: false,
+                sub: false,
+            }]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("**", InlineMarkupConfig::TEMPLATE),
+            vec![InlinePiece::Run {
+                text: String::new(),
+                bold: false,
+                italic: true,
+                sup: false,
+                sub: false,
+            }]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("$$a$", InlineMarkupConfig::TEMPLATE),
+            vec![InlinePiece::Math(String::new()), plain_run("a$")]
+        );
+        assert_eq!(
+            parse_inline_markup_with_config("**a*", InlineMarkupConfig::TEMPLATE),
+            vec![
+                InlinePiece::Run {
+                    text: String::new(),
+                    bold: false,
+                    italic: true,
+                    sup: false,
+                    sub: false,
+                },
+                plain_run("a*"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_inline_markup_config_inner_backslash_escapes() {
+        let input = r"**a\*b** *c\*d* ^e\^f^ ~g\~h~";
+
+        // RICH mode unescapes backslash-escaped delimiters inside formatted spans.
+        assert_eq!(
+            parse_inline_markup_with_config(input, InlineMarkupConfig::RICH),
+            vec![
+                InlinePiece::Run {
+                    text: "a*b".to_string(),
+                    bold: true,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: " ".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: "c*d".to_string(),
+                    bold: false,
+                    italic: true,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: " ".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: "e^f".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: true,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: " ".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: "g~h".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: true,
+                },
+            ]
+        );
+
+        // TEMPLATE mode preserves raw backslashes inside formatted spans.
+        assert_eq!(
+            parse_inline_markup_with_config(input, InlineMarkupConfig::TEMPLATE),
+            vec![
+                InlinePiece::Run {
+                    text: r"a\*b".to_string(),
+                    bold: true,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: " ".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: r"c\*d".to_string(),
+                    bold: false,
+                    italic: true,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: " ".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: r"e\^f".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: true,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: " ".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: r"g\~h".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_inline_markup_config_doubled_sup_and_sub_delimiters() {
+        let input = "^^up^^ and ~~down~~";
+
+        // RICH mode treats doubled ^^ and ~~ as literal text.
+        assert_eq!(
+            parse_inline_markup_with_config(input, InlineMarkupConfig::RICH),
+            vec![InlinePiece::Run {
+                text: "^^up^^ and ~~down~~".to_string(),
+                bold: false,
+                italic: false,
+                sup: false,
+                sub: false,
+            }]
+        );
+
+        // TEMPLATE mode matches empty ^...^ and ~...~ spans on doubled delimiters.
+        assert_eq!(
+            parse_inline_markup_with_config(input, InlineMarkupConfig::TEMPLATE),
+            vec![
+                InlinePiece::Run {
+                    text: String::new(),
+                    bold: false,
+                    italic: false,
+                    sup: true,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: "up".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: String::new(),
+                    bold: false,
+                    italic: false,
+                    sup: true,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: " and ".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: String::new(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: true,
+                },
+                InlinePiece::Run {
+                    text: "down".to_string(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: false,
+                },
+                InlinePiece::Run {
+                    text: String::new(),
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: true,
+                },
+            ]
+        );
     }
 }
