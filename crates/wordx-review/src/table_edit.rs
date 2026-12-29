@@ -3,7 +3,7 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, OMML_NS_URI, PatchSet, RunBuilder, TableCellSpan, TableRowSpan,
-    ensure_part_xmlns, escape_xml_attr, escape_xml_text, extract_editable_clusters,
+    ensure_part_xmlns, escape_xml_attr, escape_xml_text, extract_editable_clusters_with_context,
     extract_para_style_template, inject_ppr_revision_marker, parse_table_structure,
     verify_well_formed_xml,
 };
@@ -579,7 +579,12 @@ pub fn table_delete_row_tracked(
 
     for cell in &row.cells {
         for para_span in &cell.paragraph_spans {
-            let clusters = extract_editable_clusters(doc_xml, *para_span)?;
+            let clusters = extract_editable_clusters_with_context(
+                doc_xml,
+                *para_span,
+                false,
+                index.incoming_complex_fields(para_span.start),
+            )?;
             for cluster in &clusters {
                 crate::track::patch_cluster_deletion(cluster, &mut patches, &mut tb)?;
             }
@@ -5804,7 +5809,7 @@ mod tests {
             r#"</w:p></w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(doc).unwrap();
-        let clusters = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        let clusters = wordx_span::extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
         assert_eq!(clusters.len(), 3);
 
         // Verify finalize_split_ins_patch collapses boundary splits cleanly for both outer & inner.

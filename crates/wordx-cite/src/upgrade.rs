@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, InsWrapperInfo, PatchSet, escape_xml_text,
-    extract_editable_clusters, extract_para_style_template, space_preserve_attr,
+    extract_editable_clusters_with_context, extract_para_style_template, space_preserve_attr,
 };
 
 use crate::CiteError;
@@ -88,7 +88,12 @@ pub fn upgrade_temp_citations_in_parts(
                     .unwrap_or(1)
             };
 
-            let clusters = extract_editable_clusters(xml, para.span)?;
+            let clusters = extract_editable_clusters_with_context(
+                xml,
+                para.span,
+                false,
+                index.incoming_complex_fields(para.span.start),
+            )?;
             let para_tpl = extract_para_style_template(para.span.slice(xml));
 
             for cluster in &clusters {
@@ -1091,7 +1096,12 @@ pub fn relink_plain_citations_in_parts(
                     .unwrap_or(1)
             };
 
-            let clusters = extract_editable_clusters(xml, para.span)?;
+            let clusters = extract_editable_clusters_with_context(
+                xml,
+                para.span,
+                false,
+                index.incoming_complex_fields(para.span.start),
+            )?;
             let para_tpl = extract_para_style_template(para.span.slice(xml));
 
             for cluster in &clusters {
