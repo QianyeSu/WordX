@@ -857,18 +857,6 @@ fn scope_has_anchor(scope: &ParaScope) -> bool {
     }
 }
 
-fn scope_has_para_id_or_bookmark(scope: &ParaScope) -> bool {
-    match scope {
-        ParaScope::Single(sel) => {
-            matches!(sel, ParaSelector::ParaId(_) | ParaSelector::Bookmark(_))
-        }
-        ParaScope::List(sels) => sels
-            .iter()
-            .any(|s| matches!(s, ParaSelector::ParaId(_) | ParaSelector::Bookmark(_))),
-        ParaScope::All { .. } | ParaScope::Range(_, _) | ParaScope::Style(_) => false,
-    }
-}
-
 fn table_has_ancestor(idx: &DocumentIndex, mut t_idx: usize, ancestor: usize) -> bool {
     let mut hops = 0usize;
     let limit = idx.tables.len();
@@ -1101,11 +1089,8 @@ impl BatchDocSession {
         all: bool,
         opts: &ReplaceTextOptions,
     ) -> Result<ReplaceTextReport, String> {
-        if (matches!(selector, ParaSelector::Anchor(_)) && self.has_dirty_targets())
-            || (matches!(
-                selector,
-                ParaSelector::ParaId(_) | ParaSelector::Bookmark(_)
-            ) && !self.dirty_tables.is_empty())
+        if !self.dirty_tables.is_empty()
+            || (matches!(selector, ParaSelector::Anchor(_)) && self.has_dirty_targets())
         {
             self.flush_patches()?;
         }
@@ -1299,6 +1284,9 @@ impl BatchDocSession {
         style: Option<&str>,
         spec: &TextFormatSpec,
     ) -> Result<FormatReport, String> {
+        if !self.dirty_tables.is_empty() {
+            self.flush_patches()?;
+        }
         self.ensure_index(pkg)?;
         let scope = {
             let idx = self
@@ -1316,9 +1304,7 @@ impl BatchDocSession {
             )?
         };
         if (scope_has_anchor(&scope) && self.has_dirty_targets())
-            || (scope_has_para_id_or_bookmark(&scope) && !self.dirty_tables.is_empty())
-            || (matches!(scope, ParaScope::Style(_))
-                && (self.has_dirty_style_edits || !self.dirty_tables.is_empty()))
+            || (matches!(scope, ParaScope::Style(_)) && self.has_dirty_style_edits)
         {
             self.flush_patches()?;
             self.ensure_index(pkg)?;
@@ -1387,6 +1373,9 @@ impl BatchDocSession {
         style: Option<&str>,
         spec: &ParaFormatSpec,
     ) -> Result<FormatReport, String> {
+        if !self.dirty_tables.is_empty() {
+            self.flush_patches()?;
+        }
         self.ensure_index(pkg)?;
         let scope = {
             let idx = self
@@ -1404,9 +1393,7 @@ impl BatchDocSession {
             )?
         };
         if (scope_has_anchor(&scope) && self.has_dirty_targets())
-            || (scope_has_para_id_or_bookmark(&scope) && !self.dirty_tables.is_empty())
-            || (matches!(scope, ParaScope::Style(_))
-                && (self.has_dirty_style_edits || !self.dirty_tables.is_empty()))
+            || (matches!(scope, ParaScope::Style(_)) && self.has_dirty_style_edits)
         {
             self.flush_patches()?;
             self.ensure_index(pkg)?;
@@ -3866,5 +3853,115 @@ mod tests {
             err.contains("mc:Ignorable") && err.contains("w15"),
             "expected mc:Ignorable rejection for undeclared prefix, got: {err}"
         );
+    }
+
+    #[test]
+    fn batch_multiline_table_set_cell_flushes_before_subsequent_para_selectors() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique(
+            "wordx_batch_multiline_table_cell_para_shift",
+        );
+        let dir = _dir_guard.path();
+        let src = dir.join("source.docx");
+        let out_coalesced = dir.join("coalesced.docx");
+        let out_stepwise = dir.join("stepwise.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell initial</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:p><w:r><w:t>After table one</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>After table two</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>After table three</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &src,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // Multi-line table_set_cell adds/removes paragraphs inside the cell and shifts
+        // subsequent para_idx values; verify replace_text (Index), format_text (Range),
+        // and format_para (List & All) all resolve against refreshed indices.
+        let ops_json = serde_json::json!([
+            {"op": "table_set_cell", "table": 0, "row": 0, "col": 0, "text": "L1\nL2"},
+            {"op": "replace_text", "para": "p2", "old": "After table one", "new": "After table one updated"},
+            {"op": "table_set_cell", "table": 0, "row": 0, "col": 0, "text": "A1\nA2\nA3"},
+            {"op": "format_text", "range": "p4-p5", "bold": true},
+            {"op": "table_set_cell", "table": 0, "row": 0, "col": 0, "text": "B1\nB2"},
+            {"op": "format_para", "para": "p3,p4", "align": "center"},
+            {"op": "table_set_cell", "table": 0, "row": 0, "col": 0, "text": "C1\nC2\nC3"},
+            {"op": "format_para", "all": true, "space_after": "6pt"}
+        ]);
+        let ops_arr = ops_json.as_array().unwrap();
+
+        let coalesced_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "track_changes": false,
+            "ops": ops_json
+        }))
+        .unwrap();
+        let coalesced_summary = execute_batch_script(
+            &src,
+            Some(&out_coalesced),
+            coalesced_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(coalesced_summary.ops_executed, ops_arr.len());
+
+        std::fs::copy(&src, &out_stepwise).unwrap();
+        for op_val in ops_arr {
+            let single_script: BatchScript = serde_json::from_value(serde_json::json!({
+                "track_changes": false,
+                "ops": [op_val]
+            }))
+            .unwrap();
+            execute_batch_script(
+                &out_stepwise,
+                None,
+                single_script,
+                None,
+                "Tester",
+                None,
+                CommitOptions::default(),
+            )
+            .unwrap();
+        }
+
+        let coalesced_xml = DocxPackage::open(&out_coalesced)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        let stepwise_xml = DocxPackage::open(&out_stepwise)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert_eq!(
+            coalesced_xml, stepwise_xml,
+            "multi-line table_set_cell followed by para_idx/range/list/all ops must match stepwise execution"
+        );
+
+        let idx = DocumentIndex::parse(&coalesced_xml).unwrap();
+        assert_eq!(idx.paragraphs.len(), 6);
+        assert_eq!(idx.paragraphs[0].final_text, "C1");
+        assert_eq!(idx.paragraphs[1].final_text, "C2");
+        assert_eq!(idx.paragraphs[2].final_text, "C3");
+        assert_eq!(idx.paragraphs[3].final_text, "After table one updated");
+        assert_eq!(idx.paragraphs[4].final_text, "After table two");
+        assert_eq!(idx.paragraphs[5].final_text, "After table three");
     }
 }
