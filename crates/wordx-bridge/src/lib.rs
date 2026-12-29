@@ -454,7 +454,7 @@ pub fn probe_zotero_connector(port: u16) -> Result<(), BridgeError> {
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| {
             BridgeError::Automation(format!(
-                "invalid HTTP status from Zotero Connector on port {port}: '{status_line}'"
+                "invalid HTTP status from Zotero Connector on port {port}"
             ))
         })?;
     if (200..300).contains(&status) {
@@ -585,9 +585,10 @@ fn libreoffice_candidates() -> Vec<PathBuf> {
 }
 
 pub(crate) fn move_file_cross_fs(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
-    // Low-level move from a private TempDirGuard staging dir to the requested output path,
-    // falling back to copy+remove across filesystems (never touches live user .docx targets).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "low-level move from a private TempDirGuard staging dir to the requested output path, falling back to copy+remove across filesystems"
+    )]
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
@@ -1319,6 +1320,17 @@ mod tests {
             probe_zotero_connector(0),
             Err(BridgeError::NotAvailable(_))
         ));
+
+        let (banner_port, banner_handle) =
+            spawn_mock_zotero_once(Some(b"SSH-2.0-LOCAL_SERVICE_BANNER_MARKER\r\n\r\n"));
+        let banner_err = probe_zotero_connector(banner_port).unwrap_err();
+        banner_handle.join().unwrap();
+        assert!(matches!(banner_err, BridgeError::Automation(_)));
+        let banner_msg = banner_err.to_string();
+        assert!(
+            !banner_msg.contains("LOCAL_SERVICE_BANNER_MARKER"),
+            "probe_zotero_connector leaked raw banner: {banner_msg}"
+        );
     }
 
     #[test]

@@ -616,6 +616,8 @@ pub fn audit_citations_in_parts_with_options(
             }
         }
 
+        let part_field_spans = merge_sorted_field_spans(&part_field_spans);
+
         scan_part_paragraphs_for_language_and_refs(
             part_name,
             xml,
@@ -4320,16 +4322,107 @@ impl BibCrossCheckTracker {
             .collect();
 
         let mut matched_rendered = vec![false; self.rendered_entries.len()];
+        let prepared_rendered: Vec<PreparedRenderedEntry<'_>> = self
+            .rendered_entries
+            .iter()
+            .map(PreparedRenderedEntry::new)
+            .collect();
 
-        for (_id, cited) in &self.cited_items {
-            let mut found_match = false;
-            for (idx, r) in self.rendered_entries.iter().enumerate() {
-                if cited_matches_rendered(cited, r, &colliding_nums) {
-                    matched_rendered[idx] = true;
-                    found_match = true;
+        let mut rendered_by_leading_num: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut rendered_by_year: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, r) in self.rendered_entries.iter().enumerate() {
+            if let Some(num) = r.leading_num {
+                rendered_by_leading_num.entry(num).or_default().push(idx);
+            }
+            let bytes = r.text.as_bytes();
+            if bytes.len() >= 4 {
+                for i in 0..=bytes.len() - 4 {
+                    let slice = &bytes[i..i + 4];
+                    if slice.iter().all(u8::is_ascii_digit)
+                        && let Ok(year_str) = std::str::from_utf8(slice)
+                    {
+                        let bucket = rendered_by_year.entry(year_str.to_string()).or_default();
+                        if bucket.last() != Some(&idx) {
+                            bucket.push(idx);
+                        }
+                    }
                 }
             }
-            if !found_match {
+        }
+
+        let cited_list: Vec<&CitedCrossCheckItem> = self.cited_items.values().collect();
+        let mut found_cited = vec![false; cited_list.len()];
+        let mut prepared_cited_items: Vec<Option<PreparedCitedItem<'_>>> =
+            Vec::with_capacity(cited_list.len());
+
+        // Phase 1: Metadata-less numeric lookup and fast Layers 1 & 2 (DOI / exact / subtitle / prefix)
+        for (c_idx, cited) in cited_list.iter().enumerate() {
+            if !cited.has_metadata() {
+                for &num in &cited.numeric_indices {
+                    if let Some(indices) = rendered_by_leading_num.get(&num) {
+                        for &idx in indices {
+                            matched_rendered[idx] = true;
+                            found_cited[c_idx] = true;
+                        }
+                    }
+                }
+                prepared_cited_items.push(None);
+                continue;
+            }
+
+            let prepared_cited = PreparedCitedItem::new(cited);
+            if prepared_cited.has_layer1_or_2_signals() {
+                for (r_idx, r) in prepared_rendered.iter().enumerate() {
+                    if found_cited[c_idx] && matched_rendered[r_idx] {
+                        continue;
+                    }
+                    if matches_layers_1_and_2(&prepared_cited, r) {
+                        matched_rendered[r_idx] = true;
+                        found_cited[c_idx] = true;
+                    }
+                }
+            }
+            prepared_cited_items.push(Some(prepared_cited));
+        }
+
+        // Phase 2: Layers 3, 4, and 5 (year-indexed when a 4-digit year is present)
+        for (c_idx, cited) in cited_list.iter().enumerate() {
+            let Some(prepared_cited) = prepared_cited_items[c_idx].as_ref() else {
+                continue;
+            };
+            let indexed_year = cited
+                .year
+                .as_deref()
+                .filter(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()));
+            if let Some(year) = indexed_year {
+                if let Some(bucket) = rendered_by_year.get(year) {
+                    for &r_idx in bucket {
+                        if found_cited[c_idx] && matched_rendered[r_idx] {
+                            continue;
+                        }
+                        if let Some(r) = prepared_rendered.get(r_idx)
+                            && matches_layers_3_to_5(prepared_cited, r, &colliding_nums, true)
+                        {
+                            matched_rendered[r_idx] = true;
+                            found_cited[c_idx] = true;
+                        }
+                    }
+                }
+            } else {
+                for (r_idx, r) in prepared_rendered.iter().enumerate() {
+                    if found_cited[c_idx] && matched_rendered[r_idx] {
+                        continue;
+                    }
+                    if matches_layers_3_to_5(prepared_cited, r, &colliding_nums, false) {
+                        matched_rendered[r_idx] = true;
+                        found_cited[c_idx] = true;
+                    }
+                }
+            }
+        }
+
+        for (c_idx, cited) in cited_list.iter().enumerate() {
+            if !found_cited[c_idx] {
                 let label = cited
                     .title
                     .as_deref()
@@ -4356,8 +4449,8 @@ impl BibCrossCheckTracker {
 
         for (num, loc) in &self.plain_numeric_indices {
             let mut found = false;
-            for (idx, r) in self.rendered_entries.iter().enumerate() {
-                if r.leading_num == Some(*num) {
+            if let Some(indices) = rendered_by_leading_num.get(num) {
+                for &idx in indices {
                     matched_rendered[idx] = true;
                     found = true;
                 }
@@ -4512,40 +4605,221 @@ fn normalize_crosscheck_with_raw_ends(raw: &str) -> (String, Vec<usize>) {
     (out, ends)
 }
 
-fn rendered_matches_title_prefix(
-    norm_t: &str,
-    raw_r: &str,
-    norm_r: &str,
-    norm_r_ends: &[usize],
-    cited_year: Option<&str>,
-    author_matched: bool,
-) -> bool {
-    let t_chars: Vec<char> = norm_t.chars().collect();
-    if t_chars.len() < 24 {
-        return false;
+struct PreparedRenderedEntry<'a> {
+    raw: &'a RenderedRefEntry,
+    r_ascii_lower: String,
+    r_lower: String,
+    norm_r: String,
+    norm_r_ends: Vec<usize>,
+    norm_r_chars: Vec<char>,
+    norm_r_nospace: Vec<char>,
+    norm_r_words: HashSet<String>,
+    has_4digit_year: bool,
+}
+
+impl<'a> PreparedRenderedEntry<'a> {
+    fn new(raw: &'a RenderedRefEntry) -> Self {
+        let r_ascii_lower = raw.text.to_ascii_lowercase();
+        let r_lower = raw.text.to_lowercase();
+        let (norm_r, norm_r_ends) = normalize_crosscheck_with_raw_ends(&raw.text);
+        let norm_r_chars: Vec<char> = norm_r.chars().collect();
+        let norm_r_nospace: Vec<char> = norm_r_chars
+            .iter()
+            .copied()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let norm_r_words: HashSet<String> = norm_r.split_whitespace().map(str::to_string).collect();
+        let has_4digit_year = extract_4digit_year(&raw.text).is_some();
+        Self {
+            raw,
+            r_ascii_lower,
+            r_lower,
+            norm_r,
+            norm_r_ends,
+            norm_r_chars,
+            norm_r_nospace,
+            norm_r_words,
+            has_4digit_year,
+        }
     }
-    if let Some(y) = cited_year
-        && extract_4digit_year(raw_r).is_some()
-        && !raw_r.contains(y)
+}
+
+struct PreparedAuthor {
+    norm_a: String,
+    char_len: usize,
+    trimmed_lower: String,
+    is_single_cjk: bool,
+}
+
+impl PreparedAuthor {
+    fn new(author: &str) -> Self {
+        let norm_a = normalize_title_for_crosscheck(author);
+        let char_len = norm_a.chars().count();
+        let trimmed_lower = author.trim().to_lowercase();
+        let is_single_cjk = char_len == 1 && norm_a.chars().next().is_some_and(is_cjk_char);
+        Self {
+            norm_a,
+            char_len,
+            trimmed_lower,
+            is_single_cjk,
+        }
+    }
+}
+
+struct PreparedCitedItem<'a> {
+    raw: &'a CitedCrossCheckItem,
+    authors: Vec<PreparedAuthor>,
+    norm_stripped_title: Option<String>,
+    norm_stripped_title_eligible: bool,
+    norm_raw_title: Option<String>,
+    norm_raw_title_eligible: bool,
+    norm_subtitle_prefix: Option<String>,
+    norm_title_chars: Vec<char>,
+    title_prefix24: Option<String>,
+    norm_title_nospace: Vec<char>,
+    norm_title_has_cjk: bool,
+    norm_title_words: Vec<String>,
+    container_chars: Option<Vec<char>>,
+    page_tokens_lower: Vec<String>,
+    has_non_ascii_author: bool,
+}
+
+impl<'a> PreparedCitedItem<'a> {
+    fn new(raw: &'a CitedCrossCheckItem) -> Self {
+        let authors: Vec<PreparedAuthor> =
+            raw.authors.iter().map(|a| PreparedAuthor::new(a)).collect();
+        let stripped_title = raw.title.as_deref().map(strip_scraped_site_suffix);
+        let norm_stripped_title = stripped_title.map(normalize_title_for_crosscheck);
+        let norm_stripped_title_eligible = norm_stripped_title
+            .as_deref()
+            .is_some_and(|nt| nt.chars().count() >= 8 || nt.split_whitespace().count() >= 2);
+
+        let (norm_raw_title, norm_raw_title_eligible) = match (raw.title.as_deref(), stripped_title)
+        {
+            (Some(title), Some(stripped)) if title != stripped => {
+                let norm = normalize_title_for_crosscheck(title);
+                let eligible = norm.chars().count() >= 8 || norm.split_whitespace().count() >= 2;
+                (Some(norm), eligible)
+            }
+            _ => (None, false),
+        };
+
+        let norm_subtitle_prefix = stripped_title
+            .and_then(strip_subtitle_for_prefix)
+            .map(normalize_title_for_crosscheck)
+            .filter(|s| s.chars().count() >= 24);
+
+        let norm_title_chars: Vec<char> = norm_stripped_title
+            .as_deref()
+            .map(|s| s.chars().collect())
+            .unwrap_or_default();
+        let title_prefix24 = if norm_title_chars.len() >= 24 {
+            Some(norm_title_chars.iter().take(24).collect())
+        } else {
+            None
+        };
+        let norm_title_nospace: Vec<char> = norm_title_chars
+            .iter()
+            .copied()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let norm_title_has_cjk = norm_title_chars.iter().copied().any(is_cjk_char);
+        let norm_title_words: Vec<String> = norm_stripped_title
+            .as_deref()
+            .map(|nt| {
+                nt.split_whitespace()
+                    .filter(|w| w.chars().count() >= 2)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let container_chars = raw.container_title.as_deref().and_then(|ct| {
+            let chars: Vec<char> = normalize_title_for_crosscheck(ct)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if chars.len() >= 3 { Some(chars) } else { None }
+        });
+
+        let page_tokens_lower: Vec<String> = raw
+            .pages
+            .as_deref()
+            .map(|pages| {
+                pages
+                    .split(['-', '–', '—', '\u{2212}', ',', '/', ' ', '\t'])
+                    .map(|part| {
+                        part.chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .collect::<String>()
+                    })
+                    .filter(|tok| !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit()))
+                    .map(|tok| tok.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let has_non_ascii_author = raw.authors.iter().any(|a| !a.is_ascii());
+
+        Self {
+            raw,
+            authors,
+            norm_stripped_title,
+            norm_stripped_title_eligible,
+            norm_raw_title,
+            norm_raw_title_eligible,
+            norm_subtitle_prefix,
+            norm_title_chars,
+            title_prefix24,
+            norm_title_nospace,
+            norm_title_has_cjk,
+            norm_title_words,
+            container_chars,
+            page_tokens_lower,
+            has_non_ascii_author,
+        }
+    }
+
+    fn has_layer1_or_2_signals(&self) -> bool {
+        self.raw.doi.as_deref().is_some_and(|d| !d.is_empty()) || self.raw.title.is_some()
+    }
+}
+
+fn rendered_matches_title_prefix_prepared(
+    cited: &PreparedCitedItem<'_>,
+    r: &PreparedRenderedEntry<'_>,
+    mut eval_author_matched: impl FnMut() -> bool,
+) -> bool {
+    let Some(prefix24) = cited.title_prefix24.as_deref() else {
+        return false;
+    };
+    if let Some(y) = cited.raw.year.as_deref()
+        && r.has_4digit_year
+        && !r.raw.text.contains(y)
     {
         return false;
     }
 
-    let prefix24: String = t_chars.iter().take(24).collect();
-    let r_chars: Vec<char> = norm_r.chars().collect();
     let mut search_from = 0usize;
-    while let Some(rel_pos) = norm_r[search_from..].find(&prefix24) {
+    while let Some(rel_pos) = r.norm_r[search_from..].find(prefix24) {
         let byte_pos = search_from + rel_pos;
-        let r_start = norm_r[..byte_pos].chars().count();
-        let common_len = t_chars
-            .iter()
-            .zip(r_chars[r_start..].iter())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let r_start = r.norm_r[..byte_pos].chars().count();
+        let common_len = r
+            .norm_r_chars
+            .get(r_start..)
+            .map(|tail| {
+                cited
+                    .norm_title_chars
+                    .iter()
+                    .zip(tail.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .unwrap_or(0);
         if common_len >= 24 {
             let end_char_idx = r_start + common_len - 1;
-            let boundary_clean = norm_r_ends.get(end_char_idx).is_some_and(|&raw_end| {
-                let after = raw_r[raw_end..].trim_start();
+            let boundary_clean = r.norm_r_ends.get(end_char_idx).is_some_and(|&raw_end| {
+                let after = r.raw.text.get(raw_end..).unwrap_or("").trim_start();
                 after.is_empty()
                     || after.starts_with([
                         '.', '。', ',', '，', ';', '；', ':', '：', '[', ']', '(', '（', '…', '—',
@@ -4553,11 +4827,11 @@ fn rendered_matches_title_prefix(
                     ])
                     || after.starts_with("...")
             });
-            if boundary_clean || common_len >= 36 || author_matched {
+            if boundary_clean || common_len >= 36 || eval_author_matched() {
                 return true;
             }
         }
-        let step = norm_r[byte_pos..]
+        let step = r.norm_r[byte_pos..]
             .chars()
             .next()
             .map(char::len_utf8)
@@ -4567,7 +4841,15 @@ fn rendered_matches_title_prefix(
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LCS_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn ordered_char_lcs_ratio(needle: &[char], hay: &[char]) -> (usize, usize) {
+    #[cfg(test)]
+    TEST_LCS_CALL_COUNT.with(|c| c.set(c.get() + 1));
+
     if needle.is_empty() || hay.is_empty() {
         return (0, needle.len());
     }
@@ -4629,32 +4911,20 @@ fn match_bounded_token(hay_lower: &str, tok_lower: &str) -> Option<(usize, usize
     None
 }
 
-fn pages_match_rendered(pages: &str, raw_r: &str) -> bool {
-    let tokens: Vec<String> = pages
-        .split(['-', '–', '—', '\u{2212}', ',', '/', ' ', '\t'])
-        .map(|part| {
-            part.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-        })
-        .filter(|tok| !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit()))
-        .collect();
-    if tokens.is_empty() {
+fn pages_match_prepared(tokens_lower: &[String], r_ascii_lower: &str) -> bool {
+    if tokens_lower.is_empty() {
         return false;
     }
 
-    let r_lower = raw_r.to_ascii_lowercase();
-    if tokens.len() >= 2 {
-        let start_l = tokens[0].to_ascii_lowercase();
-        let end_l = tokens[1].to_ascii_lowercase();
+    if let (Some(start_l), Some(end_l)) = (tokens_lower.first(), tokens_lower.get(1)) {
         let mut search_from = 0usize;
-        while let Some(rel_s) = r_lower[search_from..].find(&start_l) {
+        while let Some(rel_s) = r_ascii_lower[search_from..].find(start_l.as_str()) {
             let s_pos = search_from + rel_s;
             let s_end = s_pos + start_l.len();
-            if has_non_alnum_boundaries(&r_lower, s_pos, s_end) {
-                let tail = &r_lower[s_end..];
+            if has_non_alnum_boundaries(r_ascii_lower, s_pos, s_end) {
+                let tail = &r_ascii_lower[s_end..];
                 let mut e_from = 0usize;
-                while let Some(rel_e) = tail[e_from..].find(&end_l) {
+                while let Some(rel_e) = tail[e_from..].find(end_l.as_str()) {
                     let e_pos = e_from + rel_e;
                     let gap = &tail[..e_pos];
                     let gap_chars = gap.chars().count();
@@ -4677,7 +4947,7 @@ fn pages_match_rendered(pages: &str, raw_r: &str) -> bool {
                     e_from = e_pos + step;
                 }
             }
-            let step = r_lower[s_pos..]
+            let step = r_ascii_lower[s_pos..]
                 .chars()
                 .next()
                 .map(char::len_utf8)
@@ -4686,11 +4956,12 @@ fn pages_match_rendered(pages: &str, raw_r: &str) -> bool {
         }
     }
 
-    if tokens.len() == 1 {
-        let tok = &tokens[0];
-        if tok.len() >= 4 && tok.chars().any(|c| c.is_ascii_digit()) {
-            return match_bounded_token(&r_lower, &tok.to_ascii_lowercase()).is_some();
-        }
+    if tokens_lower.len() == 1
+        && let Some(tok) = tokens_lower.first()
+        && tok.len() >= 4
+        && tok.chars().any(|c| c.is_ascii_digit())
+    {
+        return match_bounded_token(r_ascii_lower, tok).is_some();
     }
 
     false
@@ -4709,35 +4980,40 @@ fn author_shares_cjk_char(authors: &[String], raw_r: &str, year: Option<&str>) -
         .any(|c| prefix_chars.contains(&c))
 }
 
-fn titles_overlap_significantly(norm_t: &str, norm_r: &str) -> bool {
-    if norm_t.is_empty() || norm_r.is_empty() {
+fn titles_overlap_significantly_prepared(
+    cited: &PreparedCitedItem<'_>,
+    r: &PreparedRenderedEntry<'_>,
+) -> bool {
+    let Some(norm_t) = cited.norm_stripped_title.as_deref() else {
+        return false;
+    };
+    if norm_t.is_empty() || r.norm_r.is_empty() {
         return false;
     }
-    if norm_r.contains(norm_t) {
+    if r.norm_r.contains(norm_t) {
         return true;
     }
-    if norm_t.chars().any(is_cjk_char) {
-        let t_chars: Vec<char> = norm_t.chars().filter(|c| !c.is_whitespace()).collect();
-        let r_chars: Vec<char> = norm_r.chars().filter(|c| !c.is_whitespace()).collect();
+    if cited.norm_title_has_cjk {
+        let t_chars = &cited.norm_title_nospace;
+        let r_chars = &r.norm_r_nospace;
         if t_chars.len() < 4 {
             return !t_chars.is_empty()
                 && r_chars
                     .windows(t_chars.len())
                     .any(|w| w == t_chars.as_slice());
         }
-        let (lcs, total) = ordered_char_lcs_ratio(&t_chars, &r_chars);
+        let (lcs, total) = ordered_char_lcs_ratio(t_chars, r_chars);
         return lcs * 100 >= total * 55;
     }
-    let t_words: Vec<&str> = norm_t
-        .split_whitespace()
-        .filter(|w| w.chars().count() >= 2)
-        .collect();
-    if t_words.len() < 2 {
+    if cited.norm_title_words.len() < 2 {
         return false;
     }
-    let r_words: HashSet<&str> = norm_r.split_whitespace().collect();
-    let matched = t_words.iter().filter(|w| r_words.contains(**w)).count();
-    matched >= 2 && matched * 2 >= t_words.len()
+    let matched = cited
+        .norm_title_words
+        .iter()
+        .filter(|w| r.norm_r_words.contains(w.as_str()))
+        .count();
+    matched >= 2 && matched * 2 >= cited.norm_title_words.len()
 }
 
 fn author_prefix_slice<'a>(raw_r: &'a str, year: Option<&str>) -> &'a str {
@@ -4761,163 +5037,196 @@ fn author_prefix_slice<'a>(raw_r: &'a str, year: Option<&str>) -> &'a str {
     &s[..cutoff]
 }
 
-fn author_matches_rendered(author: &str, norm_r: &str, raw_r: &str, year: Option<&str>) -> bool {
-    let norm_a = normalize_title_for_crosscheck(author);
-    let char_len = norm_a.chars().count();
-    if char_len >= 2 {
-        let a_trim = author.trim().to_lowercase();
-        return norm_r.contains(&norm_a) || raw_r.to_lowercase().contains(&a_trim);
+fn author_matches_prepared(
+    author: &PreparedAuthor,
+    r: &PreparedRenderedEntry<'_>,
+    year: Option<&str>,
+) -> bool {
+    if author.char_len >= 2 {
+        return r.norm_r.contains(&author.norm_a) || r.r_lower.contains(&author.trimmed_lower);
     }
-    if char_len == 1 && norm_a.chars().next().is_some_and(is_cjk_char) {
-        let prefix = normalize_title_for_crosscheck(author_prefix_slice(raw_r, year));
-        return prefix.contains(&norm_a);
+    if author.is_single_cjk {
+        let prefix = normalize_title_for_crosscheck(author_prefix_slice(&r.raw.text, year));
+        return prefix.contains(&author.norm_a);
     }
     false
 }
 
-fn cited_matches_rendered(
-    cited: &CitedCrossCheckItem,
-    r: &RenderedRefEntry,
-    colliding_nums: &HashSet<usize>,
-) -> bool {
-    if !cited.has_metadata() {
-        return r
-            .leading_num
-            .is_some_and(|n| cited.numeric_indices.contains(&n));
-    }
-
+fn matches_layers_1_and_2(cited: &PreparedCitedItem<'_>, r: &PreparedRenderedEntry<'_>) -> bool {
     // Layer 1: Exact normalized DOI match
-    if let Some(ref doi) = cited.doi
+    if let Some(ref doi) = cited.raw.doi
         && !doi.is_empty()
-        && r.text.to_ascii_lowercase().contains(doi)
+        && r.r_ascii_lower.contains(doi)
     {
         return true;
     }
 
-    let (norm_r, norm_r_ends) = normalize_crosscheck_with_raw_ends(&r.text);
-    let norm_r_nospace: Vec<char> = norm_r.chars().filter(|c| !c.is_whitespace()).collect();
-    let author_matched = !cited.authors.is_empty()
-        && cited
-            .authors
-            .iter()
-            .any(|a| author_matches_rendered(a, &norm_r, &r.text, cited.year.as_deref()));
-
-    let stripped_title = cited.title.as_deref().map(strip_scraped_site_suffix);
-    let norm_title = stripped_title.map(normalize_title_for_crosscheck);
-    let norm_title_nospace: Vec<char> = norm_title
-        .as_deref()
-        .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect())
-        .unwrap_or_default();
-
     // Layer 2: Normalized Title Exact / Subtitle / Prefix Match
-    if let (Some(title), Some(stripped)) = (cited.title.as_deref(), stripped_title) {
-        for candidate in [stripped, title] {
-            let norm_t = normalize_title_for_crosscheck(candidate);
-            let char_len = norm_t.chars().count();
-            if (char_len >= 8 || norm_t.split_whitespace().count() >= 2) && norm_r.contains(&norm_t)
-            {
-                return true;
-            }
-        }
-        if let Some(sub_prefix) = strip_subtitle_for_prefix(stripped) {
-            let norm_sub = normalize_title_for_crosscheck(sub_prefix);
-            if norm_sub.chars().count() >= 24 && norm_r.contains(&norm_sub) {
-                return true;
-            }
-        }
-        if let Some(ref norm_stripped) = norm_title
-            && rendered_matches_title_prefix(
-                norm_stripped,
-                &r.text,
-                &norm_r,
-                &norm_r_ends,
-                cited.year.as_deref(),
-                author_matched,
-            )
+    if cited.raw.title.is_some() {
+        if cited.norm_stripped_title_eligible
+            && cited
+                .norm_stripped_title
+                .as_deref()
+                .is_some_and(|nt| r.norm_r.contains(nt))
         {
             return true;
         }
-    }
-
-    let year_in_r = cited.year.as_deref().is_some_and(|y| r.text.contains(y));
-    let leading_num_match = r
-        .leading_num
-        .is_some_and(|n| cited.numeric_indices.contains(&n));
-    let container_matches = cited.container_title.as_deref().is_some_and(|ct| {
-        let ct_chars: Vec<char> = normalize_title_for_crosscheck(ct)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if ct_chars.len() < 3 {
-            return false;
+        if cited.norm_raw_title_eligible
+            && cited
+                .norm_raw_title
+                .as_deref()
+                .is_some_and(|nt| r.norm_r.contains(nt))
+        {
+            return true;
         }
-        let (lcs, total) = ordered_char_lcs_ratio(&ct_chars, &norm_r_nospace);
-        lcs * 100 >= total * 50
-    });
-
-    // Layer 3: Year + Pages / Article-ID Anchor
-    if year_in_r
-        && let Some(ref pages) = cited.pages
-        && pages_match_rendered(pages, &r.text)
-    {
-        let title_partial = norm_title.as_deref().is_some_and(|nt| {
-            let (lcs, total) = ordered_char_lcs_ratio(&norm_title_nospace, &norm_r_nospace);
-            let lcs_ok = total >= 4 && lcs * 100 >= total * 40;
-            let t_words: Vec<&str> = nt
-                .split_whitespace()
-                .filter(|w| w.chars().count() >= 2)
-                .collect();
-            let r_words: HashSet<&str> = norm_r.split_whitespace().collect();
-            let shared_latin = t_words
-                .iter()
-                .filter(|w| w.is_ascii() && r_words.contains(**w))
-                .count();
-            lcs_ok || shared_latin >= 2
-        });
-        if author_matched || leading_num_match || container_matches || title_partial {
+        if let Some(norm_sub) = cited.norm_subtitle_prefix.as_deref()
+            && r.norm_r.contains(norm_sub)
+        {
+            return true;
+        }
+        let mut author_matched_cache: Option<bool> = None;
+        if rendered_matches_title_prefix_prepared(cited, r, || {
+            if let Some(cached) = author_matched_cache {
+                return cached;
+            }
+            let matched = !cited.authors.is_empty()
+                && cited
+                    .authors
+                    .iter()
+                    .any(|a| author_matches_prepared(a, r, cited.raw.year.as_deref()));
+            author_matched_cache = Some(matched);
+            matched
+        }) {
             return true;
         }
     }
 
+    false
+}
+
+fn matches_layers_3_to_5(
+    cited: &PreparedCitedItem<'_>,
+    r: &PreparedRenderedEntry<'_>,
+    colliding_nums: &HashSet<usize>,
+    year_known_in_r: bool,
+) -> bool {
+    let year_in_r = if year_known_in_r {
+        true
+    } else {
+        cited
+            .raw
+            .year
+            .as_deref()
+            .is_some_and(|y| r.raw.text.contains(y))
+    };
+    let leading_num_match = r
+        .raw
+        .leading_num
+        .is_some_and(|n| cited.raw.numeric_indices.contains(&n));
+
+    let mut author_matched_cache: Option<bool> = None;
+    let mut eval_author_matched = || -> bool {
+        if let Some(cached) = author_matched_cache {
+            return cached;
+        }
+        let matched = !cited.authors.is_empty()
+            && cited
+                .authors
+                .iter()
+                .any(|a| author_matches_prepared(a, r, cited.raw.year.as_deref()));
+        author_matched_cache = Some(matched);
+        matched
+    };
+
+    let mut container_matches_cache: Option<bool> = None;
+    let mut eval_container_matches = || -> bool {
+        if let Some(cached) = container_matches_cache {
+            return cached;
+        }
+        let matched = cited.container_chars.as_deref().is_some_and(|ct_chars| {
+            let (lcs, total) = ordered_char_lcs_ratio(ct_chars, &r.norm_r_nospace);
+            lcs * 100 >= total * 50
+        });
+        container_matches_cache = Some(matched);
+        matched
+    };
+
+    // Layer 3: Year + Pages / Article-ID Anchor
+    if year_in_r
+        && !cited.page_tokens_lower.is_empty()
+        && pages_match_prepared(&cited.page_tokens_lower, &r.r_ascii_lower)
+        && (eval_author_matched()
+            || leading_num_match
+            || eval_container_matches()
+            || (cited.norm_stripped_title.is_some() && {
+                let shared_latin = cited
+                    .norm_title_words
+                    .iter()
+                    .filter(|w| w.is_ascii() && r.norm_r_words.contains(w.as_str()))
+                    .count();
+                shared_latin >= 2 || {
+                    let (lcs, total) =
+                        ordered_char_lcs_ratio(&cited.norm_title_nospace, &r.norm_r_nospace);
+                    total >= 4 && lcs * 100 >= total * 40
+                }
+            }))
+    {
+        return true;
+    }
+
     // Layer 4: Year + Ordered Character LCS Title Similarity (for books/theses lacking pages/DOI)
-    if year_in_r && norm_title.is_some() {
-        let (lcs, total) = ordered_char_lcs_ratio(&norm_title_nospace, &norm_r_nospace);
+    if year_in_r && cited.norm_stripped_title.is_some() {
+        let (lcs, total) = ordered_char_lcs_ratio(&cited.norm_title_nospace, &r.norm_r_nospace);
         if total >= 10 && lcs * 100 >= total * 72 {
             return true;
         }
         if total >= 6
             && lcs * 100 >= total * 55
             && (leading_num_match
-                || container_matches
-                || author_shares_cjk_char(&cited.authors, &r.text, cited.year.as_deref()))
+                || eval_container_matches()
+                || author_shares_cjk_char(
+                    &cited.raw.authors,
+                    &r.raw.text,
+                    cited.raw.year.as_deref(),
+                ))
         {
             return true;
         }
     }
 
     // Layer 5: Author + year path
-    if author_matched {
-        let year_ok = match cited.year {
-            Some(ref y) => r.text.contains(y.as_str()),
-            None => true,
-        };
-        if year_ok {
-            let has_non_ascii_author = cited.authors.iter().any(|a| !a.is_ascii());
-            if has_non_ascii_author
-                && cited.year.is_some()
-                && let Some(ref nt) = norm_title
-            {
-                let title_overlap = titles_overlap_significantly(nt, &norm_r);
-                let safe_num_match = r.leading_num.is_some_and(|n| {
-                    cited.numeric_indices.contains(&n) && !colliding_nums.contains(&n)
-                });
-                return title_overlap || safe_num_match;
-            }
-            return true;
+    let year_ok = year_in_r || cited.raw.year.is_none();
+    if year_ok && eval_author_matched() {
+        if cited.has_non_ascii_author
+            && cited.raw.year.is_some()
+            && cited.norm_stripped_title.is_some()
+        {
+            let title_overlap = titles_overlap_significantly_prepared(cited, r);
+            let safe_num_match = r.raw.leading_num.is_some_and(|n| {
+                cited.raw.numeric_indices.contains(&n) && !colliding_nums.contains(&n)
+            });
+            return title_overlap || safe_num_match;
         }
+        return true;
     }
 
     false
+}
+
+#[cfg(test)]
+fn cited_matches_prepared(
+    cited: &PreparedCitedItem<'_>,
+    r: &PreparedRenderedEntry<'_>,
+    colliding_nums: &HashSet<usize>,
+) -> bool {
+    if !cited.raw.has_metadata() {
+        return r
+            .raw
+            .leading_num
+            .is_some_and(|n| cited.raw.numeric_indices.contains(&n));
+    }
+
+    matches_layers_1_and_2(cited, r) || matches_layers_3_to_5(cited, r, colliding_nums, false)
 }
 
 fn extract_zotero_bibl_json_slice(instr: &str) -> Option<&str> {
@@ -5619,6 +5928,28 @@ fn is_post_references_heading(plain_text: &str, style: Option<&str>) -> bool {
     })
 }
 
+fn merge_sorted_field_spans(spans: &[ByteSpan]) -> Vec<ByteSpan> {
+    let mut sorted: Vec<ByteSpan> = spans
+        .iter()
+        .copied()
+        .filter(|sp| sp.start < sp.end)
+        .collect();
+    sorted.sort_unstable_by_key(|sp| (sp.start, sp.end));
+    let mut merged: Vec<ByteSpan> = Vec::with_capacity(sorted.len());
+    for sp in sorted {
+        if let Some(last) = merged.last_mut()
+            && sp.start <= last.end
+        {
+            if sp.end > last.end {
+                last.end = sp.end;
+            }
+        } else {
+            merged.push(sp);
+        }
+    }
+    merged
+}
+
 fn extract_paragraph_text_outside_fields(
     para_xml: &str,
     para_start: usize,
@@ -5631,6 +5962,7 @@ fn extract_paragraph_text_outside_fields(
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
     let mut txbx_depth = 0usize;
+    let mut span_idx = field_spans.partition_point(|sp| sp.end <= para_start);
 
     loop {
         let pos = reader.buffer_position() as usize;
@@ -5656,9 +5988,15 @@ fn extract_paragraph_text_outside_fields(
                 match qn.as_ref() {
                     "w:del" | "w:moveFrom" => del_depth += 1,
                     "w:t" if del_depth == 0 => {
+                        while field_spans
+                            .get(span_idx)
+                            .is_some_and(|sp| sp.end <= abs_pos)
+                        {
+                            span_idx += 1;
+                        }
                         let inside_field = field_spans
-                            .iter()
-                            .any(|sp| sp.start <= abs_pos && abs_pos < sp.end);
+                            .get(span_idx)
+                            .is_some_and(|sp| sp.start <= abs_pos && abs_pos < sp.end);
                         if !inside_field {
                             in_wt = true;
                         }
@@ -7729,6 +8067,557 @@ mod tests {
         assert_eq!(
             collect_sdt_enclosing_revisions(move_doc, &move_idx.sdt_citation_spans),
             vec![true, true]
+        );
+    }
+
+    fn naive_extract_paragraph_text_outside_fields(
+        para_xml: &str,
+        para_start: usize,
+        field_spans: &[ByteSpan],
+    ) -> String {
+        let mut out = String::new();
+        let mut reader = Reader::from_str(para_xml);
+        reader.config_mut().trim_text(false);
+        let mut in_wt = false;
+        let mut fallback_depth = 0usize;
+        let mut del_depth = 0usize;
+        let mut txbx_depth = 0usize;
+        loop {
+            let pos = reader.buffer_position() as usize;
+            let abs_pos = para_start + pos;
+            match reader.read_event() {
+                Ok(Event::Eof) | Err(_) => break,
+                Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                    "mc:Fallback" => fallback_depth += 1,
+                    "w:txbxContent" if fallback_depth == 0 => txbx_depth += 1,
+                    "w:del" | "w:moveFrom" if fallback_depth == 0 && txbx_depth == 0 => {
+                        del_depth += 1
+                    }
+                    "w:t" if fallback_depth == 0 && txbx_depth == 0 && del_depth == 0 => {
+                        if !field_spans
+                            .iter()
+                            .any(|sp| sp.start <= abs_pos && abs_pos < sp.end)
+                        {
+                            in_wt = true;
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Event::Text(ref e))
+                    if in_wt && fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 =>
+                {
+                    out.push_str(&e.xml10_content());
+                }
+                Ok(Event::End(ref e)) => match e.name().as_ref() {
+                    "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                    "w:txbxContent" if fallback_depth == 0 => {
+                        txbx_depth = txbx_depth.saturating_sub(1)
+                    }
+                    "w:t" if fallback_depth == 0 && txbx_depth == 0 => in_wt = false,
+                    "w:del" | "w:moveFrom" if fallback_depth == 0 && txbx_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1)
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn crosscheck_and_span_cursor_match_naive_reference_behavior() {
+        let loc = |p: usize| CitationLocation {
+            part: "word/document.xml".to_string(),
+            para_idx: Some(p),
+            field_index: Some(p),
+            citation_id: Some(format!("cit{p}")),
+        };
+
+        let mut tracker = BibCrossCheckTracker::default();
+        tracker.has_rendered_zotero_bibl = true;
+        tracker.has_rendered_references = true;
+
+        let cited_cases = vec![
+            // 1. DOI match (Layer 1)
+            CitedCrossCheckItem {
+                identity: "doi-item".to_string(),
+                item_key: Some("KDOI".to_string()),
+                title: Some("Unrelated Title In Zotero".to_string()),
+                authors: vec!["Nobody".to_string()],
+                year: Some("2018".to_string()),
+                doi: Some("10.1038/s41586-020-2649-2".to_string()),
+                pages: None,
+                container_title: None,
+                numeric_indices: BTreeSet::from([1]),
+                first_location: loc(0),
+            },
+            // 2. Exact title match (Layer 2) with duplicate rendered entries
+            CitedCrossCheckItem {
+                identity: "exact-title".to_string(),
+                item_key: Some("KEXACT".to_string()),
+                title: Some("Adaptive Mesh Refinement for Atmospheric Convection".to_string()),
+                authors: vec!["Keller".to_string()],
+                year: Some("2021".to_string()),
+                doi: None,
+                pages: None,
+                container_title: None,
+                numeric_indices: BTreeSet::from([2]),
+                first_location: loc(1),
+            },
+            // 3. Truncated prefix match (Layer 2 prefix)
+            CitedCrossCheckItem {
+                identity: "prefix-title".to_string(),
+                item_key: Some("KPREF".to_string()),
+                title: Some(
+                    "Longitudinal Study of Urban Microclimate Thermal Gradients Across Coastal Megacities"
+                        .to_string(),
+                ),
+                authors: vec!["Martinez".to_string()],
+                year: Some("2022".to_string()),
+                doi: None,
+                pages: None,
+                container_title: None,
+                numeric_indices: BTreeSet::from([3]),
+                first_location: loc(2),
+            },
+            // 4. Year + pages + container match (Layer 3)
+            CitedCrossCheckItem {
+                identity: "year-pages".to_string(),
+                item_key: Some("KPAGES".to_string()),
+                title: Some("Completely Renamed Manuscript Title".to_string()),
+                authors: vec!["DifferentAuthor".to_string()],
+                year: Some("2019".to_string()),
+                doi: None,
+                pages: Some("412-429".to_string()),
+                container_title: Some("Journal of Fluid Mechanics".to_string()),
+                numeric_indices: BTreeSet::new(),
+                first_location: loc(3),
+            },
+            // 5. CJK author + title match (Layer 5 non-ASCII author guard)
+            CitedCrossCheckItem {
+                identity: "cjk-item".to_string(),
+                item_key: Some("KCJK".to_string()),
+                title: Some("深度强化学习在复杂网络调度中的应用研究".to_string()),
+                authors: vec!["张伟".to_string()],
+                year: Some("2023".to_string()),
+                doi: None,
+                pages: None,
+                container_title: None,
+                numeric_indices: BTreeSet::from([5]),
+                first_location: loc(4),
+            },
+            // 6. Metadata-less numeric citation
+            CitedCrossCheckItem {
+                identity: "num-only".to_string(),
+                item_key: None,
+                title: None,
+                authors: Vec::new(),
+                year: None,
+                doi: None,
+                pages: None,
+                container_title: None,
+                numeric_indices: BTreeSet::from([6]),
+                first_location: loc(5),
+            },
+            // 7. Missing cited item (must emit REFERENCES_MISSING_CITED)
+            CitedCrossCheckItem {
+                identity: "missing-item".to_string(),
+                item_key: Some("KMISS".to_string()),
+                title: Some("Nonexistent Reference That Never Appears".to_string()),
+                authors: vec!["Phantom".to_string()],
+                year: Some("2024".to_string()),
+                doi: None,
+                pages: Some("901-910".to_string()),
+                container_title: Some("Phantom Review".to_string()),
+                numeric_indices: BTreeSet::new(),
+                first_location: loc(6),
+            },
+        ];
+
+        for item in &cited_cases {
+            tracker
+                .cited_items
+                .insert(item.identity.clone(), item.clone());
+        }
+        tracker.plain_numeric_indices.insert(7, loc(7));
+
+        let rendered_entries = vec![
+            RenderedRefEntry {
+                source_is_zotero_bibl: true,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(10),
+                field_index: Some(1),
+                text: "[1] Harris, B. (2020). Array programming with NumPy. Nature, 585, 357-362. https://doi.org/10.1038/s41586-020-2649-2".to_string(),
+                leading_num: Some(1),
+            },
+            // Duplicate rendered entry across ZOTERO_BIBL and plain References
+            RenderedRefEntry {
+                source_is_zotero_bibl: true,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(11),
+                field_index: Some(1),
+                text: "[2] Keller, M. (2021). Adaptive Mesh Refinement for Atmospheric Convection. Weather Rev.".to_string(),
+                leading_num: Some(2),
+            },
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(12),
+                field_index: None,
+                text: "[2] Keller, M. (2021). Adaptive Mesh Refinement for Atmospheric Convection. Weather Rev.".to_string(),
+                leading_num: Some(2),
+            },
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(13),
+                field_index: None,
+                text: "[3] Martinez, L. (2022). Longitudinal Study of Urban Microclimate Thermal Gradients... Clim. Dyn.".to_string(),
+                leading_num: Some(3),
+            },
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(14),
+                field_index: None,
+                text: "[4] Chen, Q. (2019). Vortex Dynamics in Stratified Shear. Journal of Fluid Mechanics, 870, 412-429.".to_string(),
+                leading_num: Some(4),
+            },
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(15),
+                field_index: None,
+                text: "[5] 张伟. 深度强化学习在复杂网络调度中的应用研究[J]. 计算机学报, 2023, 46(2): 1-15.".to_string(),
+                leading_num: Some(5),
+            },
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(16),
+                field_index: None,
+                text: "[6] Metadata-less numeric entry (2020).".to_string(),
+                leading_num: Some(6),
+            },
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(17),
+                field_index: None,
+                text: "[7] Plain numeric citation entry (2020).".to_string(),
+                leading_num: Some(7),
+            },
+            // Uncited entry (must emit REFERENCES_UNCITED_ENTRY)
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(18),
+                field_index: None,
+                text: "[8] Uncited, Z. (2017). Completely Uncited Monograph. Academic Press.".to_string(),
+                leading_num: Some(8),
+            },
+        ];
+        tracker.rendered_entries = rendered_entries.clone();
+
+        // Naive pair-by-pair check using cited_matches_prepared over all (C, R) pairs
+        let colliding_nums = HashSet::new();
+        let prepared_rendered: Vec<PreparedRenderedEntry<'_>> = rendered_entries
+            .iter()
+            .map(PreparedRenderedEntry::new)
+            .collect();
+        let mut naive_matched = vec![false; rendered_entries.len()];
+        let mut naive_missing = Vec::new();
+        for item in tracker.cited_items.values() {
+            let prep_c = PreparedCitedItem::new(item);
+            let mut found = false;
+            for (idx, pr) in prepared_rendered.iter().enumerate() {
+                if cited_matches_prepared(&prep_c, pr, &colliding_nums) {
+                    naive_matched[idx] = true;
+                    found = true;
+                }
+            }
+            if !found {
+                naive_missing.push(item.identity.clone());
+            }
+        }
+        for &num in tracker.plain_numeric_indices.keys() {
+            for (idx, r) in rendered_entries.iter().enumerate() {
+                if r.leading_num == Some(num) {
+                    naive_matched[idx] = true;
+                }
+            }
+        }
+        let naive_uncited_count = naive_matched.iter().filter(|&&m| !m).count();
+
+        let findings = tracker.into_findings(&HashSet::new(), &HashSet::new());
+        let opt_missing: Vec<&AuditFinding> = findings
+            .iter()
+            .filter(|f| f.code == "REFERENCES_MISSING_CITED")
+            .collect();
+        let opt_uncited: Vec<&AuditFinding> = findings
+            .iter()
+            .filter(|f| {
+                f.code == "REFERENCES_UNCITED_ENTRY" || f.code == "ZOTERO_BIBL_UNCITED_ENTRY"
+            })
+            .collect();
+
+        assert_eq!(naive_missing, vec!["missing-item".to_string()]);
+        assert_eq!(opt_missing.len(), naive_missing.len());
+        assert_eq!(naive_uncited_count, 1);
+        assert_eq!(opt_uncited.len(), naive_uncited_count);
+
+        // Overlapping, nested, unsorted, and adjacent SDT/field spans equivalence
+        let para_xml = concat!(
+            "<w:p>",
+            "<w:r><w:t>Before </w:t></w:r>",
+            "<w:sdt><w:sdtContent><w:r><w:t>NestedField</w:t></w:r></w:sdtContent></w:sdt>",
+            "<w:r><w:t>Middle </w:t></w:r>",
+            "<w:r><w:t>OverlapA</w:t></w:r>",
+            "<w:r><w:t>OverlapB</w:t></w:r>",
+            "<w:r><w:t>After</w:t></w:r>",
+            "</w:p>"
+        );
+        let base_offset = 1000usize;
+        let sdt_start = base_offset + para_xml.find("<w:sdt>").unwrap();
+        let sdt_end = base_offset + para_xml.find("</w:sdt>").unwrap() + "</w:sdt>".len();
+        let inner_start = base_offset + para_xml.find("NestedField").unwrap() - 5;
+        let inner_end = inner_start + 20;
+        let ov_a_start = base_offset + para_xml.find("<w:r><w:t>OverlapA").unwrap();
+        let ov_a_end = ov_a_start + "<w:r><w:t>OverlapA</w:t></w:r>".len();
+        let ov_b_start = ov_a_end - 4;
+        let ov_b_end = base_offset
+            + para_xml.find("OverlapB</w:t></w:r>").unwrap()
+            + "OverlapB</w:t></w:r>".len();
+
+        // Deliberately unsorted, nested, overlapping, adjacent, and out-of-range spans
+        let raw_spans = vec![
+            ByteSpan {
+                start: ov_b_start,
+                end: ov_b_end,
+            },
+            ByteSpan {
+                start: inner_start,
+                end: inner_end,
+            },
+            ByteSpan {
+                start: 200,
+                end: 350,
+            },
+            ByteSpan {
+                start: sdt_start,
+                end: sdt_end,
+            },
+            ByteSpan {
+                start: ov_a_start,
+                end: ov_a_end,
+            },
+            ByteSpan {
+                start: base_offset + para_xml.len() + 50,
+                end: base_offset + para_xml.len() + 90,
+            },
+            ByteSpan {
+                start: sdt_start,
+                end: sdt_start,
+            }, // empty span
+        ];
+        let merged_spans = merge_sorted_field_spans(&raw_spans);
+        let naive_text =
+            naive_extract_paragraph_text_outside_fields(para_xml, base_offset, &raw_spans);
+        let opt_text = extract_paragraph_text_outside_fields(para_xml, base_offset, &merged_spans);
+        assert_eq!(opt_text, naive_text);
+        assert_eq!(opt_text, "Before Middle After");
+    }
+
+    #[test]
+    fn ordered_char_lcs_ratio_not_called_when_year_in_r_is_false() {
+        let cited = CitedCrossCheckItem {
+            identity: "lazy-lcs-item".to_string(),
+            item_key: Some("KLAZY".to_string()),
+            title: Some("Quantum Entanglement in Photonic Waveguides".to_string()),
+            authors: vec!["Hawking".to_string()],
+            year: Some("2024".to_string()),
+            doi: Some("10.1000/nonexistent".to_string()),
+            pages: Some("101-120".to_string()),
+            container_title: Some("Physical Review Letters".to_string()),
+            numeric_indices: BTreeSet::from([1]),
+            first_location: CitationLocation {
+                part: "word/document.xml".to_string(),
+                para_idx: Some(0),
+                field_index: Some(0),
+                citation_id: Some("citLazy".to_string()),
+            },
+        };
+        let non_matching_rendered = vec![
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(1),
+                field_index: None,
+                text: "[2] Smith, J. (2019). Classical Thermodynamics of Ideal Gases. Physical Review Letters, 101-120.".to_string(),
+                leading_num: Some(2),
+            },
+            RenderedRefEntry {
+                source_is_zotero_bibl: false,
+                part: "word/document.xml".to_string(),
+                para_idx: Some(2),
+                field_index: None,
+                text: "[3] Doe, A. Undated Technical Note on Classical Mechanics.".to_string(),
+                leading_num: Some(3),
+            },
+        ];
+
+        let prepared_cited = PreparedCitedItem::new(&cited);
+        let colliding_nums = HashSet::new();
+        TEST_LCS_CALL_COUNT.with(|c| c.set(0));
+        for r in &non_matching_rendered {
+            let prep_r = PreparedRenderedEntry::new(r);
+            assert!(!cited_matches_prepared(
+                &prepared_cited,
+                &prep_r,
+                &colliding_nums
+            ));
+        }
+        let calls_when_year_absent = TEST_LCS_CALL_COUNT.with(|c| c.get());
+        assert_eq!(
+            calls_when_year_absent, 0,
+            "ordered_char_lcs_ratio must not be called when year_in_r is false"
+        );
+
+        // Sanity check: when year_in_r IS true and Layer 4 runs, the counter increments.
+        let same_year_non_match = RenderedRefEntry {
+            source_is_zotero_bibl: false,
+            part: "word/document.xml".to_string(),
+            para_idx: Some(3),
+            field_index: None,
+            text: "[4] Brown, T. (2024). Unrelated Acoustic Resonance Study. Nature Physics."
+                .to_string(),
+            leading_num: Some(4),
+        };
+        let prep_same_year = PreparedRenderedEntry::new(&same_year_non_match);
+        assert!(!cited_matches_prepared(
+            &prepared_cited,
+            &prep_same_year,
+            &colliding_nums
+        ));
+        assert!(
+            TEST_LCS_CALL_COUNT.with(|c| c.get()) > 0,
+            "expected ordered_char_lcs_ratio to run when year_in_r is true in Layer 4"
+        );
+    }
+
+    fn build_synthetic_manuscript_xml(ref_count: usize) -> String {
+        let mut body = String::with_capacity(ref_count * 1200);
+        body.push_str("<w:body>");
+        for i in 1..=ref_count {
+            let year = 1995 + (i % 30);
+            let key = format!("SYN{:05}", i);
+            let author = format!("Researcher{:04}", i);
+            let title = format!(
+                "Study{i:04} Multiscale Dynamics in Synthetic Benchmark Model Number {i:04}"
+            );
+            let journal = format!("Journal of Applied Computational Science Series {}", i % 17);
+            let pages = format!("{}-{}", 100 + (i % 400), 115 + (i % 400));
+            let entry = BibEntry {
+                key: key.clone(),
+                uri: format!("http://zotero.org/users/100/items/{key}"),
+                title: title.clone(),
+                first_author: author.clone(),
+                year: year.to_string(),
+                csl_json: json!({
+                    "id": i as i64,
+                    "type": "article-journal",
+                    "title": title,
+                    "container-title": journal,
+                    "page": pages,
+                    "author": [{"family": author, "given": "Alex"}],
+                    "issued": { "date-parts": [[year as i64]] }
+                }),
+            };
+            let cit_id = format!("citSYN{i:05}");
+            let field_xml =
+                ZoteroLiveBuilder::build_field_xml(&cit_id, &[entry], &format!("[{i}]"), false)
+                    .unwrap();
+            body.push_str(&format!(
+                "<w:p><w:r><w:t>Previous work examined multiscale behavior in study {i} </w:t></w:r>{field_xml}<w:r><w:t> under controlled conditions.</w:t></w:r></w:p>"
+            ));
+        }
+
+        body.push_str("<w:p><w:r><w:t>References</w:t></w:r></w:p>");
+        for i in 1..=ref_count {
+            let year = 1995 + (i % 30);
+            let author = format!("Researcher{:04}", i);
+            let title = format!(
+                "Study{i:04} Multiscale Dynamics in Synthetic Benchmark Model Number {i:04}"
+            );
+            let journal = format!("Journal of Applied Computational Science Series {}", i % 17);
+            let pages = format!("{}-{}", 100 + (i % 400), 115 + (i % 400));
+            let ref_text = format!("[{i}] {author}, A. ({year}). {title}. {journal}, {pages}.");
+            body.push_str(&format!(
+                "<w:p><w:r><w:t>{}</w:t></w:r></w:p>",
+                wordx_span::escape_xml_text(&ref_text)
+            ));
+        }
+        body.push_str("</w:body>");
+        wrap_doc(&body)
+    }
+
+    #[test]
+    fn benchmark_audit_scaling_100_and_500_references() {
+        let doc_100 = build_synthetic_manuscript_xml(100);
+        let doc_500 = build_synthetic_manuscript_xml(500);
+        let opts = CitationAuditOptions::default();
+
+        let t0 = std::time::Instant::now();
+        let rep_100 = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc_100)],
+            None,
+            None,
+            None,
+            opts,
+        )
+        .unwrap();
+        let elapsed_100 = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let rep_500 = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc_500)],
+            None,
+            None,
+            None,
+            opts,
+        )
+        .unwrap();
+        let elapsed_500 = t1.elapsed();
+
+        assert_eq!(rep_100.total_citations, 100);
+        assert_eq!(rep_500.total_citations, 500);
+        assert!(
+            rep_100
+                .findings
+                .iter()
+                .all(|f| f.code != "REFERENCES_MISSING_CITED"
+                    && f.code != "REFERENCES_UNCITED_ENTRY"),
+            "unexpected 100-ref cross-check findings: {:?}",
+            rep_100.findings
+        );
+        assert!(
+            rep_500
+                .findings
+                .iter()
+                .all(|f| f.code != "REFERENCES_MISSING_CITED"
+                    && f.code != "REFERENCES_UNCITED_ENTRY"),
+            "unexpected 500-ref cross-check findings: {:?}",
+            rep_500.findings
+        );
+        let ratio = elapsed_500.as_secs_f64() / elapsed_100.as_secs_f64().max(1e-6);
+        eprintln!(
+            "audit_citations_in_parts_with_options benchmark: 100 refs = {:?}, 500 refs = {:?}, 500/100 ratio = {:.2}x",
+            elapsed_100, elapsed_500, ratio
+        );
+        assert!(
+            ratio < 20.0,
+            "expected sub-quadratic scaling between 100 and 500 references, got {ratio:.2}x ({elapsed_100:?} vs {elapsed_500:?})"
         );
     }
 }

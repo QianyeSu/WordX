@@ -469,3 +469,162 @@ fn multi_para_fields_spanning_del_and_nested_txbx_inside_fldsimple_inside_fldcha
         }
     }
 }
+
+#[test]
+fn bookmark_pairing_handles_nesting_duplicate_ids_lifo_unmatched_and_unclosed() {
+    let doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p>"#,
+        // Stray unmatched bookmarkEnd before any bookmarkStart -> must be a no-op
+        r#"<w:bookmarkEnd w:id="999"/>"#,
+        // Outer bookmark (paired start/end tags)
+        r#"<w:bookmarkStart w:id="1" w:name="outer"></w:bookmarkStart>"#,
+        // Nested bookmark (empty-element tags)
+        r#"<w:bookmarkStart w:id="2" w:name="inner"/>"#,
+        r#"<w:r><w:t>Hello</w:t></w:r>"#,
+        r#"<w:bookmarkEnd w:id="2"/>"#,
+        // Duplicate bookmark IDs ("dup") opened twice; first end must close the inner one (LIFO)
+        r#"<w:bookmarkStart w:id="dup" w:name="dup_first"/>"#,
+        r#"<w:bookmarkStart w:id="dup" w:name="dup_second"/>"#,
+        r#"<w:r><w:t>World</w:t></w:r>"#,
+        r#"<w:bookmarkEnd w:id="dup"/>"#,
+        r#"<w:r><w:t>AfterInnerDup</w:t></w:r>"#,
+        r#"<w:bookmarkEnd w:id="dup"></w:bookmarkEnd>"#,
+        // Extra unmatched bookmarkEnd for already-closed "dup" -> must be a no-op
+        r#"<w:bookmarkEnd w:id="dup"/>"#,
+        // Unclosed bookmarkStart -> end_span stays None
+        r#"<w:bookmarkStart w:id="3" w:name="unclosed"/>"#,
+        r#"<w:bookmarkEnd w:id="1"/>"#,
+        r#"</w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    let idx = DocumentIndex::parse(doc).unwrap();
+    assert_eq!(idx.bookmarks.len(), 5);
+
+    // 0: outer (id="1")
+    assert_eq!(idx.bookmarks[0].id, "1");
+    assert_eq!(idx.bookmarks[0].name, "outer");
+    assert_eq!(idx.bookmarks[0].para_idx, Some(0));
+    assert_eq!(
+        idx.bookmarks[0].start_span.slice(doc),
+        r#"<w:bookmarkStart w:id="1" w:name="outer">"#
+    );
+    assert_eq!(
+        idx.bookmarks[0].end_span.unwrap().slice(doc),
+        r#"<w:bookmarkEnd w:id="1"/>"#
+    );
+
+    // 1: inner (id="2")
+    assert_eq!(idx.bookmarks[1].id, "2");
+    assert_eq!(idx.bookmarks[1].name, "inner");
+    assert_eq!(
+        idx.bookmarks[1].start_span.slice(doc),
+        r#"<w:bookmarkStart w:id="2" w:name="inner"/>"#
+    );
+    assert_eq!(
+        idx.bookmarks[1].end_span.unwrap().slice(doc),
+        r#"<w:bookmarkEnd w:id="2"/>"#
+    );
+
+    // 2 & 3: duplicate ID "dup" paired in LIFO order
+    assert_eq!(idx.bookmarks[2].id, "dup");
+    assert_eq!(idx.bookmarks[2].name, "dup_first");
+    assert_eq!(idx.bookmarks[3].id, "dup");
+    assert_eq!(idx.bookmarks[3].name, "dup_second");
+    let dup_first_end = idx.bookmarks[2].end_span.unwrap();
+    let dup_second_end = idx.bookmarks[3].end_span.unwrap();
+    // Inner ("dup_second") closes at the earlier self-closing <w:bookmarkEnd w:id="dup"/>
+    assert_eq!(dup_second_end.slice(doc), r#"<w:bookmarkEnd w:id="dup"/>"#);
+    // Outer ("dup_first") closes at the later paired <w:bookmarkEnd w:id="dup">
+    assert_eq!(dup_first_end.slice(doc), r#"<w:bookmarkEnd w:id="dup">"#);
+    assert!(dup_second_end.end < dup_first_end.start);
+
+    // 4: unclosed (id="3")
+    assert_eq!(idx.bookmarks[4].id, "3");
+    assert_eq!(idx.bookmarks[4].name, "unclosed");
+    assert!(idx.bookmarks[4].end_span.is_none());
+}
+
+#[test]
+fn single_run_and_multi_run_complex_fields_preserve_exact_run_spans() {
+    let doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        // Multi-run complex field followed by single-run complex field followed by another multi-run field
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText> REF first </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>One</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"</w:p>"#,
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/><w:instrText> PAGE </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"</w:p>"#,
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText> REF third </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>Three</w:t></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"</w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    let idx = DocumentIndex::parse(doc).unwrap();
+    assert_eq!(idx.fields.len(), 3);
+
+    // Multi-run field 0
+    let f0 = &idx.fields[0];
+    assert!(f0.balanced);
+    assert_eq!(
+        f0.begin_run_span.slice(doc),
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#
+    );
+    assert_eq!(
+        f0.separate_run_span.unwrap().slice(doc),
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#
+    );
+    assert_eq!(
+        f0.end_run_span.unwrap().slice(doc),
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+    );
+    assert_eq!(f0.full_span.start, f0.begin_run_span.start);
+    assert_eq!(f0.full_span.end, f0.end_run_span.unwrap().end);
+    assert_eq!(f0.instr_text, " REF first ");
+    assert_eq!(f0.display_text, "One");
+
+    // Single-run field 1 (moves to self.fields before </w:r> triggers finalize_run_spans)
+    let f1 = &idx.fields[1];
+    assert!(f1.balanced);
+    let expected_single_run = r#"<w:r><w:fldChar w:fldCharType="begin"/><w:instrText> PAGE </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r>"#;
+    assert_eq!(f1.begin_run_span.slice(doc), expected_single_run);
+    assert_eq!(
+        f1.separate_run_span.unwrap().slice(doc),
+        expected_single_run
+    );
+    assert_eq!(f1.end_run_span.unwrap().slice(doc), expected_single_run);
+    assert_eq!(f1.full_span, f1.begin_run_span);
+    assert_eq!(f1.instr_text, " PAGE ");
+    assert_eq!(f1.display_text, "2");
+
+    // Multi-run field 2 (closed after completed fields already exist in self.fields)
+    let f2 = &idx.fields[2];
+    assert!(f2.balanced);
+    assert_eq!(
+        f2.begin_run_span.slice(doc),
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#
+    );
+    assert_eq!(
+        f2.separate_run_span.unwrap().slice(doc),
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#
+    );
+    assert_eq!(
+        f2.end_run_span.unwrap().slice(doc),
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+    );
+    assert_eq!(f2.full_span.start, f2.begin_run_span.start);
+    assert_eq!(f2.full_span.end, f2.end_run_span.unwrap().end);
+    assert_eq!(f2.instr_text, " REF third ");
+    assert_eq!(f2.display_text, "Three");
+}
