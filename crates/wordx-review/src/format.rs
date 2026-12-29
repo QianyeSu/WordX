@@ -1118,23 +1118,25 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
     Ok(Some(summary))
 }
 
-/// Surgically updates character-level formatting (`<w:rPr>`) on normal text runs
-/// inside the selected paragraph scope while strictly skipping `<m:oMath>`,
-/// Zotero/EndNote `fldChar`/`instrText`, and `<w:del>`, and preserving superscripts.
-pub fn format_text(
+/// Appends character-level formatting (`<w:rPr>`) patches for `target_indices`
+/// into `patches` without immediately applying `patches` to `doc_xml`.
+///
+/// Returns `(report, modified_para_indices)`.
+pub fn format_text_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
-    scope: &ParaScope,
+    target_indices: &[usize],
     spec: &TextFormatSpec,
-) -> Result<(String, FormatReport), ReviewError> {
-    let target_indices = resolve_scope(index, scope)?;
-    let mut patches = PatchSet::new();
+    patches: &mut PatchSet,
+) -> Result<(FormatReport, Vec<usize>), ReviewError> {
     let mut updated_runs = 0usize;
+    let mut modified_paras = Vec::new();
 
-    for p_idx in target_indices {
+    for &p_idx in target_indices {
         let p = &index.paragraphs[p_idx];
         let base = p.span.start;
         let para_xml = p.span.slice(doc_xml);
+        let para_runs_before = updated_runs;
         let mut reader = Reader::from_str(para_xml);
         reader.config_mut().trim_text(false);
 
@@ -1407,20 +1409,39 @@ pub fn format_text(
                 _ => {}
             }
         }
+        if updated_runs > para_runs_before {
+            modified_paras.push(p_idx);
+        }
     }
+
+    Ok((
+        FormatReport {
+            action: "format_text".to_string(),
+            items_updated: updated_runs,
+        },
+        modified_paras,
+    ))
+}
+
+/// Surgically updates character-level formatting (`<w:rPr>`) on normal text runs
+/// inside the selected paragraph scope while strictly skipping `<m:oMath>`,
+/// Zotero/EndNote `fldChar`/`instrText`, and `<w:del>`, and preserving superscripts.
+pub fn format_text(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &TextFormatSpec,
+) -> Result<(String, FormatReport), ReviewError> {
+    let target_indices = resolve_scope(index, scope)?;
+    let mut patches = PatchSet::new();
+    let (rep, _) = format_text_into_patches(doc_xml, index, &target_indices, spec, &mut patches)?;
 
     let updated = if patches.is_empty() {
         doc_xml.to_string()
     } else {
         patches.apply(doc_xml)?
     };
-    Ok((
-        updated,
-        FormatReport {
-            action: "format_text".to_string(),
-            items_updated: updated_runs,
-        },
-    ))
+    Ok((updated, rep))
 }
 
 pub(crate) fn patch_rpr_xml(
@@ -1562,35 +1583,41 @@ fn apply_left_indent(attrs: &mut Vec<(String, String)>, indent: IndentSpec) {
     }
 }
 
-/// Surgically updates paragraph-level properties (`<w:pPr>`) across `scope`,
-/// merging `<w:spacing>` / `<w:ind>` attributes and preserving unrelated tags.
-pub fn format_para(
+/// Appends paragraph-level formatting (`<w:pPr>`) patches for `target_indices`
+/// into `patches` without immediately applying `patches` to `doc_xml`.
+///
+/// Returns `(report, modified_para_indices)`.
+pub fn format_para_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
-    scope: &ParaScope,
+    target_indices: &[usize],
     spec: &ParaFormatSpec,
-) -> Result<(String, FormatReport), ReviewError> {
-    format_para_with_clear_tabs(doc_xml, index, scope, spec, false)
+    patches: &mut PatchSet,
+) -> Result<(FormatReport, Vec<usize>), ReviewError> {
+    format_para_with_clear_tabs_into_patches(doc_xml, index, target_indices, spec, false, patches)
 }
 
-/// Applies paragraph formatting with optional `<w:tabs>` removal (`clear_tabs = true`).
-pub fn format_para_with_clear_tabs(
+/// Appends paragraph-level formatting (`<w:pPr>`) patches with optional `<w:tabs>`
+/// removal into `patches` without immediately applying `patches` to `doc_xml`.
+///
+/// Returns `(report, modified_para_indices)`.
+pub fn format_para_with_clear_tabs_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
-    scope: &ParaScope,
+    target_indices: &[usize],
     spec: &ParaFormatSpec,
     clear_tabs: bool,
-) -> Result<(String, FormatReport), ReviewError> {
+    patches: &mut PatchSet,
+) -> Result<(FormatReport, Vec<usize>), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
         ));
     }
-    let target_indices = resolve_scope(index, scope)?;
-    let mut patches = PatchSet::new();
     let mut updated_paras = 0usize;
+    let mut modified_paras = Vec::new();
 
-    for p_idx in target_indices {
+    for &p_idx in target_indices {
         let p = &index.paragraphs[p_idx];
         let para_xml = p.span.slice(doc_xml);
         let open_end = para_xml
@@ -1630,21 +1657,60 @@ pub fn format_para_with_clear_tabs(
                 patches.insert_at(open_end, new_ppr);
             }
             updated_paras += 1;
+            modified_paras.push(p_idx);
         }
     }
+
+    Ok((
+        FormatReport {
+            action: "format_para".to_string(),
+            items_updated: updated_paras,
+        },
+        modified_paras,
+    ))
+}
+
+/// Surgically updates paragraph-level properties (`<w:pPr>`) across `scope`,
+/// merging `<w:spacing>` / `<w:ind>` attributes and preserving unrelated tags.
+pub fn format_para(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+) -> Result<(String, FormatReport), ReviewError> {
+    format_para_with_clear_tabs(doc_xml, index, scope, spec, false)
+}
+
+/// Applies paragraph formatting with optional `<w:tabs>` removal (`clear_tabs = true`).
+pub fn format_para_with_clear_tabs(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+) -> Result<(String, FormatReport), ReviewError> {
+    if spec.first_line.is_some() && spec.hanging.is_some() {
+        return Err(ReviewError::Edit(
+            "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
+        ));
+    }
+    let target_indices = resolve_scope(index, scope)?;
+    let mut patches = PatchSet::new();
+    let (rep, _) = format_para_with_clear_tabs_into_patches(
+        doc_xml,
+        index,
+        &target_indices,
+        spec,
+        clear_tabs,
+        &mut patches,
+    )?;
 
     let updated = if patches.is_empty() {
         doc_xml.to_string()
     } else {
         patches.apply(doc_xml)?
     };
-    Ok((
-        updated,
-        FormatReport {
-            action: "format_para".to_string(),
-            items_updated: updated_paras,
-        },
-    ))
+    Ok((updated, rep))
 }
 
 fn patch_ppr_xml_with_opts(

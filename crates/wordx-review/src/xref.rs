@@ -8,8 +8,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, FieldSpan, PatchSet, RunBuilder, escape_xml_attr,
-    escape_xml_text, extract_editable_clusters, extract_para_style_template, space_preserve_attr,
-    verify_well_formed_xml,
+    escape_xml_text, extract_editable_clusters_with_context, extract_para_style_template,
+    space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::edit::{ParaSelector, resolve_paragraph};
@@ -1326,12 +1326,19 @@ pub fn detect_figure_blocks_with_opts(
     scope: FigureScope,
     opts: &XrefOptions,
 ) -> Result<Vec<FigureBlock>, ReviewError> {
+    let ctx = XrefScanContext::new(doc_xml, index, true)?;
+    detect_figure_blocks_with_ctx(doc_xml, index, scope, opts, &ctx)
+}
+
+fn detect_figure_blocks_with_ctx(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: FigureScope,
+    opts: &XrefOptions,
+    ctx: &XrefScanContext,
+) -> Result<Vec<FigureBlock>, ReviewError> {
     let cap_re = build_figure_caption_regex(opts.custom_label.as_deref())?;
-    let sdt_contents = if doc_xml.contains("<w:sdtContent") {
-        find_sdt_content_spans(doc_xml)?
-    } else {
-        Vec::new()
-    };
+    let sdt_contents = ctx.sdt_contents();
 
     struct FigCandidate {
         p_idx: usize,
@@ -1374,7 +1381,7 @@ pub fn detect_figure_blocks_with_opts(
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
         if para.in_table
             || para.in_textbox
-            || para_starts_with_protected_or_xref_field(doc_xml, index, p_idx)
+            || ctx.para_starts_with_protected_or_xref_field(doc_xml, index, p_idx)
         {
             continue;
         }
@@ -1389,11 +1396,8 @@ pub fn detect_figure_blocks_with_opts(
         }
         let after_num = &trimmed[after_off..];
         let is_chinese = is_cjk_prefix_char(&core_word) || is_cjk_prefix_char(&extra_prefix);
-        let seq_field = index.fields.iter().find(|f| {
-            f.para_idx == Some(p_idx)
-                && f.balanced
-                && parse_seq_identifier(&f.instr_text)
-                    .is_some_and(|id| id.eq_ignore_ascii_case(scope.seq_identifier()))
+        let seq_field = ctx.find_seq_field_in_para(index, p_idx, |id| {
+            id.eq_ignore_ascii_case(scope.seq_identifier())
         });
         let is_strong = is_caption_tail_valid(after_num, is_chinese, seq_field.is_some(), false);
         let starts_prose_verb = if is_chinese {
@@ -1444,7 +1448,7 @@ pub fn detect_figure_blocks_with_opts(
                     .tables
                     .iter()
                     .any(|t| t.span.start >= dp_span.end && t.span.end <= cap_span.start)
-                && same_sdt_container(&sdt_contents, cap_span, dp_span)
+                && same_sdt_container(sdt_contents, cap_span, dp_span)
             {
                 return Some(dp);
             }
@@ -1460,7 +1464,7 @@ pub fn detect_figure_blocks_with_opts(
             && !index.tables.iter().any(|t| {
                 t.span.start >= cap_span.end && t.span.end <= index.paragraphs[next].span.start
             })
-            && same_sdt_container(&sdt_contents, cap_span, index.paragraphs[next].span)
+            && same_sdt_container(sdt_contents, cap_span, index.paragraphs[next].span)
         {
             return Some(next);
         }
@@ -1485,7 +1489,7 @@ pub fn detect_figure_blocks_with_opts(
             && !index.paragraphs[next_p].in_table
             && !index.paragraphs[next_p].in_textbox
             && same_sdt_container(
-                &sdt_contents,
+                sdt_contents,
                 index.paragraphs[c.p_idx].span,
                 index.paragraphs[next_p].span,
             )
@@ -2095,64 +2099,6 @@ pub struct LinkTableXrefReport {
     pub bookmarks_created: Vec<String>,
 }
 
-fn is_body_level_table(index: &DocumentIndex, tbl: &wordx_span::TableSpan) -> bool {
-    tbl.nesting_depth == 0
-        && !index
-            .paragraphs
-            .iter()
-            .any(|p| p.span.start < tbl.span.start && tbl.span.end < p.span.end)
-}
-
-fn find_adjacent_unclaimed_table(
-    index: &DocumentIndex,
-    para_span: ByteSpan,
-    claimed_tables: &HashSet<usize>,
-    sdt_contents: &[(ByteSpan, bool)],
-) -> Option<usize> {
-    if let Some(tbl) = index
-        .tables
-        .iter()
-        .find(|t| t.span.start >= para_span.end && is_body_level_table(index, t))
-    {
-        if !claimed_tables.contains(&tbl.index)
-            && same_sdt_container(sdt_contents, para_span, tbl.span)
-        {
-            let has_non_empty_between = index.paragraphs.iter().any(|p| {
-                !p.in_table
-                    && p.span.start >= para_span.end
-                    && p.span.end <= tbl.span.start
-                    && !p.final_text.trim().is_empty()
-            });
-            if !has_non_empty_between {
-                return Some(tbl.index);
-            }
-        }
-    }
-
-    if let Some(tbl) = index
-        .tables
-        .iter()
-        .rev()
-        .find(|t| t.span.end <= para_span.start && is_body_level_table(index, t))
-    {
-        if !claimed_tables.contains(&tbl.index)
-            && same_sdt_container(sdt_contents, para_span, tbl.span)
-        {
-            let has_non_empty_between = index.paragraphs.iter().any(|p| {
-                !p.in_table
-                    && p.span.start >= tbl.span.end
-                    && p.span.end <= para_span.start
-                    && !p.final_text.trim().is_empty()
-            });
-            if !has_non_empty_between {
-                return Some(tbl.index);
-            }
-        }
-    }
-
-    None
-}
-
 fn build_table_caption_regex(custom_label: Option<&str>) -> Result<CachedRegex, ReviewError> {
     let Some(label) = custom_label else {
         static RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -2223,12 +2169,19 @@ pub fn detect_table_blocks_with_opts(
     scope: TableScope,
     opts: &XrefOptions,
 ) -> Result<Vec<TableBlock>, ReviewError> {
+    let ctx = XrefScanContext::new(doc_xml, index, true)?;
+    detect_table_blocks_with_ctx(doc_xml, index, scope, opts, &ctx)
+}
+
+fn detect_table_blocks_with_ctx(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: TableScope,
+    opts: &XrefOptions,
+    ctx: &XrefScanContext,
+) -> Result<Vec<TableBlock>, ReviewError> {
     let cap_re = build_table_caption_regex(opts.custom_label.as_deref())?;
-    let sdt_contents = if doc_xml.contains("<w:sdtContent") {
-        find_sdt_content_spans(doc_xml)?
-    } else {
-        Vec::new()
-    };
+    let sdt_contents = ctx.sdt_contents();
 
     struct Candidate {
         p_idx: usize,
@@ -2242,7 +2195,7 @@ pub fn detect_table_blocks_with_opts(
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
         if para.in_table
             || para.in_textbox
-            || para_starts_with_protected_or_xref_field(doc_xml, index, p_idx)
+            || ctx.para_starts_with_protected_or_xref_field(doc_xml, index, p_idx)
         {
             continue;
         }
@@ -2257,11 +2210,8 @@ pub fn detect_table_blocks_with_opts(
         }
         let is_chinese = is_cjk_prefix_char(&core) || is_cjk_prefix_char(&extra);
         let after_num = &trimmed[after_off..];
-        let seq_field = index.fields.iter().find(|f| {
-            f.para_idx == Some(p_idx)
-                && f.balanced
-                && parse_seq_identifier(&f.instr_text)
-                    .is_some_and(|id| id.eq_ignore_ascii_case(scope.seq_identifier()))
+        let seq_field = ctx.find_seq_field_in_para(index, p_idx, |id| {
+            id.eq_ignore_ascii_case(scope.seq_identifier())
         });
         let has_cap_punct =
             is_caption_tail_valid(after_num, is_chinese, seq_field.is_some(), false);
@@ -2293,7 +2243,7 @@ pub fn detect_table_blocks_with_opts(
             && !index.paragraphs[c.p_idx + 1].in_table
             && !index.paragraphs[c.p_idx + 1].in_textbox
             && same_sdt_container(
-                &sdt_contents,
+                sdt_contents,
                 index.paragraphs[c.p_idx].span,
                 index.paragraphs[c.p_idx + 1].span,
             )
@@ -2315,8 +2265,7 @@ pub fn detect_table_blocks_with_opts(
             }
         }
         claimed_paras.insert(c.p_idx);
-        let tbl_idx =
-            find_adjacent_unclaimed_table(index, search_span, &claimed_tables, &sdt_contents);
+        let tbl_idx = ctx.find_adjacent_unclaimed_table(search_span, &claimed_tables);
         if let Some(ti) = tbl_idx {
             claimed_tables.insert(ti);
         }
@@ -2333,12 +2282,8 @@ pub fn detect_table_blocks_with_opts(
                 paired_map.get(&c.p_idx).copied().flatten(),
             ));
         } else if !claimed_paras.contains(&c.p_idx) {
-            let tbl_idx = find_adjacent_unclaimed_table(
-                index,
-                index.paragraphs[c.p_idx].span,
-                &claimed_tables,
-                &sdt_contents,
-            );
+            let tbl_idx =
+                ctx.find_adjacent_unclaimed_table(index.paragraphs[c.p_idx].span, &claimed_tables);
             if let Some(ti) = tbl_idx {
                 claimed_tables.insert(ti);
                 assigned.push((c.p_idx, Some(ti), None));
@@ -3067,7 +3012,17 @@ fn build_eq_single_link_regex(chapter_mode: bool) -> Result<&'static Regex, Revi
 pub fn detect_equation_blocks_with_opts(
     doc_xml: &str,
     index: &DocumentIndex,
+    opts: &XrefOptions,
+) -> Result<Vec<EquationBlock>, ReviewError> {
+    let ctx = XrefScanContext::new(doc_xml, index, false)?;
+    detect_equation_blocks_with_ctx(doc_xml, index, opts, &ctx)
+}
+
+fn detect_equation_blocks_with_ctx(
+    doc_xml: &str,
+    index: &DocumentIndex,
     _opts: &XrefOptions,
+    ctx: &XrefScanContext,
 ) -> Result<Vec<EquationBlock>, ReviewError> {
     let cap_re = build_eq_caption_regex()?;
     let trailing_paren_re = eq_trailing_paren_regex()
@@ -3075,14 +3030,9 @@ pub fn detect_equation_blocks_with_opts(
 
     let mut blocks = Vec::new();
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_starts_with_protected_field(doc_xml, index, p_idx) {
+        if ctx.para_starts_with_protected_field(doc_xml, index, p_idx) {
             continue;
         }
-        let bookmark_name = index
-            .bookmarks
-            .iter()
-            .find(|b| b.para_idx == Some(p_idx) && !b.name.starts_with("_GoBack"))
-            .map(|b| b.name.clone());
 
         if para.has_math {
             if let Some((key, num_span)) = find_eq_arr_label(doc_xml, para.span) {
@@ -3093,7 +3043,7 @@ pub fn detect_equation_blocks_with_opts(
                     para_idx: p_idx,
                     span: para.span,
                     num_text_span: Some(num_span),
-                    bookmark_name,
+                    bookmark_name: ctx.first_bookmark_name(index, p_idx).map(str::to_owned),
                     seq_field_idx: None,
                 });
                 continue;
@@ -3101,15 +3051,13 @@ pub fn detect_equation_blocks_with_opts(
         }
 
         let trimmed = para.final_text.trim();
-        let seq_field = index.fields.iter().find(|f| {
-            f.para_idx == Some(p_idx)
-                && f.balanced
-                && parse_seq_identifier(&f.instr_text).is_some_and(|id| {
-                    id.eq_ignore_ascii_case("Equation")
-                        || id.eq_ignore_ascii_case("Eq")
-                        || id.eq_ignore_ascii_case("Eqn")
-                })
-        });
+        let find_eq_seq = || {
+            ctx.find_seq_field_in_para(index, p_idx, |id| {
+                id.eq_ignore_ascii_case("Equation")
+                    || id.eq_ignore_ascii_case("Eq")
+                    || id.eq_ignore_ascii_case("Eqn")
+            })
+        };
 
         if let Some(caps) = cap_re.captures(trimmed)
             && let (Some(full_m), Some(core_m), Some(raw_id_m)) =
@@ -3124,6 +3072,7 @@ pub fn detect_equation_blocks_with_opts(
             let end_off = full_m.end();
             let after_num = &trimmed[end_off..];
             let is_cn = is_cjk_prefix_char(core);
+            let seq_field = find_eq_seq();
             let has_cap = !close_p.is_empty()
                 || is_caption_tail_valid(after_num, is_cn, seq_field.is_some(), para.has_math);
             if !has_cap {
@@ -3136,7 +3085,7 @@ pub fn detect_equation_blocks_with_opts(
                 para_idx: p_idx,
                 span: para.span,
                 num_text_span: None,
-                bookmark_name,
+                bookmark_name: ctx.first_bookmark_name(index, p_idx).map(str::to_owned),
                 seq_field_idx: seq_field.map(|f| f.index),
             });
             continue;
@@ -3145,12 +3094,8 @@ pub fn detect_equation_blocks_with_opts(
         if let Some(caps) = trailing_paren_re.captures(trimmed)
             && let Some(raw_m) = caps.get(2)
         {
-            let row_has_math = para.in_table
-                && index.paragraphs.iter().any(|other| {
-                    other.table_idx == para.table_idx
-                        && other.row_idx == para.row_idx
-                        && other.has_math
-                });
+            let seq_field = find_eq_seq();
+            let row_has_math = para.in_table && ctx.row_has_math(para.table_idx, para.row_idx);
             let adj_has_math = (p_idx > 0
                 && index.paragraphs[p_idx - 1].has_math
                 && index.paragraphs[p_idx - 1].final_text.trim().is_empty())
@@ -3167,7 +3112,7 @@ pub fn detect_equation_blocks_with_opts(
                         para_idx: p_idx,
                         span: para.span,
                         num_text_span: None,
-                        bookmark_name,
+                        bookmark_name: ctx.first_bookmark_name(index, p_idx).map(str::to_owned),
                         seq_field_idx: seq_field.map(|f| f.index),
                     });
                 }
@@ -3298,8 +3243,9 @@ pub fn sync_equations_auto_with_opts(
         &mut dangling_refs,
     );
 
+    let toc_para_flags = build_toc_para_flags(&index);
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(&index, p_idx) {
+        if toc_para_flags.get(p_idx).copied().unwrap_or(false) {
             continue;
         }
         let final_text = para.final_text.trim();
@@ -3316,7 +3262,12 @@ pub fn sync_equations_auto_with_opts(
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -3865,8 +3816,9 @@ pub fn link_equation_xrefs_with_opts(
     let mut prose_refs_linked = 0usize;
     let mut bookmarks_created = Vec::new();
 
+    let toc_para_flags = build_toc_para_flags(&index);
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(&index, p_idx) {
+        if toc_para_flags.get(p_idx).copied().unwrap_or(false) {
             continue;
         }
 
@@ -3907,7 +3859,12 @@ pub fn link_equation_xrefs_with_opts(
                     if blk.seq_field_idx.is_some() {
                         continue;
                     }
-                    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+                    let clusters = extract_editable_clusters_with_context(
+                        doc_xml,
+                        para.span,
+                        false,
+                        index.incoming_complex_fields(para.span.start),
+                    )?;
                     let bm_name = eq_to_bm[&blk_key.norm_key()].clone();
                     if let Some(first_cluster) = clusters.first() {
                         let hay = &first_cluster.combined_text;
@@ -4000,7 +3957,12 @@ pub fn link_equation_xrefs_with_opts(
         {
             continue;
         }
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -4024,20 +3986,10 @@ pub fn link_equation_xrefs_with_opts(
                     continue;
                 }
 
-                let open_p = caps.get(3).map(|m| m.as_str()).unwrap_or("");
                 let raw_id = id_m.as_str();
                 let suffix = caps.get(5).map(|m| m.as_str()).unwrap_or("");
 
-                // Check compound after: allow "(1)" closing paren before checking range
-                let check_end = if !open_p.is_empty()
-                    && !suffix.is_empty()
-                    && suffix.chars().all(|c| c != ')' && c != '）')
-                {
-                    full.end()
-                } else {
-                    full.end()
-                };
-                if compound_after_re.is_match(&hay[check_end..]) {
+                if compound_after_re.is_match(&hay[full.end()..]) {
                     continue;
                 }
 
@@ -4532,7 +4484,15 @@ pub(crate) fn has_toc_field_for_kind(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static SDT_SPAN_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn find_sdt_content_spans(doc_xml: &str) -> Result<Vec<(ByteSpan, bool)>, ReviewError> {
+    #[cfg(test)]
+    SDT_SPAN_PARSE_CALLS.with(|c| c.set(c.get() + 1));
+
     struct SdtFrame {
         in_pr: bool,
         is_toc_gallery: bool,
@@ -5918,6 +5878,7 @@ pub fn sync_toc_fields_with_opts(
 /// cross-references and zero valid `REF`/`PAGEREF` bookmark references.
 pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanCaption> {
     let default_opts = XrefOptions::default();
+    let ctx = XrefScanContext::new_lossy(doc_xml, index);
 
     struct FigEntry {
         scope: FigureScope,
@@ -5948,8 +5909,8 @@ pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanC
         FigureScope::ExtendedData,
         FigureScope::Supplementary,
     ] {
-        for blk in
-            detect_figure_blocks_with_opts(doc_xml, index, scope, &default_opts).unwrap_or_default()
+        for blk in detect_figure_blocks_with_ctx(doc_xml, index, scope, &default_opts, &ctx)
+            .unwrap_or_default()
         {
             let Ok(lk) = LabelKey::parse(&blk.label) else {
                 continue;
@@ -5987,8 +5948,8 @@ pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanC
         TableScope::ExtendedData,
         TableScope::Supplementary,
     ] {
-        for blk in
-            detect_table_blocks_with_opts(doc_xml, index, scope, &default_opts).unwrap_or_default()
+        for blk in detect_table_blocks_with_ctx(doc_xml, index, scope, &default_opts, &ctx)
+            .unwrap_or_default()
         {
             let Ok(lk) = LabelKey::parse(&blk.label) else {
                 continue;
@@ -6021,7 +5982,9 @@ pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanC
     let mut eq_entries = Vec::new();
     let mut eq_has_chapter = false;
     let mut eq_has_flat = false;
-    for blk in detect_equation_blocks_with_opts(doc_xml, index, &default_opts).unwrap_or_default() {
+    for blk in
+        detect_equation_blocks_with_ctx(doc_xml, index, &default_opts, &ctx).unwrap_or_default()
+    {
         let Ok(lk) = LabelKey::parse(&blk.label) else {
             continue;
         };
@@ -6082,11 +6045,6 @@ pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanC
 
     // 1. Native REF / PAGEREF fields pointing to a bookmark anchored at any caption paragraph
     //    (ignoring PAGEREF/REF entries inside TOC/TOF/LOT fields or TOC gallery SDTs).
-    let sdt_contents = if doc_xml.contains("<w:sdtContent") {
-        find_sdt_content_spans(doc_xml).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     let mut bm_para_map: HashMap<&str, Option<usize>> = HashMap::new();
     for bm in &index.bookmarks {
         bm_para_map.insert(bm.name.as_str(), bm.para_idx);
@@ -6095,14 +6053,10 @@ pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanC
         if !f.balanced {
             continue;
         }
-        if f.para_idx
-            .is_some_and(|pi| para_inside_toc_field(index, pi))
-        {
+        if f.para_idx.is_some_and(|pi| ctx.para_inside_toc_field(pi)) {
             continue;
         }
-        if sdt_contents.iter().any(|(sp, is_toc)| {
-            *is_toc && sp.start <= f.full_span.start && f.full_span.end <= sp.end
-        }) {
+        if ctx.span_inside_toc_sdt(f.full_span) {
             continue;
         }
         if let Some((_, target)) = parse_ref_target(&f.instr_text) {
@@ -6153,8 +6107,8 @@ pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanC
     };
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(index, p_idx)
-            || para_starts_with_protected_field(doc_xml, index, p_idx)
+        if ctx.para_inside_toc_field(p_idx)
+            || ctx.para_starts_with_protected_field(doc_xml, index, p_idx)
         {
             continue;
         }
@@ -7101,8 +7055,9 @@ fn sync_fig_or_table_mentions(
     let (bad_core, bad_prev_chars) = kind.bad_prev_char_and_set();
     let entity_kind = kind.entity_kind();
 
+    let toc_para_flags = build_toc_para_flags(index);
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(index, p_idx) {
+        if toc_para_flags.get(p_idx).copied().unwrap_or(false) {
             continue;
         }
         let final_text = para.final_text.trim();
@@ -7113,7 +7068,12 @@ fn sync_fig_or_table_mentions(
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -7251,8 +7211,9 @@ fn link_caption_xrefs_core(
     let mut prose_refs_linked = 0usize;
     let mut bookmarks_created = Vec::new();
 
+    let toc_para_flags = build_toc_para_flags(index);
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(index, p_idx) {
+        if toc_para_flags.get(p_idx).copied().unwrap_or(false) {
             continue;
         }
 
@@ -7261,7 +7222,12 @@ fn link_caption_xrefs_core(
                 if blk.seq_field_idx.is_some() {
                     continue;
                 }
-                let clusters = extract_editable_clusters(doc_xml, para.span)?;
+                let clusters = extract_editable_clusters_with_context(
+                    doc_xml,
+                    para.span,
+                    false,
+                    index.incoming_complex_fields(para.span.start),
+                )?;
                 if let Some(first_cluster) = clusters.first() {
                     if first_cluster.runs.is_empty() {
                         continue;
@@ -7317,7 +7283,12 @@ fn link_caption_xrefs_core(
         {
             continue;
         }
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -7857,46 +7828,440 @@ fn replace_last_number(display: &str, new_n: usize) -> String {
     }
 }
 
-fn field_keyword(instr: &str) -> Option<String> {
-    instr
-        .split_whitespace()
-        .next()
-        .map(|s| s.to_ascii_uppercase())
+fn field_keyword_token(instr: &str) -> Option<&str> {
+    instr.split_whitespace().next()
+}
+
+fn is_toc_field_keyword(instr: &str) -> bool {
+    field_keyword_token(instr).is_some_and(|kw| {
+        kw.eq_ignore_ascii_case("TOC")
+            || kw.eq_ignore_ascii_case("TOF")
+            || kw.eq_ignore_ascii_case("LOT")
+    })
+}
+
+fn is_xref_ref_field(instr: &str) -> bool {
+    field_keyword_token(instr)
+        .is_some_and(|kw| kw.eq_ignore_ascii_case("REF") || kw.eq_ignore_ascii_case("NOTEREF"))
 }
 
 fn is_protected_non_xref_field(instr: &str) -> bool {
-    matches!(
-        field_keyword(instr).as_deref(),
-        Some(
-            "PAGE"
-                | "NUMPAGES"
-                | "SECTIONPAGES"
-                | "STYLEREF"
-                | "TOC"
-                | "TOF"
-                | "LOT"
-                | "PAGEREF"
-                | "DATE"
-                | "TIME"
-                | "AUTHOR"
-                | "TITLE"
-                | "FILENAME"
-                | "HYPERLINK"
-                | "ADDIN"
-        )
-    )
+    field_keyword_token(instr).is_some_and(|kw| {
+        kw.eq_ignore_ascii_case("PAGE")
+            || kw.eq_ignore_ascii_case("NUMPAGES")
+            || kw.eq_ignore_ascii_case("SECTIONPAGES")
+            || kw.eq_ignore_ascii_case("STYLEREF")
+            || kw.eq_ignore_ascii_case("TOC")
+            || kw.eq_ignore_ascii_case("TOF")
+            || kw.eq_ignore_ascii_case("LOT")
+            || kw.eq_ignore_ascii_case("PAGEREF")
+            || kw.eq_ignore_ascii_case("DATE")
+            || kw.eq_ignore_ascii_case("TIME")
+            || kw.eq_ignore_ascii_case("AUTHOR")
+            || kw.eq_ignore_ascii_case("TITLE")
+            || kw.eq_ignore_ascii_case("FILENAME")
+            || kw.eq_ignore_ascii_case("HYPERLINK")
+            || kw.eq_ignore_ascii_case("ADDIN")
+    })
 }
 
-fn para_inside_toc_field(index: &DocumentIndex, para_idx: usize) -> bool {
-    index.fields.iter().any(|f| {
-        matches!(
-            field_keyword(&f.instr_text).as_deref(),
-            Some("TOC" | "TOF" | "LOT")
-        ) && f.para_idx.is_some_and(|sp| {
+fn mark_para_range_diff(diff: &mut [isize], p_len: usize, start: usize, end: usize) {
+    if start <= end && start < p_len {
+        let clamped_end = end.min(p_len - 1);
+        diff[start] += 1;
+        diff[clamped_end + 1] -= 1;
+    }
+}
+
+fn finalize_diff_flags(diff: &[isize], p_len: usize) -> Vec<bool> {
+    let mut flags = vec![false; p_len];
+    let mut running = 0isize;
+    for (i, flag) in flags.iter_mut().enumerate() {
+        running += diff[i];
+        *flag = running > 0;
+    }
+    flags
+}
+
+fn build_toc_para_flags(index: &DocumentIndex) -> Vec<bool> {
+    let p_len = index.paragraphs.len();
+    if p_len == 0 {
+        return Vec::new();
+    }
+    let mut diff = vec![0isize; p_len + 1];
+    for f in &index.fields {
+        if !is_toc_field_keyword(&f.instr_text) {
+            continue;
+        }
+        if let Some(sp) = f.para_idx {
             let ep = f.end_para_idx.unwrap_or(sp);
-            para_idx >= sp && para_idx <= ep
+            mark_para_range_diff(&mut diff, p_len, sp, ep);
+        }
+    }
+    finalize_diff_flags(&diff, p_len)
+}
+
+/// Precomputed single-pass scan context shared across figure, table, equation, and orphan
+/// caption passes so per-paragraph and per-table lookups run in `O(1)` or `O(log N)` time.
+struct XrefScanContext {
+    sdt_contents: Vec<(ByteSpan, bool)>,
+    toc_sdt_spans: Vec<ByteSpan>,
+    toc_para_flags: Vec<bool>,
+    multi_para_protected_flags: Vec<bool>,
+    multi_para_xref_flags: Vec<bool>,
+    para_field_offsets: Vec<usize>,
+    para_field_indices: Vec<usize>,
+    first_bookmark_by_para: Vec<Option<usize>>,
+    math_table_rows: HashSet<(Option<usize>, Option<usize>)>,
+    body_level_tables: Vec<(ByteSpan, usize)>,
+    non_empty_body_para_spans: Vec<ByteSpan>,
+    non_empty_body_para_suffix_min_end: Vec<usize>,
+}
+
+impl XrefScanContext {
+    fn new(doc_xml: &str, index: &DocumentIndex, parse_sdt: bool) -> Result<Self, ReviewError> {
+        let sdt_contents = if parse_sdt && doc_xml.contains("<w:sdtContent") {
+            find_sdt_content_spans(doc_xml)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self::from_parts(index, sdt_contents))
+    }
+
+    fn new_lossy(doc_xml: &str, index: &DocumentIndex) -> Self {
+        let sdt_contents = if doc_xml.contains("<w:sdtContent") {
+            find_sdt_content_spans(doc_xml).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Self::from_parts(index, sdt_contents)
+    }
+
+    fn from_parts(index: &DocumentIndex, sdt_contents: Vec<(ByteSpan, bool)>) -> Self {
+        let p_len = index.paragraphs.len();
+        let toc_sdt_spans: Vec<ByteSpan> = sdt_contents
+            .iter()
+            .filter_map(|&(sp, is_toc)| is_toc.then_some(sp))
+            .collect();
+
+        let mut toc_diff = vec![0isize; p_len + 1];
+        let mut protected_diff = vec![0isize; p_len + 1];
+        let mut xref_diff = vec![0isize; p_len + 1];
+        let mut field_counts = vec![0usize; p_len];
+
+        for f in &index.fields {
+            if let Some(sp) = f.para_idx {
+                if sp < p_len {
+                    field_counts[sp] += 1;
+                }
+                let ep = f.end_para_idx.unwrap_or(sp);
+                let is_multi = f.end_para_idx > f.para_idx;
+                let is_toc = is_toc_field_keyword(&f.instr_text);
+                if is_toc {
+                    mark_para_range_diff(&mut toc_diff, p_len, sp, ep);
+                }
+                if (is_multi || is_toc) && is_protected_non_xref_field(&f.instr_text) {
+                    mark_para_range_diff(&mut protected_diff, p_len, sp, ep);
+                }
+                if is_multi && is_xref_ref_field(&f.instr_text) {
+                    mark_para_range_diff(&mut xref_diff, p_len, sp, ep);
+                }
+            }
+        }
+
+        let toc_para_flags = finalize_diff_flags(&toc_diff, p_len);
+        let multi_para_protected_flags = finalize_diff_flags(&protected_diff, p_len);
+        let multi_para_xref_flags = finalize_diff_flags(&xref_diff, p_len);
+
+        let mut para_field_offsets = Vec::with_capacity(p_len + 1);
+        let mut total_indexed_fields = 0usize;
+        para_field_offsets.push(0);
+        for &cnt in &field_counts {
+            total_indexed_fields += cnt;
+            para_field_offsets.push(total_indexed_fields);
+        }
+        let mut para_field_indices = vec![0usize; total_indexed_fields];
+        let mut cursors = para_field_offsets[..p_len].to_vec();
+        for (fi, f) in index.fields.iter().enumerate() {
+            if let Some(sp) = f.para_idx {
+                if sp < p_len {
+                    let slot = cursors[sp];
+                    para_field_indices[slot] = fi;
+                    cursors[sp] = slot + 1;
+                }
+            }
+        }
+
+        let mut first_bookmark_by_para = vec![None; p_len];
+        for (bi, bm) in index.bookmarks.iter().enumerate() {
+            if !bm.name.starts_with("_GoBack") {
+                if let Some(pi) = bm.para_idx {
+                    if pi < p_len && first_bookmark_by_para[pi].is_none() {
+                        first_bookmark_by_para[pi] = Some(bi);
+                    }
+                }
+            }
+        }
+
+        let mut math_table_rows = HashSet::new();
+        for para in &index.paragraphs {
+            if para.has_math {
+                math_table_rows.insert((para.table_idx, para.row_idx));
+            }
+        }
+
+        let mut body_level_tables = Vec::new();
+        let mut non_empty_body_para_spans = Vec::new();
+        let mut non_empty_body_para_suffix_min_end = Vec::new();
+
+        if !index.tables.is_empty() {
+            let mut candidate_tables: Vec<(ByteSpan, usize)> = index
+                .tables
+                .iter()
+                .filter(|t| t.nesting_depth == 0)
+                .map(|t| (t.span, t.index))
+                .collect();
+            if !candidate_tables.is_empty() {
+                candidate_tables.sort_unstable_by_key(|(sp, _)| sp.start);
+                let mut para_spans: Vec<(usize, usize)> = index
+                    .paragraphs
+                    .iter()
+                    .map(|p| (p.span.start, p.span.end))
+                    .collect();
+                para_spans.sort_unstable_by_key(|&(start, _)| start);
+                let mut pi = 0usize;
+                let mut max_p_end = 0usize;
+                for (sp, tbl_idx) in candidate_tables {
+                    while pi < para_spans.len() && para_spans[pi].0 < sp.start {
+                        max_p_end = max_p_end.max(para_spans[pi].1);
+                        pi += 1;
+                    }
+                    if max_p_end <= sp.end {
+                        body_level_tables.push((sp, tbl_idx));
+                    }
+                }
+            }
+
+            if !body_level_tables.is_empty() {
+                non_empty_body_para_spans = index
+                    .paragraphs
+                    .iter()
+                    .filter(|p| !p.in_table && !p.final_text.trim().is_empty())
+                    .map(|p| p.span)
+                    .collect();
+                non_empty_body_para_spans.sort_unstable_by_key(|sp| sp.start);
+                let len = non_empty_body_para_spans.len();
+                non_empty_body_para_suffix_min_end = vec![usize::MAX; len];
+                let mut running_min = usize::MAX;
+                for i in (0..len).rev() {
+                    running_min = running_min.min(non_empty_body_para_spans[i].end);
+                    non_empty_body_para_suffix_min_end[i] = running_min;
+                }
+            }
+        }
+
+        Self {
+            sdt_contents,
+            toc_sdt_spans,
+            toc_para_flags,
+            multi_para_protected_flags,
+            multi_para_xref_flags,
+            para_field_offsets,
+            para_field_indices,
+            first_bookmark_by_para,
+            math_table_rows,
+            body_level_tables,
+            non_empty_body_para_spans,
+            non_empty_body_para_suffix_min_end,
+        }
+    }
+
+    fn sdt_contents(&self) -> &[(ByteSpan, bool)] {
+        &self.sdt_contents
+    }
+
+    fn span_inside_toc_sdt(&self, span: ByteSpan) -> bool {
+        self.toc_sdt_spans
+            .iter()
+            .any(|sp| sp.start <= span.start && span.end <= sp.end)
+    }
+
+    fn para_inside_toc_field(&self, para_idx: usize) -> bool {
+        self.toc_para_flags.get(para_idx).copied().unwrap_or(false)
+    }
+
+    fn fields_starting_in_para(&self, para_idx: usize) -> &[usize] {
+        if para_idx + 1 >= self.para_field_offsets.len() {
+            return &[];
+        }
+        let start = self.para_field_offsets[para_idx];
+        let end = self.para_field_offsets[para_idx + 1];
+        &self.para_field_indices[start..end]
+    }
+
+    fn find_seq_field_in_para<'a, P>(
+        &self,
+        index: &'a DocumentIndex,
+        para_idx: usize,
+        id_pred: P,
+    ) -> Option<&'a wordx_span::FieldSpan>
+    where
+        P: Fn(&str) -> bool,
+    {
+        self.fields_starting_in_para(para_idx)
+            .iter()
+            .find_map(|&fi| {
+                let f = &index.fields[fi];
+                (f.balanced
+                    && parse_seq_identifier(&f.instr_text)
+                        .as_deref()
+                        .is_some_and(&id_pred))
+                .then_some(f)
+            })
+    }
+
+    fn first_bookmark_name<'a>(
+        &self,
+        index: &'a DocumentIndex,
+        para_idx: usize,
+    ) -> Option<&'a str> {
+        self.first_bookmark_by_para
+            .get(para_idx)
+            .copied()
+            .flatten()
+            .and_then(|bi| index.bookmarks.get(bi))
+            .map(|b| b.name.as_str())
+    }
+
+    fn row_has_math(&self, table_idx: Option<usize>, row_idx: Option<usize>) -> bool {
+        self.math_table_rows.contains(&(table_idx, row_idx))
+    }
+
+    fn has_non_empty_body_para_between(&self, lo: usize, hi: usize) -> bool {
+        if lo > hi {
+            return false;
+        }
+        let first_idx = self
+            .non_empty_body_para_spans
+            .partition_point(|sp| sp.start < lo);
+        first_idx < self.non_empty_body_para_spans.len()
+            && self.non_empty_body_para_suffix_min_end[first_idx] <= hi
+    }
+
+    fn find_adjacent_unclaimed_table(
+        &self,
+        para_span: ByteSpan,
+        claimed_tables: &HashSet<usize>,
+    ) -> Option<usize> {
+        let fwd_idx = self
+            .body_level_tables
+            .partition_point(|(sp, _)| sp.start < para_span.end);
+        if let Some(&(tbl_span, tbl_idx)) = self.body_level_tables.get(fwd_idx) {
+            if !claimed_tables.contains(&tbl_idx)
+                && same_sdt_container(&self.sdt_contents, para_span, tbl_span)
+                && !self.has_non_empty_body_para_between(para_span.end, tbl_span.start)
+            {
+                return Some(tbl_idx);
+            }
+        }
+
+        let bwd_count = self
+            .body_level_tables
+            .partition_point(|(sp, _)| sp.end <= para_span.start);
+        if bwd_count > 0 {
+            let (tbl_span, tbl_idx) = self.body_level_tables[bwd_count - 1];
+            if !claimed_tables.contains(&tbl_idx)
+                && same_sdt_container(&self.sdt_contents, para_span, tbl_span)
+                && !self.has_non_empty_body_para_between(tbl_span.end, para_span.start)
+            {
+                return Some(tbl_idx);
+            }
+        }
+
+        None
+    }
+
+    fn para_starts_with_single_para_field<F>(
+        &self,
+        doc_xml: &str,
+        index: &DocumentIndex,
+        para_idx: usize,
+        pred: F,
+    ) -> bool
+    where
+        F: Fn(&str) -> bool,
+    {
+        let fields = self.fields_starting_in_para(para_idx);
+        if fields.is_empty() {
+            return false;
+        }
+        let para = &index.paragraphs[para_idx];
+        let para_text = para.final_text.trim_start();
+        fields.iter().any(|&fi| {
+            let f = &index.fields[fi];
+            if !pred(&f.instr_text) {
+                return false;
+            }
+            let ep = f.end_para_idx.unwrap_or(para_idx);
+            if para_idx > ep {
+                return false;
+            }
+            let disp = f.display_text.trim();
+            if disp.is_empty() || !para_text.starts_with(disp) {
+                return false;
+            }
+            if f.full_span.start < para.span.start || f.full_span.start > para.span.end {
+                return false;
+            }
+            !prefix_has_visible_content_before_field(&doc_xml[para.span.start..f.full_span.start])
         })
-    })
+    }
+
+    fn para_starts_with_protected_field(
+        &self,
+        doc_xml: &str,
+        index: &DocumentIndex,
+        para_idx: usize,
+    ) -> bool {
+        if self
+            .multi_para_protected_flags
+            .get(para_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.para_starts_with_single_para_field(
+            doc_xml,
+            index,
+            para_idx,
+            is_protected_non_xref_field,
+        )
+    }
+
+    fn para_starts_with_protected_or_xref_field(
+        &self,
+        doc_xml: &str,
+        index: &DocumentIndex,
+        para_idx: usize,
+    ) -> bool {
+        if self
+            .multi_para_protected_flags
+            .get(para_idx)
+            .copied()
+            .unwrap_or(false)
+            || self
+                .multi_para_xref_flags
+                .get(para_idx)
+                .copied()
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        self.para_starts_with_single_para_field(doc_xml, index, para_idx, |instr| {
+            is_protected_non_xref_field(instr) || is_xref_ref_field(instr)
+        })
+    }
 }
 
 fn prefix_has_visible_content_before_field(prefix_xml: &str) -> bool {
@@ -7984,62 +8349,6 @@ fn prefix_has_visible_content_before_field(prefix_xml: &str) -> bool {
         }
     }
     false
-}
-
-fn para_starts_with_field_matching<F>(
-    doc_xml: &str,
-    index: &DocumentIndex,
-    para_idx: usize,
-    pred: F,
-) -> bool
-where
-    F: Fn(&str) -> bool,
-{
-    let para = &index.paragraphs[para_idx];
-    let para_text = para.final_text.trim_start();
-    index.fields.iter().any(|f| {
-        if !pred(&f.instr_text) {
-            return false;
-        }
-        let spans_para = f.para_idx.is_some_and(|sp| {
-            let ep = f.end_para_idx.unwrap_or(sp);
-            para_idx >= sp && para_idx <= ep
-        });
-        if !spans_para {
-            return false;
-        }
-        if f.end_para_idx > f.para_idx
-            || matches!(
-                field_keyword(&f.instr_text).as_deref(),
-                Some("TOC" | "TOF" | "LOT")
-            )
-        {
-            return true;
-        }
-        let disp = f.display_text.trim();
-        if disp.is_empty() || !para_text.starts_with(disp) {
-            return false;
-        }
-        if f.full_span.start < para.span.start || f.full_span.start > para.span.end {
-            return false;
-        }
-        !prefix_has_visible_content_before_field(&doc_xml[para.span.start..f.full_span.start])
-    })
-}
-
-fn para_starts_with_protected_field(doc_xml: &str, index: &DocumentIndex, para_idx: usize) -> bool {
-    para_starts_with_field_matching(doc_xml, index, para_idx, is_protected_non_xref_field)
-}
-
-fn para_starts_with_protected_or_xref_field(
-    doc_xml: &str,
-    index: &DocumentIndex,
-    para_idx: usize,
-) -> bool {
-    para_starts_with_field_matching(doc_xml, index, para_idx, |instr| {
-        is_protected_non_xref_field(instr)
-            || matches!(field_keyword(instr).as_deref(), Some("REF" | "NOTEREF"))
-    })
 }
 
 struct SeqFieldDetails {
@@ -8675,8 +8984,9 @@ pub fn renumber_cross_doc_mentions(
     }
 
     // 2. Single-pass collision-free prose rewrite against original clusters
+    let toc_para_flags = build_toc_para_flags(&index);
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para_inside_toc_field(&index, p_idx) {
+        if toc_para_flags.get(p_idx).copied().unwrap_or(false) {
             continue;
         }
         let final_text = para.final_text.trim();
@@ -8688,7 +8998,12 @@ pub fn renumber_cross_doc_mentions(
         }
 
         let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let clusters = extract_editable_clusters_with_context(
+            doc_xml,
+            para.span,
+            false,
+            index.incoming_complex_fields(para.span.start),
+        )?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -11302,5 +11617,168 @@ mod tests {
         assert!(out_self.contains(
             r#"<mc:Fallback><w:r><w:rPr><w:i/></w:rPr><w:t>Table 1</w:t></w:r></mc:Fallback>"#
         ));
+    }
+
+    fn build_synthetic_xref_benchmark_doc(para_count: usize) -> String {
+        let mut xml = String::with_capacity(para_count * 260);
+        xml.push_str(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+        );
+        // TOC gallery SDT with a multi-paragraph TOC field containing PAGEREF entries.
+        xml.push_str(
+            r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr><w:sdtContent>"#,
+        );
+        xml.push_str(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Contents</w:t></w:r></w:p>"#,
+        );
+        for k in 1..=5 {
+            xml.push_str(&format!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _RefFig{k} \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>{k}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ));
+        }
+        xml.push_str(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:sdtContent></w:sdt>"#,
+        );
+
+        let mut fig_num = 0usize;
+        let mut tbl_num = 0usize;
+        let mut eq_num = 0usize;
+        let mut bm_id = 100usize;
+
+        for i in 0..para_count {
+            if i % 50 == 10 {
+                fig_num += 1;
+                bm_id += 1;
+                xml.push_str(&format!(
+                    r#"<w:p><w:bookmarkStart w:id="{bm_id}" w:name="_RefFig{fig_num}"/><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Figure \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>{fig_num}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>. Synthetic figure caption {fig_num}.</w:t></w:r><w:bookmarkEnd w:id="{bm_id}"/></w:p>"#,
+                ));
+            } else if i % 50 == 25 {
+                tbl_num += 1;
+                bm_id += 1;
+                xml.push_str(&format!(
+                    r#"<w:p><w:bookmarkStart w:id="{bm_id}" w:name="_RefTbl{tbl_num}"/><w:r><w:t xml:space="preserve">Table </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Table \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>{tbl_num}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>. Synthetic table caption {tbl_num}.</w:t></w:r><w:bookmarkEnd w:id="{bm_id}"/></w:p>"#,
+                ));
+                xml.push_str(
+                    r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                );
+            } else if i % 50 == 40 {
+                eq_num += 1;
+                bm_id += 1;
+                xml.push_str(&format!(
+                    r#"<w:p><w:bookmarkStart w:id="{bm_id}" w:name="_GoBack"/><w:bookmarkEnd w:id="{bm_id}"/><w:bookmarkStart w:id="{next_id}" w:name="_RefEq{eq_num}"/><w:r><w:t>Eq. ({eq_num}) | Synthetic equation {eq_num}.</w:t></w:r><w:bookmarkEnd w:id="{next_id}"/></w:p>"#,
+                    next_id = bm_id + 1,
+                ));
+                bm_id += 1;
+            } else if i % 2 == 0 {
+                // Dense citation/reference fields in prose.
+                let ref_target = if fig_num > 0 && fig_num % 2 == 1 {
+                    format!("_RefFig{fig_num}")
+                } else {
+                    "_RefOther".to_string()
+                };
+                xml.push_str(&format!(
+                    r#"<w:p><w:r><w:t xml:space="preserve">Body prose paragraph {i} citing </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF {ref_target} \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>ref</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> and </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                ));
+            } else if i % 49 == 0 {
+                xml.push_str(&format!(
+                    r#"<w:sdt><w:sdtPr/><w:sdtContent><w:p><w:r><w:t>Content control paragraph {i}.</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+                ));
+            } else {
+                xml.push_str(&format!(
+                    r#"<w:p><w:r><w:t>Plain manuscript paragraph {i} without captions.</w:t></w:r></w:p>"#,
+                ));
+            }
+        }
+        xml.push_str(r#"<w:sectPr/></w:body></w:document>"#);
+        xml
+    }
+
+    #[test]
+    fn find_orphan_captions_handles_toc_fields_sdt_nested_tables_multiparagraph_fields_and_goback()
+    {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            // 1. TOC gallery SDT with a multi-paragraph TOC field containing PAGEREF to _RefFig1 (must NOT count as a body ref).
+            r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr><w:sdtContent>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Figure 1. Table 1. Eq. (1)</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _RefFig1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:sdtContent></w:sdt>"#,
+            // 2. TOF and LOT fields referencing _RefTbl1 and _RefEq1 (must NOT count as body refs).
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOF \c "Figure" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Figure 1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> LOT \c "Table" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _RefTbl1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Table 1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // 3. Multi-paragraph protected ADDIN field mentioning Figure 1 and Table 1 (must NOT count as body ref or caption).
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Figure 1. Protected line 1.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1. Protected line 2.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // 4. Genuine body prose referencing Figure 2 and Eq. (2) via native REF.
+            r#"<w:p><w:r><w:t xml:space="preserve">See Figure 2 and </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _RefEq2 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(2)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // 5. Captions:
+            //    - Figure 1 (orphan)
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="_RefFig1"/><w:r><w:t>Figure 1. Orphan main figure.</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            //    - Figure 2 (referenced)
+            r#"<w:p><w:r><w:t>Figure 2. Referenced main figure.</w:t></w:r></w:p>"#,
+            //    - Table 1 (orphan) followed by a body-level table containing a nested table
+            r#"<w:p><w:bookmarkStart w:id="2" w:name="_RefTbl1"/><w:r><w:t>Table 1. Orphan table with nested child.</w:t></w:r><w:bookmarkEnd w:id="2"/></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Outer cell</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>"#,
+            //    - Eq. (1) with leading _GoBack bookmark (orphan)
+            r#"<w:p><w:bookmarkStart w:id="3" w:name="_GoBack"/><w:bookmarkEnd w:id="3"/><w:bookmarkStart w:id="4" w:name="_RefEq1"/><w:r><w:t>Eq. (1) | Orphan equation with _GoBack.</w:t></w:r><w:bookmarkEnd w:id="4"/></w:p>"#,
+            //    - Eq. (2) with leading _GoBack bookmark + real bookmark referenced by body REF
+            r#"<w:p><w:bookmarkStart w:id="5" w:name="_GoBack"/><w:bookmarkEnd w:id="5"/><w:bookmarkStart w:id="6" w:name="_RefEq2"/><w:r><w:t>Eq. (2) | Referenced equation with _GoBack.</w:t></w:r><w:bookmarkEnd w:id="6"/></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let eq_blocks = detect_equation_blocks(doc, &idx).unwrap();
+        assert_eq!(eq_blocks.len(), 2);
+        assert_eq!(eq_blocks[0].bookmark_name.as_deref(), Some("_RefEq1"));
+        assert_eq!(eq_blocks[1].bookmark_name.as_deref(), Some("_RefEq2"));
+
+        let tbl_blocks =
+            detect_table_blocks_with_opts(doc, &idx, TableScope::Main, &XrefOptions::default())
+                .unwrap();
+        assert_eq!(tbl_blocks.len(), 1);
+        assert!(
+            tbl_blocks[0].table_idx.is_some(),
+            "Table 1 must claim outer body-level table: {tbl_blocks:?}"
+        );
+
+        SDT_SPAN_PARSE_CALLS.with(|c| c.set(0));
+        let orphans = find_orphan_captions(doc, &idx);
+        let sdt_parse_calls = SDT_SPAN_PARSE_CALLS.with(|c| c.get());
+        assert_eq!(
+            sdt_parse_calls, 1,
+            "find_orphan_captions must parse SDT spans at most once, got {sdt_parse_calls}"
+        );
+
+        let labels: Vec<&str> = orphans.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Figure 1", "Table 1", "Eq. (1)"],
+            "unexpected orphans: {orphans:?}"
+        );
+    }
+
+    #[test]
+    fn find_orphan_captions_scaling_benchmark() {
+        for &(n, expected_orphans) in &[(500usize, 25usize), (1000, 50), (2000, 100), (4000, 200)] {
+            let xml = build_synthetic_xref_benchmark_doc(n);
+            let idx = DocumentIndex::parse(&xml).unwrap();
+            SDT_SPAN_PARSE_CALLS.with(|c| c.set(0));
+            let start = std::time::Instant::now();
+            let orphans = find_orphan_captions(&xml, &idx);
+            let elapsed = start.elapsed();
+            let sdt_parse_calls = SDT_SPAN_PARSE_CALLS.with(|c| c.get());
+            assert_eq!(sdt_parse_calls, 1);
+            assert_eq!(orphans.len(), expected_orphans);
+            eprintln!(
+                "BENCH n={n} paras={} fields={} tables={} bookmarks={} orphans={} sdt_parses={sdt_parse_calls} elapsed_ms={:.3}",
+                idx.paragraphs.len(),
+                idx.fields.len(),
+                idx.tables.len(),
+                idx.bookmarks.len(),
+                orphans.len(),
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
     }
 }

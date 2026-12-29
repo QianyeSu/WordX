@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use wordx_span::style::extract_cloned_para_style_template;
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, EditableRun, OMML_NS_URI, ParagraphSpan, PatchSet,
-    ensure_part_xmlns, extract_editable_clusters, extract_para_style_template,
+    ensure_part_xmlns, extract_editable_clusters_with_context, extract_para_style_template,
     inject_ppr_revision_marker,
 };
 
@@ -141,6 +141,8 @@ pub fn diff_documents(
                 let changed = diff_paragraph_pair(
                     old_doc_xml,
                     new_doc_xml,
+                    &old_idx,
+                    &new_idx,
                     old_body[oi],
                     new_body[ni],
                     &mut patches,
@@ -169,6 +171,7 @@ pub fn diff_documents(
                 }
                 mark_paragraph_deleted(
                     old_doc_xml,
+                    &old_idx,
                     old_body[oi],
                     &mut patches,
                     &mut tb,
@@ -269,8 +272,17 @@ fn diff_table_paragraphs(
                 if para_exact_eq(op, np) {
                     report.paragraphs_unchanged += 1;
                 } else if para_compatible_for_inline_diff(op, np) {
-                    let changed =
-                        diff_paragraph_pair(old_doc_xml, new_doc_xml, op, np, patches, tb, report)?;
+                    let changed = diff_paragraph_pair(
+                        old_doc_xml,
+                        new_doc_xml,
+                        old_idx,
+                        new_idx,
+                        op,
+                        np,
+                        patches,
+                        tb,
+                        report,
+                    )?;
                     if changed {
                         report.paragraphs_modified += 1;
                     } else {
@@ -915,17 +927,30 @@ fn align_gap(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_paragraph_pair(
     old_doc_xml: &str,
     new_doc_xml: &str,
+    old_idx: &DocumentIndex,
+    new_idx: &DocumentIndex,
     old_p: &ParagraphSpan,
     new_p: &ParagraphSpan,
     patches: &mut PatchSet,
     tb: &mut TrackChangeBuilder,
     report: &mut DiffReport,
 ) -> Result<bool, ReviewError> {
-    let old_clusters = extract_editable_clusters(old_doc_xml, old_p.span)?;
-    let new_clusters = extract_editable_clusters(new_doc_xml, new_p.span)?;
+    let old_clusters = extract_editable_clusters_with_context(
+        old_doc_xml,
+        old_p.span,
+        false,
+        old_idx.incoming_complex_fields(old_p.span.start),
+    )?;
+    let new_clusters = extract_editable_clusters_with_context(
+        new_doc_xml,
+        new_p.span,
+        false,
+        new_idx.incoming_complex_fields(new_p.span.start),
+    )?;
 
     if old_clusters.is_empty() && new_clusters.is_empty() {
         return Ok(false);
@@ -1057,8 +1082,10 @@ fn mark_cluster_deleted(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mark_paragraph_deleted(
     old_doc_xml: &str,
+    old_idx: &DocumentIndex,
     old_p: &ParagraphSpan,
     patches: &mut PatchSet,
     tb: &mut TrackChangeBuilder,
@@ -1091,7 +1118,12 @@ fn mark_paragraph_deleted(
     }
 
     // Wrap editable clusters in <w:del>, leaving <m:oMath>, drawings, and fields outside <w:del>.
-    let clusters = extract_editable_clusters(old_doc_xml, old_p.span)?;
+    let clusters = extract_editable_clusters_with_context(
+        old_doc_xml,
+        old_p.span,
+        false,
+        old_idx.incoming_complex_fields(old_p.span.start),
+    )?;
     for cluster in &clusters {
         mark_cluster_deleted(cluster, patches, tb, report)?;
     }

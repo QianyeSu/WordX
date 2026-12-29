@@ -40,8 +40,9 @@ use wordx_review::{
 };
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text,
-    extract_editable_clusters, extract_para_style_template, find_body_end_insert_offset,
-    parse_table_structure, space_preserve_attr, verify_well_formed_xml,
+    extract_editable_clusters_with_context, extract_para_style_template,
+    find_body_end_insert_offset, parse_table_structure, space_preserve_attr,
+    verify_well_formed_xml,
 };
 
 use crate::commands::{CommitOptions, commit_package, decode_attr_owned};
@@ -1037,6 +1038,7 @@ pub fn apply_cite_inject_with_bbt(
         use_bbt,
         bbt_endpoint,
         None,
+        None,
         style_id,
         superscript,
         track,
@@ -1064,6 +1066,7 @@ pub fn apply_cite_inject_with_bbt_and_library(
     bib_file: Option<&Path>,
     use_bbt: bool,
     bbt_endpoint: Option<&str>,
+    sqlite_fallback_denied: Option<&str>,
     library: Option<&str>,
     style_id: Option<&str>,
     superscript: bool,
@@ -1135,6 +1138,9 @@ pub fn apply_cite_inject_with_bbt_and_library(
         match client.resolve_citekeys(&key_refs) {
             Ok(items) => (format!("bbt:{}", client.endpoint()), items),
             Err(bbt_err) => {
+                if let Some(denied) = sqlite_fallback_denied {
+                    return Err(denied.to_string());
+                }
                 let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
                     .map_err(|sql_err| {
                         format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
@@ -1237,8 +1243,13 @@ pub fn apply_cite_inject_with_bbt_and_library(
         let mut chosen_span = cell.paragraph_spans.last().copied();
         if let Some(needle) = after.filter(|s| !s.is_empty()) {
             for p_sp in &cell.paragraph_spans {
-                let clusters =
-                    extract_editable_clusters(&doc_xml, *p_sp).map_err(|e| e.to_string())?;
+                let clusters = extract_editable_clusters_with_context(
+                    &doc_xml,
+                    *p_sp,
+                    false,
+                    index.incoming_complex_fields(p_sp.start),
+                )
+                .map_err(|e| e.to_string())?;
                 if clusters.iter().any(|c| c.combined_text.contains(needle)) {
                     chosen_span = Some(*p_sp);
                     break;
@@ -1279,8 +1290,13 @@ pub fn apply_cite_inject_with_bbt_and_library(
         } else if let Some(anchor_needle) = anchor.map(str::trim).filter(|s| !s.is_empty()) {
             let mut matched = None;
             for p in &note_paras {
-                let clusters =
-                    extract_editable_clusters(&doc_xml, p.span).map_err(|e| e.to_string())?;
+                let clusters = extract_editable_clusters_with_context(
+                    &doc_xml,
+                    p.span,
+                    false,
+                    index.incoming_complex_fields(p.span.start),
+                )
+                .map_err(|e| e.to_string())?;
                 if clusters
                     .iter()
                     .any(|c| c.combined_text.contains(anchor_needle))
@@ -1295,8 +1311,13 @@ pub fn apply_cite_inject_with_bbt_and_library(
         } else if let Some(needle) = after.filter(|s| !s.is_empty()) {
             let mut matched = None;
             for p in &note_paras {
-                let clusters =
-                    extract_editable_clusters(&doc_xml, p.span).map_err(|e| e.to_string())?;
+                let clusters = extract_editable_clusters_with_context(
+                    &doc_xml,
+                    p.span,
+                    false,
+                    index.incoming_complex_fields(p.span.start),
+                )
+                .map_err(|e| e.to_string())?;
                 if clusters.iter().any(|c| c.combined_text.contains(needle)) {
                     matched = Some(*p);
                     break;
@@ -1397,8 +1418,13 @@ pub fn apply_cite_inject_with_bbt_and_library(
 
     let mut patches = PatchSet::new();
     if let Some(after_needle) = after.filter(|s| !s.is_empty()) {
-        let clusters =
-            extract_editable_clusters(&doc_xml, target_para.span).map_err(|e| e.to_string())?;
+        let clusters = extract_editable_clusters_with_context(
+            &doc_xml,
+            target_para.span,
+            false,
+            index.incoming_complex_fields(target_para.span.start),
+        )
+        .map_err(|e| e.to_string())?;
         let mut matched_cluster = None;
         for c in &clusters {
             if let Some(pos) = c.combined_text.find(after_needle) {
@@ -1662,6 +1688,7 @@ pub fn cmd_cite_inject_with_bbt_and_library(
         bib_file,
         use_bbt,
         bbt_endpoint,
+        None,
         library,
         style_id,
         superscript,
@@ -5820,6 +5847,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             Some("Shared Lab"),
             Some("http://www.zotero.org/styles/nature"),
