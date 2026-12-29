@@ -1745,8 +1745,34 @@ impl DocumentIndex {
     /// Parses `word/document.xml` in a single zero-copy forward pass and records
     /// exact UTF-8 byte intervals without modifying or re-serializing anything.
     pub fn parse(xml: &str) -> Result<Self, SpanError> {
+        Self::parse_impl::<false>(xml, false).map(|(idx, _)| idx)
+    }
+
+    /// Parses an OOXML story part in a single forward pass while enforcing full XML
+    /// well-formedness and lexical namespace-scope checks (`XmlWellFormedChecker`).
+    ///
+    /// When `collect_hyperlink_rids` is `true`, also collects `r:id` values from top-level
+    /// `<w:hyperlink>` elements outside `<mc:Fallback>`, matching `list_hyperlinks`.
+    pub fn parse_strict(
+        xml: &str,
+        collect_hyperlink_rids: bool,
+    ) -> Result<(Self, Vec<String>), SpanError> {
+        Self::parse_impl::<true>(xml, collect_hyperlink_rids)
+    }
+
+    fn parse_impl<const STRICT: bool>(
+        xml: &str,
+        collect_hyperlink_rids: bool,
+    ) -> Result<(Self, Vec<String>), SpanError> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
+        let mut wf_checker = if STRICT {
+            Some(crate::patch::XmlWellFormedChecker::new())
+        } else {
+            None
+        };
+        let mut hyperlink_r_ids = Vec::new();
+        let mut hyperlink_depth = 0usize;
 
         let mut root_open_tag_span = ByteSpan { start: 0, end: 0 };
         let mut found_root = false;
@@ -1800,6 +1826,20 @@ impl DocumentIndex {
             let ev_end = reader.buffer_position() as usize;
 
             match event {
+                Event::Eof => {
+                    if STRICT && let Some(ref checker) = wf_checker {
+                        checker.finish(ev_start)?;
+                    }
+                    break;
+                }
+                ref ev => {
+                    if STRICT && let Some(ref mut checker) = wf_checker {
+                        checker.check_event(xml, ev_start, ev)?;
+                    }
+                }
+            }
+
+            match event {
                 Event::Eof => break,
                 Event::Start(ref e) => {
                     let qn = e.name();
@@ -1840,6 +1880,20 @@ impl DocumentIndex {
                                 textbox_indices: Vec::new(),
                                 fallback_matched_count: 0,
                             });
+                        }
+                        "w:hyperlink" if STRICT && collect_hyperlink_rids => {
+                            if hyperlink_depth == 0 {
+                                for attr in e.attributes().flatten() {
+                                    if attr.key.as_ref() == "r:id" {
+                                        let v = attr_str(&attr);
+                                        if !v.trim().is_empty() {
+                                            hyperlink_r_ids.push(v);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            hyperlink_depth += 1;
                         }
                         "wps:txbx" => {
                             let wps_id = e.attributes().flatten().find_map(|a| {
@@ -2226,6 +2280,19 @@ impl DocumentIndex {
                         "v:textbox" => {
                             pending_v_textbox_choice = None;
                             last_choice_tb_idx = None;
+                        }
+                        "w:hyperlink"
+                            if STRICT && collect_hyperlink_rids && hyperlink_depth == 0 =>
+                        {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == "r:id" {
+                                    let v = attr_str(&attr);
+                                    if !v.trim().is_empty() {
+                                        hyperlink_r_ids.push(v);
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         "wps:txbx" => {
                             pending_wps_txbx = None;
@@ -2629,6 +2696,9 @@ impl DocumentIndex {
                         "w:drawing" => {
                             drawing_meta_stack.pop();
                         }
+                        "w:hyperlink" if STRICT && collect_hyperlink_rids => {
+                            hyperlink_depth = hyperlink_depth.saturating_sub(1);
+                        }
                         _ if is_vml_shape_tag(qname) => {
                             vml_choice_stack.pop();
                             last_choice_tb_idx = None;
@@ -2930,25 +3000,28 @@ impl DocumentIndex {
         }
         let ignorable_ok = missing_ignorable_prefixes.is_empty();
 
-        Ok(Self {
-            root_open_tag_span,
-            namespaces,
-            mc_ignorable,
-            ignorable_ok,
-            missing_ignorable_prefixes,
-            paragraphs,
-            tables,
-            fields,
-            orphan_fld_chars,
-            simple_fields_count,
-            sdt_citation_spans,
-            math_spans,
-            revision_stats,
-            comment_refs,
-            bookmarks,
-            drawing_count,
-            textboxes,
-        })
+        Ok((
+            Self {
+                root_open_tag_span,
+                namespaces,
+                mc_ignorable,
+                ignorable_ok,
+                missing_ignorable_prefixes,
+                paragraphs,
+                tables,
+                fields,
+                orphan_fld_chars,
+                simple_fields_count,
+                sdt_citation_spans,
+                math_spans,
+                revision_stats,
+                comment_refs,
+                bookmarks,
+                drawing_count,
+                textboxes,
+            },
+            hyperlink_r_ids,
+        ))
     }
 }
 

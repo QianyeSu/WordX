@@ -496,36 +496,60 @@ fn validate_qnames_in_scope(
     Ok(())
 }
 
-/// Validates full-part XML well-formedness AND generic lexical namespace scoping.
+/// Incremental XML well-formedness and lexical namespace-scope checker.
 ///
 /// Tracks `xmlns:*` declarations lexically across `Event::Start` / `Event::End` (and transiently
 /// for `Event::Empty`), pre-seeding only XML 1.0 built-ins (`xml`, `xmlns`). Rejects empty
 /// documents, mismatched/unclosed tags, illegal `xmlns:prefix=""`, and any prefixed element or
 /// attribute whose prefix is not bound in the current lexical scope.
-pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut open_tags: Vec<String> = Vec::new();
-    let mut ns_stack: Vec<Vec<String>> = vec![vec!["xml".to_string(), "xmlns".to_string()]];
-    let mut saw_root = false;
-    let mut saw_decl = false;
-    let mut saw_misc_or_ws = false;
-    loop {
-        let pos = reader.buffer_position() as usize;
-        match reader.read_event() {
-            Ok(Event::Decl(_)) => {
+#[derive(Debug, Clone)]
+pub struct XmlWellFormedChecker {
+    open_tags: Vec<String>,
+    ns_stack: Vec<Vec<String>>,
+    saw_root: bool,
+    saw_decl: bool,
+    saw_misc_or_ws: bool,
+}
+
+impl Default for XmlWellFormedChecker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XmlWellFormedChecker {
+    /// Creates a new checker pre-seeded with XML 1.0 built-in namespace prefixes (`xml`, `xmlns`).
+    pub fn new() -> Self {
+        Self {
+            open_tags: Vec::new(),
+            ns_stack: vec![vec!["xml".to_string(), "xmlns".to_string()]],
+            saw_root: false,
+            saw_decl: false,
+            saw_misc_or_ws: false,
+        }
+    }
+
+    /// Validates a single `quick_xml::events::Event` at byte offset `pos` in `xml`.
+    pub fn check_event(
+        &mut self,
+        xml: &str,
+        pos: usize,
+        event: &Event<'_>,
+    ) -> Result<(), SpanError> {
+        match event {
+            Event::Decl(_) => {
                 let at_start = pos == 0 || (pos == 3 && xml.starts_with('\u{FEFF}'));
-                if !at_start || saw_decl || saw_root || saw_misc_or_ws {
+                if !at_start || self.saw_decl || self.saw_root || self.saw_misc_or_ws {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail: "unexpected XML declaration `<?xml ...?>` outside document start"
                             .to_string(),
                     });
                 }
-                saw_decl = true;
+                self.saw_decl = true;
             }
-            Ok(Event::PI(ref e)) => {
-                saw_misc_or_ws = true;
+            Event::PI(e) => {
+                self.saw_misc_or_ws = true;
                 let target = e
                     .as_ref()
                     .split(|c: char| c.is_ascii_whitespace())
@@ -538,51 +562,51 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                     });
                 }
             }
-            Ok(Event::Comment(_)) => {
-                saw_misc_or_ws = true;
+            Event::Comment(_) => {
+                self.saw_misc_or_ws = true;
             }
-            Ok(Event::DocType(_)) => {
-                if saw_root {
+            Event::DocType(_) => {
+                if self.saw_root {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail: "unexpected DOCTYPE after root element".to_string(),
                     });
                 }
-                saw_misc_or_ws = true;
+                self.saw_misc_or_ws = true;
             }
-            Ok(Event::Start(ref e)) => {
-                if saw_root && open_tags.is_empty() {
+            Event::Start(e) => {
+                if self.saw_root && self.open_tags.is_empty() {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail: format!("unexpected second root element <{}>", e.name().as_ref()),
                     });
                 }
-                saw_root = true;
+                self.saw_root = true;
                 let scope = validate_and_collect_scope(e, pos)?;
-                ns_stack.push(scope);
-                validate_qnames_in_scope(e, &ns_stack, pos)?;
-                open_tags.push(e.name().as_ref().to_string());
+                self.ns_stack.push(scope);
+                validate_qnames_in_scope(e, &self.ns_stack, pos)?;
+                self.open_tags.push(e.name().as_ref().to_string());
             }
-            Ok(Event::Empty(ref e)) => {
-                if saw_root && open_tags.is_empty() {
+            Event::Empty(e) => {
+                if self.saw_root && self.open_tags.is_empty() {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail: format!("unexpected second root element <{}/>", e.name().as_ref()),
                     });
                 }
-                saw_root = true;
+                self.saw_root = true;
                 let scope = validate_and_collect_scope(e, pos)?;
-                ns_stack.push(scope);
-                let check_res = validate_qnames_in_scope(e, &ns_stack, pos);
-                ns_stack.pop();
+                self.ns_stack.push(scope);
+                let check_res = validate_qnames_in_scope(e, &self.ns_stack, pos);
+                self.ns_stack.pop();
                 check_res?;
             }
-            Ok(Event::End(ref e)) => {
+            Event::End(e) => {
                 let qname = e.name();
                 let got = qname.as_ref();
-                match open_tags.pop() {
+                match self.open_tags.pop() {
                     Some(ref expected) if expected == got => {
-                        ns_stack.pop();
+                        self.ns_stack.pop();
                     }
                     Some(expected) => {
                         return Err(SpanError::XmlParse {
@@ -600,10 +624,10 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                     }
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                saw_misc_or_ws = true;
+            Event::Text(e) => {
+                self.saw_misc_or_ws = true;
                 let text = e.xml10_content();
-                if open_tags.is_empty() && !text.bytes().all(|b| b.is_ascii_whitespace()) {
+                if self.open_tags.is_empty() && !text.bytes().all(|b| b.is_ascii_whitespace()) {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail: "unexpected top-level text outside root element".to_string(),
@@ -622,8 +646,8 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                     });
                 }
             }
-            Ok(Event::CData(ref e)) => {
-                if open_tags.is_empty() {
+            Event::CData(e) => {
+                if self.open_tags.is_empty() {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail: "unexpected top-level CDATA section outside root element"
@@ -641,8 +665,8 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                     });
                 }
             }
-            Ok(Event::GeneralRef(ref e)) => {
-                if open_tags.is_empty() {
+            Event::GeneralRef(e) => {
+                if self.open_tags.is_empty() {
                     return Err(SpanError::XmlParse {
                         offset: pos,
                         detail:
@@ -655,20 +679,48 @@ pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
                     detail: err.to_string(),
                 })?;
             }
+            Event::Eof => {}
+        }
+        Ok(())
+    }
+
+    /// Validates end-of-document invariants (non-empty root and no unclosed tags).
+    pub fn finish(&self, pos: usize) -> Result<(), SpanError> {
+        if !self.saw_root {
+            return Err(SpanError::XmlParse {
+                offset: pos,
+                detail: "empty XML document".to_string(),
+            });
+        }
+        if !self.open_tags.is_empty() {
+            return Err(SpanError::XmlParse {
+                offset: pos,
+                detail: format!("unclosed XML tag(s): {}", self.open_tags.join(", ")),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Validates full-part XML well-formedness AND generic lexical namespace scoping.
+///
+/// Tracks `xmlns:*` declarations lexically across `Event::Start` / `Event::End` (and transiently
+/// for `Event::Empty`), pre-seeding only XML 1.0 built-ins (`xml`, `xmlns`). Rejects empty
+/// documents, mismatched/unclosed tags, illegal `xmlns:prefix=""`, and any prefixed element or
+/// attribute whose prefix is not bound in the current lexical scope.
+pub fn verify_well_formed_part_xml(xml: &str) -> Result<(), SpanError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut checker = XmlWellFormedChecker::new();
+    loop {
+        let pos = reader.buffer_position() as usize;
+        match reader.read_event() {
             Ok(Event::Eof) => {
-                if !saw_root {
-                    return Err(SpanError::XmlParse {
-                        offset: pos,
-                        detail: "empty XML document".to_string(),
-                    });
-                }
-                if !open_tags.is_empty() {
-                    return Err(SpanError::XmlParse {
-                        offset: pos,
-                        detail: format!("unclosed XML tag(s): {}", open_tags.join(", ")),
-                    });
-                }
+                checker.finish(pos)?;
                 break;
+            }
+            Ok(ref event) => {
+                checker.check_event(xml, pos, event)?;
             }
             Err(e) => {
                 return Err(SpanError::XmlParse {

@@ -28,6 +28,7 @@ pub mod template;
 pub mod textbox;
 pub mod time_util;
 pub mod track;
+pub mod validate_scan;
 pub mod xref;
 
 use thiserror::Error;
@@ -98,7 +99,8 @@ pub use format::{
 };
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
-    UpdateHyperlinkResult, add_hyperlink, list_hyperlinks, update_hyperlink, validate_hyperlinks,
+    UpdateHyperlinkResult, add_hyperlink, find_non_hyperlink_rel_error, list_hyperlinks,
+    update_hyperlink, validate_hyperlinks, validate_hyperlinks_from_scan,
 };
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
@@ -115,6 +117,7 @@ pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
     detect_mojibake_font, lint_document, lint_document_with_styles, lint_font_table_parts,
     lint_mojibake_font_table_xml, lint_mojibake_rfonts_in_xml, lint_submission_package_parts,
+    lint_word_windows_refusal_from_scans,
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
@@ -147,8 +150,9 @@ pub use rich::{
 pub use sanitize::{
     DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,
     SecurityAuditReport, SecurityFinding, SecurityRelStripResult, SecurityThreatKind,
-    anonymize_authors_in_xml, audit_media_references, audit_package_security,
-    classify_dangerous_rel_uri, collect_part_rel_ids, find_duplicate_docpr_ids,
+    anonymize_authors_in_xml, audit_media_references, audit_media_references_from_scans,
+    audit_package_security, audit_package_security_from_scans, classify_dangerous_rel_uri,
+    collect_part_rel_ids, find_duplicate_docpr_ids, find_duplicate_docpr_ids_from_scans,
     fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part,
     is_ole_embedding_part, normalize_macro_enabled_content_types,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, resolve_rel_target,
@@ -200,6 +204,7 @@ pub use textbox::{
     read_textbox, replace_textbox_text, resolve_textbox,
 };
 pub use track::TrackChangeBuilder;
+pub use validate_scan::{PartValidationScan, ScannedHyperlink, ScannedImageRelRef};
 pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use xref::{
     CrossDocRenumberOptions, CrossDocRenumberReport, DanglingRef, EquationBlock, EquationKind,
