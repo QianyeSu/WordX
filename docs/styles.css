@@ -687,6 +687,24 @@ pre {
   padding: 10px 16px;
   color: var(--faint);
   font-size: 10px;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.stage-status:hover:not(:disabled) {
+  color: var(--ink-strong);
+  background: var(--bg-raised);
+}
+
+.stage-status:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: -2px;
+  color: var(--ink-strong);
+  background: var(--bg-raised);
+}
+
+.stage-status:disabled {
+  cursor: default;
+  opacity: 0.7;
 }
 
 .stage-progress {
@@ -1919,7 +1937,8 @@ html[data-ruler-scrub="on"] {
   .odo-strip,
   .ruler-anchor,
   .ruler-anchor__label,
-  .invert-block {
+  .invert-block,
+  .stage-status {
     transition: none;
   }
 }
