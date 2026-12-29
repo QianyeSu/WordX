@@ -585,9 +585,10 @@ fn libreoffice_candidates() -> Vec<PathBuf> {
 }
 
 pub(crate) fn move_file_cross_fs(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
-    // Low-level move from a private TempDirGuard staging dir to the requested output path,
-    // falling back to copy+remove across filesystems (never touches live user .docx targets).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "low-level move from a private TempDirGuard staging dir to the requested output path, falling back to copy+remove across filesystems"
+    )]
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {

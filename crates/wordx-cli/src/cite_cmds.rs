@@ -5003,7 +5003,10 @@ pub fn cmd_cite_merge(
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture helper opening writable temporary SQLite databases"
+)]
 pub(crate) fn open_test_sqlite(path: &Path) -> Result<rusqlite::Connection, rusqlite::Error> {
     rusqlite::Connection::open(path)
 }
