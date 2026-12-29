@@ -9,7 +9,7 @@ ORIG_ARGS=("$@")
 
 usage() {
   cat <<'EOF'
-Usage: ./tools/run_ci_checks.sh [MODE...] [--base-ref <ref>]
+Usage: ./tools/run_ci_checks.sh [MODE...] [--base-ref <ref>] [--locked] [--offline]
 
 Modes (default: --all):
   --all              Run --rust-quality, --test, and --guardrails
@@ -20,6 +20,8 @@ Modes (default: --all):
 
 Options:
   --base-ref <ref>   Optional git base ref (e.g. origin/main) for PR-diff guardrail checks
+  --locked           Pass --locked to Cargo doc, clippy, and test commands
+  --offline          Pass --offline to Cargo doc, clippy, and test commands
   -h, --help         Show this help message
 EOF
 }
@@ -31,6 +33,8 @@ RUN_TEST=0
 RUN_GUARDRAILS=0
 MODE_SELECTED=0
 BASE_REF=""
+CARGO_LOCKED=0
+CARGO_OFFLINE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -75,6 +79,14 @@ while [[ $# -gt 0 ]]; do
       fi
       shift
       ;;
+    --locked)
+      CARGO_LOCKED=1
+      shift
+      ;;
+    --offline)
+      CARGO_OFFLINE=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -91,6 +103,14 @@ if [[ "${MODE_SELECTED}" -eq 0 || "${RUN_ALL}" -eq 1 ]]; then
   RUN_RUST_QUALITY=1
   RUN_TEST=1
   RUN_GUARDRAILS=1
+fi
+
+CARGO_FLAGS=()
+if [[ "${CARGO_LOCKED}" -eq 1 ]]; then
+  CARGO_FLAGS+=(--locked)
+fi
+if [[ "${CARGO_OFFLINE}" -eq 1 ]]; then
+  CARGO_FLAGS+=(--offline)
 fi
 
 NEEDS_CARGO=0
@@ -122,48 +142,64 @@ TIER2_FLAGS=(
   -D warnings
 )
 
+resolve_python() {
+  if command -v python3 >/dev/null 2>&1 && python3 -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 0) else 1)' >/dev/null 2>&1; then
+    PYTHON_CMD=(python3)
+  elif command -v py >/dev/null 2>&1 && py -3 -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 0) else 1)' >/dev/null 2>&1; then
+    PYTHON_CMD=(py -3)
+  elif command -v python >/dev/null 2>&1 && python -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 0) else 1)' >/dev/null 2>&1; then
+    PYTHON_CMD=(python)
+  else
+    echo "Error: Python 3 interpreter not found (tried 'python3', 'py -3', 'python')." >&2
+    exit 1
+  fi
+}
+
 run_rust_quality() {
   echo "==> Checking formatting (cargo fmt)"
   cargo fmt --all -- --check
 
   echo "==> Checking rustdoc without warnings"
-  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  RUSTDOCFLAGS="-D warnings" cargo doc ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-deps
 
   echo "==> Running Clippy Tier 1 & Tier 2 (workspace & feature matrix)"
-  cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-  cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-  cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-  cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 }
 
 run_cross_os_clippy() {
   echo "==> Running Cross-OS Clippy Tier 1 & Tier 2"
-  cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-  cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 }
 
 run_tests() {
   echo "==> Running workspace tests (fast-test)"
-  RUSTFLAGS="-D warnings" cargo test --profile fast-test --workspace
+  RUSTFLAGS="-D warnings" cargo test ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --profile fast-test --workspace
 }
 
 run_guardrails() {
+  export PYTHONDONTWRITEBYTECODE=1
+  resolve_python
+
   echo "==> Running CI guardrails self-test"
-  python3 -B tools/check_ci_guardrails.py --self-test
+  "${PYTHON_CMD[@]}" -B tools/check_ci_guardrails.py --self-test
 
   echo "==> Running privacy and architectural guardrails"
   if [[ -n "${BASE_REF}" ]]; then
-    python3 -B tools/check_ci_guardrails.py --base-ref "${BASE_REF}"
+    "${PYTHON_CMD[@]}" -B tools/check_ci_guardrails.py --base-ref "${BASE_REF}"
   else
-    python3 -B tools/check_ci_guardrails.py
+    "${PYTHON_CMD[@]}" -B tools/check_ci_guardrails.py
   fi
 
   echo "==> Running Rust copy-paste duplication (CPD) guard"
-  python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5
+  "${PYTHON_CMD[@]}" -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5
 }
 
 if [[ "${RUN_RUST_QUALITY}" -eq 1 ]]; then

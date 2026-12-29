@@ -356,6 +356,11 @@ jobs:
           test -x .githooks/pre-commit
           sh -n .githooks/pre-commit
 
+      - name: Check CI script syntax
+        run: |
+          test -x tools/run_ci_checks.sh
+          bash -n tools/run_ci_checks.sh
+
       - name: Check release scripts, CI guardrails & npm manifest structure
         run: |
           python3 -B -m py_compile tools/release/stage_npm.py tools/release/render_formula.py tools/check_ci_guardrails.py
