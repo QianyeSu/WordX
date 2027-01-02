@@ -4964,9 +4964,6 @@ enum ProtectCmd {
     Get {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Set or update document editing protection (<w:documentProtection>)
     Set {
@@ -4989,9 +4986,6 @@ enum ProtectCmd {
         force: bool,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Clear document editing protection (<w:documentProtection>)
     Clear {
@@ -5005,9 +4999,6 @@ enum ProtectCmd {
         force: bool,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -8073,7 +8064,7 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Protect { action } => match action {
-            ProtectCmd::Get { file, json } => cmd_protect_get(&file, json),
+            ProtectCmd::Get { file } => cmd_protect_get(&file, json),
             ProtectCmd::Set {
                 file,
                 mode,
@@ -8082,7 +8073,6 @@ fn run_main() -> u8 {
                 formatting,
                 force,
                 commit,
-                json,
             } => cmd_protect_set(
                 &file,
                 commit.output.as_deref(),
@@ -8099,7 +8089,6 @@ fn run_main() -> u8 {
                 password,
                 force,
                 commit,
-                json,
             } => cmd_protect_clear(
                 &file,
                 commit.output.as_deref(),

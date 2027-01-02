@@ -301,9 +301,9 @@ fn cli_protect_get_set_clear_modes_password_force_dry_run_if_match_and_validate(
     assert_eq!(forced_json["force_bypassed"], true);
     assert_eq!(forced_json["password_verified"], false);
 
-    // Final get confirms unprotected
+    // Final get confirms unprotected (also exercises global --json before the subcommand)
     let final_get = Command::new(wordx_bin())
-        .args(["protect", "get", locked.to_str().unwrap(), "--json"])
+        .args(["--json", "protect", "get", locked.to_str().unwrap()])
         .output()
         .expect("run final get");
     assert!(final_get.status.success());
