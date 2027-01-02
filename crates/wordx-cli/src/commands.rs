@@ -187,7 +187,6 @@ pub const EXIT_USAGE_ERROR: u8 = 4;
 const VALIDATION_FAIL_MARKER: &str = "document validation failed";
 const LINT_THRESHOLD_PREFIX: &str = "lint threshold exceeded";
 const CHECK_DIR_FAIL_PREFIX: &str = "check-dir validation/lint failed";
-pub(crate) const FRONTMATTER_CHECK_FAIL_PREFIX: &str = "front-matter parity check failed";
 
 /// Maps a CLI error string to its semantic process exit code (`1`, `2`, or `3`).
 pub fn classify_error_exit_code(err: &str) -> u8 {
@@ -197,7 +196,6 @@ pub fn classify_error_exit_code(err: &str) -> u8 {
     } else if err == VALIDATION_FAIL_MARKER
         || err.starts_with(LINT_THRESHOLD_PREFIX)
         || err.starts_with(CHECK_DIR_FAIL_PREFIX)
-        || err.starts_with(FRONTMATTER_CHECK_FAIL_PREFIX)
     {
         EXIT_VALIDATION_OR_LINT_FAIL
     } else {
@@ -8235,10 +8233,19 @@ mod tests {
             EXIT_VALIDATION_OR_LINT_FAIL
         );
         assert_eq!(
-            classify_error_exit_code(
-                "front-matter parity check failed: 1 of 2 target(s) out of sync with source"
-            ),
+            crate::doc_cmds::SyncFrontmatterError::ParityCheckFailed {
+                diverged: 1,
+                total: 2,
+            }
+            .exit_code(),
             EXIT_VALIDATION_OR_LINT_FAIL
+        );
+        assert_eq!(
+            crate::doc_cmds::SyncFrontmatterError::Runtime(
+                "concurrent modification detected (expected sha256 'a', actual 'b')".to_string()
+            )
+            .exit_code(),
+            EXIT_SHA256_CONFLICT
         );
         assert_eq!(EXIT_USAGE_ERROR, 4);
         assert_eq!(

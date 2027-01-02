@@ -5208,7 +5208,7 @@ pub fn apply_sync_frontmatter_with_output_dir(
         check_only,
     };
 
-    // Phase 1: open, compute, and validate every target before committing any writes.
+    // Stage every target (open, compute, validate) before any write.
     let mut staged = Vec::with_capacity(targets.len());
     let mut seen_dest_names: HashSet<String> = HashSet::new();
     let mut all_in_sync = true;
@@ -5286,7 +5286,7 @@ pub fn apply_sync_frontmatter_with_output_dir(
         });
     }
 
-    // Phase 2: commit all validated targets.
+    // Commit the validated targets.
     if let Some(out_dir) = output_dir
         && !check_only
         && !commit.dry_run
@@ -5343,6 +5343,43 @@ pub fn apply_sync_frontmatter_with_output_dir(
     })
 }
 
+/// Typed error returned by [`cmd_sync_frontmatter`] so parity-check failures map directly to
+/// [`crate::commands::EXIT_VALIDATION_OR_LINT_FAIL`] without string-prefix matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncFrontmatterError {
+    ParityCheckFailed { diverged: usize, total: usize },
+    Runtime(String),
+}
+
+impl SyncFrontmatterError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::ParityCheckFailed { .. } => crate::commands::EXIT_VALIDATION_OR_LINT_FAIL,
+            Self::Runtime(msg) => crate::commands::classify_error_exit_code(msg),
+        }
+    }
+}
+
+impl std::fmt::Display for SyncFrontmatterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ParityCheckFailed { diverged, total } => write!(
+                f,
+                "front-matter parity check failed: {diverged} of {total} target(s) out of sync with source"
+            ),
+            Self::Runtime(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SyncFrontmatterError {}
+
+impl From<String> for SyncFrontmatterError {
+    fn from(msg: String) -> Self {
+        Self::Runtime(msg)
+    }
+}
+
 pub fn cmd_sync_frontmatter(
     source: &Path,
     targets: &[PathBuf],
@@ -5351,7 +5388,7 @@ pub fn cmd_sync_frontmatter(
     output_dir: Option<&Path>,
     commit: CommitOptions,
     json_out: bool,
-) -> Result<(), String> {
+) -> Result<(), SyncFrontmatterError> {
     let rep = apply_sync_frontmatter_with_output_dir(
         source, targets, paragraphs, check_only, output_dir, commit,
     )?;
@@ -5414,11 +5451,10 @@ pub fn cmd_sync_frontmatter(
     }
     if rep.check_only && !rep.all_in_sync {
         let diverged = rep.targets.iter().filter(|t| !t.report.in_sync).count();
-        return Err(format!(
-            "{}: {diverged} of {} target(s) out of sync with source",
-            crate::commands::FRONTMATTER_CHECK_FAIL_PREFIX,
-            rep.targets.len()
-        ));
+        return Err(SyncFrontmatterError::ParityCheckFailed {
+            diverged,
+            total: rep.targets.len(),
+        });
     }
     Ok(())
 }
@@ -6908,7 +6944,14 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            crate::commands::classify_error_exit_code(&check_err),
+            check_err,
+            SyncFrontmatterError::ParityCheckFailed {
+                diverged: 1,
+                total: 1,
+            }
+        );
+        assert_eq!(
+            check_err.exit_code(),
             crate::commands::EXIT_VALIDATION_OR_LINT_FAIL,
             "check_err: {check_err}"
         );

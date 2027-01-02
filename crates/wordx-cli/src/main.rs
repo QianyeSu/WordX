@@ -8171,15 +8171,20 @@ fn run_main() -> u8 {
             word_sync,
             if_match,
             json,
-        } => cmd_sync_frontmatter(
-            &source,
-            &targets,
-            paragraphs,
-            check_only,
-            output_dir.as_deref(),
-            make_commit(dry_run, word_sync, &cfg, if_match),
-            json,
-        ),
+        } => {
+            return finish_cli_result(
+                cmd_sync_frontmatter(
+                    &source,
+                    &targets,
+                    paragraphs,
+                    check_only,
+                    output_dir.as_deref(),
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+                .map_err(|err| (err.exit_code(), err.to_string())),
+            );
+        }
         Commands::Doctor { json } => cmd_doctor(json, cli.ignore_config),
         Commands::Undo {
             file,
@@ -8216,6 +8221,10 @@ fn run_main() -> u8 {
         ),
     };
 
+    finish_cli_result(result.map_err(|err| (classify_error_exit_code(&err), err)))
+}
+
+fn finish_cli_result(result: Result<(), (u8, String)>) -> u8 {
     match result {
         Ok(()) => {
             if let Err(err) = output::flush_stdout_ignoring_broken_pipe() {
@@ -8225,9 +8234,8 @@ fn run_main() -> u8 {
             }
             EXIT_OK
         }
-        Err(err) => {
+        Err((code, err)) => {
             use std::io::Write;
-            let code = classify_error_exit_code(&err);
             let _ = writeln!(
                 std::io::stderr(),
                 "error: {}",
