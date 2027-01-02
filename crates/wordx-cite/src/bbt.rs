@@ -159,9 +159,11 @@ impl BbtClient {
         let raw_resp = read_http_response(&mut stream)?;
         let rpc_val: Value = serde_json::from_slice(&raw_resp)?;
         if let Some(err) = rpc_val.get("error").filter(|v| !v.is_null()) {
-            return Err(CiteError::BibParse(format!(
-                "Better BibTeX JSON-RPC error: {err}"
-            )));
+            let msg = match err.get("code").and_then(Value::as_i64) {
+                Some(code) => format!("Better BibTeX JSON-RPC error (code {code})"),
+                None => "Better BibTeX JSON-RPC error".to_string(),
+            };
+            return Err(CiteError::BibParse(msg));
         }
         rpc_val
             .get("result")
@@ -327,7 +329,6 @@ fn parse_endpoint(raw: &str) -> Result<(String, String), CiteError> {
 
 pub(crate) struct BoundedHttpResponse {
     pub status_code: u16,
-    pub status_line: String,
     pub body: Vec<u8>,
 }
 
@@ -536,7 +537,6 @@ pub(crate) fn read_bounded_http_response(
     let mut chunk_decoder: Option<IncrementalChunkedDecoder> = None;
     let mut total_body_wire = 0usize;
     let mut status_code: u16 = 0;
-    let mut status_line = String::new();
     let max_wire_chunked = max_body_bytes.saturating_add(MAX_HTTP_HEADER_BYTES);
 
     loop {
@@ -547,7 +547,6 @@ pub(crate) fn read_bounded_http_response(
                 if dec.advance(&raw, max_body_bytes, context, make_err)? {
                     return Ok(BoundedHttpResponse {
                         status_code,
-                        status_line,
                         body: std::mem::take(&mut dec.out),
                     });
                 }
@@ -586,7 +585,6 @@ pub(crate) fn read_bounded_http_response(
                 })?;
                 let mut lines = hdr_str.lines();
                 let first_line = lines.next().unwrap_or("");
-                status_line = first_line.to_string();
                 status_code = first_line
                     .split_whitespace()
                     .nth(1)
@@ -658,11 +656,7 @@ pub(crate) fn read_bounded_http_response(
         raw[body_start..].to_vec()
     };
 
-    Ok(BoundedHttpResponse {
-        status_code,
-        status_line,
-        body,
-    })
+    Ok(BoundedHttpResponse { status_code, body })
 }
 
 fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, CiteError> {
@@ -674,8 +668,8 @@ fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, CiteError> {
     )?;
     if resp.status_code != 200 {
         return Err(CiteError::BibParse(format!(
-            "Better BibTeX HTTP error: {}",
-            resp.status_line
+            "Better BibTeX HTTP error: HTTP {}",
+            resp.status_code
         )));
     }
     Ok(resp.body)
@@ -1119,5 +1113,88 @@ mod tests {
             let err = client.search_entries("Smith", 1).unwrap_err();
             assert!(matches!(err, CiteError::BibParse(_)));
         }
+    }
+
+    #[test]
+    fn bbt_rpc_errors_omit_raw_status_reason_and_jsonrpc_payload() {
+        let status_marker = "CANARY_STATUS_MARKER";
+        let rpc_marker = "CANARY_JSONRPC_ERROR_MARKER";
+        let secret_data = "CANARY_DATA_SECRET";
+
+        let spawn_once = |raw_http: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(raw_http.as_bytes());
+                let _ = stream.flush();
+            });
+            (format!("http://{addr}/better-bibtex/json-rpc"), handle)
+        };
+
+        // 1. Non-200 HTTP status reason phrase must be omitted, keeping only status code.
+        let (status_url, status_handle) = spawn_once(format!(
+            "HTTP/1.1 503 {status_marker}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let status_err = BbtClient::new(status_url, Duration::from_millis(500))
+            .search_entries("canary", 5)
+            .unwrap_err()
+            .to_string();
+        status_handle.join().unwrap();
+        assert!(
+            status_err.contains("HTTP 503"),
+            "expected numeric HTTP status code: {status_err}"
+        );
+        assert!(
+            !status_err.contains(status_marker),
+            "HTTP error leaked raw status reason phrase: {status_err}"
+        );
+
+        // 2. JSON-RPC string error payload must be omitted.
+        let str_err_body = json!({ "jsonrpc": "2.0", "id": 1, "error": rpc_marker }).to_string();
+        let (str_url, str_handle) = spawn_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{str_err_body}",
+            str_err_body.len()
+        ));
+        let str_err = BbtClient::new(str_url, Duration::from_millis(500))
+            .search_entries("canary", 5)
+            .unwrap_err()
+            .to_string();
+        str_handle.join().unwrap();
+        assert!(
+            str_err.contains("Better BibTeX JSON-RPC error"),
+            "expected generic JSON-RPC error: {str_err}"
+        );
+        assert!(
+            !str_err.contains(rpc_marker),
+            "JSON-RPC string error leaked payload: {str_err}"
+        );
+
+        // 3. JSON-RPC object error keeps numeric code but omits message and data.
+        let obj_err_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32000, "message": rpc_marker, "data": secret_data }
+        })
+        .to_string();
+        let (obj_url, obj_handle) = spawn_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{obj_err_body}",
+            obj_err_body.len()
+        ));
+        let obj_err = BbtClient::new(obj_url, Duration::from_millis(500))
+            .search_entries("canary", 5)
+            .unwrap_err()
+            .to_string();
+        obj_handle.join().unwrap();
+        assert!(
+            obj_err.contains("code -32000"),
+            "expected numeric JSON-RPC error code: {obj_err}"
+        );
+        assert!(
+            !obj_err.contains(rpc_marker) && !obj_err.contains(secret_data),
+            "JSON-RPC object error leaked payload: {obj_err}"
+        );
     }
 }
