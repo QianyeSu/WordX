@@ -1359,7 +1359,9 @@ enum Commands {
         #[arg(long)]
         no_overwrite: bool,
     },
-    /// Register the wordx MCP server in a supported client config and install the bundled agent SKILL.md
+    /// Register the wordx MCP server and install the agent skill
+    ///
+    /// Register the wordx MCP server in a supported client config and install the bundled agent SKILL.md.
     Setup {
         /// Target MCP client (`claude-code`, `cursor`, `antigravity`, or `claude-desktop`)
         #[arg(long, value_enum)]

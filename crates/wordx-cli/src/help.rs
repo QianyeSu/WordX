@@ -57,7 +57,15 @@ pub(crate) const HELP_GROUPS: &[HelpGroup] = &[
     },
     HelpGroup {
         heading: "Document Files & Utilities",
-        commands: &["new", "merge", "split", "doctor", "completions", "mcp"],
+        commands: &[
+            "new",
+            "merge",
+            "split",
+            "doctor",
+            "completions",
+            "mcp",
+            "setup",
+        ],
     },
 ];
 
