@@ -87,7 +87,7 @@ pub struct PartValidationScan {
     pub missing_root_ignorable: Vec<String>,
     /// Hyperlinks collected outside `<mc:Fallback>`, matching `list_hyperlinks`.
     pub hyperlinks: Vec<ScannedHyperlink>,
-    /// Bookmark structural issues collected outside `<mc:Fallback>`, matching `validate_bookmarks`.
+    /// Bookmark structural issues collected outside `<mc:Fallback>`.
     pub bookmark_issues: Vec<BookmarkIssue>,
     /// Whether `<w:footnotePr>` was encountered outside `<mc:Fallback>`.
     pub has_footnote_pr: bool,
@@ -900,7 +900,6 @@ impl PartValidationScan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bookmarks::validate_bookmarks;
     use crate::hyperlinks::{
         find_non_hyperlink_rel_error, validate_hyperlinks, validate_hyperlinks_from_scan,
     };
@@ -1013,12 +1012,16 @@ mod tests {
                 .is_some_and(|m| m.contains("non-hyperlink Type"))
         );
 
-        let legacy_bm = validate_bookmarks(doc_xml);
-        assert_eq!(
-            format!("{:?}", scan.bookmark_issues),
-            format!("{legacy_bm:?}")
-        );
         assert_eq!(scan.bookmark_issues.len(), 3);
+        let bm_kinds: Vec<(&str, &str)> = scan
+            .bookmark_issues
+            .iter()
+            .map(|i| (i.kind.as_str(), i.id.as_str()))
+            .collect();
+        assert!(bm_kinds.contains(&("duplicate_id", "1")));
+        assert!(bm_kinds.contains(&("unpaired_start", "1")));
+        assert!(bm_kinds.contains(&("unpaired_end", "42")));
+        assert!(!scan.bookmark_issues.iter().any(|i| i.id == "99"));
 
         let declared: HashSet<String> = ["rId1", "rIdImg", "rIdEmptyTgt"]
             .into_iter()

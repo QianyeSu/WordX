@@ -34,8 +34,8 @@ use crate::doc_cmds::{
 };
 use crate::edit_cmds::{apply_comments_add, apply_edit_append_md};
 use crate::figure_cmds::{
-    apply_figure_insert, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
-    apply_figure_sync, parse_renumber_rule,
+    XrefReorderOptions, apply_figure_insert, apply_figure_renumber, apply_figure_reorder,
+    apply_figure_replace, apply_figure_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
     apply_format_clear, apply_format_landscape, apply_format_page_break, apply_format_page_num,
@@ -2160,14 +2160,16 @@ fn execute_batch_script_with_stats(
                     session.with_synced_package(&mut pkg, step_idx, "figure_reorder", |pkg| {
                         apply_figure_reorder(
                             pkg,
-                            scope.as_deref().unwrap_or("main"),
-                            order.as_deref(),
-                            delete.as_deref(),
-                            numbering.as_deref(),
-                            chapter.as_deref(),
-                            label.as_deref(),
-                            use_track,
-                            &author,
+                            &XrefReorderOptions {
+                                scope: scope.as_deref().unwrap_or("main"),
+                                order_spec: order.as_deref(),
+                                delete_spec: delete.as_deref(),
+                                numbering: numbering.as_deref(),
+                                chapter: chapter.as_deref(),
+                                custom_label: label.as_deref(),
+                                track: use_track,
+                                author: &author,
+                            },
                         )
                         .map_err(|e| format!("op[{step_idx}] figure_reorder: {e}"))
                     })?;
@@ -2252,14 +2254,16 @@ fn execute_batch_script_with_stats(
                     session.with_synced_package(&mut pkg, step_idx, "table_reorder", |pkg| {
                         apply_table_reorder(
                             pkg,
-                            scope.as_deref().unwrap_or("main"),
-                            order.as_deref(),
-                            delete.as_deref(),
-                            numbering.as_deref(),
-                            chapter.as_deref(),
-                            label.as_deref(),
-                            use_track,
-                            &author,
+                            &XrefReorderOptions {
+                                scope: scope.as_deref().unwrap_or("main"),
+                                order_spec: order.as_deref(),
+                                delete_spec: delete.as_deref(),
+                                numbering: numbering.as_deref(),
+                                chapter: chapter.as_deref(),
+                                custom_label: label.as_deref(),
+                                track: use_track,
+                                author: &author,
+                            },
                         )
                         .map_err(|e| format!("op[{step_idx}] table_reorder: {e}"))
                     })?;

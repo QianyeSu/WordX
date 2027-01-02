@@ -78,15 +78,7 @@ pub struct ExportMarkdownExtOptions {
     pub para_range: Option<(usize, usize)>,
 }
 
-/// Binary media payload extracted alongside exported Markdown.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExtractedMedia {
-    pub part_path: String,
-    pub rel_path: String,
-    pub bytes: Vec<u8>,
-}
-
-/// Result returned by [`export_markdown`].
+/// Result returned by [`export_markdown_with_ext_opts`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportMarkdownResult {
     pub markdown: String,
@@ -96,7 +88,6 @@ pub struct ExportMarkdownResult {
     pub lists_exported: usize,
     pub math_exported: usize,
     pub footnotes_exported: usize,
-    pub media_extracted: Vec<ExtractedMedia>,
 }
 
 /// Options controlling Markdown -> OOXML block insertion.
@@ -152,7 +143,7 @@ impl Default for AppendMarkdownExtOptions {
     }
 }
 
-/// Extended summary returned by [`append_markdown_to_pkg_ext`] and [`append_markdown_to_doc_ext`].
+/// Extended summary returned by [`append_markdown_to_pkg_ext`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppendMarkdownExtReport {
     pub base: AppendMarkdownReport,
@@ -162,18 +153,7 @@ pub struct AppendMarkdownExtReport {
     pub frontmatter: Option<ParsedFrontmatter>,
 }
 
-/// Pure OOXML fragments compiled from Markdown without mutating a package.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MarkdownDocxParts {
-    pub body_xml: String,
-    pub footnotes_xml: Option<String>,
-    pub numbering_xml: Option<String>,
-    pub new_rels: Vec<String>,
-    pub frontmatter: Option<ParsedFrontmatter>,
-    pub report: AppendMarkdownExtReport,
-}
-
-/// Summary returned by [`append_markdown_to_pkg`] and [`append_markdown_to_doc`].
+/// Base summary included in [`AppendMarkdownExtReport`] returned by [`append_markdown_to_pkg_ext`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppendMarkdownReport {
     pub paragraphs_inserted: usize,
@@ -523,7 +503,7 @@ struct ExportCtx<'a, P: MergePackageRead> {
     include_comments: bool,
     referenced_comments: BTreeSet<String>,
     media_seen: BTreeSet<String>,
-    media_sink: &'a mut dyn FnMut(&str, &str, &[u8]) -> Result<(), ReviewError>,
+    media_sink: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), ReviewError>,
     referenced_footnotes: BTreeSet<u64>,
     referenced_endnotes: BTreeSet<u64>,
     math_count: usize,
@@ -601,7 +581,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
             };
             if !self.media_seen.contains(&media_part) && self.pkg.has_part(&media_part) {
                 let bytes = self.pkg.read_part_bytes(&media_part)?;
-                (self.media_sink)(&media_part, &rel_path, &bytes)?;
+                (self.media_sink)(&rel_path, &bytes)?;
                 self.media_seen.insert(media_part);
             }
             Ok(format!("![{alt_clean}]({rel_path})"))
@@ -1499,81 +1479,22 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
     }
 }
 
-/// Exports a `.docx` package into clean GitHub-Flavored Markdown (GFM) preserving headings,
-/// nested bullet/numbered lists, pipe tables, `$...$` / `$$...$$` OMML math, hyperlinks,
-/// footnotes/endnotes, revision views (`final`/`original`/`markup`), optional YAML frontmatter,
-/// and streaming extracted `word/media/*` assets directly to `media_sink` without buffering
-/// payloads in [`ExportMarkdownResult::media_extracted`].
-pub fn export_markdown_with_media_sink<P: MergePackageRead>(
-    pkg: &P,
-    opts: &ExportMarkdownOptions,
-    media_sink: &mut dyn FnMut(&str, &[u8]) -> Result<(), ReviewError>,
-) -> Result<ExportMarkdownResult, ReviewError> {
-    let ext = ExportMarkdownExtOptions {
-        base: opts.clone(),
-        include_comments: false,
-        para_range: None,
-    };
-    export_markdown_with_ext_opts(pkg, &ext, media_sink)
-}
-
 /// Exports a `.docx` package into high-fidelity GitHub-Flavored Markdown (GFM) using
 /// [`ExportMarkdownExtOptions`] (supporting blockquotes, fenced code blocks, rich table cells,
 /// `include_comments`, and `para_range` section scoping), streaming extracted `word/media/*`
-/// assets directly to `media_sink` for low RSS without buffering payloads in
-/// [`ExportMarkdownResult::media_extracted`].
+/// assets directly to `media_sink` for low RSS without buffering payloads in memory.
 pub fn export_markdown_with_ext_opts<P: MergePackageRead>(
     pkg: &P,
     opts: &ExportMarkdownExtOptions,
     media_sink: &mut dyn FnMut(&str, &[u8]) -> Result<(), ReviewError>,
 ) -> Result<ExportMarkdownResult, ReviewError> {
-    export_markdown_impl(pkg, opts, &mut |_part_path, rel_path, bytes| {
-        media_sink(rel_path, bytes)
-    })
-}
-
-/// Convenience wrapper around [`export_markdown_with_ext_opts`] that buffers extracted media
-/// into [`ExportMarkdownResult::media_extracted`].
-pub fn export_markdown_ext<P: MergePackageRead>(
-    pkg: &P,
-    opts: &ExportMarkdownExtOptions,
-) -> Result<ExportMarkdownResult, ReviewError> {
-    let mut media_by_part: BTreeMap<String, ExtractedMedia> = BTreeMap::new();
-    let mut res = export_markdown_impl(pkg, opts, &mut |part_path, rel_path, bytes| {
-        media_by_part.insert(
-            part_path.to_string(),
-            ExtractedMedia {
-                part_path: part_path.to_string(),
-                rel_path: rel_path.to_string(),
-                bytes: bytes.to_vec(),
-            },
-        );
-        Ok(())
-    })?;
-    res.media_extracted = media_by_part.into_values().collect();
-    Ok(res)
-}
-
-/// Exports a `.docx` package into clean GitHub-Flavored Markdown (GFM) preserving headings,
-/// nested bullet/numbered lists, pipe tables, `$...$` / `$$...$$` OMML math, hyperlinks,
-/// footnotes/endnotes, revision views (`final`/`original`/`markup`), optional YAML frontmatter,
-/// and extracted `word/media/*` assets.
-pub fn export_markdown<P: MergePackageRead>(
-    pkg: &P,
-    opts: &ExportMarkdownOptions,
-) -> Result<ExportMarkdownResult, ReviewError> {
-    let ext = ExportMarkdownExtOptions {
-        base: opts.clone(),
-        include_comments: false,
-        para_range: None,
-    };
-    export_markdown_ext(pkg, &ext)
+    export_markdown_impl(pkg, opts, media_sink)
 }
 
 fn export_markdown_impl<P: MergePackageRead>(
     pkg: &P,
     ext_opts: &ExportMarkdownExtOptions,
-    media_sink: &mut dyn FnMut(&str, &str, &[u8]) -> Result<(), ReviewError>,
+    media_sink: &mut dyn FnMut(&str, &[u8]) -> Result<(), ReviewError>,
 ) -> Result<ExportMarkdownResult, ReviewError> {
     let opts = &ext_opts.base;
     let doc_xml = pkg.read_part_string("word/document.xml")?;
@@ -1974,7 +1895,6 @@ fn export_markdown_impl<P: MergePackageRead>(
         lists_exported,
         math_exported: ctx.math_count,
         footnotes_exported,
-        media_extracted: Vec::new(),
     })
 }
 
@@ -3617,8 +3537,6 @@ struct CompiledBlocksOutput {
     updated_footnotes: Option<String>,
     updated_ct: Option<String>,
     updated_rels: Option<String>,
-    new_rels: Vec<String>,
-    frontmatter: Option<ParsedFrontmatter>,
     report: AppendMarkdownExtReport,
 }
 
@@ -3644,8 +3562,6 @@ fn compile_markdown_blocks(
             updated_footnotes: None,
             updated_ct: None,
             updated_rels: None,
-            new_rels: Vec::new(),
-            frontmatter: frontmatter.clone(),
             report: AppendMarkdownExtReport {
                 base: AppendMarkdownReport {
                     paragraphs_inserted: 0,
@@ -4082,16 +3998,12 @@ fn compile_markdown_blocks(
         }
     }
 
-    let final_new_rels = new_rels;
-
     Ok(CompiledBlocksOutput {
         xml_out,
         updated_num: cur_num,
         updated_footnotes,
         updated_ct: cur_ct,
         updated_rels: cur_rels,
-        new_rels: final_new_rels,
-        frontmatter: frontmatter.clone(),
         report: AppendMarkdownExtReport {
             base: AppendMarkdownReport {
                 paragraphs_inserted,
@@ -4307,84 +4219,6 @@ fn append_markdown_core_ext(
     ))
 }
 
-/// Compiles `markdown` into standalone OOXML body fragments, optional `word/footnotes.xml`,
-/// optional `word/numbering.xml`, external hyperlink relationship entries, and parsed YAML
-/// frontmatter without mutating a package.
-pub fn markdown_to_docx_parts(
-    markdown: &str,
-    styles_xml: Option<&str>,
-    opts: &AppendMarkdownExtOptions,
-) -> Result<MarkdownDocxParts, ReviewError> {
-    let base_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
-    let compiled = compile_markdown_blocks(
-        markdown,
-        styles_xml,
-        None,
-        None,
-        None,
-        Some(base_rels),
-        &RunStyle::default(),
-        "",
-        0,
-        0,
-        opts,
-    )?;
-    Ok(MarkdownDocxParts {
-        body_xml: compiled.xml_out,
-        footnotes_xml: compiled.updated_footnotes,
-        numbering_xml: compiled.updated_num,
-        new_rels: compiled.new_rels,
-        frontmatter: compiled.frontmatter,
-        report: compiled.report,
-    })
-}
-
-/// Parses `markdown` into ECMA-376 OOXML paragraphs, headings, lists, pipe tables, and OMML math
-/// and splices them into `doc_xml` via `PatchSet` (single-XML helper; list numbering definitions and
-/// footnotes are attached when calling [`append_markdown_to_pkg`] / [`append_markdown_to_pkg_ext`]).
-pub fn append_markdown_to_doc(
-    doc_xml: &str,
-    markdown: &str,
-    opts: &AppendMarkdownOptions,
-) -> Result<(String, AppendMarkdownReport), ReviewError> {
-    let ext = AppendMarkdownExtOptions {
-        base: opts.clone(),
-        no_trailing_empty_para: false,
-        apply_frontmatter_to_core: false,
-    };
-    let (updated_doc, rep_ext) = append_markdown_to_doc_ext(doc_xml, markdown, &ext)?;
-    Ok((updated_doc, rep_ext.base))
-}
-
-/// Extended single-XML helper for [`append_markdown_to_doc`] using [`AppendMarkdownExtOptions`].
-pub fn append_markdown_to_doc_ext(
-    doc_xml: &str,
-    markdown: &str,
-    opts: &AppendMarkdownExtOptions,
-) -> Result<(String, AppendMarkdownExtReport), ReviewError> {
-    let (updated_doc, _, _, _, _, rep) =
-        append_markdown_core_ext(doc_xml, None, None, None, None, None, markdown, opts)?;
-    Ok((updated_doc, rep))
-}
-
-/// Parses `markdown` into ECMA-376 OOXML blocks and updates `word/document.xml` (plus
-/// `word/numbering.xml`, `word/footnotes.xml`, `[Content_Types].xml`, and
-/// `word/_rels/document.xml.rels` when lists, footnotes, or external hyperlinks are present)
-/// in `pkg` via `PatchSet`.
-pub fn append_markdown_to_pkg<B: MergePackageWrite>(
-    pkg: &mut B,
-    markdown: &str,
-    opts: &AppendMarkdownOptions,
-) -> Result<AppendMarkdownReport, ReviewError> {
-    let ext = AppendMarkdownExtOptions {
-        base: opts.clone(),
-        no_trailing_empty_para: false,
-        apply_frontmatter_to_core: false,
-    };
-    let rep_ext = append_markdown_to_pkg_ext(pkg, markdown, &ext)?;
-    Ok(rep_ext.base)
-}
-
 /// Extended Markdown -> `.docx` package insertion: supports YAML frontmatter propagation
 /// to `docProps/core.xml`, footnotes (`word/footnotes.xml`), GFM task lists, callout blocks,
 /// table column alignments, Headings 1–6, fenced code blocks (`Code` style), and
@@ -4551,6 +4385,33 @@ mod tests {
         }
     }
 
+    fn export_md_for_test<P: MergePackageRead>(
+        pkg: &P,
+        opts: &ExportMarkdownOptions,
+    ) -> Result<ExportMarkdownResult, ReviewError> {
+        let ext = ExportMarkdownExtOptions {
+            base: opts.clone(),
+            include_comments: false,
+            para_range: None,
+        };
+        export_markdown_with_ext_opts(pkg, &ext, &mut |_rel, _bytes| Ok(()))
+    }
+
+    fn append_md_doc_for_test(
+        doc_xml: &str,
+        markdown: &str,
+        opts: &AppendMarkdownOptions,
+    ) -> Result<(String, AppendMarkdownReport), ReviewError> {
+        let ext = AppendMarkdownExtOptions {
+            base: opts.clone(),
+            no_trailing_empty_para: false,
+            apply_frontmatter_to_core: false,
+        };
+        let (updated_doc, _, _, _, _, rep) =
+            append_markdown_core_ext(doc_xml, None, None, None, None, None, markdown, &ext)?;
+        Ok((updated_doc, rep.base))
+    }
+
     #[test]
     fn exports_gfm_markdown_and_roundtrips_append_markdown() {
         let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p><w:p><w:r><w:t>Body text.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
@@ -4579,24 +4440,29 @@ mod tests {
             "$$\\frac{a}{b}$$\n",
         );
 
-        let app_rep = append_markdown_to_pkg(
+        let app_rep = append_markdown_to_pkg_ext(
             &mut pkg,
             md_snippet,
-            &AppendMarkdownOptions {
-                after: Some("p1".to_string()),
-                track_changes: true,
-                author: "Reviewer".to_string(),
-                date_iso: Some("2026-12-01T00:00:00Z".to_string()),
+            &AppendMarkdownExtOptions {
+                base: AppendMarkdownOptions {
+                    after: Some("p1".to_string()),
+                    track_changes: true,
+                    author: "Reviewer".to_string(),
+                    date_iso: Some("2026-12-01T00:00:00Z".to_string()),
+                },
+                no_trailing_empty_para: false,
+                apply_frontmatter_to_core: false,
             },
         )
-        .unwrap();
+        .unwrap()
+        .base;
         assert_eq!(app_rep.headings_inserted, 1);
         assert_eq!(app_rep.lists_inserted, 3);
         assert_eq!(app_rep.tables_inserted, 1);
         assert_eq!(app_rep.math_blocks_inserted, 1);
         assert!(app_rep.numbering_created);
 
-        let exported_final = export_markdown(
+        let exported_final = export_md_for_test(
             &pkg,
             &ExportMarkdownOptions {
                 view: MarkdownView::Final,
@@ -4623,7 +4489,7 @@ mod tests {
         assert!(exported_final.markdown.contains("| Alpha | 1.5 |"));
         assert!(exported_final.markdown.contains("$$"));
 
-        let exported_markup = export_markdown(
+        let exported_markup = export_md_for_test(
             &pkg,
             &ExportMarkdownOptions {
                 view: MarkdownView::Markup,
@@ -4634,7 +4500,7 @@ mod tests {
         .unwrap();
         assert!(exported_markup.markdown.contains("++"));
 
-        let exported_orig = export_markdown(
+        let exported_orig = export_md_for_test(
             &pkg,
             &ExportMarkdownOptions {
                 view: MarkdownView::Original,
@@ -4665,12 +4531,21 @@ mod tests {
             .with_str("word/footnotes.xml", fn_xml)
             .with_bytes("word/media/chart1.png", vec![0x89, b'P', b'N', b'G']);
 
-        let res = export_markdown(
+        let mut streamed: Vec<(String, Vec<u8>)> = Vec::new();
+        let res = export_markdown_with_ext_opts(
             &pkg,
-            &ExportMarkdownOptions {
-                view: MarkdownView::Markup,
-                frontmatter: false,
-                extract_media_prefix: Some("assets".to_string()),
+            &ExportMarkdownExtOptions {
+                base: ExportMarkdownOptions {
+                    view: MarkdownView::Markup,
+                    frontmatter: false,
+                    extract_media_prefix: Some("assets".to_string()),
+                },
+                include_comments: false,
+                para_range: None,
+            },
+            &mut |rel_path, bytes| {
+                streamed.push((rel_path.to_string(), bytes.to_vec()));
+                Ok(())
             },
         )
         .unwrap();
@@ -4680,8 +4555,9 @@ mod tests {
         assert!(res.markdown.contains("[^1]: Note text."));
         assert!(res.markdown.contains("![Trend plot](assets/chart1.png)"));
         assert_eq!(res.footnotes_exported, 1);
-        assert_eq!(res.media_extracted.len(), 1);
-        assert_eq!(res.media_extracted[0].part_path, "word/media/chart1.png");
+        assert_eq!(streamed.len(), 1);
+        assert_eq!(streamed[0].0, "assets/chart1.png");
+        assert_eq!(streamed[0].1, vec![0x89, b'P', b'N', b'G']);
     }
 
     #[test]
@@ -4712,36 +4588,48 @@ mod tests {
             .with_bytes("word/media/diagram2.jpg", diagram_bytes.clone())
             .with_bytes("word/media/unused.png", vec![9, 9, 9]);
 
-        let opts = ExportMarkdownOptions {
-            view: MarkdownView::Final,
-            frontmatter: false,
-            extract_media_prefix: Some("assets/".to_string()),
+        let opts = ExportMarkdownExtOptions {
+            base: ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: Some("assets/".to_string()),
+            },
+            include_comments: false,
+            para_range: None,
         };
 
-        let buffered = export_markdown(&pkg, &opts).unwrap();
         let mut streamed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut sink_calls = 0usize;
-        let streamed_res = export_markdown_with_media_sink(&pkg, &opts, &mut |rel_path, bytes| {
+        let streamed_res = export_markdown_with_ext_opts(&pkg, &opts, &mut |rel_path, bytes| {
             sink_calls += 1;
             streamed.insert(rel_path.to_string(), bytes.to_vec());
             Ok(())
         })
         .unwrap();
 
-        assert!(streamed_res.media_extracted.is_empty());
-        assert_eq!(streamed_res.markdown, buffered.markdown);
-        assert_eq!(
-            streamed_res.paragraphs_exported,
-            buffered.paragraphs_exported
+        assert_eq!(streamed_res.paragraphs_exported, 3);
+        assert!(
+            streamed_res
+                .markdown
+                .contains("![First figure](assets/chart1.png)")
+        );
+        assert!(
+            streamed_res
+                .markdown
+                .contains("![Second figure](assets/diagram2.jpg)")
+        );
+        assert!(
+            streamed_res
+                .markdown
+                .contains("![Duplicate figure](assets/chart1.png)")
         );
         assert_eq!(sink_calls, 2);
-        assert_eq!(buffered.media_extracted.len(), 2);
-        for item in &buffered.media_extracted {
-            assert_eq!(streamed.get(&item.rel_path), Some(&item.bytes));
-        }
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed.get("assets/chart1.png"), Some(&chart_bytes));
+        assert_eq!(streamed.get("assets/diagram2.jpg"), Some(&diagram_bytes));
         assert!(!streamed.contains_key("assets/unused.png"));
 
-        let err = export_markdown_with_media_sink(&pkg, &opts, &mut |_rel_path, _bytes| {
+        let err = export_markdown_with_ext_opts(&pkg, &opts, &mut |_rel_path, _bytes| {
             Err(ReviewError::Edit("sink failure".to_string()))
         })
         .unwrap_err();
@@ -4770,17 +4658,22 @@ mod tests {
             "Local ![Plot](assets/chart1.png) and remote ![Remote](https://example.org/fig.png).\n",
         );
 
-        let rep = append_markdown_to_pkg(
+        let rep = append_markdown_to_pkg_ext(
             &mut pkg,
             md,
-            &AppendMarkdownOptions {
-                after: None,
-                track_changes: false,
-                author: "Tester".to_string(),
-                date_iso: None,
+            &AppendMarkdownExtOptions {
+                base: AppendMarkdownOptions {
+                    after: None,
+                    track_changes: false,
+                    author: "Tester".to_string(),
+                    date_iso: None,
+                },
+                no_trailing_empty_para: false,
+                apply_frontmatter_to_core: false,
             },
         )
-        .unwrap();
+        .unwrap()
+        .base;
 
         assert_eq!(rep.headings_inserted, 1);
         // 1 heading + 1 strike/sub para + 2 blockquote paras + 1 HR para + 1 image para = 6
@@ -4824,7 +4717,7 @@ mod tests {
         assert!(updated_rels.contains(r#"Target="https://example.org/fig.png""#));
 
         // Round-trip export preserves ~~old phrase~~ and ~2~
-        let exported = export_markdown(
+        let exported = export_md_for_test(
             &pkg,
             &ExportMarkdownOptions {
                 view: MarkdownView::Final,
@@ -4867,9 +4760,9 @@ mod tests {
             MdInline::Text { text, strike: false, sub: true, .. } if text == "2"
         ));
 
-        // append_markdown_to_doc must also render ![alt](...) safely with zero disk I/O
+        // Single-XML append helper must also render ![alt](...) safely with zero disk I/O
         let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Base</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
-        let (out_doc, _) = append_markdown_to_doc(
+        let (out_doc, _) = append_md_doc_for_test(
             doc,
             "![Missing](nonexistent/secret.png)",
             &AppendMarkdownOptions::default(),
@@ -5004,7 +4897,7 @@ mod tests {
         );
 
         // Round-trip export preserves headings 4-6, task lists, callouts, quotes, code, table alignments, footnotes
-        let exported = export_markdown_ext(
+        let exported = export_markdown_with_ext_opts(
             &pkg,
             &ExportMarkdownExtOptions {
                 base: ExportMarkdownOptions {
@@ -5015,6 +4908,7 @@ mod tests {
                 include_comments: false,
                 para_range: None,
             },
+            &mut |_rel, _bytes| Ok(()),
         )
         .unwrap();
 
@@ -5049,15 +4943,23 @@ mod tests {
         assert!(non_fm.is_none());
         assert!(rest.starts_with("---\nPlain prose"));
 
-        // Pure parts helper works standalone
-        let parts = markdown_to_docx_parts(
+        // Internal block compiler works standalone
+        let compiled = compile_markdown_blocks(
             "Title[^a]\n\n[^a]: Note A",
             Some(styles),
+            None,
+            None,
+            None,
+            Some(rels),
+            &RunStyle::default(),
+            "",
+            0,
+            0,
             &AppendMarkdownExtOptions::default(),
         )
         .unwrap();
-        assert!(parts.footnotes_xml.is_some());
-        assert_eq!(parts.report.footnotes_inserted, 1);
+        assert!(compiled.updated_footnotes.is_some());
+        assert_eq!(compiled.report.footnotes_inserted, 1);
     }
 
     #[test]
@@ -5135,7 +5037,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(streamed_count, 0);
-        assert!(res.media_extracted.is_empty());
         assert!(!res.markdown.contains("# Intro"));
         assert!(!res.markdown.contains("## Appendix"));
         assert!(res.markdown.contains("## Analysis"));
@@ -5157,7 +5058,7 @@ mod tests {
         assert!(!res.markdown.contains("ReviewerB"));
 
         // When include_comments == false, no comments appear
-        let no_comments = export_markdown_ext(
+        let no_comments = export_markdown_with_ext_opts(
             &pkg,
             &ExportMarkdownExtOptions {
                 base: ExportMarkdownOptions {
@@ -5168,6 +5069,7 @@ mod tests {
                 include_comments: false,
                 para_range: None,
             },
+            &mut |_rel, _bytes| Ok(()),
         )
         .unwrap();
         assert!(!no_comments.markdown.contains("[comment #7"));
@@ -5256,7 +5158,7 @@ mod tests {
             .with_str("word/document.xml", doc)
             .with_str("word/_rels/document.xml.rels", rels);
 
-        let exported = export_markdown(
+        let exported = export_md_for_test(
             &src_pkg,
             &ExportMarkdownOptions {
                 view: MarkdownView::Final,
@@ -5305,7 +5207,7 @@ mod tests {
         assert!(out_doc.contains("<m:t>−</m:t>"));
         assert!(out_doc.contains("<m:t>p</m:t>"));
 
-        let re_exported = export_markdown(
+        let re_exported = export_md_for_test(
             &dst_pkg,
             &ExportMarkdownOptions {
                 view: MarkdownView::Final,
@@ -5325,7 +5227,7 @@ mod tests {
 
         for bad_inline in [r"$\frac{a}{$", r"$\unknowncmd$", "$ $"] {
             let err =
-                append_markdown_to_doc(blank_doc, bad_inline, &AppendMarkdownOptions::default())
+                append_md_doc_for_test(blank_doc, bad_inline, &AppendMarkdownOptions::default())
                     .unwrap_err();
             assert!(
                 err.to_string().contains("invalid inline math"),
@@ -5335,7 +5237,7 @@ mod tests {
 
         for bad_display in ["$$\n\\left( x\n$$", "$$\n\\unknowncmd\n$$"] {
             let err =
-                append_markdown_to_doc(blank_doc, bad_display, &AppendMarkdownOptions::default())
+                append_md_doc_for_test(blank_doc, bad_display, &AppendMarkdownOptions::default())
                     .unwrap_err();
             assert!(
                 err.to_string().contains("invalid display math"),
@@ -5354,7 +5256,7 @@ mod tests {
         );
 
         for after in [Some("p0".to_string()), None] {
-            let (out_untracked, _) = append_markdown_to_doc(
+            let (out_untracked, _) = append_md_doc_for_test(
                 doc,
                 "Appended prose.",
                 &AppendMarkdownOptions {
@@ -5374,7 +5276,7 @@ mod tests {
             assert!(!ins_u.contains("<w:outlineLvl"), "{ins_u}");
             assert!(!ins_u.contains("<w:tabs"), "{ins_u}");
 
-            let (out_tracked, _) = append_markdown_to_doc(
+            let (out_tracked, _) = append_md_doc_for_test(
                 doc,
                 "Tracked prose.",
                 &AppendMarkdownOptions {
@@ -5427,7 +5329,7 @@ mod tests {
             .with_str("word/styles.xml", styles)
             .with_str("word/numbering.xml", numbering);
 
-        let exported = export_markdown(
+        let exported = export_md_for_test(
             &pkg,
             &ExportMarkdownOptions {
                 view: MarkdownView::Final,

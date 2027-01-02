@@ -350,14 +350,14 @@ pub(crate) fn decode_base64_rfc4648(input: &str) -> Result<Vec<u8>, CiteError> {
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return Err(CiteError::BibParse(
             "invalid Base64 length in EndNote <w:fldData>".to_string(),
         ));
     }
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
     let num_chunks = clean.len() / 4;
-    for (ci, chunk) in clean.chunks_exact(4).enumerate() {
+    for (ci, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
         let is_last = ci + 1 == num_chunks;
         let a = decode_base64_val(chunk[0]).ok_or_else(|| {
             CiteError::BibParse("invalid Base64 character in EndNote <w:fldData>".to_string())
@@ -397,16 +397,16 @@ pub(crate) fn decode_base64_rfc4648(input: &str) -> Result<Vec<u8>, CiteError> {
 }
 
 fn decode_utf16_bytes(bytes: &[u8], le: bool) -> Result<String, CiteError> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(CiteError::BibParse(
             "odd byte count in UTF-16 EndNote <w:fldData>".to_string(),
         ));
     }
-    let units = bytes.chunks_exact(2).map(|c| {
+    let units = bytes.as_chunks::<2>().0.iter().map(|&c| {
         if le {
-            u16::from_le_bytes([c[0], c[1]])
+            u16::from_le_bytes(c)
         } else {
-            u16::from_be_bytes([c[0], c[1]])
+            u16::from_be_bytes(c)
         }
     });
     let mut out = String::with_capacity(bytes.len() / 2);
