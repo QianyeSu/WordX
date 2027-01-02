@@ -8924,28 +8924,7 @@ fn dispatch_tool_with_opts(
                     let word_sync = opt_bool(args, "word_sync", false);
 
                     let target = if dry_run {
-                        if raw_file.symlink_metadata().is_ok() {
-                            sandbox.check_read_path(raw_file)?
-                        } else {
-                            validate_lexical_path(raw_file)?;
-                            if raw_file
-                                .components()
-                                .any(|c| matches!(c, Component::ParentDir))
-                            {
-                                return Err(format!(
-                                    "access denied: parent '..' traversal not allowed for target '{}'",
-                                    raw_file.display()
-                                ));
-                            }
-                            let file_name = raw_file.file_name().ok_or_else(|| {
-                                format!("invalid target path '{}'", raw_file.display())
-                            })?;
-                            let parent = raw_file
-                                .parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .unwrap_or(Path::new("."));
-                            sandbox.check_read_path(parent)?.join(file_name)
-                        }
+                        sandbox.check_dry_run_output_path(raw_file)?
                     } else {
                         sandbox.check_write_path(raw_file)?
                     };
@@ -24914,6 +24893,59 @@ mod tests {
         assert_eq!(
             split_resp["result"]["structuredContent"]["code"],
             "PATH_DENIED"
+        );
+
+        // 3b. Under --no-overwrite: live restore_backup is denied while dry_run=true is allowed.
+        let no_overwrite_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let no_overwrite_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup", "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup" } }
+            }),
+        );
+        let mut no_overwrite_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(no_overwrite_reqs.as_bytes()),
+            &mut no_overwrite_out,
+            &sandbox,
+            &no_overwrite_opts,
+            &cfg,
+        )
+        .unwrap();
+        let no_overwrite_lines: Vec<Value> = String::from_utf8(no_overwrite_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            no_overwrite_lines[0]["result"]["isError"], false,
+            "no-overwrite dry_run should succeed: {}",
+            no_overwrite_lines[0]
+        );
+        assert_eq!(
+            no_overwrite_lines[1]["result"]["isError"], true,
+            "no-overwrite live restore must fail: {}",
+            no_overwrite_lines[1]
+        );
+        assert_eq!(
+            no_overwrite_lines[1]["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+        assert!(
+            no_overwrite_lines[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("--no-overwrite"),
+            "expected --no-overwrite error, got: {}",
+            no_overwrite_lines[1]
         );
 
         // 4. Same MCP session: prime doc_cache with wordx_read (sees "Mutated"), fail on wrong
