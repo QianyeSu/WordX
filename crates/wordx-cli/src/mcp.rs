@@ -3466,6 +3466,8 @@ fn dispatch_tool(
 
 const DEFAULT_LIST_DOCUMENTS_LIMIT: usize = 200;
 const MAX_LIST_DOCUMENTS_LIMIT: usize = 1000;
+const MAX_LIST_DOCUMENTS_SCANNED_ENTRIES: usize = 20_000;
+const MAX_LIST_DOCUMENTS_DEPTH: usize = 32;
 
 #[derive(Debug, Serialize)]
 struct ListedDocument {
@@ -3476,6 +3478,20 @@ struct ListedDocument {
 }
 
 fn list_mcp_documents(args: &Value, sandbox: &McpSandbox) -> Result<Value, String> {
+    list_mcp_documents_with_caps(
+        args,
+        sandbox,
+        MAX_LIST_DOCUMENTS_SCANNED_ENTRIES,
+        MAX_LIST_DOCUMENTS_DEPTH,
+    )
+}
+
+fn list_mcp_documents_with_caps(
+    args: &Value,
+    sandbox: &McpSandbox,
+    max_scanned_entries: usize,
+    max_depth: usize,
+) -> Result<Value, String> {
     let recursive = opt_bool_strict(args, "recursive")?.unwrap_or(false);
     let limit = match args.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIST_DOCUMENTS_LIMIT,
@@ -3509,13 +3525,10 @@ fn list_mcp_documents(args: &Value, sandbox: &McpSandbox) -> Result<Value, Strin
 
     let scan_roots: Vec<PathBuf> = if let Some(dir_raw) = explicit_dir {
         let canon = sandbox.check_read_path(Path::new(dir_raw))?;
-        let meta = fs::metadata(&canon)
-            .map_err(|e| format!("cannot access '{}': {e}", canon.display()))?;
+        let display = wordx_cite::redact_home_path(&canon.display().to_string());
+        let meta = fs::metadata(&canon).map_err(|e| format!("cannot access '{display}': {e}"))?;
         if !meta.is_dir() {
-            return Err(format!(
-                "directory '{}' is not a directory",
-                canon.display()
-            ));
+            return Err(format!("directory '{display}' is not a directory"));
         }
         vec![canon]
     } else {
@@ -3528,52 +3541,103 @@ fn list_mcp_documents(args: &Value, sandbox: &McpSandbox) -> Result<Value, Strin
 
     let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     let mut reported_roots: Vec<String> = Vec::with_capacity(scan_roots.len());
 
     for root in scan_roots {
         if fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-            reported_roots.push(root.display().to_string());
+            reported_roots.push(wordx_cite::redact_home_path(&root.display().to_string()));
             if visited_dirs.insert(root.clone()) {
-                queue.push_back(root);
+                queue.push_back((root, 0));
             }
         }
     }
 
     let mut top_docs: BTreeMap<String, ListedDocument> = BTreeMap::new();
     let mut truncated = false;
+    let mut scanned_entries: usize = 0;
     let is_explicit = explicit_dir.is_some();
 
-    while let Some(dir) = queue.pop_front() {
+    'walk: while let Some((dir, depth)) = queue.pop_front() {
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(e)
-                if is_explicit
-                    && reported_roots
-                        .first()
-                        .is_some_and(|r| r == &dir.display().to_string()) =>
-            {
-                return Err(format!("failed reading directory '{}': {e}", dir.display()));
+            Err(e) if is_explicit && depth == 0 => {
+                let display = wordx_cite::redact_home_path(&dir.display().to_string());
+                return Err(format!("failed reading directory '{display}': {e}"));
             }
             Err(_) => continue,
         };
         for entry in entries.flatten() {
+            if scanned_entries >= max_scanned_entries {
+                truncated = true;
+                break 'walk;
+            }
+            scanned_entries += 1;
+
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let entry_path = entry.path();
-            let Ok(canon_path) = sandbox.check_read_path(&entry_path) else {
-                continue;
-            };
-            let Ok(meta) = fs::metadata(&canon_path) else {
-                continue;
-            };
-            if meta.is_dir() {
-                if recursive && visited_dirs.insert(canon_path.clone()) {
-                    queue.push_back(canon_path);
+
+            let (canon_path, meta) = if ft.is_dir() {
+                if recursive {
+                    if depth >= max_depth {
+                        truncated = true;
+                    } else if let Ok(canon_dir) = sandbox.check_read_path(&entry_path)
+                        && visited_dirs.insert(canon_dir.clone())
+                    {
+                        queue.push_back((canon_dir, depth + 1));
+                    }
                 }
                 continue;
-            }
-            if !meta.is_file() || !is_non_lock_docx(&entry_path) || !is_non_lock_docx(&canon_path) {
+            } else if ft.is_file() {
+                if !is_non_lock_docx(&entry_path) {
+                    continue;
+                }
+                let Ok(canon_path) = sandbox.check_read_path(&entry_path) else {
+                    continue;
+                };
+                if !is_non_lock_docx(&canon_path) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&canon_path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                (canon_path, meta)
+            } else if ft.is_symlink() {
+                if !recursive && !is_non_lock_docx(&entry_path) {
+                    continue;
+                }
+                let Ok(canon_path) = sandbox.check_read_path(&entry_path) else {
+                    continue;
+                };
+                let Ok(meta) = fs::metadata(&canon_path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if recursive {
+                        if depth >= max_depth {
+                            truncated = true;
+                        } else if visited_dirs.insert(canon_path.clone()) {
+                            queue.push_back((canon_path, depth + 1));
+                        }
+                    }
+                    continue;
+                }
+                if !meta.is_file()
+                    || !is_non_lock_docx(&entry_path)
+                    || !is_non_lock_docx(&canon_path)
+                {
+                    continue;
+                }
+                (canon_path, meta)
+            } else {
                 continue;
-            }
+            };
+
             if !seen_files.insert(canon_path.clone()) {
                 continue;
             }
@@ -25084,5 +25148,65 @@ mod tests {
             "{resp_unknown}"
         );
         assert_eq!(tool_definitions().len(), 50);
+    }
+
+    #[test]
+    fn mcp_wordx_inspect_list_documents_enforces_scan_and_depth_caps() {
+        let _root_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_list_docs_caps");
+        let root = _root_guard.path().to_path_buf();
+        let d1 = root.join("d1");
+        let d2 = d1.join("d2");
+        let d3 = d2.join("d3");
+        fs::create_dir_all(&d3).unwrap();
+
+        fs::write(root.join("level0.docx"), b"l0").unwrap();
+        fs::write(d1.join("level1.docx"), b"l1").unwrap();
+        fs::write(d2.join("level2.docx"), b"l2").unwrap();
+        fs::write(d3.join("level3.docx"), b"l3").unwrap();
+        for idx in 0..6 {
+            fs::write(root.join(format!("noise_{idx}.txt")), b"txt").unwrap();
+        }
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&root), true).unwrap();
+        let args = json!({ "recursive": true, "limit": 100 });
+
+        // 1. Entry scan cap stops the walk early and sets truncated = true even when count < limit.
+        let entry_capped = list_mcp_documents_with_caps(&args, &sandbox, 3, 32).unwrap();
+        assert_eq!(entry_capped["truncated"], true, "{entry_capped}");
+        assert!(
+            entry_capped["count"].as_u64().unwrap() < 4,
+            "entry scan cap should stop before discovering all 4 docx files: {entry_capped}"
+        );
+
+        // 2. Depth cap stops descending beyond max_depth and sets truncated = true.
+        let depth_capped = list_mcp_documents_with_caps(&args, &sandbox, 1000, 2).unwrap();
+        assert_eq!(depth_capped["truncated"], true, "{depth_capped}");
+        let depth_names: Vec<&str> = depth_capped["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(
+            depth_names,
+            vec!["level2.docx", "level1.docx", "level0.docx"]
+        );
+
+        // 3. Sufficient caps discover all 4 documents with truncated = false and redacted roots.
+        let uncapped = list_mcp_documents_with_caps(&args, &sandbox, 1000, 3).unwrap();
+        assert_eq!(uncapped["truncated"], false, "{uncapped}");
+        let all_names: Vec<&str> = uncapped["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(
+            all_names,
+            vec!["level3.docx", "level2.docx", "level1.docx", "level0.docx"]
+        );
+        let expected_root =
+            wordx_cite::redact_home_path(&sandbox.read_roots()[0].display().to_string());
+        assert_eq!(uncapped["roots"], json!([expected_root]));
     }
 }
