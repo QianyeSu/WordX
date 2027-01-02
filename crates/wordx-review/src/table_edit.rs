@@ -12,7 +12,7 @@ use crate::edit::{EditOptions, EditReport, ParaSelector, resolve_paragraph};
 use crate::format::normalize_color;
 use crate::layout::{
     find_body_section_slots, section_usable_width_twips_at_offset,
-    section_usable_width_twips_for_table,
+    section_usable_width_twips_for_table, section_usable_width_twips_for_table_with_index,
 };
 use crate::ooxml_props::{parse_raw_children, ppr_rank, upsert_ranked_child};
 use crate::rich::compile_inline_xml;
@@ -136,18 +136,22 @@ fn patch_cell_paragraphs_preserving_nested_tables(
     }
 }
 
-fn build_cloned_row_xml(
+fn build_cloned_row_xml_with_next_rev_id(
     doc_xml: &str,
     template_row: &TableRowSpan,
     cells: &[String],
     opts: &EditOptions,
-    max_rev_id: u64,
+    next_rev_id: &mut u64,
 ) -> Result<String, ReviewError> {
     let mut row_xml = template_row.span.slice(doc_xml).to_string();
     let row_base = template_row.span.start;
     let date_iso = opts.resolved_date();
     let mut tb = if opts.track_changes {
-        Some(TrackChangeBuilder::new(&opts.author, &date_iso, max_rev_id))
+        Some(TrackChangeBuilder::from_next_id(
+            &opts.author,
+            &date_iso,
+            *next_rev_id,
+        ))
     } else {
         None
     };
@@ -196,6 +200,7 @@ fn build_cloned_row_xml(
     row_xml = row_patches.apply(&row_xml)?;
     let tr_marker = if let Some(mut tb_inst) = tb {
         let row_ins_id = tb_inst.alloc_id();
+        *next_rev_id = tb_inst.next_id();
         Some(("ins", row_ins_id, opts.author.as_str(), date_iso.as_str()))
     } else {
         None
@@ -206,6 +211,17 @@ fn build_cloned_row_xml(
         row_xml = tr_patches.apply(&row_xml)?;
     }
     Ok(row_xml)
+}
+
+fn build_cloned_row_xml(
+    doc_xml: &str,
+    template_row: &TableRowSpan,
+    cells: &[String],
+    opts: &EditOptions,
+    max_rev_id: u64,
+) -> Result<String, ReviewError> {
+    let mut next_rev_id = max_rev_id.saturating_add(1);
+    build_cloned_row_xml_with_next_rev_id(doc_xml, template_row, cells, opts, &mut next_rev_id)
 }
 
 fn find_row_tr_pr_span(row_xml: &str) -> Result<(usize, Option<ByteSpan>), ReviewError> {
@@ -408,15 +424,19 @@ pub fn table_set_cell(
     Ok((updated, rep))
 }
 
-/// Appends a new row to `table_idx` by cloning the last `<w:tr>`'s exact border,
-/// width, and paragraph styles, replacing each cell's text with `cells`.
-pub fn table_append_row(
+/// Appends a new row patch for `table_idx` into `patches` and advances `next_rev_id`
+/// without reparsing or immediately patching `doc_xml`.
+///
+/// Returns `(report, needs_math_ns)`.
+pub fn table_append_row_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
     table_idx: usize,
     cells: &[String],
     opts: &EditOptions,
-) -> Result<(String, EditReport), ReviewError> {
+    patches: &mut PatchSet,
+    next_rev_id: &mut u64,
+) -> Result<(EditReport, bool), ReviewError> {
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
         ReviewError::Edit(format!(
             "table index {table_idx} out of range (0..{})",
@@ -437,24 +457,47 @@ pub fn table_append_row(
     }
 
     let row_xml =
-        build_cloned_row_xml(doc_xml, last_row, cells, opts, index.revision_stats.max_id)?;
-
-    let mut doc_patches = PatchSet::new();
-    doc_patches.insert_at(last_row.span.end, row_xml);
-    let mut updated = doc_patches.apply(doc_xml)?;
-    if updated.contains("<m:") {
-        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
-    }
+        build_cloned_row_xml_with_next_rev_id(doc_xml, last_row, cells, opts, next_rev_id)?;
+    let needs_math_ns = row_xml.contains("<m:");
+    patches.insert_at(last_row.span.end, row_xml);
 
     Ok((
-        updated,
         EditReport {
             action: "table_append_row".to_string(),
             para_idx: table_idx,
             replacements: cells.len(),
             track_changes: opts.track_changes,
         },
+        needs_math_ns,
     ))
+}
+
+/// Appends a new row to `table_idx` by cloning the last `<w:tr>`'s exact border,
+/// width, and paragraph styles, replacing each cell's text with `cells`.
+pub fn table_append_row(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    table_idx: usize,
+    cells: &[String],
+    opts: &EditOptions,
+) -> Result<(String, EditReport), ReviewError> {
+    let mut doc_patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let (rep, needs_math_ns) = table_append_row_into_patches(
+        doc_xml,
+        index,
+        table_idx,
+        cells,
+        opts,
+        &mut doc_patches,
+        &mut next_rev_id,
+    )?;
+    let mut updated = doc_patches.apply(doc_xml)?;
+    if needs_math_ns || updated.contains("<m:") {
+        updated = ensure_part_xmlns(&updated, "xmlns:m", OMML_NS_URI)?;
+    }
+
+    Ok((updated, rep))
 }
 
 /// Inserts a new row before `before_row` (or at the end when `before_row == rows.len()`)
@@ -1559,18 +1602,17 @@ fn scan_table_pr_slots(
     })
 }
 
-/// Applies a parameterized table border preset (`three-line`, `apa`, `ieee`, or `grid`)
-/// to `table_idx` with explicit control over repeating header row 0 (`w:tblHeader`) and
-/// row-break protection (`w:cantSplit`). Preserves existing table/cell widths, spans, and
-/// all cell contents via `PatchSet`.
-pub fn table_style_preset(
+/// Appends parameterized table border preset patches for `table_idx` into `patches`
+/// without reparsing `doc_xml`.
+pub fn table_style_preset_into_patches(
     doc_xml: &str,
+    index: &DocumentIndex,
     table_idx: usize,
     preset: TablePreset,
     repeat_header: bool,
     cant_split: bool,
-) -> Result<(String, EditReport), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
+    patches: &mut PatchSet,
+) -> Result<EditReport, ReviewError> {
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
         ReviewError::Edit(format!(
             "table index {table_idx} out of range (0..{})",
@@ -1594,7 +1636,7 @@ pub fn table_style_preset(
         ))
     })?;
 
-    let mut patches = PatchSet::new();
+    let mut local_patches = PatchSet::new();
     let mut tbl_children = if let Some(sp) = tbl_pr_span {
         parse_raw_children(sp.slice(doc_xml))?.1
     } else {
@@ -1611,9 +1653,9 @@ pub fn table_style_preset(
     }
     let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
     if let Some(sp) = tbl_pr_span {
-        patches.replace(sp, tbl_pr_xml);
+        local_patches.replace(sp, tbl_pr_xml);
     } else {
-        patches.insert_at(tbl_insert_offset, tbl_pr_xml);
+        local_patches.insert_at(tbl_insert_offset, tbl_pr_xml);
     }
     let mut updated_count = 1usize;
 
@@ -1646,9 +1688,9 @@ pub fn table_style_preset(
             }
             let tr_pr_xml = render_pr_container("w:trPr", &tr_children);
             if let Some(sp) = tr_pr_span {
-                patches.replace(sp, tr_pr_xml);
+                local_patches.replace(sp, tr_pr_xml);
             } else {
-                patches.insert_at(tr_open_end, tr_pr_xml);
+                local_patches.insert_at(tr_open_end, tr_pr_xml);
             }
         }
     }
@@ -1667,7 +1709,7 @@ pub fn table_style_preset(
 
         patch_borders_container(
             doc_xml,
-            &mut patches,
+            &mut local_patches,
             slot.tc_pr.as_ref(),
             slot.tc_open_end,
             "w:tcPr",
@@ -1680,16 +1722,39 @@ pub fn table_style_preset(
         TablePreset::ThreeLine => "table_style_three_line".to_string(),
         other => format!("table_style_{}", other.as_str()),
     };
+    patches.extend(local_patches);
+    Ok(EditReport {
+        action: action_name,
+        para_idx: table_idx,
+        replacements: updated_count,
+        track_changes: false,
+    })
+}
+
+/// Applies a parameterized table border preset (`three-line`, `apa`, `ieee`, or `grid`)
+/// to `table_idx` with explicit control over repeating header row 0 (`w:tblHeader`) and
+/// row-break protection (`w:cantSplit`). Preserves existing table/cell widths, spans, and
+/// all cell contents via `PatchSet`.
+pub fn table_style_preset(
+    doc_xml: &str,
+    table_idx: usize,
+    preset: TablePreset,
+    repeat_header: bool,
+    cant_split: bool,
+) -> Result<(String, EditReport), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut patches = PatchSet::new();
+    let rep = table_style_preset_into_patches(
+        doc_xml,
+        &index,
+        table_idx,
+        preset,
+        repeat_header,
+        cant_split,
+        &mut patches,
+    )?;
     let updated = patches.apply(doc_xml)?;
-    Ok((
-        updated,
-        EditReport {
-            action: action_name,
-            para_idx: table_idx,
-            replacements: updated_count,
-            track_changes: false,
-        },
-    ))
+    Ok((updated, rep))
 }
 
 fn has_negative_tbl_ind(tbl_children: &[(String, String)]) -> bool {
@@ -2159,17 +2224,15 @@ fn extract_tbl_and_row_prs(
     Ok((open_end, slots.tbl_pr_span, row_prs))
 }
 
-/// Applies row properties (`<w:tblHeader/>`, `<w:cantSplit/>`), cell properties
-/// (`<w:shd/>`, `<w:vAlign/>`, cell `<w:pPr><w:jc/>`), and/or table-level properties
-/// (`<w:jc/>`, `<w:tblBorders/>` presets, `<w:tblCellMar>`) to `table_idx` in strict
-/// ECMA-376 child element order via `PatchSet`.
-/// Enforces the OOXML invariant that `<w:tblHeader/>` forms a contiguous block
-/// starting from row 0 (`0..k`).
-pub fn table_set_props(
+/// Appends row/cell/table property patches for `table_idx` into `patches` without
+/// reparsing `doc_xml`.
+pub fn table_set_props_into_patches(
     doc_xml: &str,
+    index: &DocumentIndex,
     table_idx: usize,
     spec: &TablePropsSpec,
-) -> Result<(String, EditReport), ReviewError> {
+    patches: &mut PatchSet,
+) -> Result<EditReport, ReviewError> {
     if spec.tbl_header.is_none()
         && spec.cant_split.is_none()
         && spec.shading.is_none()
@@ -2184,7 +2247,6 @@ pub fn table_set_props(
         ));
     }
 
-    let index = DocumentIndex::parse(doc_xml)?;
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
         ReviewError::Edit(format!(
             "table index {table_idx} out of range (0..{})",
@@ -2280,7 +2342,9 @@ pub fn table_set_props(
         }
     };
 
-    let mut patches = PatchSet::new();
+    let mut local_patches = PatchSet::new();
+    let patches_out = patches;
+    let patches = &mut local_patches;
     let mut updates = 0usize;
 
     let table_scoped_h_align = spec
@@ -2596,7 +2660,7 @@ pub fn table_set_props(
 
                 if in_cell_filter && let Some(ha) = cell_scoped_h_align {
                     for &p_span in &cell.paragraph_spans {
-                        patch_paragraph_h_align(doc_xml, &mut patches, p_span, ha.as_w_val())?;
+                        patch_paragraph_h_align(doc_xml, patches, p_span, ha.as_w_val())?;
                         updates += 1;
                     }
                 }
@@ -2604,16 +2668,31 @@ pub fn table_set_props(
         }
     }
 
+    patches_out.extend(local_patches);
+    Ok(EditReport {
+        action: "table_set_props".to_string(),
+        para_idx: table_idx,
+        replacements: updates,
+        track_changes: false,
+    })
+}
+
+/// Applies row properties (`<w:tblHeader/>`, `<w:cantSplit/>`), cell properties
+/// (`<w:shd/>`, `<w:vAlign/>`, cell `<w:pPr><w:jc/>`), and/or table-level properties
+/// (`<w:jc/>`, `<w:tblBorders/>` presets, `<w:tblCellMar>`) to `table_idx` in strict
+/// ECMA-376 child element order via `PatchSet`.
+/// Enforces the OOXML invariant that `<w:tblHeader/>` forms a contiguous block
+/// starting from row 0 (`0..k`).
+pub fn table_set_props(
+    doc_xml: &str,
+    table_idx: usize,
+    spec: &TablePropsSpec,
+) -> Result<(String, EditReport), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut patches = PatchSet::new();
+    let rep = table_set_props_into_patches(doc_xml, &index, table_idx, spec, &mut patches)?;
     let updated = patches.apply(doc_xml)?;
-    Ok((
-        updated,
-        EditReport {
-            action: "table_set_props".to_string(),
-            para_idx: table_idx,
-            replacements: updates,
-            track_changes: false,
-        },
-    ))
+    Ok((updated, rep))
 }
 
 /// Evaluation and insertion report returned by `table_set_formula`.
@@ -4039,6 +4118,28 @@ pub fn table_split_cell(
     Ok(patches.apply(doc_xml)?)
 }
 
+/// Appends column-width synchronization patches for `table_idx` into `patches` without
+/// reparsing `doc_xml`, resolving percentage widths against the enclosing section's usable width.
+pub fn table_set_col_widths_in_section_into_patches(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    table_idx: usize,
+    widths_twips_or_pct: &[u32],
+    is_percent: bool,
+    patches: &mut PatchSet,
+) -> Result<(), ReviewError> {
+    let usable_w = section_usable_width_twips_for_table_with_index(doc_xml, index, table_idx);
+    table_set_col_widths_into_patches(
+        doc_xml,
+        index,
+        table_idx,
+        widths_twips_or_pct,
+        is_percent,
+        usable_w,
+        patches,
+    )
+}
+
 /// Synchronizes `<w:tblGrid><w:gridCol w:w="..."/></w:tblGrid>` and every row's
 /// `<w:tcPr><w:tcW w:w="..." w:type="dxa"/></w:tcPr>` (respecting `<w:gridSpan>`)
 /// in `table_idx`, resolving percentage widths against the enclosing section's
@@ -4059,16 +4160,17 @@ pub fn table_set_col_widths_in_section(
     )
 }
 
-/// Synchronizes `<w:tblGrid><w:gridCol w:w="..."/></w:tblGrid>` and every row's
-/// `<w:tcPr><w:tcW w:w="..." w:type="dxa"/></w:tcPr>` (respecting `<w:gridSpan>`)
-/// in `table_idx` using `PatchSet`.
-pub fn table_set_col_widths(
+/// Appends column-width synchronization patches for `table_idx` into `patches` without
+/// reparsing `doc_xml`.
+pub fn table_set_col_widths_into_patches(
     doc_xml: &str,
+    index: &DocumentIndex,
     table_idx: usize,
     widths_twips_or_pct: &[u32],
     is_percent: bool,
     page_content_width_twips: u32,
-) -> Result<String, ReviewError> {
+    patches: &mut PatchSet,
+) -> Result<(), ReviewError> {
     if widths_twips_or_pct.is_empty() {
         return Err(ReviewError::Edit(
             "column widths list cannot be empty".to_string(),
@@ -4104,7 +4206,6 @@ pub fn table_set_col_widths(
         widths_twips_or_pct.to_vec()
     };
 
-    let index = DocumentIndex::parse(doc_xml)?;
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
         ReviewError::Edit(format!(
             "table index {table_idx} out of range (0..{})",
@@ -4131,7 +4232,9 @@ pub fn table_set_col_widths(
         ..
     } = scan_table_pr_slots(doc_xml, tbl.span, false)?;
 
-    let mut patches = PatchSet::new();
+    let mut local_patches = PatchSet::new();
+    let patches_out = patches;
+    let patches = &mut local_patches;
     let total_width: u32 = col_widths.iter().sum();
     let mut tbl_children = if let Some(sp) = tbl_pr_span {
         parse_raw_children(sp.slice(doc_xml))?.1
@@ -4199,6 +4302,31 @@ pub fn table_set_col_widths(
         }
     }
 
+    patches_out.extend(local_patches);
+    Ok(())
+}
+
+/// Synchronizes `<w:tblGrid><w:gridCol w:w="..."/></w:tblGrid>` and every row's
+/// `<w:tcPr><w:tcW w:w="..." w:type="dxa"/></w:tcPr>` (respecting `<w:gridSpan>`)
+/// in `table_idx` using `PatchSet`.
+pub fn table_set_col_widths(
+    doc_xml: &str,
+    table_idx: usize,
+    widths_twips_or_pct: &[u32],
+    is_percent: bool,
+    page_content_width_twips: u32,
+) -> Result<String, ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut patches = PatchSet::new();
+    table_set_col_widths_into_patches(
+        doc_xml,
+        &index,
+        table_idx,
+        widths_twips_or_pct,
+        is_percent,
+        page_content_width_twips,
+        &mut patches,
+    )?;
     Ok(patches.apply(doc_xml)?)
 }
 

@@ -139,6 +139,16 @@ pub struct AddNoteResult {
     pub updated_notes_xml: String,
 }
 
+/// Output returned by [`add_note_into_patches`] containing the updated notes XML payload
+/// while document note-reference patches are appended into a caller-supplied [`PatchSet`].
+#[derive(Debug, Clone)]
+pub struct AddNotePatchResult {
+    pub id: u64,
+    pub kind: NoteKind,
+    pub para_idx: usize,
+    pub updated_notes_xml: String,
+}
+
 /// Mapping for a single migrated footnote/endnote ID (`old_id -> new_id`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConvertedNoteMapping {
@@ -340,30 +350,44 @@ pub fn list_notes(
     Ok(items)
 }
 
-/// Inserts a new footnote or endnote reference into `word/document.xml` (optionally
-/// immediately after `after_text` within the selected paragraph) and appends the note
-/// body into `word/footnotes.xml` or `word/endnotes.xml` (creating it from scratch with
-/// standard OOXML separator entries if `existing_notes_xml` is `None`).
-pub fn add_note(
+/// Computes the highest existing footnote or endnote `w:id` across `doc_xml` and
+/// optional `existing_notes_xml`.
+pub fn max_note_id(
     doc_xml: &str,
+    existing_notes_xml: Option<&str>,
+    kind: NoteKind,
+) -> Result<u64, ReviewError> {
+    let mut max_id = max_note_id_in_doc(doc_xml, kind)?;
+    if let Some(notes_xml) = existing_notes_xml {
+        max_id = max_id.max(max_note_id_in_notes(notes_xml, kind)?);
+    }
+    Ok(max_id)
+}
+
+/// Appends a footnote or endnote reference patch into `patches` without reparsing `doc_xml`,
+/// returning the updated notes XML payload and allocated note ID.
+#[allow(clippy::too_many_arguments)]
+pub fn add_note_into_patches(
+    doc_xml: &str,
+    index: &DocumentIndex,
     existing_notes_xml: Option<&str>,
     selector: &ParaSelector,
     after_text: Option<&str>,
     note_text: &str,
     kind: NoteKind,
-) -> Result<AddNoteResult, ReviewError> {
+    patches: &mut PatchSet,
+    next_note_id: Option<&mut u64>,
+) -> Result<AddNotePatchResult, ReviewError> {
     if note_text.trim().is_empty() {
         return Err(ReviewError::Edit("note text cannot be empty".into()));
     }
 
-    let index = DocumentIndex::parse(doc_xml)?;
-    let para = resolve_paragraph(&index, selector)?;
+    let para = resolve_paragraph(index, selector)?;
 
-    let mut max_id = max_note_id_in_doc(doc_xml, kind)?;
-    if let Some(notes_xml) = existing_notes_xml {
-        max_id = max_id.max(max_note_id_in_notes(notes_xml, kind)?);
-    }
-    let note_id = max_id + 1;
+    let note_id = match next_note_id.as_deref() {
+        Some(&next) => next.max(1),
+        None => max_note_id(doc_xml, existing_notes_xml, kind)? + 1,
+    };
 
     let ref_run = format!(
         r#"<w:r><w:rPr><w:rStyle w:val="{}"/></w:rPr><{} w:id="{note_id}"/></w:r>"#,
@@ -371,7 +395,7 @@ pub fn add_note(
         kind.ref_tag()
     );
 
-    let mut doc_patches = PatchSet::new();
+    let mut local_patches = PatchSet::new();
     if let Some(needle) = after_text.filter(|s| !s.is_empty()) {
         let clusters = extract_editable_clusters_with_context(
             doc_xml,
@@ -427,13 +451,13 @@ pub fn add_note(
                 escape_xml_text(after)
             ));
         }
-        doc_patches.replace(target_run.run_span, rebuilt);
+        local_patches.replace(target_run.run_span, rebuilt);
     } else {
         let p_xml = para.span.slice(doc_xml);
         if let Some(rel_close) = p_xml.rfind("</w:p>") {
-            doc_patches.insert_at(para.span.start + rel_close, ref_run);
+            local_patches.insert_at(para.span.start + rel_close, ref_run);
         } else if let Some(self_close) = p_xml.rfind("/>") {
-            doc_patches.replace(
+            local_patches.replace(
                 ByteSpan {
                     start: para.span.start + self_close,
                     end: para.span.start + self_close + 2,
@@ -445,7 +469,6 @@ pub fn add_note(
         }
     }
 
-    let updated_doc_xml = doc_patches.apply(doc_xml)?;
     let note_el = build_note_element(note_id, note_text, kind);
 
     let updated_notes_xml = if let Some(notes_xml) = existing_notes_xml {
@@ -470,12 +493,56 @@ pub fn add_note(
         created
     };
 
-    Ok(AddNoteResult {
+    patches.extend(local_patches);
+    if let Some(counter) = next_note_id {
+        *counter = note_id + 1;
+    }
+
+    Ok(AddNotePatchResult {
         id: note_id,
         kind,
         para_idx: para.index,
-        updated_doc_xml,
         updated_notes_xml,
+    })
+}
+
+/// Inserts a new footnote or endnote reference into `word/document.xml` (optionally
+/// immediately after `after_text` within the selected paragraph) and appends the note
+/// body into `word/footnotes.xml` or `word/endnotes.xml` (creating it from scratch with
+/// standard OOXML separator entries if `existing_notes_xml` is `None`).
+pub fn add_note(
+    doc_xml: &str,
+    existing_notes_xml: Option<&str>,
+    selector: &ParaSelector,
+    after_text: Option<&str>,
+    note_text: &str,
+    kind: NoteKind,
+) -> Result<AddNoteResult, ReviewError> {
+    if note_text.trim().is_empty() {
+        return Err(ReviewError::Edit("note text cannot be empty".into()));
+    }
+
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut doc_patches = PatchSet::new();
+    let res = add_note_into_patches(
+        doc_xml,
+        &index,
+        existing_notes_xml,
+        selector,
+        after_text,
+        note_text,
+        kind,
+        &mut doc_patches,
+        None,
+    )?;
+    let updated_doc_xml = doc_patches.apply(doc_xml)?;
+
+    Ok(AddNoteResult {
+        id: res.id,
+        kind: res.kind,
+        para_idx: res.para_idx,
+        updated_doc_xml,
+        updated_notes_xml: res.updated_notes_xml,
     })
 }
 

@@ -306,6 +306,7 @@ pub fn cmd_table_link(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn apply_table_style(
     pkg: &mut DocxPackage,
     table_idx: usize,

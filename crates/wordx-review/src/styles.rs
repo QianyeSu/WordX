@@ -1048,29 +1048,17 @@ pub fn apply_paragraph_style(
     Ok(patches.apply(doc_xml)?)
 }
 
-/// Strips direct run formatting overrides (`w:b`, `w:i`, `w:color`, `w:sz`, `w:rFonts`,
-/// `w:highlight`, etc.) from paragraphs `[range_start .. range_end)` while preserving
-/// `<m:oMath>`, `<w:fldChar>` complex fields, footnote/endnote/comment references,
-/// drawings, and `<w:vertAlign>` (superscript/subscript).
-pub fn clear_direct_formatting(
+/// Strips direct run formatting overrides from the specified paragraph indices,
+/// appending patches into `patches` without reparsing `doc_xml`. Returns the base
+/// paragraph indices that had at least one patch emitted.
+pub fn clear_direct_formatting_paras_into_patches(
     doc_xml: &str,
-    range_start: usize,
-    range_end: usize,
-) -> Result<String, ReviewError> {
-    if range_start > range_end {
-        return Err(ReviewError::Edit(format!(
-            "invalid paragraph range {range_start}..{range_end}"
-        )));
-    }
-    let index = DocumentIndex::parse(doc_xml)?;
-    if range_start >= index.paragraphs.len() {
-        return Err(ReviewError::Edit(format!(
-            "range_start p{range_start} out of range (0..{})",
-            index.paragraphs.len()
-        )));
-    }
-    if range_start == range_end {
-        return Ok(doc_xml.to_string());
+    index: &DocumentIndex,
+    target_indices: &[usize],
+    patches: &mut PatchSet,
+) -> Result<Vec<usize>, ReviewError> {
+    if target_indices.is_empty() {
+        return Ok(Vec::new());
     }
 
     let is_in_multipar_field = |abs_run_start: usize, para_idx: usize, para_in_txbx: bool| {
@@ -1093,10 +1081,15 @@ pub fn clear_direct_formatting(
         })
     };
 
-    let end = range_end.min(index.paragraphs.len());
-    let mut patches = PatchSet::new();
-
-    for para in &index.paragraphs[range_start..end] {
+    let mut modified_paras = Vec::new();
+    for &p_idx in target_indices {
+        let Some(para) = index.paragraphs.get(p_idx) else {
+            return Err(ReviewError::Edit(format!(
+                "paragraph index p{p_idx} out of range (0..{})",
+                index.paragraphs.len()
+            )));
+        };
+        let before_len = patches.len();
         let p_xml = para.span.slice(doc_xml);
         let p_base = para.span.start;
         let mut reader = Reader::from_str(p_xml);
@@ -1330,8 +1323,59 @@ pub fn clear_direct_formatting(
                 _ => {}
             }
         }
+        if patches.len() > before_len {
+            modified_paras.push(p_idx);
+        }
     }
 
+    Ok(modified_paras)
+}
+
+/// Strips direct run formatting overrides from paragraphs `[range_start .. range_end)`,
+/// appending patches into `patches` without reparsing `doc_xml`.
+pub fn clear_direct_formatting_into_patches(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    range_start: usize,
+    range_end: usize,
+    patches: &mut PatchSet,
+) -> Result<Vec<usize>, ReviewError> {
+    if range_start > range_end {
+        return Err(ReviewError::Edit(format!(
+            "invalid paragraph range {range_start}..{range_end}"
+        )));
+    }
+    if range_start >= index.paragraphs.len() {
+        return Err(ReviewError::Edit(format!(
+            "range_start p{range_start} out of range (0..{})",
+            index.paragraphs.len()
+        )));
+    }
+    if range_start == range_end {
+        return Ok(Vec::new());
+    }
+    let end = range_end.min(index.paragraphs.len());
+    let target_indices: Vec<usize> = (range_start..end).collect();
+    clear_direct_formatting_paras_into_patches(doc_xml, index, &target_indices, patches)
+}
+
+/// Strips direct run formatting overrides (`w:b`, `w:i`, `w:color`, `w:sz`, `w:rFonts`,
+/// `w:highlight`, etc.) from paragraphs `[range_start .. range_end)` while preserving
+/// `<m:oMath>`, `<w:fldChar>` complex fields, footnote/endnote/comment references,
+/// drawings, and `<w:vertAlign>` (superscript/subscript).
+pub fn clear_direct_formatting(
+    doc_xml: &str,
+    range_start: usize,
+    range_end: usize,
+) -> Result<String, ReviewError> {
+    if range_start > range_end {
+        return Err(ReviewError::Edit(format!(
+            "invalid paragraph range {range_start}..{range_end}"
+        )));
+    }
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut patches = PatchSet::new();
+    clear_direct_formatting_into_patches(doc_xml, &index, range_start, range_end, &mut patches)?;
     if patches.is_empty() {
         return Ok(doc_xml.to_string());
     }

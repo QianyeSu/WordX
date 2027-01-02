@@ -2052,6 +2052,7 @@ pub fn cmd_format_style_set_with_opts(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn apply_format_clear(pkg: &mut DocxPackage, range: &str) -> Result<usize, String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")

@@ -59,6 +59,89 @@ pub struct AddCommentResult {
     pub updated_comments_ids_xml: Option<String>,
 }
 
+/// Reusable allocation state for coalescing multiple comment additions without
+/// re-scanning sidecar XML parts or `DocumentIndex` paragraphs on every call.
+#[derive(Debug, Default, Clone)]
+pub struct CommentAllocState {
+    pub next_comment_id: u64,
+    pub used_hex: HashSet<String>,
+    pub para_id_by_comment_id: std::collections::HashMap<String, Option<String>>,
+}
+
+impl CommentAllocState {
+    /// Initializes allocation state from a parsed [`DocumentIndex`] and optional existing
+    /// comment sidecar XML parts.
+    pub fn from_parts(
+        index: &DocumentIndex,
+        existing_comments_xml: Option<&str>,
+        existing_comments_ext_xml: Option<&str>,
+        existing_comments_ids_xml: Option<&str>,
+        existing_comments_extensible_xml: Option<&str>,
+    ) -> Result<Self, ReviewError> {
+        let existing_comments = match existing_comments_xml {
+            Some(cxml) => parse_comments(cxml)?,
+            None => Vec::new(),
+        };
+        let max_comment_id = existing_comments
+            .iter()
+            .filter_map(|c| c.id.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .max(
+                index
+                    .comment_refs
+                    .iter()
+                    .filter_map(|c| c.id.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0),
+            );
+        let mut used_hex: HashSet<String> = existing_comments
+            .iter()
+            .filter_map(|c| c.para_id.as_ref().map(|s| s.to_ascii_uppercase()))
+            .collect();
+        let mut para_id_by_comment_id =
+            std::collections::HashMap::with_capacity(existing_comments.len());
+        for c in existing_comments {
+            para_id_by_comment_id.insert(c.id, c.para_id);
+        }
+        for p in &index.paragraphs {
+            if let Some(ref pid) = p.para_id {
+                used_hex.insert(pid.to_ascii_uppercase());
+            }
+        }
+        if let Some(ext_xml) = existing_comments_ext_xml {
+            collect_hex_ids(ext_xml, &mut used_hex);
+        }
+        if let Some(ids_xml) = existing_comments_ids_xml {
+            collect_hex_ids(ids_xml, &mut used_hex);
+        }
+        if let Some(extensible_xml) = existing_comments_extensible_xml {
+            collect_hex_ids(extensible_xml, &mut used_hex);
+        }
+        Ok(Self {
+            next_comment_id: max_comment_id + 1,
+            used_hex,
+            para_id_by_comment_id,
+        })
+    }
+}
+
+/// Output returned by [`add_comment_into_patches`] containing updated comment sidecar XML
+/// payloads while document marker mutations are appended into a caller-supplied [`PatchSet`].
+#[derive(Debug, Clone)]
+pub struct AddCommentPatchResult {
+    pub comment_id: u64,
+    pub para_idx: usize,
+    pub end_para_idx: Option<usize>,
+    pub para_id_hex: String,
+    pub durable_id_hex: String,
+    pub anchored_text: String,
+    pub updated_comments_xml: String,
+    pub updated_comments_ext_xml: Option<String>,
+    pub updated_comments_ids_xml: Option<String>,
+    pub updated_comments_extensible_xml: Option<String>,
+}
+
 /// Output returned after selectively deleting a comment (and optionally descendant replies).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteCommentResult {
@@ -983,11 +1066,12 @@ pub fn add_comment_with_range(
     Ok(res)
 }
 
-/// Inserts a reviewer comment (or reply) across OOXML comment parts and synchronizes
-/// `word/commentsExtensible.xml` (`w16cex:commentExtensible` + `w16cex:dateUtc`) when present.
+/// Appends comment range/reference patches into `patches` without reparsing `doc_xml`,
+/// advancing `alloc_state` and `next_rev_id`, and returns updated comment sidecar XML strings.
 #[allow(clippy::too_many_arguments)]
-pub fn add_comment_with_range_and_extensible(
+pub fn add_comment_into_patches(
     doc_xml: &str,
+    index: &DocumentIndex,
     existing_comments_xml: Option<&str>,
     existing_comments_ext_xml: Option<&str>,
     existing_comments_ids_xml: Option<&str>,
@@ -1000,11 +1084,13 @@ pub fn add_comment_with_range_and_extensible(
     initials: Option<&str>,
     reply_to_id: Option<&str>,
     date_iso: Option<&str>,
-) -> Result<(AddCommentResult, Option<String>), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let para = resolve_paragraph(&index, selector)?;
+    patches: &mut PatchSet,
+    alloc_state: &mut CommentAllocState,
+    next_rev_id: &mut u64,
+) -> Result<AddCommentPatchResult, ReviewError> {
+    let para = resolve_paragraph(index, selector)?;
     let end_para = if let Some(end_sel) = end_selector {
-        let ep = resolve_paragraph(&index, end_sel)?;
+        let ep = resolve_paragraph(index, end_sel)?;
         if ep.index < para.index {
             return Err(ReviewError::Edit(format!(
                 "comment end paragraph p{} precedes start paragraph p{}",
@@ -1017,60 +1103,22 @@ pub fn add_comment_with_range_and_extensible(
     };
     let multi_end = end_para.filter(|ep| ep.index > para.index);
 
-    let existing_comments = match existing_comments_xml {
-        Some(cxml) => parse_comments(cxml)?,
-        None => Vec::new(),
-    };
-    let max_comment_id = existing_comments
-        .iter()
-        .filter_map(|c| c.id.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
-        .max(
-            index
-                .comment_refs
-                .iter()
-                .filter_map(|c| c.id.parse::<u64>().ok())
-                .max()
-                .unwrap_or(0),
-        );
-    let comment_id = max_comment_id + 1;
-
     let parent_para_id = if let Some(rep_id) = reply_to_id {
-        let parent = existing_comments
-            .iter()
-            .find(|c| c.id == rep_id)
+        alloc_state
+            .para_id_by_comment_id
+            .get(rep_id)
             .ok_or_else(|| {
                 ReviewError::Edit(format!("reply target comment w:id='{rep_id}' not found"))
-            })?;
-        parent.para_id.clone()
+            })?
+            .clone()
     } else {
         None
     };
 
-    let mut used_hex: HashSet<String> = existing_comments
-        .iter()
-        .filter_map(|c| c.para_id.as_ref().map(|s| s.to_ascii_uppercase()))
-        .collect();
-    for p in &index.paragraphs {
-        if let Some(ref pid) = p.para_id {
-            used_hex.insert(pid.to_ascii_uppercase());
-        }
-    }
-    if let Some(ext_xml) = existing_comments_ext_xml {
-        collect_hex_ids(ext_xml, &mut used_hex);
-    }
-    if let Some(ids_xml) = existing_comments_ids_xml {
-        collect_hex_ids(ids_xml, &mut used_hex);
-    }
-    if let Some(extensible_xml) = existing_comments_extensible_xml {
-        collect_hex_ids(extensible_xml, &mut used_hex);
-    }
-    let para_id_hex = alloc_unique_hex_id(&mut used_hex, comment_id ^ 0x1A2B_3C4D);
-    let durable_id_hex = alloc_unique_hex_id(&mut used_hex, comment_id ^ 0x5E6F_7081);
-
-    let mut patches = PatchSet::new();
+    let comment_id = alloc_state.next_comment_id.max(1);
+    let mut local_patches = PatchSet::new();
     let anchored_text;
+    let mut rev_id_cursor = *next_rev_id;
 
     if let Some(needle) = target_text.filter(|s| !s.is_empty()) {
         let clusters = extract_editable_clusters_with_context(
@@ -1110,11 +1158,14 @@ pub fn add_comment_with_range_and_extensible(
             m_end,
             &start_marker,
             &end_marker,
-            index.revision_stats.max_id + 1,
+            rev_id_cursor,
         );
-        patches.replace(patch_span, rebuilt);
+        if cluster.ins_wrapper.is_some() {
+            rev_id_cursor = rev_id_cursor.saturating_add(2);
+        }
+        local_patches.replace(patch_span, rebuilt);
         if let Some(ep) = multi_end {
-            insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches)?;
+            insert_comment_end_in_para(doc_xml, ep, comment_id, &mut local_patches)?;
             let tail_paras: Vec<&str> = index.paragraphs[(para.index + 1)..=ep.index]
                 .iter()
                 .map(|p| p.final_text.as_str())
@@ -1129,19 +1180,19 @@ pub fn add_comment_with_range_and_extensible(
             let range_start_offset = para.p_pr_end.unwrap_or_else(|| {
                 para.span.start + find_open_tag_end(p_xml).map(|i| i + 1).unwrap_or(0)
             });
-            patches.insert_at(
+            local_patches.insert_at(
                 range_start_offset,
                 format!(r#"<w:commentRangeStart w:id="{comment_id}"/>"#),
             );
         } else if let Some(open_prefix) = p_xml.trim_end().strip_suffix("/>") {
-            patches.replace(
+            local_patches.replace(
                 para.span,
                 format!(r#"{open_prefix}><w:commentRangeStart w:id="{comment_id}"/></w:p>"#),
             );
         } else {
             return Err(ReviewError::Xml("malformed <w:p> element".into()));
         }
-        insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches)?;
+        insert_comment_end_in_para(doc_xml, ep, comment_id, &mut local_patches)?;
         anchored_text = index.paragraphs[para.index..=ep.index]
             .iter()
             .map(|p| p.final_text.as_str())
@@ -1156,18 +1207,18 @@ pub fn add_comment_with_range_and_extensible(
             });
             let range_end_offset = para.span.start + rel_close;
             if range_start_offset == range_end_offset {
-                patches.insert_at(
+                local_patches.insert_at(
                     range_start_offset,
                     format!(
                         r#"<w:commentRangeStart w:id="{comment_id}"/><w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
                     ),
                 );
             } else {
-                patches.insert_at(
+                local_patches.insert_at(
                     range_start_offset,
                     format!(r#"<w:commentRangeStart w:id="{comment_id}"/>"#),
                 );
-                patches.insert_at(
+                local_patches.insert_at(
                     range_end_offset,
                     format!(
                         r#"<w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
@@ -1176,7 +1227,7 @@ pub fn add_comment_with_range_and_extensible(
             }
         } else if let Some(open_prefix) = p_xml.trim_end().strip_suffix("/>") {
             // Self-closing empty <w:p .../> -> expand cleanly while preserving all attrs
-            patches.replace(
+            local_patches.replace(
                 para.span,
                 format!(
                     r#"{open_prefix}><w:commentRangeStart w:id="{comment_id}"/><w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r></w:p>"#
@@ -1187,8 +1238,8 @@ pub fn add_comment_with_range_and_extensible(
         }
     }
 
-    let updated_doc_xml = patches.apply(doc_xml)?;
-    verify_well_formed_xml(&updated_doc_xml)?;
+    let para_id_hex = alloc_unique_hex_id(&mut alloc_state.used_hex, comment_id ^ 0x1A2B_3C4D);
+    let durable_id_hex = alloc_unique_hex_id(&mut alloc_state.used_hex, comment_id ^ 0x5E6F_7081);
 
     let date = date_iso
         .map(str::to_string)
@@ -1278,19 +1329,92 @@ pub fn add_comment_with_range_and_extensible(
         None => None,
     };
 
+    // Commit state mutations only after all validations and sidecar updates succeed.
+    patches.extend(local_patches);
+    *next_rev_id = rev_id_cursor;
+    alloc_state.next_comment_id = comment_id + 1;
+    alloc_state
+        .para_id_by_comment_id
+        .insert(comment_id.to_string(), Some(para_id_hex.clone()));
+
+    Ok(AddCommentPatchResult {
+        comment_id,
+        para_idx: para.index,
+        end_para_idx: multi_end.map(|ep| ep.index),
+        para_id_hex,
+        durable_id_hex,
+        anchored_text,
+        updated_comments_xml,
+        updated_comments_ext_xml,
+        updated_comments_ids_xml,
+        updated_comments_extensible_xml,
+    })
+}
+
+/// Inserts a reviewer comment (or reply) across OOXML comment parts and synchronizes
+/// `word/commentsExtensible.xml` (`w16cex:commentExtensible` + `w16cex:dateUtc`) when present.
+#[allow(clippy::too_many_arguments)]
+pub fn add_comment_with_range_and_extensible(
+    doc_xml: &str,
+    existing_comments_xml: Option<&str>,
+    existing_comments_ext_xml: Option<&str>,
+    existing_comments_ids_xml: Option<&str>,
+    existing_comments_extensible_xml: Option<&str>,
+    selector: &ParaSelector,
+    end_selector: Option<&ParaSelector>,
+    target_text: Option<&str>,
+    comment_text: &str,
+    author: &str,
+    initials: Option<&str>,
+    reply_to_id: Option<&str>,
+    date_iso: Option<&str>,
+) -> Result<(AddCommentResult, Option<String>), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut alloc_state = CommentAllocState::from_parts(
+        &index,
+        existing_comments_xml,
+        existing_comments_ext_xml,
+        existing_comments_ids_xml,
+        existing_comments_extensible_xml,
+    )?;
+    let mut patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let patch_res = add_comment_into_patches(
+        doc_xml,
+        &index,
+        existing_comments_xml,
+        existing_comments_ext_xml,
+        existing_comments_ids_xml,
+        existing_comments_extensible_xml,
+        selector,
+        end_selector,
+        target_text,
+        comment_text,
+        author,
+        initials,
+        reply_to_id,
+        date_iso,
+        &mut patches,
+        &mut alloc_state,
+        &mut next_rev_id,
+    )?;
+
+    let updated_doc_xml = patches.apply(doc_xml)?;
+    verify_well_formed_xml(&updated_doc_xml)?;
+
     Ok((
         AddCommentResult {
-            comment_id,
-            para_idx: para.index,
-            para_id_hex,
-            durable_id_hex,
-            anchored_text,
+            comment_id: patch_res.comment_id,
+            para_idx: patch_res.para_idx,
+            para_id_hex: patch_res.para_id_hex,
+            durable_id_hex: patch_res.durable_id_hex,
+            anchored_text: patch_res.anchored_text,
             updated_doc_xml,
-            updated_comments_xml,
-            updated_comments_ext_xml,
-            updated_comments_ids_xml,
+            updated_comments_xml: patch_res.updated_comments_xml,
+            updated_comments_ext_xml: patch_res.updated_comments_ext_xml,
+            updated_comments_ids_xml: patch_res.updated_comments_ids_xml,
         },
-        updated_comments_extensible_xml,
+        patch_res.updated_comments_extensible_xml,
     ))
 }
 

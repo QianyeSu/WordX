@@ -4112,15 +4112,21 @@ pub(crate) fn strip_inserted_para_layout_props(ppr_xml: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Inserts a new styled paragraph before or after the selected anchor paragraph.
-pub fn edit_insert_paragraph(
+/// Appends paragraph insertion patches into `patches` and advances `next_rev_id`
+/// without immediately applying `patches` to `doc_xml`.
+///
+/// Returns `(report, needs_math_ns, insert_offset)`.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_insert_paragraph_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
     selector: &ParaSelector,
     before: bool,
     text: &str,
     opts: &EditOptions,
-) -> Result<(String, EditReport), ReviewError> {
+    patches: &mut PatchSet,
+    next_rev_id: &mut u64,
+) -> Result<(EditReport, bool, usize), ReviewError> {
     let para = resolve_paragraph(index, selector)?;
     let tpl = wordx_span::style::extract_cloned_para_style_template(para.span.slice(doc_xml));
     let base_ppr = if opts.preserve_heading_props {
@@ -4131,10 +4137,10 @@ pub fn edit_insert_paragraph(
     let date_iso = opts.resolved_date();
 
     let mut tb = if opts.track_changes {
-        Some(TrackChangeBuilder::new(
+        Some(TrackChangeBuilder::from_next_id(
             &opts.author,
             &date_iso,
-            index.revision_stats.max_id,
+            *next_rev_id,
         ))
     } else {
         None
@@ -4156,18 +4162,12 @@ pub fn edit_insert_paragraph(
     } else {
         para.span.end
     };
-    let mut patches = PatchSet::new();
     patches.insert_at(offset, new_para_xml);
-    let updated = patches.apply(doc_xml)?;
-    let updated = if needs_omml_ns {
-        wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
-            .map_err(|e| ReviewError::Xml(e.to_string()))?
-    } else {
-        updated
-    };
+    if let Some(tb_ref) = tb {
+        *next_rev_id = tb_ref.next_id();
+    }
 
     Ok((
-        updated,
         EditReport {
             action: if before {
                 "insert_before".to_string()
@@ -4178,7 +4178,41 @@ pub fn edit_insert_paragraph(
             replacements: 1,
             track_changes: opts.track_changes,
         },
+        needs_omml_ns,
+        offset,
     ))
+}
+
+/// Inserts a new styled paragraph before or after the selected anchor paragraph.
+pub fn edit_insert_paragraph(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    selector: &ParaSelector,
+    before: bool,
+    text: &str,
+    opts: &EditOptions,
+) -> Result<(String, EditReport), ReviewError> {
+    let mut patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let (rep, needs_omml_ns, _offset) = edit_insert_paragraph_into_patches(
+        doc_xml,
+        index,
+        selector,
+        before,
+        text,
+        opts,
+        &mut patches,
+        &mut next_rev_id,
+    )?;
+    let updated = patches.apply(doc_xml)?;
+    let updated = if needs_omml_ns {
+        wordx_span::ensure_part_xmlns(&updated, "xmlns:m", wordx_span::OMML_NS_URI)
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+    } else {
+        updated
+    };
+
+    Ok((updated, rep))
 }
 
 #[derive(Default)]
@@ -4582,19 +4616,19 @@ fn patch_deleted_para_ins_wrapper(
     Ok(())
 }
 
-/// Deletes a paragraph (or marks all its runs and paragraph break as `<w:del>` when tracked).
+/// Appends paragraph deletion patches into `patches` and advances `next_rev_id`
+/// without immediately applying `patches` to `doc_xml`.
 ///
-/// Guards against corrupting OOXML structure:
-/// - Refuses to delete paragraphs containing Zotero/EndNote citations unless `allow_citation_delete` is set.
-/// - Without `--track`, refuses to delete the sole `<w:p>` inside a `<w:tc>` table cell (ECMA-376 §17.4.66).
-/// - Without `--track`, refuses to delete a paragraph carrying a live `<w:pPr><w:sectPr>` section break.
-/// - With `--track`, expands self-closing `<w:p .../>` into `<w:p ...><w:pPr>...</w:pPr></w:p>` and preserves live `<w:sectPr>`/`<w:pPrChange>`.
-pub fn edit_delete_paragraph(
+/// Preserves citation-delete protection, sole-cell-paragraph protection, and live
+/// `<w:pPr><w:sectPr>` protection.
+pub fn edit_delete_paragraph_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
     selector: &ParaSelector,
     opts: &EditOptions,
-) -> Result<(String, EditReport), ReviewError> {
+    patches: &mut PatchSet,
+    next_rev_id: &mut u64,
+) -> Result<EditReport, ReviewError> {
     let para = resolve_paragraph(index, selector)?;
 
     if !opts.allow_citation_delete {
@@ -4610,7 +4644,6 @@ pub fn edit_delete_paragraph(
     let para_slice = para.span.slice(doc_xml);
     let p_open_end = para.span.start + para_slice.find('>').map(|i| i + 1).unwrap_or(5);
 
-    let mut patches = PatchSet::new();
     if !opts.track_changes {
         ensure_sole_cell_para_not_deleted(doc_xml, index, para)?;
         if let Some(ppr_end) = para.p_pr_end
@@ -4622,21 +4655,18 @@ pub fn edit_delete_paragraph(
             )));
         }
         patches.delete(para.span);
-        let updated = patches.apply(doc_xml)?;
-        return Ok((
-            updated,
-            EditReport {
-                action: "delete_para".to_string(),
-                para_idx: para.index,
-                replacements: 1,
-                track_changes: false,
-            },
-        ));
+        return Ok(EditReport {
+            action: "delete_para".to_string(),
+            para_idx: para.index,
+            replacements: 1,
+            track_changes: false,
+        });
     }
 
     let date_iso = opts.resolved_date();
-    let mut tb = TrackChangeBuilder::new(&opts.author, &date_iso, index.revision_stats.max_id);
+    let mut tb = TrackChangeBuilder::from_next_id(&opts.author, &date_iso, *next_rev_id);
     let p_del_id = tb.alloc_id();
+    let mut local_patches = PatchSet::new();
 
     if let Some(ppr_end) = para.p_pr_end {
         let cleaned_ppr = wordx_span::style::strip_ppr_ins_del(&doc_xml[p_open_end..ppr_end]);
@@ -4659,7 +4689,7 @@ pub fn edit_delete_paragraph(
         };
         let new_ppr =
             inject_ppr_revision_marker(&staged_ppr, "del", p_del_id, &opts.author, &date_iso);
-        patches.replace(
+        local_patches.replace(
             ByteSpan {
                 start: p_open_end,
                 end: ppr_end,
@@ -4668,23 +4698,21 @@ pub fn edit_delete_paragraph(
         );
     } else if let Some(stripped) = para_slice.strip_suffix("/>") {
         let new_ppr = inject_ppr_revision_marker("", "del", p_del_id, &opts.author, &date_iso);
-        patches.replace(
+        local_patches.replace(
             para.span,
             format!("{}>{new_ppr}</w:p>", stripped.trim_end()),
         );
-        let updated = patches.apply(doc_xml)?;
-        return Ok((
-            updated,
-            EditReport {
-                action: "delete_para".to_string(),
-                para_idx: para.index,
-                replacements: 1,
-                track_changes: true,
-            },
-        ));
+        patches.extend(local_patches);
+        *next_rev_id = tb.next_id();
+        return Ok(EditReport {
+            action: "delete_para".to_string(),
+            para_idx: para.index,
+            replacements: 1,
+            track_changes: true,
+        });
     } else {
         let new_ppr = inject_ppr_revision_marker("", "del", p_del_id, &opts.author, &date_iso);
-        patches.insert_at(p_open_end, new_ppr);
+        local_patches.insert_at(p_open_end, new_ppr);
     }
 
     let ins_spans = find_top_level_ins_spans_in_para(doc_xml, para.span)?;
@@ -4698,7 +4726,7 @@ pub fn edit_delete_paragraph(
     // Remove bare math outside revision wrappers so no orphan <m:oMath> remains.
     for m in &index.math_spans {
         if m.para_idx == Some(para.index) && !m.wrapped_in_revision {
-            patches.delete(m.span);
+            local_patches.delete(m.span);
         }
     }
 
@@ -4726,7 +4754,7 @@ pub fn edit_delete_paragraph(
             ins_open_tag,
             &ins_clusters,
             &ins_maths,
-            &mut patches,
+            &mut local_patches,
             &mut tb,
         )?;
     }
@@ -4737,20 +4765,45 @@ pub fn edit_delete_paragraph(
             .as_ref()
             .is_some_and(|w| ins_spans.iter().any(|(sp, _)| *sp == w.ins_span));
         if !handled_by_ins {
-            crate::track::patch_cluster_deletion(cluster, &mut patches, &mut tb)?;
+            crate::track::patch_cluster_deletion(cluster, &mut local_patches, &mut tb)?;
         }
     }
 
+    patches.extend(local_patches);
+    *next_rev_id = tb.next_id();
+    Ok(EditReport {
+        action: "delete_para".to_string(),
+        para_idx: para.index,
+        replacements: 1,
+        track_changes: true,
+    })
+}
+
+/// Deletes a paragraph (or marks all its runs and paragraph break as `<w:del>` when tracked).
+///
+/// Guards against corrupting OOXML structure:
+/// - Refuses to delete paragraphs containing Zotero/EndNote citations unless `allow_citation_delete` is set.
+/// - Without `--track`, refuses to delete the sole `<w:p>` inside a `<w:tc>` table cell (ECMA-376 §17.4.66).
+/// - Without `--track`, refuses to delete a paragraph carrying a live `<w:pPr><w:sectPr>` section break.
+/// - With `--track`, expands self-closing `<w:p .../>` into `<w:p ...><w:pPr>...</w:pPr></w:p>` and preserves live `<w:sectPr>`/`<w:pPrChange>`.
+pub fn edit_delete_paragraph(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    selector: &ParaSelector,
+    opts: &EditOptions,
+) -> Result<(String, EditReport), ReviewError> {
+    let mut patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let rep = edit_delete_paragraph_into_patches(
+        doc_xml,
+        index,
+        selector,
+        opts,
+        &mut patches,
+        &mut next_rev_id,
+    )?;
     let updated = patches.apply(doc_xml)?;
-    Ok((
-        updated,
-        EditReport {
-            action: "delete_para".to_string(),
-            para_idx: para.index,
-            replacements: 1,
-            track_changes: true,
-        },
-    ))
+    Ok((updated, rep))
 }
 
 #[cfg(test)]
