@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use wordx_review::{
     EditOptions, FigureScope, FrontMatterSyncOptions, MergeBreakKind, MergeOptions,
     MergePackageRead, MergePackageWrite, ReviewError, SplitByKind, SplitOptions, SplitPackageWrite,
-    TableScope, TocSyncOptions, detect_equation_blocks, detect_figure_blocks, detect_table_blocks,
-    extract_front_matter, find_orphan_captions, merge_packages, reorder_figures, split_package,
-    sync_figures_auto, sync_front_matter_paragraphs, sync_native_xrefs, sync_toc_fields,
+    TableScope, TocSyncOptions, XrefOptions, detect_equation_blocks_with_opts,
+    detect_figure_blocks_with_opts, detect_table_blocks_with_opts, extract_front_matter,
+    find_orphan_captions, merge_packages, reorder_figures_by_label, split_package,
+    sync_figures_auto_with_opts, sync_front_matter_paragraphs, sync_native_xrefs, sync_toc_fields,
     sync_toc_fields_with_opts,
 };
 use wordx_span::{DocumentIndex, verify_well_formed_xml};
@@ -297,20 +298,23 @@ fn xref_figure_table_cross_container_duplicate_label_and_sectpr() {
         r#"<w:sectPr/></w:body></w:document>"#,
     );
     let idx = DocumentIndex::parse(doc).unwrap();
-    let figs = detect_figure_blocks(doc, &idx, FigureScope::Main).unwrap();
+    let figs =
+        detect_figure_blocks_with_opts(doc, &idx, FigureScope::Main, &XrefOptions::default())
+            .unwrap();
     assert_eq!(figs.len(), 1);
     assert!(
         figs[0].drawing_para.is_none(),
         "must not cross </w:sdtContent>"
     );
-    let tbls = detect_table_blocks(doc, &idx, TableScope::Main).unwrap();
+    let tbls = detect_table_blocks_with_opts(doc, &idx, TableScope::Main, &XrefOptions::default())
+        .unwrap();
     assert_eq!(tbls.len(), 1);
     assert!(
         tbls[0].table_idx.is_none(),
         "must not pair table inside w:txbxContent"
     );
 
-    // 2. Duplicate surviving label in reorder_figures -> explicit error
+    // 2. Duplicate surviving label in reorder_figures_by_label -> explicit error
     let dup_doc = concat!(
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -318,12 +322,13 @@ fn xref_figure_table_cross_container_duplicate_label_and_sectpr() {
         r#"<w:p><w:r><w:t>Figure 1: Duplicate</w:t></w:r></w:p>"#,
         r#"<w:sectPr/></w:body></w:document>"#,
     );
-    let err = reorder_figures(
+    let err = reorder_figures_by_label(
         dup_doc,
         FigureScope::Main,
-        Some(&[1, 1]),
+        Some(&["1".to_string(), "1".to_string()]),
         &[],
         &EditOptions::default(),
+        &XrefOptions::default(),
     );
     assert!(
         err.is_err(),
@@ -339,12 +344,13 @@ fn xref_figure_table_cross_container_duplicate_label_and_sectpr() {
         r#"<w:p><w:r><w:t>Section 2</w:t></w:r></w:p>"#,
         r#"<w:sectPr/></w:body></w:document>"#,
     );
-    let (reordered, _) = reorder_figures(
+    let (reordered, _) = reorder_figures_by_label(
         sect_doc,
         FigureScope::Main,
         None,
-        &[2],
+        &["2".to_string()],
         &EditOptions::default(),
+        &XrefOptions::default(),
     )
     .unwrap();
     verify_well_formed_xml(&reordered).unwrap();
@@ -376,7 +382,7 @@ fn xref_seq_switches_entire_caption_ref_and_equation_guards() {
         "trailing number 1999 must stay untouched: {out}"
     );
 
-    // 2. sync_figures_auto handles SEQ + REF without corrupting trailing numbers
+    // 2. sync_figures_auto_with_opts handles SEQ + REF without corrupting trailing numbers
     let fig_doc = concat!(
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -384,8 +390,13 @@ fn xref_seq_switches_entire_caption_ref_and_equation_guards() {
         r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _RefA \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Figure 5: Year 2024</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
         r#"<w:sectPr/></w:body></w:document>"#,
     );
-    let (fig_out, _) =
-        sync_figures_auto(fig_doc, FigureScope::Main, &EditOptions::default()).unwrap();
+    let (fig_out, _) = sync_figures_auto_with_opts(
+        fig_doc,
+        FigureScope::Main,
+        &EditOptions::default(),
+        &XrefOptions::default(),
+    )
+    .unwrap();
     assert!(fig_out.contains("Figure 1: Year 2024"), "got: {fig_out}");
 
     // 3. Equation detection skips w:del / mc:Fallback / w:txbxContent
@@ -396,7 +407,7 @@ fn xref_seq_switches_entire_caption_ref_and_equation_guards() {
         r#"<w:sectPr/></w:body></w:document>"#,
     );
     let idx = DocumentIndex::parse(eq_doc).unwrap();
-    let eqs = detect_equation_blocks(eq_doc, &idx).unwrap();
+    let eqs = detect_equation_blocks_with_opts(eq_doc, &idx, &XrefOptions::default()).unwrap();
     assert_eq!(eqs.len(), 1);
     assert_eq!(
         eqs[0].number, 1,
@@ -821,7 +832,9 @@ fn xref_figure_pairs_drawing_containing_textbox_and_toc_no_duplicate_sectpr() {
         r#"<w:sectPr/></w:body></w:document>"#,
     );
     let idx = DocumentIndex::parse(fig_doc).unwrap();
-    let figs = detect_figure_blocks(fig_doc, &idx, FigureScope::Main).unwrap();
+    let figs =
+        detect_figure_blocks_with_opts(fig_doc, &idx, FigureScope::Main, &XrefOptions::default())
+            .unwrap();
     assert_eq!(figs.len(), 1);
     assert_eq!(
         figs[0].drawing_para,

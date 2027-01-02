@@ -212,15 +212,13 @@ pub use xref::{
     LinkTableXrefReport, LinkXrefReport, NumberedEqLayout, NumberedEqOptions, NumberedEqReport,
     NumberingMode, OrphanCaption, RenumberEdit, TableBlock, TableReorderReport, TableScope,
     TableSyncReport, TocSyncOptions, TocSyncReport, XrefEntry, XrefOptions, XrefSyncReport,
-    detect_equation_blocks, detect_equation_blocks_with_opts, detect_figure_blocks,
-    detect_figure_blocks_with_opts, detect_table_blocks, detect_table_blocks_with_opts,
-    extract_front_matter, find_orphan_captions, insert_numbered_equation, link_equation_xrefs,
-    link_equation_xrefs_with_opts, link_figure_xrefs, link_figure_xrefs_with_opts,
-    link_table_xrefs, link_table_xrefs_with_opts, list_xrefs, renumber_cross_doc_mentions,
-    reorder_figures, reorder_figures_by_label, reorder_tables, reorder_tables_by_label,
-    sync_equations_auto, sync_equations_auto_with_opts, sync_figures_auto,
-    sync_figures_auto_with_opts, sync_front_matter_paragraphs, sync_native_xrefs, sync_tables_auto,
-    sync_tables_auto_with_opts, sync_toc_fields, sync_toc_fields_with_opts,
+    detect_equation_blocks_with_opts, detect_figure_blocks_with_opts,
+    detect_table_blocks_with_opts, extract_front_matter, find_orphan_captions,
+    insert_numbered_equation, link_equation_xrefs_with_opts, link_figure_xrefs_with_opts,
+    link_table_xrefs_with_opts, list_xrefs, renumber_cross_doc_mentions, reorder_figures_by_label,
+    reorder_tables_by_label, sync_equations_auto_with_opts, sync_figures_auto_with_opts,
+    sync_front_matter_paragraphs, sync_native_xrefs, sync_tables_auto_with_opts, sync_toc_fields,
+    sync_toc_fields_with_opts,
 };
 
 #[derive(Debug, Error)]
