@@ -1570,15 +1570,6 @@ fn detect_figure_blocks_with_ctx(
     Ok(blocks)
 }
 
-/// Backward-compatible figure block detector using `XrefOptions::default()`.
-pub fn detect_figure_blocks(
-    doc_xml: &str,
-    index: &DocumentIndex,
-    scope: FigureScope,
-) -> Result<Vec<FigureBlock>, ReviewError> {
-    detect_figure_blocks_with_opts(doc_xml, index, scope, &XrefOptions::default())
-}
-
 /// Automatically computes `old_label -> new_label` (per chapter in Chapter mode, or `1..=N` in Flat mode)
 /// and performs a single-pass collision-free rewrite across captions, prose mentions, and native `SEQ`/`REF` fields.
 pub fn sync_figures_auto_with_opts(
@@ -1662,15 +1653,6 @@ pub fn sync_figures_auto_with_opts(
             native_xrefs_updated,
         },
     ))
-}
-
-/// Backward-compatible wrapper using `XrefOptions::default()`.
-pub fn sync_figures_auto(
-    doc_xml: &str,
-    scope: FigureScope,
-    opts: &EditOptions,
-) -> Result<(String, FigureSyncReport), ReviewError> {
-    sync_figures_auto_with_opts(doc_xml, scope, opts, &XrefOptions::default())
 }
 
 fn resolve_label_selector(
@@ -1887,27 +1869,6 @@ pub fn reorder_figures_by_label(
     ))
 }
 
-/// Backward-compatible wrapper taking numeric IDs.
-pub fn reorder_figures(
-    doc_xml: &str,
-    scope: FigureScope,
-    new_order: Option<&[usize]>,
-    delete_nums: &[usize],
-    opts: &EditOptions,
-) -> Result<(String, FigureReorderReport), ReviewError> {
-    let ord_strings: Option<Vec<String>> =
-        new_order.map(|s| s.iter().map(ToString::to_string).collect());
-    let del_strings: Vec<String> = delete_nums.iter().map(ToString::to_string).collect();
-    reorder_figures_by_label(
-        doc_xml,
-        scope,
-        ord_strings.as_deref(),
-        &del_strings,
-        opts,
-        &XrefOptions::default(),
-    )
-}
-
 /// Upgrades plain-text figure captions (`Fig. N`, `图1-2`, `Fig. S1`) into Word native bookmarks + `SEQ` fields,
 /// and upgrades single prose references (including `Fig. 1a` -> `[REF ...]a`, `图1-2(a)` -> `[REF ...](a)`)
 /// into clickable `REF _RefWordxFig... \h` fields.
@@ -1969,14 +1930,6 @@ pub fn link_figure_xrefs_with_opts(
             bookmarks_created,
         },
     ))
-}
-
-/// Backward-compatible wrapper using `XrefOptions::default()`.
-pub fn link_figure_xrefs(
-    doc_xml: &str,
-    scope: FigureScope,
-) -> Result<(String, LinkXrefReport), ReviewError> {
-    link_figure_xrefs_with_opts(doc_xml, scope, &XrefOptions::default())
 }
 
 fn adjust_fig_word_plurality(word: &str, new_expr: &str) -> String {
@@ -2327,15 +2280,6 @@ fn detect_table_blocks_with_ctx(
     Ok(blocks)
 }
 
-/// Backward-compatible table block detector.
-pub fn detect_table_blocks(
-    doc_xml: &str,
-    index: &DocumentIndex,
-    scope: TableScope,
-) -> Result<Vec<TableBlock>, ReviewError> {
-    detect_table_blocks_with_opts(doc_xml, index, scope, &XrefOptions::default())
-}
-
 /// Syncs table captions, prose mentions (English & Chinese, flat & chapter-numbered), and native `SEQ`/`REF` fields.
 pub fn sync_tables_auto_with_opts(
     doc_xml: &str,
@@ -2420,15 +2364,6 @@ pub fn sync_tables_auto_with_opts(
     ))
 }
 
-/// Backward-compatible wrapper using `XrefOptions::default()`.
-pub fn sync_tables_auto(
-    doc_xml: &str,
-    scope: TableScope,
-    opts: &EditOptions,
-) -> Result<(String, TableSyncReport), ReviewError> {
-    sync_tables_auto_with_opts(doc_xml, scope, opts, &XrefOptions::default())
-}
-
 fn adjust_table_word_plurality(word: &str, new_expr: &str) -> String {
     let stripped = new_expr
         .strip_prefix('S')
@@ -2505,27 +2440,6 @@ pub fn reorder_tables_by_label(
     ))
 }
 
-/// Backward-compatible wrapper using numeric IDs.
-pub fn reorder_tables(
-    doc_xml: &str,
-    scope: TableScope,
-    new_order: Option<&[usize]>,
-    delete_nums: &[usize],
-    opts: &EditOptions,
-) -> Result<(String, TableReorderReport), ReviewError> {
-    let ord_strings: Option<Vec<String>> =
-        new_order.map(|s| s.iter().map(ToString::to_string).collect());
-    let del_strings: Vec<String> = delete_nums.iter().map(ToString::to_string).collect();
-    reorder_tables_by_label(
-        doc_xml,
-        scope,
-        ord_strings.as_deref(),
-        &del_strings,
-        opts,
-        &XrefOptions::default(),
-    )
-}
-
 /// Upgrades plain-text table captions into Word native bookmarks + `SEQ` fields and single prose mentions into `REF \h`.
 pub fn link_table_xrefs_with_opts(
     doc_xml: &str,
@@ -2585,14 +2499,6 @@ pub fn link_table_xrefs_with_opts(
             bookmarks_created,
         },
     ))
-}
-
-/// Backward-compatible wrapper using `XrefOptions::default()`.
-pub fn link_table_xrefs(
-    doc_xml: &str,
-    scope: TableScope,
-) -> Result<(String, LinkTableXrefReport), ReviewError> {
-    link_table_xrefs_with_opts(doc_xml, scope, &XrefOptions::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -3119,14 +3025,6 @@ fn detect_equation_blocks_with_ctx(
     Ok(blocks)
 }
 
-/// Backward-compatible equation detector.
-pub fn detect_equation_blocks(
-    doc_xml: &str,
-    index: &DocumentIndex,
-) -> Result<Vec<EquationBlock>, ReviewError> {
-    detect_equation_blocks_with_opts(doc_xml, index, &XrefOptions::default())
-}
-
 /// Automatically computes equation renumbering (supporting flat `#(n)` and chapter-numbered `#(1-2)` / `式(1-2)`).
 pub fn sync_equations_auto_with_opts(
     doc_xml: &str,
@@ -3371,14 +3269,6 @@ pub fn sync_equations_auto_with_opts(
             native_xrefs_updated,
         },
     ))
-}
-
-/// Backward-compatible wrapper using `XrefOptions::default()`.
-pub fn sync_equations_auto(
-    doc_xml: &str,
-    opts: &EditOptions,
-) -> Result<(String, EquationSyncReport), ReviewError> {
-    sync_equations_auto_with_opts(doc_xml, opts, &XrefOptions::default())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4032,11 +3922,6 @@ pub fn link_equation_xrefs_with_opts(
             bookmarks_created,
         },
     ))
-}
-
-/// Backward-compatible wrapper using `XrefOptions::default()`.
-pub fn link_equation_xrefs(doc_xml: &str) -> Result<(String, LinkEquationXrefReport), ReviewError> {
-    link_equation_xrefs_with_opts(doc_xml, &XrefOptions::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -10042,12 +9927,23 @@ mod tests {
     #[test]
     fn reorders_and_deletes_ten_figures_with_compound_ranges_and_dangling_detection() {
         let doc = ten_figure_doc();
-        let (out, rep) = reorder_figures(
+        let (out, rep) = reorder_figures_by_label(
             &doc,
             FigureScope::Main,
-            Some(&[1, 7, 2, 3, 5, 6, 8, 9, 10]),
-            &[4],
+            Some(&[
+                "1".into(),
+                "7".into(),
+                "2".into(),
+                "3".into(),
+                "5".into(),
+                "6".into(),
+                "8".into(),
+                "9".into(),
+                "10".into(),
+            ]),
+            &["4".into()],
             &default_opts(true),
+            &XrefOptions::default(),
         )
         .unwrap();
 
@@ -10086,7 +9982,8 @@ mod tests {
             r#"</w:body></w:document>"#
         );
 
-        let (linked, link_rep) = link_figure_xrefs(doc, FigureScope::Main).unwrap();
+        let (linked, link_rep) =
+            link_figure_xrefs_with_opts(doc, FigureScope::Main, &XrefOptions::default()).unwrap();
         assert_eq!(link_rep.captions_linked, 2);
         assert_eq!(link_rep.prose_refs_linked, 2);
         verify_well_formed_xml(&linked).unwrap();
@@ -10097,8 +9994,15 @@ mod tests {
         assert_eq!(xrefs.iter().filter(|x| x.kind == "REF").count(), 2);
         assert!(xrefs.iter().all(|x| !x.broken));
 
-        let (reordered, rrep) =
-            reorder_figures(&linked, FigureScope::Main, None, &[1], &default_opts(false)).unwrap();
+        let (reordered, rrep) = reorder_figures_by_label(
+            &linked,
+            FigureScope::Main,
+            None,
+            &["1".into()],
+            &default_opts(false),
+            &XrefOptions::default(),
+        )
+        .unwrap();
         verify_well_formed_xml(&reordered).unwrap();
         let idx2 = DocumentIndex::parse(&reordered).unwrap();
         let p0 = &idx2.paragraphs[0].final_text;
@@ -10122,7 +10026,8 @@ mod tests {
             r#"</w:body></w:document>"#
         );
 
-        let (linked, rep) = link_figure_xrefs(doc, FigureScope::Main).unwrap();
+        let (linked, rep) =
+            link_figure_xrefs_with_opts(doc, FigureScope::Main, &XrefOptions::default()).unwrap();
         verify_well_formed_xml(&linked).unwrap();
         assert_eq!(rep.captions_linked, 3);
         assert_eq!(rep.prose_refs_linked, 2);
@@ -10146,8 +10051,15 @@ mod tests {
                 && linked.contains(r#"<w:t>a–c, plus Figs. 2–5"#)
         );
 
-        let (reordered, rrep) =
-            reorder_figures(&linked, FigureScope::Main, None, &[1], &default_opts(false)).unwrap();
+        let (reordered, rrep) = reorder_figures_by_label(
+            &linked,
+            FigureScope::Main,
+            None,
+            &["1".into()],
+            &default_opts(false),
+            &XrefOptions::default(),
+        )
+        .unwrap();
         verify_well_formed_xml(&reordered).unwrap();
         let idx2 = DocumentIndex::parse(&reordered).unwrap();
         let ref_after: Vec<&FieldSpan> = idx2
@@ -10180,12 +10092,13 @@ mod tests {
             r#"</w:body></w:document>"#
         );
 
-        let (out, rep) = reorder_tables(
+        let (out, rep) = reorder_tables_by_label(
             doc,
             TableScope::Main,
-            Some(&[3, 1]),
-            &[2],
+            Some(&["3".into(), "1".into()]),
+            &["2".into()],
             &default_opts(true),
+            &XrefOptions::default(),
         )
         .unwrap();
         verify_well_formed_xml(&out).unwrap();
@@ -10212,17 +10125,23 @@ mod tests {
             r#"<w:p><w:r><w:t>Table S3 | Third supp.</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>3</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
             r#"</w:body></w:document>"#
         );
-        let (linked_s, link_rep) = link_table_xrefs(supp_doc, TableScope::Supplementary).unwrap();
+        let (linked_s, link_rep) = link_table_xrefs_with_opts(
+            supp_doc,
+            TableScope::Supplementary,
+            &XrefOptions::default(),
+        )
+        .unwrap();
         verify_well_formed_xml(&linked_s).unwrap();
         assert_eq!(link_rep.captions_linked, 3);
         assert_eq!(link_rep.prose_refs_linked, 2);
 
-        let (reordered_s, rrep_s) = reorder_tables(
+        let (reordered_s, rrep_s) = reorder_tables_by_label(
             &linked_s,
             TableScope::Supplementary,
             None,
-            &[1],
+            &["1".into()],
             &default_opts(false),
+            &XrefOptions::default(),
         )
         .unwrap();
         verify_well_formed_xml(&reordered_s).unwrap();
@@ -10256,14 +10175,17 @@ mod tests {
             eq3 = eq3,
         );
 
-        let (synced, rep) = sync_equations_auto(&doc, &default_opts(true)).unwrap();
+        let (synced, rep) =
+            sync_equations_auto_with_opts(&doc, &default_opts(true), &XrefOptions::default())
+                .unwrap();
         verify_well_formed_xml(&synced).unwrap();
         assert_eq!(rep.equations_detected, 3);
         assert_eq!(rep.eq_arr_updated, 1);
         assert_eq!(rep.number_mapping, vec![(1, 1), (3, 2), (4, 3)]);
         let idx = DocumentIndex::parse(&synced).unwrap();
         assert!(idx.math_spans.iter().all(|m| !m.wrapped_in_revision));
-        let blocks_after = detect_equation_blocks(&synced, &idx).unwrap();
+        let blocks_after =
+            detect_equation_blocks_with_opts(&synced, &idx, &XrefOptions::default()).unwrap();
         assert_eq!(
             blocks_after.iter().map(|b| b.number).collect::<Vec<_>>(),
             vec![1, 2, 3]
@@ -10293,7 +10215,8 @@ mod tests {
             eq2 = eq3.replace("<m:t>3</m:t>", "<m:t>2</m:t>"),
         );
 
-        let (linked, lrep) = link_equation_xrefs(&clean_doc).unwrap();
+        let (linked, lrep) =
+            link_equation_xrefs_with_opts(&clean_doc, &XrefOptions::default()).unwrap();
         verify_well_formed_xml(&linked).unwrap();
         assert_eq!(lrep.equations_linked, 3);
         assert_eq!(lrep.prose_refs_linked, 3);
@@ -10308,7 +10231,12 @@ mod tests {
         let mut del_patch = PatchSet::new();
         del_patch.delete(p1_span);
         let after_del = del_patch.apply(&linked).unwrap();
-        let (synced2, rep2) = sync_equations_auto(&after_del, &default_opts(false)).unwrap();
+        let (synced2, rep2) = sync_equations_auto_with_opts(
+            &after_del,
+            &default_opts(false),
+            &XrefOptions::default(),
+        )
+        .unwrap();
         verify_well_formed_xml(&synced2).unwrap();
         let idx_s2 = DocumentIndex::parse(&synced2).unwrap();
         assert!(
@@ -10338,7 +10266,13 @@ mod tests {
             r#"</w:body></w:document>"#
         );
 
-        let (out, rep) = sync_figures_auto(doc, FigureScope::Main, &default_opts(false)).unwrap();
+        let (out, rep) = sync_figures_auto_with_opts(
+            doc,
+            FigureScope::Main,
+            &default_opts(false),
+            &XrefOptions::default(),
+        )
+        .unwrap();
         verify_well_formed_xml(&out).unwrap();
         assert_eq!(rep.figures_detected, 2);
         let idx = DocumentIndex::parse(&out).unwrap();
@@ -10394,7 +10328,9 @@ mod tests {
         );
 
         let idx0 = DocumentIndex::parse(doc).unwrap();
-        let blocks0 = detect_figure_blocks(doc, &idx0, FigureScope::Main).unwrap();
+        let blocks0 =
+            detect_figure_blocks_with_opts(doc, &idx0, FigureScope::Main, &XrefOptions::default())
+                .unwrap();
         assert_eq!(
             blocks0.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
             vec!["1-1", "1-2", "1-3", "2-1", "2-2"]
@@ -10463,8 +10399,13 @@ mod tests {
         );
 
         // Chapter-numbered tables: 表1-3 -> 表1-1, 表2-1 -> 表2-1
-        let (t_out, t_rep) =
-            sync_tables_auto(&doc, TableScope::Main, &default_opts(false)).unwrap();
+        let (t_out, t_rep) = sync_tables_auto_with_opts(
+            &doc,
+            TableScope::Main,
+            &default_opts(false),
+            &XrefOptions::default(),
+        )
+        .unwrap();
         verify_well_formed_xml(&t_out).unwrap();
         assert_eq!(t_rep.numbering_mode, "chapter");
         assert_eq!(
@@ -10476,7 +10417,9 @@ mod tests {
         assert!(t_idx.paragraphs[0].final_text.contains("手表2不受影响"));
 
         // Chapter-numbered equations: #(1-2) -> #(1-1), 公式（2-2） -> 公式（2-1）
-        let (e_out, e_rep) = sync_equations_auto(&t_out, &default_opts(false)).unwrap();
+        let (e_out, e_rep) =
+            sync_equations_auto_with_opts(&t_out, &default_opts(false), &XrefOptions::default())
+                .unwrap();
         verify_well_formed_xml(&e_out).unwrap();
         assert_eq!(e_rep.numbering_mode, "chapter");
         assert_eq!(e_rep.eq_arr_updated, 1);
@@ -11262,7 +11205,13 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(fig_doc).unwrap();
-        let blocks = detect_figure_blocks(fig_doc, &idx, FigureScope::Main).unwrap();
+        let blocks = detect_figure_blocks_with_opts(
+            fig_doc,
+            &idx,
+            FigureScope::Main,
+            &XrefOptions::default(),
+        )
+        .unwrap();
         let labels: Vec<&str> = blocks.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -11346,11 +11295,16 @@ mod tests {
         assert!(after_eq.contains("Eq. (2\u{2011}2)"));
 
         // Linking xrefs on U+2011 labels must not panic on UTF-8 boundaries.
-        let (linked_fig, lf_rep) = link_figure_xrefs(&after_eq, FigureScope::Main).unwrap();
+        let (linked_fig, lf_rep) =
+            link_figure_xrefs_with_opts(&after_eq, FigureScope::Main, &XrefOptions::default())
+                .unwrap();
         assert_eq!(lf_rep.captions_linked, 2);
-        let (linked_tbl, lt_rep) = link_table_xrefs(&linked_fig, TableScope::Main).unwrap();
+        let (linked_tbl, lt_rep) =
+            link_table_xrefs_with_opts(&linked_fig, TableScope::Main, &XrefOptions::default())
+                .unwrap();
         assert_eq!(lt_rep.captions_linked, 2);
-        let (linked_eq, le_rep) = link_equation_xrefs(&linked_tbl).unwrap();
+        let (linked_eq, le_rep) =
+            link_equation_xrefs_with_opts(&linked_tbl, &XrefOptions::default()).unwrap();
         assert_eq!(le_rep.equations_linked, 2);
         verify_well_formed_xml(&linked_eq).unwrap();
     }
@@ -11410,10 +11364,12 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
 
-        let (linked_fig, fig_rep) = link_figure_xrefs(doc, FigureScope::Main).unwrap();
+        let (linked_fig, fig_rep) =
+            link_figure_xrefs_with_opts(doc, FigureScope::Main, &XrefOptions::default()).unwrap();
         assert_eq!(fig_rep.captions_linked, 1);
         assert_eq!(fig_rep.prose_refs_linked, 1);
-        let (linked_all, eq_rep) = link_equation_xrefs(&linked_fig).unwrap();
+        let (linked_all, eq_rep) =
+            link_equation_xrefs_with_opts(&linked_fig, &XrefOptions::default()).unwrap();
         assert_eq!(eq_rep.equations_linked, 1);
         assert_eq!(eq_rep.prose_refs_linked, 1);
 
@@ -11603,7 +11559,8 @@ mod tests {
         );
 
         let idx = DocumentIndex::parse(doc).unwrap();
-        let eq_blocks = detect_equation_blocks(doc, &idx).unwrap();
+        let eq_blocks =
+            detect_equation_blocks_with_opts(doc, &idx, &XrefOptions::default()).unwrap();
         assert_eq!(eq_blocks.len(), 2);
         assert_eq!(eq_blocks[0].bookmark_name.as_deref(), Some("_RefEq1"));
         assert_eq!(eq_blocks[1].bookmark_name.as_deref(), Some("_RefEq2"));
