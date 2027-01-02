@@ -401,20 +401,20 @@ impl InsertParaArgs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, or Markdown (--from-md)
+    /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, Markdown (--from-md), or a .dotx template populated with Markdown (--from-dotx + --from-md)
     New {
         /// Output path for the newly created `.docx` file
         file: PathBuf,
         /// Built-in OOXML template preset (`blank`, `academic-en`, `academic-zh`, `nature`, `cover-letter`)
         #[arg(long, default_value = "blank")]
         preset: String,
-        /// Create `.docx` from an existing Word `.dotx` template file
+        /// Create `.docx` from an existing Word `.dotx` template file (can be combined with `--from-md`)
         #[arg(long)]
         from_dotx: Option<PathBuf>,
-        /// Convert a Markdown file (with headings, lists, tables, `$...$`/`$$...$$` math) into `.docx`
+        /// Convert a Markdown file (with headings, lists, tables, `$...$`/`$$...$$` math) into `.docx` (can be combined with `--from-dotx`)
         #[arg(long)]
         from_md: Option<PathBuf>,
-        /// Strip sample body paragraphs when creating from `--from-dotx` (keep styles, headers, footers, numbering)
+        /// Strip sample body paragraphs when creating from `--from-dotx` (keep styles, headers, footers, numbering; replaces template body cleanly when combined with `--from-md`)
         #[arg(long)]
         clear_body: bool,
         /// Document title written to `docProps/core.xml` (`dc:title`)

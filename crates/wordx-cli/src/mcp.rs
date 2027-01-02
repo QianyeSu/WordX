@@ -63,7 +63,7 @@ use crate::commands::build_lint_issues;
 use crate::commands::{
     CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
     StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
-    apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
+    apply_new_from_dotx_and_md, apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
     apply_template_inspect_with_predecoded, apply_textbox_replace, build_inspect_report_fast,
     build_inspect_report_from_cached, build_lint_issues_with_predecoded,
     build_outline_report_with_predecoded, build_read_page_with_scope,
@@ -3620,9 +3620,6 @@ fn dispatch_tool_with_opts(
             let from_dotx = opt_str(args, "from_dotx");
             let from_md = opt_str(args, "from_md");
             let inline_md = opt_str(args, "md");
-            if from_dotx.is_some() && (from_md.is_some() || inline_md.is_some()) {
-                return Err("cannot specify both 'from_dotx' and 'from_md'/'md'".to_string());
-            }
             if from_md.is_some() && inline_md.is_some() {
                 return Err("specify only one of 'from_md' or 'md'".to_string());
             }
@@ -3679,14 +3676,31 @@ fn dispatch_tool_with_opts(
             let creator = opt_str(args, "author").or(default_author);
             let rep = if let Some(dotx_raw) = from_dotx {
                 let dotx_path = sandbox.check_read_path(Path::new(dotx_raw))?;
-                apply_new_from_dotx(
-                    &dest,
-                    &dotx_path,
-                    opt_bool(args, "clear_body", false),
-                    opt_str(args, "title"),
-                    creator,
-                    force,
-                )?
+                if from_md.is_some() || inline_md.is_some() {
+                    let md_path = match from_md {
+                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                        None => None,
+                    };
+                    apply_new_from_dotx_and_md(
+                        &dest,
+                        &dotx_path,
+                        md_path.as_deref(),
+                        inline_md,
+                        opt_bool(args, "clear_body", false),
+                        opt_str(args, "title"),
+                        creator,
+                        force,
+                    )?
+                } else {
+                    apply_new_from_dotx(
+                        &dest,
+                        &dotx_path,
+                        opt_bool(args, "clear_body", false),
+                        opt_str(args, "title"),
+                        creator,
+                        force,
+                    )?
+                }
             } else if from_md.is_some() || inline_md.is_some() {
                 let md_path = match from_md {
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
@@ -9206,14 +9220,14 @@ fn build_tool_definitions() -> Vec<Value> {
     let mut defs = vec![
         tool_def(
             "wordx_new",
-            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter), a .dotx template (from_dotx), or Markdown (from_md/md).",
+            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter), a .dotx template (from_dotx), Markdown (from_md/md), or a .dotx template populated with Markdown (from_dotx + from_md/md).",
             json!({
                 "file": { "type": "string" },
                 "preset": { "type": "string", "enum": ["blank", "academic-en", "academic-zh", "nature", "cover-letter"] },
-                "from_dotx": { "type": "string", "description": "Path to a macro-free .dotx Word template" },
-                "from_md": { "type": "string", "description": "Path to a Markdown file (with optional YAML frontmatter) to populate into the new .docx" },
-                "md": { "type": "string", "description": "Inline Markdown content (with optional YAML frontmatter) to populate into the new .docx" },
-                "clear_body": { "type": "boolean", "description": "Replace template body content with a single empty paragraph while preserving sectPr/styles/headers" },
+                "from_dotx": { "type": "string", "description": "Path to a macro-free .dotx Word template (can be combined with from_md or md)" },
+                "from_md": { "type": "string", "description": "Path to a Markdown file (with optional YAML frontmatter) to populate into the new .docx (can be combined with from_dotx)" },
+                "md": { "type": "string", "description": "Inline Markdown content (with optional YAML frontmatter) to populate into the new .docx (can be combined with from_dotx)" },
+                "clear_body": { "type": "boolean", "description": "Strip template sample body paragraphs while preserving sectPr/styles/headers (when combined with from_md/md, replaces the template body cleanly without a trailing blank paragraph)" },
                 "title": { "type": "string" },
                 "author": { "type": "string" },
                 "paper": { "type": "string", "enum": ["a4", "letter"] },
@@ -25188,5 +25202,196 @@ mod tests {
             !bbt_err_resp.to_string().contains(&outside_dir_s),
             "BBT fallback denial leaked host path: {bbt_err_resp}"
         );
+    }
+
+    #[test]
+    fn mcp_wordx_new_dotx_with_markdown_and_dry_run() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_dotx_md");
+        let dir = _dir_guard.path().to_path_buf();
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_dotx_md_outside");
+        let outside_md = _outside_guard.path().join("outside.md");
+        std::fs::write(&outside_md, "# Blocked\n").unwrap();
+
+        let dotx_path = dir.join("template.dotx");
+        let md_path = dir.join("input.md");
+        let out_file_md = dir.join("from_file.docx");
+        let out_inline_md = dir.join("from_inline.docx");
+        let out_dry = dir.join("dry_run.docx");
+
+        let base_bytes = wordx_pkg::build_scaffold_bytes(&wordx_pkg::NewDocOptions {
+            preset: wordx_pkg::NewDocPreset::Blank,
+            paper: wordx_pkg::PaperPreset::Letter,
+            title: Some("Template Title".to_string()),
+            author: Some("Template Author".to_string()),
+            force: true,
+        })
+        .unwrap();
+        let mut tpkg = DocxPackage::from_bytes(base_bytes).unwrap();
+        let ct = tpkg
+            .read_part_string("[Content_Types].xml")
+            .unwrap()
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            );
+        tpkg.set_part_string("[Content_Types].xml", &ct);
+        let doc = tpkg.read_part_string("word/document.xml").unwrap().replace(
+            "<w:sectPr",
+            "<w:p><w:r><w:t>Cover Block</w:t></w:r></w:p><w:sectPr",
+        );
+        tpkg.set_part_string("word/document.xml", &doc);
+        tpkg.save_atomic(&dotx_path, wordx_pkg::SaveOptions::default())
+            .unwrap();
+
+        std::fs::write(
+            &md_path,
+            "---\ntitle: YAML Title\nauthor: YAML Author\n---\n\n# Branded Heading\n\nBody copy.\n",
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let dotx_s = dotx_path.display().to_string();
+        let md_s = md_path.display().to_string();
+        let outside_md_s = outside_md.display().to_string();
+        let out_file_s = out_file_md.display().to_string();
+        let out_inline_s = out_inline_md.display().to_string();
+        let out_dry_s = out_dry.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_dry_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &md_s,
+                        "clear_body": true,
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_dry_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &outside_md_s,
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_file_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &md_s,
+                        "clear_body": true,
+                        "title": "MCP Override Title"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_inline_s,
+                        "from_dotx": &dotx_s,
+                        "md": "# Inline Section\n\nAppended after cover.\n",
+                        "clear_body": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_dry_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &md_s,
+                        "md": "# Conflict\n"
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+
+        let parse_payload = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // id 1: dry_run succeeds without writing output
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        let p0 = parse_payload(&resps[0]);
+        assert_eq!(p0["dry_run"], true);
+        assert_eq!(p0["preset"], "dotx");
+        assert!(!out_dry.exists());
+
+        // id 2: dry_run enforces sandbox read-path check on from_md
+        assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+
+        // id 3: from_dotx + from_md + clear_body succeeds with markdown report & metadata precedence
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let p2 = parse_payload(&resps[2]);
+        assert_eq!(p2["preset"], "dotx");
+        assert_eq!(p2["paper"], "letter");
+        assert!(
+            p2["markdown"]["base"]["paragraphs_inserted"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        let pkg3 = DocxPackage::open(&out_file_md).unwrap();
+        let doc3 = pkg3.read_part_string("word/document.xml").unwrap();
+        assert!(!doc3.contains("Cover Block"));
+        assert!(doc3.contains("Branded Heading"));
+        let core3 = pkg3.read_part_string("docProps/core.xml").unwrap();
+        assert!(core3.contains("<dc:title>MCP Override Title</dc:title>"));
+        assert!(core3.contains("<dc:creator>YAML Author</dc:creator>"));
+        assert!(build_validate_report(&out_file_md).unwrap().ok);
+
+        // id 4: from_dotx + inline md + clear_body=false preserves cover block
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        let p3 = parse_payload(&resps[3]);
+        assert!(
+            p3["markdown"]["base"]["paragraphs_inserted"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        let pkg4 = DocxPackage::open(&out_inline_md).unwrap();
+        let doc4 = pkg4.read_part_string("word/document.xml").unwrap();
+        assert!(doc4.find("Cover Block").unwrap() < doc4.find("Inline Section").unwrap());
+        assert!(build_validate_report(&out_inline_md).unwrap().ok);
+
+        // id 5: from_md + inline md remains mutually exclusive
+        assert_eq!(resps[4]["result"]["isError"], true, "{}", resps[4]);
     }
 }
