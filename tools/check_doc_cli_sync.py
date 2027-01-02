@@ -202,15 +202,26 @@ def parse_clap_help(help_text: str) -> HelpSpec:
     short_flags: dict[str, bool] = {}
 
     section = ""
+    seen_usage = False
+    seen_options = False
     for line in help_text.splitlines():
         stripped = line.strip()
-        if stripped in ("Commands:", "Options:", "Arguments:", "Usage:"):
+        if stripped.startswith("Usage:"):
+            section = "Usage"
+            seen_usage = True
+            continue
+        if stripped in ("Commands:", "Options:", "Arguments:"):
             section = stripped[:-1]
+            if section == "Options":
+                seen_options = True
             continue
         if not stripped:
             continue
         if not line.startswith(" "):
-            section = ""
+            if seen_usage and not seen_options and stripped.endswith(":"):
+                section = "Commands"
+            else:
+                section = ""
             continue
 
         if section == "Commands":
