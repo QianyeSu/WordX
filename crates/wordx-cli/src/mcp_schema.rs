@@ -3236,6 +3236,14 @@ fn normalize_schema_node(val: &mut Value) {
         }
     }
 
+    // Strip `null` from `enum` lists and remove `"default": null` emitted for `Option<T>` fields.
+    if let Some(Value::Array(variants)) = obj.get_mut("enum") {
+        variants.retain(|v| !v.is_null());
+    }
+    if obj.get("default").is_some_and(Value::is_null) {
+        obj.remove("default");
+    }
+
     // Simplify nullable `anyOf: [T, {"type": "null"}]` or `oneOf: [T, {"type": "null"}]`.
     for combiner in ["anyOf", "oneOf"] {
         let unwrapped = if let Some(Value::Array(items)) = obj.get(combiner)

@@ -24575,6 +24575,16 @@ mod tests {
             has_type || has_combiner,
             "{path}: schema missing valid type, oneOf, or anyOf: {schema}"
         );
+        if let Some(Value::Array(variants)) = obj.get("enum") {
+            assert!(
+                variants.iter().all(|v| !v.is_null()),
+                "{path}: enum must not contain null: {schema}"
+            );
+        }
+        assert!(
+            !obj.get("default").is_some_and(Value::is_null),
+            "{path}: optional property must not declare default: null: {schema}"
+        );
 
         let is_array = match obj.get("type") {
             Some(Value::String(s)) => s == "array",
@@ -24747,6 +24757,66 @@ mod tests {
         let meta_props = &find_tool("wordx_meta")["inputSchema"]["properties"];
         assert_eq!(meta_props["overwrite"]["type"], "boolean");
         assert_eq!(meta_props["overwrite_styles"]["type"], "boolean");
+        let meta_actions = meta_props["action"]["enum"]
+            .as_array()
+            .expect("wordx_meta.action.enum");
+        for expected in [
+            "get",
+            "set",
+            "style_import",
+            "protect_get",
+            "protect_set",
+            "protect_clear",
+            "restore_backup",
+        ] {
+            assert!(
+                meta_actions.iter().any(|v| v.as_str() == Some(expected)),
+                "wordx_meta.action missing '{expected}'"
+            );
+        }
+        assert_eq!(
+            meta_props["mode"]["enum"],
+            json!(["read-only", "comments", "tracked-changes", "forms"])
+        );
+        for field in ["password", "current_password", "formatting", "force"] {
+            assert!(
+                meta_props.get(field).is_some(),
+                "wordx_meta missing '{field}'"
+            );
+        }
+
+        // 5. Newly merged main MCP actions & options (list_documents, dotx/md, resource_dir, track).
+        let inspect_props = &find_tool("wordx_inspect")["inputSchema"]["properties"];
+        assert_eq!(
+            inspect_props["action"]["enum"],
+            json!(["inspect", "list_documents"])
+        );
+        assert_eq!(inspect_props["limit"]["minimum"], json!(1));
+        assert_eq!(inspect_props["limit"]["maximum"], json!(1000));
+        assert_eq!(inspect_props["recursive"]["type"], "boolean");
+        assert_eq!(inspect_props["directory"]["type"], "string");
+
+        let new_props = &find_tool("wordx_new")["inputSchema"]["properties"];
+        for field in [
+            "from_dotx",
+            "from_md",
+            "md",
+            "clear_body",
+            "resource_dir",
+            "preset",
+            "paper",
+        ] {
+            assert!(
+                new_props.get(field).is_some(),
+                "wordx_new missing '{field}'"
+            );
+        }
+
+        let insert_props = &find_tool("wordx_edit_insert_paragraph")["inputSchema"]["properties"];
+        assert_eq!(insert_props["resource_dir"]["type"], "string");
+        assert_eq!(insert_props["track"]["type"], "boolean");
+        assert_eq!(fmt["inputSchema"]["properties"]["track"]["type"], "boolean");
+        assert_eq!(fmt["inputSchema"]["properties"]["author"]["type"], "string");
 
         let tbl_props = &find_tool("wordx_table_edit")["inputSchema"]["properties"];
         for m_field in [
