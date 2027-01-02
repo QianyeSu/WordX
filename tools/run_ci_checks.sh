@@ -9,20 +9,21 @@ ORIG_ARGS=("$@")
 
 usage() {
   cat <<'EOF'
-Usage: ./tools/run_ci_checks.sh [MODE...] [--base-ref <ref>] [--cpd-summary <path>] [--locked] [--offline]
+Usage: ./tools/run_ci_checks.sh [MODE...] [--base-ref <ref>] [--cpd-summary <path>] [--locked] [--offline] [--full-feature-matrix]
 
 Modes (default: --all):
-  --all              Run --rust-quality, --test, and --guardrails
-  --rust-quality     Run rustfmt, warning-free rustdoc, and Tier 1 & Tier 2 Clippy (full matrix)
-  --cross-os-clippy  Run cross-OS Tier 1 & Tier 2 Clippy checks
-  --test             Run workspace tests with --profile fast-test and -D warnings
-  --guardrails       Run JS/shell/Python syntax, manifest/asset/SVG checks, guardrails self-test, static/PR-diff checks, and Rust CPD
+  --all                  Run --rust-quality, --test, and --guardrails
+  --rust-quality         Run rustfmt, warning-free rustdoc, and tier-grouped Tier 1 & Tier 2 Clippy
+  --cross-os-clippy      Run cross-OS tier-grouped Tier 1 & Tier 2 Clippy checks
+  --test                 Run workspace tests with --profile fast-test and -D warnings
+  --guardrails           Run JS/shell/Python syntax, manifest/asset/SVG checks, guardrails self-test, static/PR-diff checks, and Rust CPD
 
 Options:
   --base-ref <ref>       Optional git base ref (e.g. origin/main) for PR-diff guardrail checks
   --cpd-summary <path>   Optional Markdown summary output file for Rust CPD (defaults to GITHUB_STEP_SUMMARY if set)
-  --locked               Pass --locked to Cargo doc, clippy, and test commands
-  --offline              Pass --offline to Cargo doc, clippy, and test commands
+  --locked               Pass --locked to Cargo metadata, doc, clippy, and test commands
+  --offline              Pass --offline to Cargo metadata, doc, clippy, and test commands
+  --full-feature-matrix  Force --all-features and --no-default-features Clippy passes even when zero workspace features exist
   -h, --help             Show this help message
 EOF
 }
@@ -37,6 +38,7 @@ BASE_REF=""
 CPD_SUMMARY=""
 CARGO_LOCKED=0
 CARGO_OFFLINE=0
+FULL_FEATURE_MATRIX=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -103,6 +105,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --offline)
       CARGO_OFFLINE=1
+      shift
+      ;;
+    --full-feature-matrix)
+      FULL_FEATURE_MATRIX=1
       shift
       ;;
     -h|--help)
@@ -188,6 +194,44 @@ resolve_node() {
   fi
 }
 
+count_workspace_features() {
+  cargo metadata ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --no-deps --format-version 1 \
+    | "${PYTHON_CMD[@]}" -B -c '
+import json
+import sys
+
+metadata = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+member_ids = set(metadata.get("workspace_members", []))
+feature_count = sum(
+    len(pkg.get("features") or {})
+    for pkg in metadata.get("packages", [])
+    if pkg.get("id") in member_ids
+)
+print(feature_count)
+'
+}
+
+resolve_feature_matrix_mode() {
+  if [[ "${FULL_FEATURE_MATRIX}" -eq 1 ]]; then
+    RUN_FEATURE_MATRIX=1
+    echo "==> Feature-matrix Clippy passes enabled (--full-feature-matrix); running tier-grouped feature matrix"
+    return
+  fi
+
+  export PYTHONDONTWRITEBYTECODE=1
+  resolve_python
+
+  local feature_count
+  feature_count="$(count_workspace_features)"
+  if [[ "${feature_count}" -gt 0 ]]; then
+    RUN_FEATURE_MATRIX=1
+    echo "==> Detected ${feature_count} workspace Cargo feature(s); running tier-grouped feature-matrix Clippy passes"
+  else
+    RUN_FEATURE_MATRIX=0
+    echo "==> Zero workspace Cargo features detected; skipping redundant --all-features and --no-default-features Clippy passes"
+  fi
+}
+
 run_rust_quality() {
   echo "==> Checking formatting (cargo fmt)"
   cargo fmt --all -- --check
@@ -195,21 +239,35 @@ run_rust_quality() {
   echo "==> Checking rustdoc without warnings"
   RUSTDOCFLAGS="-D warnings" cargo doc ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-deps
 
-  echo "==> Running Clippy Tier 1 & Tier 2 (workspace & feature matrix)"
+  resolve_feature_matrix_mode
+
+  echo "==> Running Clippy Tier 1 (--workspace --all-targets)"
   cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+  if [[ "${RUN_FEATURE_MATRIX}" -eq 1 ]]; then
+    cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+    cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+  fi
+
+  echo "==> Running Clippy Tier 2 (--workspace --lib --bins)"
   cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  if [[ "${RUN_FEATURE_MATRIX}" -eq 1 ]]; then
+    cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+    cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  fi
 }
 
 run_cross_os_clippy() {
-  echo "==> Running Cross-OS Clippy Tier 1 & Tier 2"
+  resolve_feature_matrix_mode
+
+  echo "==> Running Cross-OS Clippy Tier 1 (--workspace --all-targets)"
   cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+
+  echo "==> Running Cross-OS Clippy Tier 2 (--workspace --lib --bins)"
   cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-  cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  if [[ "${RUN_FEATURE_MATRIX}" -eq 1 ]]; then
+    cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+    cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+  fi
 }
 
 run_tests() {
