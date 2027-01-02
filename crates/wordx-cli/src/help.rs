@@ -109,6 +109,10 @@ pub(crate) fn render_grouped_root_help(cmd: &Command) -> String {
         out,
         "      --ignore-config  Ignore user config.toml and use built-in defaults"
     );
+    let _ = writeln!(
+        out,
+        "      --json           Emit machine-readable JSON output"
+    );
     let _ = writeln!(out, "  -h, --help           Print help");
     let _ = writeln!(out, "  -V, --version        Print version");
     if let Some(after_help) = cmd.get_after_help() {
@@ -140,7 +144,7 @@ where
     let mut iter = args.into_iter().filter(|arg| {
         !matches!(
             arg.as_ref().to_str(),
-            Some("--diff" | "--no-backup" | "--ignore-config")
+            Some("--diff" | "--no-backup" | "--ignore-config" | "--json")
         )
     });
     match iter.next() {
@@ -181,6 +185,9 @@ mod tests {
         assert!(requests_root_help(["--no-backup", "-h"]));
         assert!(requests_root_help(["--ignore-config", "help"]));
         assert!(requests_root_help(["--ignore-config"]));
+        assert!(requests_root_help(["--json", "--help"]));
+        assert!(requests_root_help(["--json", "help"]));
+        assert!(requests_root_help(["--json"]));
 
         assert!(!requests_root_help(["read", "paper.docx"]));
         assert!(!requests_root_help(["sync", "--help"]));

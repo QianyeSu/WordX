@@ -1065,8 +1065,10 @@ pub fn cmd_table_set_cell(
     track: bool,
     author: &str,
     commit: CommitOptions,
+    json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
@@ -1086,11 +1088,14 @@ pub fn cmd_table_set_cell(
         preserve_heading_props: false,
     };
 
-    let (updated, _) = table_set_cell(&doc_xml, &idx, table_idx, row_idx, col_idx, text, &opts)
+    let (updated, rep) = table_set_cell(&doc_xml, &idx, table_idx, row_idx, col_idx, text, &opts)
         .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
-    if let Some(sr) = commit_package(&mut pkg, input, dest, track, commit)? {
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    if json_out {
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
+    } else if let Some(sr) = save_rep {
         println!(
             "[OK] Updated table {table_idx} cell ({row_idx}, {col_idx}) -> {}",
             sr.destination.display()
@@ -1112,11 +1117,13 @@ pub fn cmd_table_append_row(
     track: bool,
     author: &str,
     commit: CommitOptions,
+    json_out: bool,
 ) -> Result<(), String> {
     if delimiter.is_empty() {
         return Err("table cell delimiter must not be empty".to_string());
     }
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let cells: Vec<String> = cells_raw.split(delimiter).map(|s| s.to_string()).collect();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let doc_xml = pkg
@@ -1137,11 +1144,14 @@ pub fn cmd_table_append_row(
         preserve_heading_props: false,
     };
 
-    let (updated, _) =
+    let (updated, rep) =
         table_append_row(&doc_xml, &idx, table_idx, &cells, &opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
-    if let Some(sr) = commit_package(&mut pkg, input, dest, track, commit)? {
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    if json_out {
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
+    } else if let Some(sr) = save_rep {
         println!(
             "[OK] Appended row ({} cells) to table {table_idx} -> {}",
             cells.len(),
@@ -1156,6 +1166,7 @@ pub fn cmd_table_append_row(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_table_checkbox(
     input: &Path,
     output: Option<&Path>,
@@ -1164,8 +1175,10 @@ pub fn cmd_table_checkbox(
     track: bool,
     author: &str,
     commit: CommitOptions,
+    json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
@@ -1185,7 +1198,10 @@ pub fn cmd_table_checkbox(
         toggle_checkbox(&doc_xml, &idx, label, checked, &opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
-    if let Some(sr) = commit_package(&mut pkg, input, dest, track, commit)? {
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    if json_out {
+        emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
+    } else if let Some(sr) = save_rep {
         println!(
             "[OK] Set checkbox '{label}' checked={checked} in p{} ({} change) -> {}",
             rep.para_idx,
@@ -1361,15 +1377,34 @@ pub fn cmd_review_accept_all_with_part(
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct CommentStripCliReport {
+    pub stripped_markers: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
 pub fn cmd_comments_strip(
     input: &Path,
     output: Option<&Path>,
     commit: CommitOptions,
+    json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let stripped = strip_comments_from_package(&mut pkg)?;
-    if let Some(sr) = commit_package(&mut pkg, input, dest, false, commit)? {
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    if json_out {
+        let out_rep = CommentStripCliReport {
+            stripped_markers: stripped,
+            dry_run: save_rep.is_none(),
+            destination: save_rep
+                .as_ref()
+                .map(|sr| sr.destination.display().to_string()),
+        };
+        emit_write_json(&out_rep, dest, dry_run, save_rep.as_ref())?;
+    } else if let Some(sr) = save_rep {
         println!(
             "[OK] Stripped {stripped} comment marker(s) and cleaned comment parts -> {}",
             sr.destination.display()

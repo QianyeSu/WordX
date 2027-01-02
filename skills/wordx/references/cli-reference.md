@@ -16,7 +16,7 @@ Detailed CLI flags, locators, and formatting options moved out of `SKILL.md` for
 - `wordx link list paper.docx --json`
 - `wordx xref list paper.docx --json`
 - `wordx format sections|styles|fonts paper.docx --json`
-- `wordx list ls paper.docx --json`
+- `wordx list list|ls paper.docx --json`
 - `wordx sanitize paper.docx --inspect-only --json`
 
 ## Editing, Comments, Reviews & Batching
@@ -54,7 +54,7 @@ Detailed CLI flags, locators, and formatting options moved out of `SKILL.md` for
 - **Tables & Lists**:
   - `wordx table set-cell | append-row | insert-row | delete-row [--track] | convert-to-text | merge | split | widths | props [--rows 1-6] [--cols 0,2-4] [--fit-text false] [--track --author ...] | style --preset three-line [--track --author ...] | sync | reorder | link | checkbox`
   - Supports tracked `<w:trPr>` row revisions and `<w:tblPrChange>`/`<w:trPrChange>`/`<w:tcPrChange>`/`<w:pPrChange>` table property revisions, reading-order unwrap, logical `grid_col` coordinates `[rXcY..cZ span=S]` + `[vMerge=...]` in `table read` matching `table set-cell --col`, and `<w14:checkbox>` SDTs.
-  - `wordx list ls | add`
+  - `wordx list list|ls | add`; global `--json` is accepted on all subcommands including `read` and `table read` (and emits structured JSON errors on stderr).
 - **Typography, Styles & Page Layout**:
   - `wordx format text [--caps true|false|clear] [--clear-char-spacing] [--sync-numbering] [--replace-font "FROM=TO"] [--track --author ...]`
   - `wordx format para [--first-line ... | --hanging ...] [--space-before 0pt] [--space-after 6pt] [--outline-level 0..9|body|clear] [--track --author ...]` (`--first-line` conflicts with `--hanging`; `--include-tables` applies to `--all`, while `--para`/`--range` already target table paragraphs)
