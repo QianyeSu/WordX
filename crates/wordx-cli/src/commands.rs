@@ -27,19 +27,20 @@ use wordx_pkg::{
 use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, BookmarkIssue,
     BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, FilteredStatsReport, LintIssue,
-    LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
-    MergeReport, NoteKind, ParaSelector, PartValidationScan, ReviewError, RichMode, ScopeQuery,
-    SecurityAuditReport, StatsFilterOptions, StatsOptions, StatsView, TemplateFillOptions,
-    TemplateFillReport, TemplateInspectReport, TemplateValue, TextboxReplaceReport,
-    TextboxSelector, append_markdown_to_pkg_ext, audit_media_references_from_scans,
-    audit_package_security_from_scans, compute_document_stats, compute_document_stats_filtered,
-    extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids_from_scans,
-    find_non_hyperlink_rel_error, infer_heading_level_from_name,
-    inspect_templates_in_parts_with_opts, lint_submission_package_parts,
-    lint_word_windows_refusal_from_scans, list_notes, list_textboxes, merge_packages,
-    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, resolve_paragraph, resolve_rel_target, resolve_section_para_range,
-    source_part_for_rels, sync_app_xml_stats, validate_hyperlinks, validate_hyperlinks_from_scan,
+    LintProfile, LintSeverity, MarkdownImageLimits, MergeBreakKind, MergeOptions, MergePackageRead,
+    MergePackageWrite, MergeReport, NoteKind, ParaSelector, PartValidationScan, ReviewError,
+    RichMode, ScopeQuery, SecurityAuditReport, StatsFilterOptions, StatsOptions, StatsView,
+    TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateValue,
+    TextboxReplaceReport, TextboxSelector, append_markdown_to_pkg_ext_with_image_resolver,
+    audit_media_references_from_scans, audit_package_security_from_scans, compute_document_stats,
+    compute_document_stats_filtered, extract_inline_outline_lvl, fill_templates_in_parts,
+    find_duplicate_docpr_ids_from_scans, find_non_hyperlink_rel_error,
+    infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
+    lint_submission_package_parts, lint_word_windows_refusal_from_scans, list_notes,
+    list_textboxes, merge_packages, parse_comments, parse_comments_full,
+    parse_styles_heading_levels, read_textbox, replace_textbox_text, resolve_paragraph,
+    resolve_rel_target, resolve_section_para_range, source_part_for_rels, sync_app_xml_stats,
+    validate_hyperlinks, validate_hyperlinks_from_scan,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ParagraphSpan, decode_attr_lossy, ensure_track_revisions,
@@ -6621,6 +6622,7 @@ fn read_markdown_source(md_path: Option<&Path>, md_inline: Option<&str>) -> Resu
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_new_from_dotx_and_md(
     dest: &Path,
@@ -6632,6 +6634,24 @@ pub fn apply_new_from_dotx_and_md(
     author: Option<&str>,
     force: bool,
 ) -> Result<NewCliReport, String> {
+    apply_new_from_dotx_and_md_with_opts(
+        dest, dotx_path, md_path, md_inline, None, clear_body, title, author, force, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_new_from_dotx_and_md_with_opts(
+    dest: &Path,
+    dotx_path: &Path,
+    md_path: Option<&Path>,
+    md_inline: Option<&str>,
+    resource_dir: Option<&Path>,
+    clear_body: bool,
+    title: Option<&str>,
+    author: Option<&str>,
+    force: bool,
+    sandbox: Option<&crate::mcp::McpSandbox>,
+) -> Result<NewCliReport, String> {
     if dest.exists() && !force {
         return Err(format!(
             "destination '{}' already exists (pass --force to overwrite)",
@@ -6642,9 +6662,11 @@ pub fn apply_new_from_dotx_and_md(
     let mut prepared =
         prepare_package_from_dotx(dotx_path, clear_body).map_err(|e| e.to_string())?;
 
+    let base_dir = crate::edit_cmds::markdown_image_base_dir(md_path, resource_dir);
+    let limits = MarkdownImageLimits::default();
     let md_rep = {
         let mut store = PkgStore(&mut prepared.package);
-        append_markdown_to_pkg_ext(
+        append_markdown_to_pkg_ext_with_image_resolver(
             &mut store,
             &md_content,
             &AppendMarkdownExtOptions {
@@ -6656,6 +6678,15 @@ pub fn apply_new_from_dotx_and_md(
                 },
                 no_trailing_empty_para: clear_body,
                 apply_frontmatter_to_core: true,
+            },
+            limits,
+            |url| {
+                crate::edit_cmds::resolve_local_markdown_image(
+                    url,
+                    &base_dir,
+                    limits.max_image_bytes,
+                    sandbox,
+                )
             },
         )
         .map_err(|e| e.to_string())?
@@ -6694,6 +6725,7 @@ pub fn apply_new_from_dotx_and_md(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_new_from_md(
     dest: &Path,
@@ -6704,6 +6736,24 @@ pub fn apply_new_from_md(
     title: Option<&str>,
     author: Option<&str>,
     force: bool,
+) -> Result<NewCliReport, String> {
+    apply_new_from_md_with_opts(
+        dest, md_path, md_inline, None, preset_raw, paper_raw, title, author, force, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_new_from_md_with_opts(
+    dest: &Path,
+    md_path: Option<&Path>,
+    md_inline: Option<&str>,
+    resource_dir: Option<&Path>,
+    preset_raw: &str,
+    paper_raw: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    force: bool,
+    sandbox: Option<&crate::mcp::McpSandbox>,
 ) -> Result<NewCliReport, String> {
     if dest.exists() && !force {
         return Err(format!(
@@ -6733,9 +6783,11 @@ pub fn apply_new_from_md(
     .map_err(|e| e.to_string())?;
 
     let mut pkg = DocxPackage::from_bytes(scaffold_bytes).map_err(|e| e.to_string())?;
+    let base_dir = crate::edit_cmds::markdown_image_base_dir(md_path, resource_dir);
+    let limits = MarkdownImageLimits::default();
     let md_rep = {
         let mut store = PkgStore(&mut pkg);
-        append_markdown_to_pkg_ext(
+        append_markdown_to_pkg_ext_with_image_resolver(
             &mut store,
             &md_content,
             &AppendMarkdownExtOptions {
@@ -6747,6 +6799,15 @@ pub fn apply_new_from_md(
                 },
                 no_trailing_empty_para: true,
                 apply_frontmatter_to_core: true,
+            },
+            limits,
+            |url| {
+                crate::edit_cmds::resolve_local_markdown_image(
+                    url,
+                    &base_dir,
+                    limits.max_image_bytes,
+                    sandbox,
+                )
             },
         )
         .map_err(|e| e.to_string())?
@@ -6781,6 +6842,7 @@ pub fn cmd_new_full(
     preset_raw: &str,
     from_dotx: Option<&Path>,
     from_md: Option<&Path>,
+    resource_dir: Option<&Path>,
     clear_body: bool,
     paper_raw: &str,
     title: Option<&str>,
@@ -6789,28 +6851,32 @@ pub fn cmd_new_full(
     json_out: bool,
 ) -> Result<(), String> {
     let rep = match (from_dotx, from_md) {
-        (Some(dotx_path), Some(md_path)) => apply_new_from_dotx_and_md(
+        (Some(dotx_path), Some(md_path)) => apply_new_from_dotx_and_md_with_opts(
             file,
             dotx_path,
             Some(md_path),
             None,
+            resource_dir,
             clear_body,
             title,
             author,
             force,
+            None,
         )?,
         (Some(dotx_path), None) => {
             apply_new_from_dotx(file, dotx_path, clear_body, title, author, force)?
         }
-        (None, Some(md_path)) => apply_new_from_md(
+        (None, Some(md_path)) => apply_new_from_md_with_opts(
             file,
             Some(md_path),
             None,
+            resource_dir,
             preset_raw,
             paper_raw,
             title,
             author,
             force,
+            None,
         )?,
         (None, None) => apply_new(file, preset_raw, paper_raw, title, author, force)?,
     };
@@ -12876,6 +12942,7 @@ mod lint_scan_tests {
             "blank",
             Some(&dotx_path),
             Some(&md_path),
+            None,
             true,
             "a4",
             None,
