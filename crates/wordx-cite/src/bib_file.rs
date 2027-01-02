@@ -2158,18 +2158,6 @@ pub fn entry_to_bibtex(entry: &BibEntry) -> String {
     out
 }
 
-/// Serializes a slice of [`BibEntry`] records into a BibLaTeX/BibTeX `.bib` document.
-pub fn export_bibtex(entries: &[BibEntry]) -> String {
-    let mut out = String::new();
-    for (idx, e) in entries.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&entry_to_bibtex(e));
-    }
-    out
-}
-
 fn ris_type_to_csl(ty: &str) -> &'static str {
     match ty.trim() {
         "JOUR" => "article-journal",
@@ -2741,7 +2729,11 @@ ER  -
         assert_eq!(s.csl_json["accessed"]["date-parts"], json!([[2026, 3, 1]]));
 
         // Round-trip export and re-parse
-        let exported = export_bibtex(&entries);
+        let exported = entries
+            .iter()
+            .map(entry_to_bibtex)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(exported.contains("@thesis{Chen2024Thesis,"));
         assert!(exported.contains("@report{Who2023Report,"));
         assert!(exported.contains("@dataset{Data2025,"));

@@ -1,9 +1,9 @@
 use serde_json::json;
 use wordx_cite::detect::extract_zotero_json_slice;
 use wordx_cite::{
-    BibEntry, CitationKind, SuperscriptIssueKind, ZoteroLiveBuilder, audit_citations_in_parts,
-    detect_citations, extract_zotero_metadata, scan_superscript_findings_in_part,
-    validate_citations,
+    BibEntry, CitationAuditOptions, CitationKind, SuperscriptIssueKind, ZoteroLiveBuilder,
+    audit_citations_in_parts_with_options, detect_citations, extract_zotero_metadata,
+    scan_superscript_findings_in_part, validate_citations,
 };
 use wordx_span::DocumentIndex;
 
@@ -209,7 +209,7 @@ fn audit_preserves_footnote_plain_numeric_location_and_detects_move_sdt_hazards(
         r#"</w:footnotes>"#,
     );
 
-    let rep = audit_citations_in_parts(
+    let rep = audit_citations_in_parts_with_options(
         &[
             ("word/document.xml", &doc),
             ("word/footnotes.xml", footnotes),
@@ -217,6 +217,7 @@ fn audit_preserves_footnote_plain_numeric_location_and_detects_move_sdt_hazards(
         None,
         None,
         None,
+        CitationAuditOptions::default(),
     )
     .unwrap();
 

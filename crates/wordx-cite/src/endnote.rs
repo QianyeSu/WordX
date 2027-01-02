@@ -49,7 +49,7 @@ pub struct EndNoteFieldData {
     pub cites: Vec<EndNoteCiteEntry>,
 }
 
-/// Single EndNote field converted into a temporary marker by `unformat_endnote_citations`.
+/// Single EndNote field converted into a temporary marker by `unformat_endnote_citations_in_parts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnformatEndNoteItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,7 +60,7 @@ pub struct UnformatEndNoteItem {
     pub cite_count: usize,
 }
 
-/// Summary returned by `unformat_endnote_citations` / `unformat_endnote_citations_in_parts`.
+/// Summary returned by `unformat_endnote_citations_in_parts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnformatEndNoteReport {
     pub fields_scanned: usize,
@@ -636,11 +636,6 @@ pub(crate) fn synthesize_endnote_display_text(parsed: &EndNoteFieldData) -> Opti
     }
 }
 
-/// Parses an EndNote `ADDIN EN.CITE <EndNote>...</EndNote>` field instruction string.
-pub fn parse_endnote_en_cite_xml(instr_text: &str) -> Result<EndNoteFieldData, CiteError> {
-    parse_endnote_en_cite_field(instr_text, None)
-}
-
 /// Parses an EndNote `ADDIN EN.CITE` field using inline `<w:instrText>` XML or
 /// Base64-encoded `<w:fldData>` payload fallback (UTF-8 or UTF-16LE/BE).
 pub fn parse_endnote_en_cite_field(
@@ -871,16 +866,6 @@ pub fn parse_endnote_en_cite_field(
     }
 
     Ok(EndNoteFieldData { cites })
-}
-
-/// Converts EndNote `ADDIN EN.CITE` fields inside a single OOXML part into `{Author, Year #RecNum}`
-/// plain temporary citation runs (preserving field run styling). Also removes `ADDIN EN.REFLIST` fields.
-pub fn unformat_endnote_citations(
-    doc_xml: &str,
-    index: &DocumentIndex,
-) -> Result<(String, UnformatEndNoteReport), CiteError> {
-    let (updated, report) = unformat_endnote_part_inner(None, doc_xml, index)?;
-    Ok((updated, report))
 }
 
 /// Converts EndNote `ADDIN EN.CITE` fields across multiple OOXML parts into `{Author, Year #RecNum}`
@@ -1435,7 +1420,7 @@ mod tests {
         );
 
         let idx = DocumentIndex::parse(&doc).unwrap();
-        let parsed = parse_endnote_en_cite_xml(&idx.fields[0].instr_text).unwrap();
+        let parsed = parse_endnote_en_cite_field(&idx.fields[0].instr_text, None).unwrap();
         assert_eq!(parsed.cites.len(), 2);
         assert_eq!(parsed.cites[0].rec_num.as_deref(), Some("41"));
         assert_eq!(parsed.cites[0].prefix.as_deref(), Some("see"));
@@ -1446,7 +1431,12 @@ mod tests {
             Some("{see\\Smith, 2020 #41@12-15, Fig. 2; Taylor, 2023 #72}")
         );
 
-        let (unformatted, rep) = unformat_endnote_citations(&doc, &idx).unwrap();
+        let (mut parts, rep) =
+            unformat_endnote_citations_in_parts(&[("word/document.xml", &doc)]).unwrap();
+        let unformatted = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.clone());
         assert_eq!(rep.fields_scanned, 2);
         assert_eq!(rep.fields_unformatted, 1);
         assert_eq!(rep.bib_fields_removed, 1);
@@ -1492,14 +1482,21 @@ mod tests {
         let idx = DocumentIndex::parse(&doc).unwrap();
         assert!(crate::validate::validate_citations(&doc, &idx).is_ok());
 
-        let exported =
-            crate::export::export_embedded_citations(&doc, crate::export::BibExportFormat::Bibtex)
-                .unwrap();
+        let exported = crate::export::export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            crate::export::BibExportFormat::Bibtex,
+        )
+        .unwrap();
         assert_eq!(exported.endnote_entries, 1);
         assert!(exported.content.contains("Adaptive Solver Study"));
         assert!(exported.content.contains("10.1000/adaptive.2024"));
 
-        let (unformatted, rep) = unformat_endnote_citations(&doc, &idx).unwrap();
+        let (mut parts, rep) =
+            unformat_endnote_citations_in_parts(&[("word/document.xml", &doc)]).unwrap();
+        let unformatted = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.clone());
         assert_eq!(rep.fields_unformatted, 1);
         assert!(unformatted.contains("{Smith, 2024 #41}"));
 

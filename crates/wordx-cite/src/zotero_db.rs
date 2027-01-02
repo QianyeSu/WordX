@@ -3826,12 +3826,22 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert_eq!(targeted.len(), 1);
         assert_eq!(targeted[0].key, "ITEM0042");
 
-        let rep_full =
-            crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&all), None)
-                .unwrap();
-        let rep_fast =
-            crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&targeted), None)
-                .unwrap();
+        let rep_full = crate::audit::audit_citations_in_parts_with_options(
+            &parts,
+            Some(custom_xml),
+            Some(&all),
+            None,
+            crate::audit::CitationAuditOptions::default(),
+        )
+        .unwrap();
+        let rep_fast = crate::audit::audit_citations_in_parts_with_options(
+            &parts,
+            Some(custom_xml),
+            Some(&targeted),
+            None,
+            crate::audit::CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert_eq!(rep_fast.missing_items, rep_full.missing_items);
         assert_eq!(rep_fast.stale_items, rep_full.stale_items);
         assert_eq!(

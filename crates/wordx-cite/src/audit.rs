@@ -182,7 +182,7 @@ pub struct PlaceholderPdfTitleWarning {
     pub reason: String,
 }
 
-/// Structured diagnostic finding emitted by `audit_citations_in_parts` for
+/// Structured diagnostic finding emitted by `audit_citations_in_parts_with_options` for
 /// language tag checks, modified-citation lock state detection,
 /// and in-text ↔ bibliography cross-checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,24 +242,6 @@ pub struct CiteAuditReport {
     pub findings: Vec<AuditFinding>,
     pub issue_count: usize,
     pub is_clean: bool,
-}
-
-impl CiteAuditReport {
-    /// Count of structural/integrity/metadata issues excluding `uncited_items`.
-    pub fn integrity_issue_count(&self) -> usize {
-        self.orphan_fld_chars.len()
-            + self.field_errors.len()
-            + self.duplicate_citation_ids.len()
-            + self.duplicate_bibliography_works.len()
-            + self.track_changes_hazards.len()
-            + self.preference_issues.len()
-            + self.missing_items.len()
-            + self.stale_items.len()
-            + self.naked_superscripts.len()
-            + self.cjk_unsplit_creators.len()
-            + self.placeholder_pdf_titles.len()
-            + self.findings.len()
-    }
 }
 
 /// Scans `parts` for live Zotero citation fields and returns deduplicated cited item keys
@@ -344,24 +326,8 @@ pub struct CitationAuditOptions {
 
 /// Audits citations across all document/note/header/footer XML parts, optional
 /// `docProps/custom.xml`, optional reference `library_entries` (for missing/stale checks),
-/// and optional `uncited_scope_entries` (collection or `.bib`/`.ris` entries for uncited checks).
-pub fn audit_citations_in_parts(
-    parts: &[(&str, &str)],
-    custom_xml: Option<&str>,
-    library_entries: Option<&[BibEntry]>,
-    uncited_scope_entries: Option<&[BibEntry]>,
-) -> Result<CiteAuditReport, CiteError> {
-    audit_citations_in_parts_with_options(
-        parts,
-        custom_xml,
-        library_entries,
-        uncited_scope_entries,
-        CitationAuditOptions::default(),
-    )
-}
-
-/// Same as [`audit_citations_in_parts`], with explicit [`CitationAuditOptions`]
-/// (such as `check_db_uri_drift`).
+/// optional `uncited_scope_entries` (collection or `.bib`/`.ris` entries for uncited checks),
+/// and explicit [`CitationAuditOptions`] (such as `check_db_uri_drift`).
 pub fn audit_citations_in_parts_with_options(
     parts: &[(&str, &str)],
     custom_xml: Option<&str>,
@@ -6496,11 +6462,12 @@ mod tests {
         );
 
         let lib = vec![e1];
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom),
             Some(&lib),
             Some(&lib),
+            CitationAuditOptions::default(),
         )
         .unwrap();
 
@@ -6549,7 +6516,7 @@ mod tests {
             );
 
         let lib = vec![lib_e1, uncited_e];
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[
                 ("word/document.xml", &doc),
                 ("word/footnotes.xml", &footnotes),
@@ -6557,6 +6524,7 @@ mod tests {
             Some(&custom_bad),
             Some(&lib),
             Some(&lib),
+            CitationAuditOptions::default(),
         )
         .unwrap();
 
@@ -6644,8 +6612,14 @@ mod tests {
         assert_eq!(leaks[0].para_idx, Some(4));
         assert_eq!(leaks[0].text, "this phrase leaked ");
 
-        let audit_rep =
-            audit_citations_in_parts(&[("word/document.xml", doc)], None, None, None).unwrap();
+        let audit_rep = audit_citations_in_parts_with_options(
+            &[("word/document.xml", doc)],
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert_eq!(audit_rep.naked_superscripts.len(), 3);
         assert!(!audit_rep.is_clean);
     }
@@ -6710,11 +6684,12 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
 
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom_bib),
             None,
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(!rep.is_clean);
@@ -6787,11 +6762,12 @@ mod tests {
             );
 
         let library = vec![dirty_cited, dirty_lib, clean_pdf_prose];
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom_bib),
             Some(&library),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
 
@@ -6799,7 +6775,6 @@ mod tests {
         assert_eq!(rep.cjk_unsplit_creators.len(), 2);
         assert_eq!(rep.placeholder_pdf_titles.len(), 2);
         assert_eq!(rep.issue_count, 4);
-        assert_eq!(rep.integrity_issue_count(), 4);
 
         let cited_cjk = rep
             .cjk_unsplit_creators
@@ -6873,9 +6848,14 @@ mod tests {
             wordx_span::escape_xml_text(&pref_inner)
         );
 
-        let rep =
-            audit_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom), None, None)
-                .unwrap();
+        let rep = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert!(!rep.is_clean);
 
         let missing_lang: Vec<&AuditFinding> = rep
@@ -6943,9 +6923,14 @@ mod tests {
         ));
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_lock").unwrap();
 
-        let rep =
-            audit_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom), None, None)
-                .unwrap();
+        let rep = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert!(!rep.is_clean);
         assert_eq!(rep.modified_lock_count, 3);
         let lock_codes: Vec<&AuditFinding> = rep
@@ -6988,11 +6973,12 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
 
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom_bib),
             None,
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
 
@@ -7032,9 +7018,14 @@ mod tests {
             r#"<w:p><w:r><w:t>[3] Zhou Q. (2017). Orphan Entry.</w:t></w:r></w:p>"#,
             r#"</w:body>"#
         ));
-        let rep_plain =
-            audit_citations_in_parts(&[("word/document.xml", &doc_plain)], None, None, None)
-                .unwrap();
+        let rep_plain = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc_plain)],
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert!(
             rep_plain
                 .findings
@@ -7137,11 +7128,12 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
 
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom_bib),
             Some(&entries),
             Some(&entries),
+            CitationAuditOptions::default(),
         )
         .unwrap();
 
@@ -7235,11 +7227,12 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
 
-        let audit_rep = audit_citations_in_parts(
+        let audit_rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &synced_doc)],
             Some(&custom_bib),
             Some(&entries),
             Some(&entries),
+            CitationAuditOptions::default(),
         )
         .unwrap();
 
@@ -7285,8 +7278,14 @@ mod tests {
             ),
             prose = prose_ranges
         ));
-        let rep =
-            audit_citations_in_parts(&[("word/document.xml", &doc)], None, None, None).unwrap();
+        let rep = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert!(
             !rep.findings
                 .iter()
@@ -7343,11 +7342,12 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
 
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom_bib),
             Some(&[e1, e2]),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -7397,11 +7397,12 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
 
-        let rep_z = audit_citations_in_parts(
+        let rep_z = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc_zotero)],
             Some(&custom_bib),
             Some(&[e1]),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -7426,9 +7427,14 @@ mod tests {
             r#"<w:p><w:r><w:t>致谢：感谢合成基金项目支持。</w:t></w:r></w:p>"#,
             r#"</w:body>"#
         ));
-        let rep_p =
-            audit_citations_in_parts(&[("word/document.xml", &doc_plain)], None, None, None)
-                .unwrap();
+        let rep_p = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc_plain)],
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         let uncited: Vec<&AuditFinding> = rep_p
             .findings
             .iter()
@@ -7526,11 +7532,12 @@ mod tests {
         let lib = vec![db_1, db_2, db_3];
 
         // Default audit (check_db_uri_drift = false) emits ZERO ZOTERO_DB_URI_DRIFT
-        let rep_default = audit_citations_in_parts(
+        let rep_default = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom),
             Some(&lib),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -7656,11 +7663,12 @@ mod tests {
             );
 
         let lib = vec![e_pangu, e_suffix, e_variant, e_num];
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom_bib),
             Some(&lib),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -7689,11 +7697,12 @@ mod tests {
             bibl_instr = bibl_instr,
         );
         let doc_diff = wrap_doc(&format!("<w:body><w:p>{f_diff}</w:p>{bibl_diff}</w:body>"));
-        let rep_diff = audit_citations_in_parts(
+        let rep_diff = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc_diff)],
             Some(&custom_bib),
             Some(&[e_diff_cited]),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -7778,11 +7787,12 @@ mod tests {
                 "hasBibliography=&quot;1&quot;",
             );
 
-        let rep = audit_citations_in_parts(
+        let rep = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc)],
             Some(&custom_bib),
             Some(&[e_trad_journal, e_trad_book, e_doi]),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -7813,11 +7823,12 @@ mod tests {
             bibl_instr = bibl_instr,
         );
         let doc_1955 = wrap_doc(&format!("<w:body><w:p>{f_1955}</w:p>{bibl_1955}</w:body>"));
-        let rep_1955 = audit_citations_in_parts(
+        let rep_1955 = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc_1955)],
             Some(&custom_bib),
             Some(&[e_1955_a]),
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -7950,8 +7961,14 @@ mod tests {
             ),
             f1 = f1,
         );
-        let rep =
-            audit_citations_in_parts(&[("word/document.xml", &doc)], None, None, None).unwrap();
+        let rep = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert!(
             !rep.findings.iter().any(|f| matches!(
                 f.code.as_str(),
@@ -7985,8 +8002,14 @@ mod tests {
             en1 = en1,
         ));
 
-        let rep =
-            audit_citations_in_parts(&[("word/document.xml", &doc)], None, None, None).unwrap();
+        let rep = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         assert_eq!(rep.cjk_unsplit_creators.len(), 1);
         assert_eq!(rep.cjk_unsplit_creators[0].family, "张三");
 

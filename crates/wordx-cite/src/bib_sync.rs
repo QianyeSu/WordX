@@ -8826,7 +8826,7 @@ mod tests {
     </layout>
   </bibliography>
 </style>"#;
-        let compiled = CompiledCslStyle::parse_xml(csl_xml).unwrap();
+        let compiled = CompiledCslStyle::parse_xml_with_path(csl_xml, None).unwrap();
 
         let e1 = BibEntry {
             key: "K1".to_string(),

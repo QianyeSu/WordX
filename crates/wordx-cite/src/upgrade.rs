@@ -29,7 +29,7 @@ pub struct UpgradedTempCitation {
     pub display_text: String,
 }
 
-/// Summary returned by `upgrade_temp_citations` / `upgrade_temp_citations_in_parts`.
+/// Summary returned by `upgrade_temp_citations_in_parts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeTempReport {
     pub markers_upgraded: usize,
@@ -39,26 +39,9 @@ pub struct UpgradeTempReport {
 }
 
 /// Upgrades `{Author, Year}`, `{Author, Year #RecNum}`, and `[@citekey]` temporary markers
-/// in a single OOXML part into live `ADDIN ZOTERO_ITEM CSL_CITATION` fields via `PatchSet`.
-pub fn upgrade_temp_citations(
-    doc_xml: &str,
-    library: &[BibEntry],
-    superscript: bool,
-) -> Result<(String, UpgradeTempReport), CiteError> {
-    let (mut parts, mut rep) =
-        upgrade_temp_citations_in_parts(&[("word/document.xml", doc_xml)], library, superscript)?;
-    for u in &mut rep.upgraded {
-        u.part = None;
-    }
-    let updated = parts
-        .pop()
-        .map(|(_, xml)| xml)
-        .unwrap_or_else(|| doc_xml.to_string());
-    Ok((updated, rep))
-}
-
-/// Upgrades temporary citation markers across multiple OOXML parts (`word/document.xml`,
-/// `word/footnotes.xml`, `word/endnotes.xml`). Returns modified `(part_name, updated_xml)` pairs.
+/// across multiple OOXML parts (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`)
+/// into live `ADDIN ZOTERO_ITEM CSL_CITATION` fields via `PatchSet`.
+/// Returns modified `(part_name, updated_xml)` pairs.
 pub fn upgrade_temp_citations_in_parts(
     parts: &[(&str, &str)],
     library: &[BibEntry],
@@ -974,7 +957,7 @@ fn collect_note_spans(part_name: &str, xml: &str) -> Vec<(u64, usize, usize)> {
     spans
 }
 
-/// Confidence tier emitted by [`relink_plain_citations`] for each scanned plain-text marker.
+/// Confidence tier emitted by [`relink_plain_citations_in_parts`] for each scanned plain-text marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelinkConfidence {
@@ -984,7 +967,7 @@ pub enum RelinkConfidence {
     Unmatched,
 }
 
-/// Single plain-text citation marker evaluated by [`relink_plain_citations`].
+/// Single plain-text citation marker evaluated by [`relink_plain_citations_in_parts`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelinkMatchItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1005,7 +988,7 @@ pub struct RelinkMatchItem {
     pub display_text: Option<String>,
 }
 
-/// Summary report produced by [`relink_plain_citations`] and [`relink_plain_citations_in_parts`].
+/// Summary report produced by [`relink_plain_citations_in_parts`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RelinkPlainReport {
     pub dry_run: bool,
@@ -1021,9 +1004,10 @@ pub struct RelinkPlainReport {
     pub warnings: Vec<String>,
 }
 
-/// Conservatively matches unlinked plain-text citation markers in `doc_xml` against
-/// `entries` (from Zotero SQLite or `.bib`/`.ris`/`.json`) and an optional in-document
-/// `References` / `Bibliography` numbered list.
+/// Conservatively matches unlinked plain-text citation markers across `word/document.xml`,
+/// `word/footnotes.xml`, and `word/endnotes.xml` against `entries` (from Zotero SQLite or
+/// `.bib`/`.ris`/`.json`) while sharing the main document's parsed `References` / `Bibliography`
+/// numbered list.
 ///
 /// Supports `(Author et al., Year)`, `(Author & Author, Year)`, `(Author, Year)`, and
 /// numeric `[1]` / `[1,2]` / superscript numbers (when backed by an in-document numbered
@@ -1031,26 +1015,6 @@ pub struct RelinkPlainReport {
 /// untouched. When `dry_run` is `true`, computes and returns the staged XML preview
 /// (for `--dry-run --diff` inspection) while marking `report.dry_run = true`,
 /// `markers_relinked = 0`, and `applied = false`.
-pub fn relink_plain_citations(
-    doc_xml: &str,
-    entries: &[BibEntry],
-    dry_run: bool,
-) -> Result<(String, RelinkPlainReport), CiteError> {
-    let (mut parts, mut rep) =
-        relink_plain_citations_in_parts(&[("word/document.xml", doc_xml)], entries, dry_run)?;
-    for it in &mut rep.items {
-        it.part = None;
-    }
-    let updated = parts
-        .pop()
-        .map(|(_, xml)| xml)
-        .unwrap_or_else(|| doc_xml.to_string());
-    Ok((updated, rep))
-}
-
-/// Multi-part variant of [`relink_plain_citations`] scanning `word/document.xml`,
-/// `word/footnotes.xml`, and `word/endnotes.xml` while sharing the main document's
-/// parsed `References` / `Bibliography` numbered list.
 pub fn relink_plain_citations_in_parts(
     parts: &[(&str, &str)],
     entries: &[BibEntry],
@@ -2627,7 +2591,12 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
 
-        let (updated, rep) = upgrade_temp_citations(doc, &lib, false).unwrap();
+        let (mut parts, rep) =
+            upgrade_temp_citations_in_parts(&[("word/document.xml", doc)], &lib, false).unwrap();
+        let updated = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.to_string());
         assert_eq!(rep.markers_upgraded, 2);
         assert_eq!(rep.warnings.len(), 1);
         assert!(updated.contains("{{user_var}}"));
@@ -2734,7 +2703,13 @@ mod tests {
         );
 
         // 1. Dry run returns staged XML preview while keeping markers_relinked == 0 and applied == false
-        let (dry_xml, dry_rep) = relink_plain_citations(&doc, &entries, true).unwrap();
+        let (mut dry_parts, dry_rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", &doc)], &entries, true)
+                .unwrap();
+        let dry_xml = dry_parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.clone());
         assert_ne!(dry_xml, doc);
         assert!(dry_xml.contains("ADDIN ZOTERO_ITEM CSL_CITATION"));
         assert!(dry_rep.dry_run);
@@ -2752,7 +2727,13 @@ mod tests {
         );
 
         // 2. Apply mode splices valid Zotero fields, skips ambiguous/unmatched, preserves live field & References list
-        let (applied_xml, rep) = relink_plain_citations(&doc, &entries, false).unwrap();
+        let (mut applied_parts, rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", &doc)], &entries, false)
+                .unwrap();
+        let applied_xml = applied_parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.clone());
         assert!(!rep.dry_run);
         assert_eq!(rep.markers_relinked, 5);
         assert_eq!(rep.ambiguous, 1);
@@ -2794,7 +2775,13 @@ mod tests {
             r#"<w:p><w:r><w:t>Flux is 10</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> and [1] without reference list, plus (in 2020).</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
-        let (out, rep) = relink_plain_citations(doc, &entries, false).unwrap();
+        let (mut parts, rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", doc)], &entries, false)
+                .unwrap();
+        let out = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.to_string());
         assert_eq!(out, doc);
         assert_eq!(rep.markers_relinked, 0);
         assert_eq!(rep.markers_scanned, 1);
@@ -2847,7 +2834,13 @@ mod tests {
             r#"<w:p><w:r><w:t xml:space="preserve">研究显示 (张三, 2020) 与 (张三等, 2020)，以及 (José, 2020) 和 (Müller, 2020)，见 (Figure 1: 示意图ab)。</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
-        let (updated, rep) = relink_plain_citations(doc, &entries, false).unwrap();
+        let (mut parts, rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", doc)], &entries, false)
+                .unwrap();
+        let updated = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.to_string());
         assert_eq!(rep.markers_relinked, 4);
         assert!(updated.contains("(Figure 1: 示意图ab)"));
         let idx = DocumentIndex::parse(&updated).unwrap();

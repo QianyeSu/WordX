@@ -6,15 +6,22 @@ use wordx_cite::zotero_db::{ZoteroSearchFilter, ZoteroSqliteBackend};
 use wordx_cite::zotero_import::bib_entry_to_connector_item_with_options;
 use wordx_cite::{
     BibEntry, BibExportFormat, CompiledCslStyle, CslCitationInput, CslRemoteSearchOptions,
-    ZoteroLiveBuilder, ZoteroPrefsPatch, ensure_zotero_prefs, entry_to_bibtex, export_bibtex,
-    export_embedded_citations, get_csl_style_info, mark_zotero_has_bibliography, parse_bibtex,
-    parse_ris, parse_word_sources_xml, read_zotero_prefs, resolve_journal_style, search_csl_styles,
-    write_zotero_prefs,
+    ZoteroLiveBuilder, ZoteroPrefsPatch, ensure_zotero_prefs, entry_to_bibtex,
+    export_embedded_citations_in_parts, get_csl_style_info, mark_zotero_has_bibliography,
+    parse_bibtex, parse_ris, parse_word_sources_xml, read_zotero_prefs, resolve_journal_style,
+    search_csl_styles, write_zotero_prefs,
 };
 use wordx_span::verify_well_formed_xml;
 
 fn temp_dir(tag: &str) -> tempfile_guard::Dir {
     tempfile_guard::Dir::new(tag)
+}
+
+fn compile_inline_csl(tag: &str, style_xml: &str) -> CompiledCslStyle {
+    let dir = temp_dir(tag);
+    let path = dir.path().join("inline.csl");
+    fs::write(&path, style_xml).unwrap();
+    CompiledCslStyle::from_file_sandboxed(&path, None).unwrap()
 }
 
 mod tempfile_guard {
@@ -99,13 +106,13 @@ fn brace_csl_literal_corporate_authors_only_in_bibtex() {
         }),
     };
 
-    // entry_to_bibtex / export_bibtex must brace literal corporate authors
+    // entry_to_bibtex must brace literal corporate authors
     let bib_single = entry_to_bibtex(&corp_entry);
     assert!(
         bib_single.contains("{Food and Agriculture Organization}"),
         "expected braced corporate author in: {bib_single}"
     );
-    let reparsed_single = parse_bibtex(&export_bibtex(&[corp_entry.clone()])).unwrap();
+    let reparsed_single = parse_bibtex(&entry_to_bibtex(&corp_entry)).unwrap();
     assert_eq!(
         reparsed_single[0].csl_json["author"],
         json!([
@@ -114,12 +121,14 @@ fn brace_csl_literal_corporate_authors_only_in_bibtex() {
         ])
     );
 
-    // export_embedded_citations: BibTeX braces literal, RIS does NOT brace literal
+    // export_embedded_citations_in_parts: BibTeX braces literal, RIS does NOT brace literal
     let zf = ZoteroLiveBuilder::build_field_xml("c1", &[corp_entry], "1", true).unwrap();
     let doc = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf}</w:p></w:body></w:document>"#
     );
-    let bib_rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+    let bib_rep =
+        export_embedded_citations_in_parts(&[("word/document.xml", &doc)], BibExportFormat::Bibtex)
+            .unwrap();
     assert!(
         bib_rep
             .content
@@ -133,7 +142,9 @@ fn brace_csl_literal_corporate_authors_only_in_bibtex() {
         json!({ "literal": "Food and Agriculture Organization" })
     );
 
-    let ris_rep = export_embedded_citations(&doc, BibExportFormat::Ris).unwrap();
+    let ris_rep =
+        export_embedded_citations_in_parts(&[("word/document.xml", &doc)], BibExportFormat::Ris)
+            .unwrap();
     assert!(
         ris_rep
             .content
@@ -169,7 +180,11 @@ fn brace_csl_literal_corporate_authors_only_in_bibtex() {
     let doc2 = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf2}</w:p></w:body></w:document>"#
     );
-    let bib_braced = export_embedded_citations(&doc2, BibExportFormat::Bibtex).unwrap();
+    let bib_braced = export_embedded_citations_in_parts(
+        &[("word/document.xml", &doc2)],
+        BibExportFormat::Bibtex,
+    )
+    .unwrap();
     let parsed_braced = parse_bibtex(&bib_braced.content).unwrap();
     assert_eq!(
         parsed_braced[0].csl_json["author"][0],
@@ -369,7 +384,7 @@ fn csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
   </bibliography>
 </style>"#;
 
-    let style = CompiledCslStyle::parse_xml(style_xml).unwrap();
+    let style = compile_inline_csl("csl_nocase", style_xml);
     let e1 = json!({
         "id": "E1",
         "type": "article-journal",
@@ -427,7 +442,7 @@ fn csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
             r#"<text variable="container-title" text-case="title"/>"#,
             r#"<text variable="container-title" text-case="capitalize-all"/>"#,
         );
-    let cap_style = CompiledCslStyle::parse_xml(&cap_style_xml).unwrap();
+    let cap_style = compile_inline_csl("csl_cap", &cap_style_xml);
     let cap_item = json!({
         "id": "C1",
         "type": "article-journal",
@@ -450,7 +465,7 @@ fn csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
 
     // Also verify when title literally contains the exact formatted author substring "Smith, A." (no text-case)
     let plain_style_xml = style_xml.replace(r#" text-case="sentence""#, "");
-    let plain_style = CompiledCslStyle::parse_xml(&plain_style_xml).unwrap();
+    let plain_style = compile_inline_csl("csl_plain", &plain_style_xml);
     let p1 = json!({
         "id": "P1",
         "type": "article-journal",
@@ -506,7 +521,7 @@ fn csl_engine_nocase_boundaries_and_subsequent_author_substitute() {
     </layout>
   </bibliography>
 </style>"#;
-    let multi_style = CompiledCslStyle::parse_xml(multi_style_xml).unwrap();
+    let multi_style = compile_inline_csl("csl_multi", multi_style_xml);
     let m1 = json!({
         "id": "M1",
         "type": "book",
