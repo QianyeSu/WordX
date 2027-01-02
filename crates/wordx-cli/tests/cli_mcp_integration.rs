@@ -544,7 +544,9 @@ fn mcp_e2e_50_tools_hashes_scopes_and_section_duality() {
     let omml = resps[10]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(omml.contains("<m:oMathPara>"));
 
-    assert_eq!(payload(11).as_array().unwrap().len(), 2);
+    let p_list = payload(11);
+    assert_eq!(p_list["total"], 2);
+    assert_eq!(p_list["items"].as_array().unwrap().len(), 2);
     assert!(payload(12)["sha256_after"].as_str().is_some());
     assert!(payload(13)["sha256_after"].as_str().is_some());
     assert!(payload(14)["sha256_after"].as_str().is_some());
