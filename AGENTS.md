@@ -21,7 +21,7 @@
 
 ## 3. Open-Source PR & AI-Assisted Contribution Guardrails
 - Keep every PR narrowly scoped to a single reproducible issue or cohesive feature; never submit bulk, speculative, or unverified AI-generated PRs or issue reports (see `CONTRIBUTING.md`).
-- Enable the zero-dependency tracked pre-commit hook once per clone to catch formatting, privacy-path, naming, and script syntax issues locally before push (never runs `cargo build`, `cargo check`, `cargo clippy`, or `cargo test`):
+- Enable the zero-dependency tracked pre-commit hook once per clone to catch formatting, privacy-path, naming, and staged script permission/syntax issues locally before push (also runs `shellcheck` on staged shell scripts when available; never runs `cargo build`, `cargo check`, `cargo clippy`, or `cargo test`):
   ```bash
   git config core.hooksPath .githooks
   ```
@@ -30,6 +30,13 @@
   - macOS: `./tools/with_ramdisk.sh ./tools/run_ci_checks.sh --locked`
   - Linux: `./tools/run_ci_checks.sh --locked`
   - This runs formatting (`cargo fmt --all -- --check`), warning-free rustdoc (`RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`), Tier 1 and Tier 2 Clippy across the workspace feature matrix (`--locked`), `fast-test` workspace tests (`RUSTFLAGS="-D warnings" cargo test --locked --profile fast-test --workspace`), and `tools/check_ci_guardrails.py` (self-test, privacy/hygiene/workflow checks, and `--cpd`).
+  - When modifying `.githooks/pre-commit` or `tools/*.sh`, also verify executable bits, syntax, and ShellCheck locally to match CI:
+    ```bash
+    test -x .githooks/pre-commit && sh -n .githooks/pre-commit
+    test -x tools/run_ci_checks.sh && bash -n tools/run_ci_checks.sh
+    test -x tools/with_ramdisk.sh && bash -n tools/with_ramdisk.sh
+    shellcheck .githooks/pre-commit tools/run_ci_checks.sh tools/with_ramdisk.sh
+    ```
   - When adding or updating dependencies in `Cargo.toml`, refresh and commit `Cargo.lock` (for example via `cargo update --workspace` or `./tools/with_ramdisk.sh cargo check --workspace`) before running `--locked` checks.
 - Update regression tests and documentation (`README.md`, `skills/wordx/SKILL.md`, `docs/index.html`) whenever CLI options or MCP tool contracts change.
 - Enforce domain-descriptive naming: filenames, Rust symbols, test names, temp fixture prefixes, and comments must describe domain behavior cleanly — never `issue_<N>`, `Issue #<N>`, `wave<N>`, `v0<NN>_`, or `PR #<N>`.

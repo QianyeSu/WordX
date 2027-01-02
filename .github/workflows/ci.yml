@@ -356,10 +356,17 @@ jobs:
           test -x .githooks/pre-commit
           sh -n .githooks/pre-commit
 
-      - name: Check CI script syntax
+      - name: Check repository shell script syntax
         run: |
           test -x tools/run_ci_checks.sh
           bash -n tools/run_ci_checks.sh
+          test -x tools/with_ramdisk.sh
+          bash -n tools/with_ramdisk.sh
+
+      - name: Lint shell scripts with ShellCheck
+        run: |
+          set -euo pipefail
+          shellcheck .githooks/pre-commit tools/run_ci_checks.sh tools/with_ramdisk.sh
 
       - name: Check release scripts, CI guardrails & npm manifest structure
         run: |
