@@ -79,18 +79,27 @@ fn patch_cell_paragraphs_preserving_nested_tables(
             cell.nested_table_spans.last(),
         )
     {
-        let leading: Vec<&ByteSpan> = cell
-            .paragraph_spans
-            .iter()
-            .filter(|p| p.end <= first_nested.start)
-            .collect();
-        let trailing: Vec<&ByteSpan> = cell
-            .paragraph_spans
-            .iter()
-            .filter(|p| p.start >= last_nested.end)
-            .collect();
+        let mut lead_first: Option<&ByteSpan> = None;
+        let mut lead_last: Option<&ByteSpan> = None;
+        let mut trail_first: Option<&ByteSpan> = None;
+        let mut trail_last: Option<&ByteSpan> = None;
 
-        if let (Some(fp), Some(lp)) = (leading.first(), leading.last()) {
+        for p in &cell.paragraph_spans {
+            if p.end <= first_nested.start {
+                lead_first.get_or_insert(p);
+                lead_last = Some(p);
+            } else if p.start >= last_nested.end {
+                trail_first.get_or_insert(p);
+                trail_last = Some(p);
+            } else {
+                patches.delete(ByteSpan {
+                    start: p.start - offset_base,
+                    end: p.end - offset_base,
+                });
+            }
+        }
+
+        if let (Some(fp), Some(lp)) = (lead_first, lead_last) {
             patches.replace(
                 ByteSpan {
                     start: fp.start - offset_base,
@@ -98,7 +107,20 @@ fn patch_cell_paragraphs_preserving_nested_tables(
                 },
                 rebuilt_paras,
             );
-        } else if let (Some(fp), Some(lp)) = (trailing.first(), trailing.last()) {
+            if let (Some(tfp), Some(tlp)) = (trail_first, trail_last) {
+                // Keep a trailing <w:p/> after the final nested <w:tbl> per ECMA-376 while
+                // clearing stale trailing paragraph text.
+                patches.replace(
+                    ByteSpan {
+                        start: tfp.start - offset_base,
+                        end: tlp.end - offset_base,
+                    },
+                    "<w:p/>".to_string(),
+                );
+            } else {
+                patches.insert_at(last_nested.end - offset_base, "<w:p/>".to_string());
+            }
+        } else if let (Some(fp), Some(lp)) = (trail_first, trail_last) {
             patches.replace(
                 ByteSpan {
                     start: fp.start - offset_base,
@@ -3571,6 +3593,96 @@ pub fn table_from_csv(
     ))
 }
 
+fn is_nontext_ooxml_tag(qname: &str) -> bool {
+    matches!(
+        qname,
+        "m:oMath"
+            | "m:oMathPara"
+            | "w:drawing"
+            | "w:pict"
+            | "w:object"
+            | "w:fldChar"
+            | "w:fldSimple"
+            | "w:instrText"
+            | "w:sdt"
+            | "w:ruby"
+            | "w:hyperlink"
+            | "w:footnoteReference"
+            | "w:endnoteReference"
+            | "w:ins"
+            | "w:del"
+            | "w:commentRangeStart"
+            | "w:commentRangeEnd"
+            | "w:commentReference"
+            | "mc:AlternateContent"
+    )
+}
+
+fn cell_outer_paras_have_nontext_ooxml(
+    doc_xml: &str,
+    cell: &TableCellSpan,
+) -> Result<bool, ReviewError> {
+    for p_span in &cell.paragraph_spans {
+        let mut reader = Reader::from_str(p_span.slice(doc_xml));
+        reader.config_mut().trim_text(false);
+        let mut ppr_depth = 0usize;
+        let mut rpr_depth = 0usize;
+        loop {
+            match reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?
+            {
+                Event::Eof => break,
+                Event::Start(ref e) => {
+                    let qn = e.name();
+                    let name = qn.as_ref();
+                    if name == "w:pPr" {
+                        ppr_depth += 1;
+                    } else if name == "w:rPr" {
+                        rpr_depth += 1;
+                    } else if ppr_depth == 0 && rpr_depth == 0 && is_nontext_ooxml_tag(name) {
+                        return Ok(true);
+                    }
+                }
+                Event::Empty(ref e) => {
+                    let qn = e.name();
+                    if ppr_depth == 0 && rpr_depth == 0 && is_nontext_ooxml_tag(qn.as_ref()) {
+                        return Ok(true);
+                    }
+                }
+                Event::End(ref e) => match e.name().as_ref() {
+                    "w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:rPr" => rpr_depth = rpr_depth.saturating_sub(1),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn build_absorbed_cells_xml(
+    doc_xml: &str,
+    lead: &TableCellSpan,
+    absorbed_cells: &[(&TableCellSpan, bool)],
+    plain_opts: &EditOptions,
+) -> Result<String, ReviewError> {
+    let mut out = String::new();
+    for &(c, has_nontext) in absorbed_cells {
+        if has_nontext {
+            if let (Some(fp), Some(lp)) = (c.paragraph_spans.first(), c.paragraph_spans.last()) {
+                out.push_str(&doc_xml[fp.start..lp.end]);
+            }
+        } else if !c.text.trim().is_empty() {
+            out.push_str(&build_cell_paragraphs_xml(
+                doc_xml, lead, &c.text, plain_opts, "", None,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
 /// Merges the rectangular logical cell region `[r1..=r2] x [c1..=c2]` in `table_idx`,
 /// combining non-empty cell text cleanly into the top-left cell and updating
 /// `<w:gridSpan>` and `<w:vMerge>` via `PatchSet`.
@@ -3741,16 +3853,57 @@ pub fn table_merge_cells(
         }
 
         let paras_xml = if offset_r == 0 {
+            let lead_has_nontext = cell_outer_paras_have_nontext_ooxml(doc_xml, lead)?;
+            let mut absorbed_cells: Vec<(&TableCellSpan, bool)> = Vec::new();
+            let mut any_absorbed_nontext = false;
+            let mut has_absorbed_content = false;
+            for &c in per_row_cells.iter().flatten().skip(1) {
+                let c_nontext = cell_outer_paras_have_nontext_ooxml(doc_xml, c)?;
+                any_absorbed_nontext |= c_nontext;
+                if c_nontext || !c.text.trim().is_empty() {
+                    has_absorbed_content = true;
+                }
+                absorbed_cells.push((c, c_nontext));
+            }
+
             if lead.has_nested_table {
                 let body_start = tc_pr_span
                     .map(|s| s.end)
                     .unwrap_or(lead.span.start + tc_open_tag.len());
                 let body_end = lead.span.end.saturating_sub("</w:tc>".len());
-                if combined_texts.len() > 1 {
-                    let joined = combined_texts.join("\n");
-                    let rebuilt_outer =
-                        build_cell_paragraphs_xml(doc_xml, lead, &joined, &plain_opts, "", None)?;
+                let raw_body =
                     if lead.span.slice(doc_xml).ends_with("</w:tc>") && body_start <= body_end {
+                        Some(&doc_xml[body_start..body_end])
+                    } else {
+                        None
+                    };
+                if !has_absorbed_content {
+                    raw_body.unwrap_or("<w:p/>").to_string()
+                } else if lead_has_nontext {
+                    let absorbed_xml =
+                        build_absorbed_cells_xml(doc_xml, lead, &absorbed_cells, &plain_opts)?;
+                    let mut preserved = raw_body.unwrap_or("").to_string();
+                    preserved.push_str(&absorbed_xml);
+                    if preserved.is_empty() {
+                        "<w:p/>".to_string()
+                    } else {
+                        preserved
+                    }
+                } else if any_absorbed_nontext {
+                    let mut rebuilt_outer = String::new();
+                    if !lead.text.trim().is_empty()
+                        && let (Some(fp), Some(lp)) =
+                            (lead.paragraph_spans.first(), lead.paragraph_spans.last())
+                    {
+                        rebuilt_outer.push_str(&doc_xml[fp.start..lp.end]);
+                    }
+                    rebuilt_outer.push_str(&build_absorbed_cells_xml(
+                        doc_xml,
+                        lead,
+                        &absorbed_cells,
+                        &plain_opts,
+                    )?);
+                    if let Some(body) = raw_body {
                         let mut body_patches = PatchSet::new();
                         patch_cell_paragraphs_preserving_nested_tables(
                             &mut body_patches,
@@ -3759,14 +3912,46 @@ pub fn table_merge_cells(
                             body_start,
                             rebuilt_outer,
                         );
-                        body_patches.apply(&doc_xml[body_start..body_end])?
+                        body_patches.apply(body)?
                     } else {
                         rebuilt_outer
                     }
-                } else if lead.span.slice(doc_xml).ends_with("</w:tc>") && body_start <= body_end {
-                    doc_xml[body_start..body_end].to_string()
                 } else {
+                    let joined = combined_texts.join("\n");
+                    let rebuilt_outer =
+                        build_cell_paragraphs_xml(doc_xml, lead, &joined, &plain_opts, "", None)?;
+                    if let Some(body) = raw_body {
+                        let mut body_patches = PatchSet::new();
+                        patch_cell_paragraphs_preserving_nested_tables(
+                            &mut body_patches,
+                            doc_xml,
+                            lead,
+                            body_start,
+                            rebuilt_outer,
+                        );
+                        body_patches.apply(body)?
+                    } else {
+                        rebuilt_outer
+                    }
+                }
+            } else if lead_has_nontext || any_absorbed_nontext {
+                let mut combined_xml = String::new();
+                if (lead_has_nontext || !lead.text.trim().is_empty())
+                    && let (Some(fp), Some(lp)) =
+                        (lead.paragraph_spans.first(), lead.paragraph_spans.last())
+                {
+                    combined_xml.push_str(&doc_xml[fp.start..lp.end]);
+                }
+                combined_xml.push_str(&build_absorbed_cells_xml(
+                    doc_xml,
+                    lead,
+                    &absorbed_cells,
+                    &plain_opts,
+                )?);
+                if combined_xml.is_empty() {
                     "<w:p/>".to_string()
+                } else {
+                    combined_xml
                 }
             } else if combined_texts.is_empty() {
                 if let (Some(fp), Some(lp)) =
@@ -5154,12 +5339,13 @@ mod tests {
             preserve_heading_props: false,
         };
 
-        // 1. table_set_cell on outer cell (0,0) preserves nested <w:tbl> verbatim.
+        // 1. table_set_cell on outer cell (0,0) preserves nested <w:tbl> verbatim and clears stale trailing outer text.
         let idx0 = DocumentIndex::parse(&doc).unwrap();
         let (d1, _) = table_set_cell(&doc, &idx0, 0, 0, 0, "UpdatedOuter", &plain_opts).unwrap();
         assert!(d1.contains(inner_tbl));
         assert!(d1.contains("UpdatedOuter"));
-        assert!(d1.contains("OuterAfter"));
+        assert!(!d1.contains("OuterAfter"));
+        assert!(d1.contains(&format!("{inner_tbl}<w:p/>")));
         let idx1 = DocumentIndex::parse(&d1).unwrap();
         assert_eq!(idx1.tables.len(), 2);
         let inner1 = parse_table_structure(&d1, idx1.tables[1].span).unwrap();
@@ -6191,5 +6377,95 @@ mod tests {
         let widths_out = table_set_col_widths(empty_snap_doc, 0, &[2500, 3500], false, 0).unwrap();
         verify_well_formed_xml(&widths_out).unwrap();
         assert!(widths_out.contains(r#"<w:tblPrChange w:id="20" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:tblPr/></w:tblPrChange>"#));
+    }
+
+    #[test]
+    fn table_set_cell_and_formula_clear_trailing_and_inter_table_paragraphs_around_nested_tables() {
+        let inner_one =
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let inner_two =
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>200</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+                r#"<w:tr><w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>20</w:t></w:r></w:p></w:tc></w:tr>"#,
+                r#"<w:tr>"#,
+                r#"<w:tc><w:p><w:r><w:t>LeadOld</w:t></w:r></w:p>{inner_one}<w:p><w:r><w:t>InterOld</w:t></w:r></w:p>{inner_two}<w:p><w:r><w:t>TrailOld</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>30</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"</w:tbl><w:sectPr/></w:body></w:document>"#,
+            ),
+            inner_one = inner_one,
+            inner_two = inner_two
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let (set_out, _) =
+            table_set_cell(&doc, &idx, 0, 1, 0, "BrandNew", &EditOptions::default()).unwrap();
+        verify_well_formed_xml(&set_out).unwrap();
+        wordx_span::verify_well_formed_part_xml(&set_out).unwrap();
+        assert!(set_out.contains("BrandNew"));
+        assert!(!set_out.contains("LeadOld"));
+        assert!(!set_out.contains("InterOld"));
+        assert!(!set_out.contains("TrailOld"));
+        assert!(set_out.contains(inner_one));
+        assert!(set_out.contains(inner_two));
+        assert!(set_out.contains(&format!("{inner_two}<w:p/></w:tc>")));
+
+        let (formula_out, rep) = table_set_formula(&doc, 0, 1, 0, "=SUM(ABOVE)").unwrap();
+        verify_well_formed_xml(&formula_out).unwrap();
+        wordx_span::verify_well_formed_part_xml(&formula_out).unwrap();
+        assert_eq!(rep.cached_value, "10");
+        assert!(!formula_out.contains("LeadOld"));
+        assert!(!formula_out.contains("InterOld"));
+        assert!(!formula_out.contains("TrailOld"));
+        assert!(formula_out.contains(inner_one));
+        assert!(formula_out.contains(inner_two));
+        assert!(formula_out.contains(&format!("{inner_two}<w:p/></w:tc>")));
+    }
+
+    #[test]
+    fn table_merge_cells_preserves_absorbed_text_avoids_trailing_duplication_and_keeps_nontext_ooxml()
+     {
+        let wrap_tbl = |body: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>{body}<w:sectPr/></w:body></w:document>"#
+            )
+        };
+
+        let doc_drop = wrap_tbl(
+            r#"<w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc><w:tc><w:p><w:r><w:t>AbsorbedRight</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        let merged_drop = table_merge_cells(&doc_drop, 0, 0, 0, 0, 1).unwrap();
+        wordx_span::verify_well_formed_part_xml(&merged_drop).unwrap();
+        assert!(merged_drop.contains("AbsorbedRight"));
+        assert!(merged_drop.contains(
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        ));
+
+        let doc_dup = wrap_tbl(
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Right</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        let merged_dup = table_merge_cells(&doc_dup, 0, 0, 0, 0, 1).unwrap();
+        wordx_span::verify_well_formed_part_xml(&merged_dup).unwrap();
+        assert_eq!(merged_dup.matches("After").count(), 1);
+        assert!(merged_dup.contains("Right"));
+        assert!(merged_dup.contains("</w:tbl><w:p/></w:tc>"));
+
+        let doc_math = wrap_tbl(
+            r#"<w:tbl><w:tr><w:tc><w:p><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p></w:tc><w:tc><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        let merged_math = table_merge_cells(&doc_math, 0, 0, 0, 0, 1).unwrap();
+        wordx_span::verify_well_formed_part_xml(&merged_math).unwrap();
+        assert!(merged_math.contains("<m:oMath>"));
+        assert!(merged_math.contains("Note"));
+
+        let doc_drawing_nested = wrap_tbl(
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc><w:tc><w:p><w:r><w:t>Caption</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        let merged_drawing = table_merge_cells(&doc_drawing_nested, 0, 0, 0, 0, 1).unwrap();
+        wordx_span::verify_well_formed_part_xml(&merged_drawing).unwrap();
+        assert!(merged_drawing.contains("<w:drawing><wp:inline/></w:drawing>"));
+        assert!(merged_drawing.contains("Caption"));
     }
 }
