@@ -25,6 +25,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,6 +43,11 @@ jobs:
             exit 1
           fi
           export VERSION="${TAG#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
           python3 - <<'PY'
           import os
           import pathlib
@@ -53,8 +59,11 @@ jobs:
           assert cargo_ver == version, f"Cargo.toml version {cargo_ver} != {version}"
           print(f"PREFLIGHT_VERSION_OK version={version}")
           PY
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: preflight
@@ -210,16 +219,25 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
           set -euo pipefail
-          TAG="${{ needs.preflight.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --prerelease
+            fi
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* \
-              --title "WordX ${TAG}" \
-              --generate-notes \
+            CREATE_ARGS=(
+              --title "WordX ${TAG}"
+              --generate-notes
               --verify-tag
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${CREATE_ARGS[@]}"
           fi
 
   publish-npm:
@@ -262,6 +280,8 @@ jobs:
         shell: bash
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
           set -euo pipefail
           npm --version
@@ -269,7 +289,10 @@ jobs:
             printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "${RUNNER_TEMP}/.npmrc"
             export NPM_CONFIG_USERCONFIG="${RUNNER_TEMP}/.npmrc"
           fi
-          VERSION="${{ needs.preflight.outputs.version }}"
+          PUBLISH_ARGS=(--provenance --access public)
+          if [ "$PRERELEASE" = "true" ]; then
+            PUBLISH_ARGS+=(--tag next)
+          fi
           PKGS=(
             wordx-darwin-arm64
             wordx-darwin-x64
@@ -285,12 +308,13 @@ jobs:
             fi
             (
               cd "npm-stage/${pkg}"
-              npm publish --provenance --access public
+              npm publish "${PUBLISH_ARGS[@]}"
             )
           done
 
   update-homebrew:
     needs: [preflight, github-release]
+    if: needs.preflight.outputs.prerelease != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
