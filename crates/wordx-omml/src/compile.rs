@@ -490,13 +490,6 @@ impl<'a> Parser<'a> {
 
     fn parse_scripted(&mut self) -> Result<Expr, OmmlError> {
         let mut base = self.parse_atom()?;
-        if matches!(
-            base,
-            Expr::Nary(..) | Expr::LimLow { .. } | Expr::LimUpp { .. } | Expr::GroupChr(..)
-        ) {
-            // Nary/Lim/Brace operators already consumed their _sub/^sup limits directly.
-            return Ok(base);
-        }
 
         let mut limits_override: Option<bool> = None;
         let mut sub: Option<Expr> = None;
@@ -2811,5 +2804,45 @@ mod tests {
         assert!(empty_aligned_num.contains("<m:t>#</m:t>"));
         assert!(empty_aligned_num.contains("<m:t>1</m:t>"));
         assert!(lint_omml(&empty_aligned_num).is_empty());
+    }
+
+    #[test]
+    fn compiles_trailing_scripts_on_overset_underset_and_xarrow() {
+        let over_sup = compile_latex_to_omml(r"\overset{a}{b}^2", false).unwrap();
+        assert!(over_sup.starts_with("<m:oMath><m:sSup>"));
+        assert!(over_sup.contains("</m:sSupPr><m:e><m:limUpp>"));
+        assert!(!over_sup.contains("<m:t>^</m:t>"));
+        assert!(lint_omml(&over_sup).is_empty());
+
+        let under_sub = compile_latex_to_omml(r"\underset{a}{b}_i", false).unwrap();
+        assert!(under_sub.starts_with("<m:oMath><m:sSub>"));
+        assert!(under_sub.contains("</m:sSubPr><m:e><m:limLow>"));
+        assert!(!under_sub.contains("<m:t>_</m:t>"));
+        assert!(lint_omml(&under_sub).is_empty());
+
+        let over_sub_sup = compile_latex_to_omml(r"\overset{a}{b}_i^2", false).unwrap();
+        assert!(over_sub_sup.starts_with("<m:oMath><m:sSubSup>"));
+        assert!(over_sub_sup.contains("</m:sSubSupPr><m:e><m:limUpp>"));
+        assert!(!over_sub_sup.contains("<m:t>_</m:t>"));
+        assert!(!over_sub_sup.contains("<m:t>^</m:t>"));
+        assert!(lint_omml(&over_sub_sup).is_empty());
+
+        let under_prime = compile_latex_to_omml(r"\underset{a}{b}'", false).unwrap();
+        assert!(under_prime.starts_with("<m:oMath><m:sSup>"));
+        assert!(under_prime.contains("</m:sSupPr><m:e><m:limLow>"));
+        assert!(under_prime.contains("<m:t>'</m:t>"));
+        assert!(lint_omml(&under_prime).is_empty());
+
+        let xarrow_sup = compile_latex_to_omml(r"\xrightarrow[n\to\infty]{f}^2", false).unwrap();
+        assert!(xarrow_sup.starts_with("<m:oMath><m:sSup>"));
+        assert!(xarrow_sup.contains("</m:sSupPr><m:e><m:limUpp>"));
+        assert!(!xarrow_sup.contains("<m:t>^</m:t>"));
+        assert!(lint_omml(&xarrow_sup).is_empty());
+
+        let braced_nary_sup = compile_latex_to_omml(r"{\sum_{i=1}^n a_i}^2", false).unwrap();
+        assert!(braced_nary_sup.starts_with("<m:oMath><m:sSup>"));
+        assert!(braced_nary_sup.contains("</m:sSupPr><m:e><m:nary>"));
+        assert!(!braced_nary_sup.contains("<m:t>^</m:t>"));
+        assert!(lint_omml(&braced_nary_sup).is_empty());
     }
 }
