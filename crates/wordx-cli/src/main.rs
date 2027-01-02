@@ -95,6 +95,9 @@ use crate::commands::ProfileArg;
     about = "Surgical, zero-dependency Rust CLI for Word (.docx) manuscripts, Zotero/EndNote citations, and OMML math"
 )]
 struct Cli {
+    /// Emit machine-readable JSON output (and structured JSON errors on stderr)
+    #[arg(long, global = true)]
+    json: bool,
     /// Print unified paragraph/XML diff preview on stdout (or stderr with --json) before committing or during --dry-run
     #[arg(long, global = true)]
     diff: bool,
@@ -177,13 +180,10 @@ struct XrefSyncArgs {
     track_args: TrackArgs,
     #[command(flatten)]
     commit: CommitArgs,
-    /// Emit machine-readable JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 impl XrefSyncArgs {
-    fn to_cmd_opts<'a>(&'a self, cfg: &'a WordxConfig) -> XrefSyncCmdOptions<'a> {
+    fn to_cmd_opts<'a>(&'a self, cfg: &'a WordxConfig, json_out: bool) -> XrefSyncCmdOptions<'a> {
         XrefSyncCmdOptions {
             output: self.commit.output.as_deref(),
             scope: &self.scope,
@@ -193,7 +193,7 @@ impl XrefSyncArgs {
             cross_docs: &self.cross_docs,
             track: self.track_args.track,
             author: self.track_args.author.as_deref().unwrap_or(&cfg.author),
-            json_out: self.json,
+            json_out,
         }
     }
 }
@@ -212,9 +212,13 @@ struct XrefReorderArgs {
 }
 
 impl XrefReorderArgs {
-    fn to_cmd_opts<'a>(&'a self, cfg: &'a WordxConfig) -> XrefReorderCmdOptions<'a> {
+    fn to_cmd_opts<'a>(
+        &'a self,
+        cfg: &'a WordxConfig,
+        json_out: bool,
+    ) -> XrefReorderCmdOptions<'a> {
         XrefReorderCmdOptions {
-            sync: self.sync.to_cmd_opts(cfg),
+            sync: self.sync.to_cmd_opts(cfg, json_out),
             order_spec: self.order.as_deref(),
             delete_spec: self.delete.as_deref(),
         }
@@ -237,19 +241,16 @@ struct XrefLinkArgs {
     label: Option<String>,
     #[command(flatten)]
     commit: CommitArgs,
-    /// Emit machine-readable JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 impl XrefLinkArgs {
-    fn to_cmd_opts(&self) -> XrefLinkCmdOptions<'_> {
+    fn to_cmd_opts(&self, json_out: bool) -> XrefLinkCmdOptions<'_> {
         XrefLinkCmdOptions {
             output: self.commit.output.as_deref(),
             scope: &self.scope,
             numbering: self.numbering.as_deref(),
             custom_label: self.label.as_deref(),
-            json_out: self.json,
+            json_out,
         }
     }
 }
@@ -375,13 +376,10 @@ struct InsertParaArgs {
     /// Require the destination file's current SHA-256 hex digest to match before writing
     #[arg(long)]
     if_match: Option<String>,
-    /// Emit machine-readable JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 impl InsertParaArgs {
-    fn execute(self, before: bool, cfg: &WordxConfig) -> Result<(), String> {
+    fn execute(self, before: bool, cfg: &WordxConfig, json_out: bool) -> Result<(), String> {
         cmd_edit_insert(
             &self.file,
             self.output.as_deref(),
@@ -394,7 +392,7 @@ impl InsertParaArgs {
             self.preserve_heading_props,
             self.author.as_deref().unwrap_or(&cfg.author),
             make_commit(self.dry_run, self.word_sync, cfg, self.if_match),
-            self.json,
+            json_out,
         )
     }
 }
@@ -429,9 +427,6 @@ enum Commands {
         /// Overwrite destination file if it already exists
         #[arg(long)]
         force: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect package structure, namespaces, citations, math, and revision stats
     Inspect {
@@ -440,9 +435,6 @@ enum Commands {
         /// Skip expensive deep scans for faster summary output
         #[arg(long)]
         fast: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect heading hierarchy, section spans, and per-section table/figure counts
     Outline {
@@ -451,9 +443,6 @@ enum Commands {
         /// Target OOXML part (`body` or `word/...`)
         #[arg(long)]
         part: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Compute EN/CJK word counts, reading time, structural totals, and per-section breakdowns
     Stats {
@@ -501,9 +490,6 @@ enum Commands {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Read paragraphs with compact folded math and citation markers
     Read {
@@ -518,7 +504,7 @@ enum Commands {
         #[arg(long)]
         part: Option<String>,
         /// Output format (`md` or `json`)
-        #[arg(long, value_enum, default_value_t = ReadFormat::Md)]
+        #[arg(long, value_enum, default_value_t = ReadFormat::Md, conflicts_with = "json")]
         format: ReadFormat,
         /// Revision view (`final`, `original`, or `markup`)
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
@@ -559,9 +545,6 @@ enum Commands {
         /// Revision view (`final`, `original`, or `markup`)
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
         view: ReadView,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
         /// Maximum number of hits to return
         #[arg(long)]
         limit: Option<usize>,
@@ -579,9 +562,6 @@ enum Commands {
         /// Treat validation warnings as errors (exit non-zero)
         #[arg(long)]
         strict: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Run academic and OOXML hygiene checks (spacing, dashes, p-values, math slashes)
     Lint {
@@ -601,9 +581,6 @@ enum Commands {
         /// Include document-level findings (`para_idx: null`) when scope filters are active
         #[arg(long)]
         include_doc_issues: bool,
-        /// Emit unified JSON report `{ profile, summary, findings }`
-        #[arg(long)]
-        json: bool,
     },
     /// Validate and lint a directory or glob of .docx files sequentially with bounded O(single-doc) memory
     CheckDir {
@@ -621,9 +598,6 @@ enum Commands {
         /// Enable strict validation mode for each `.docx` file
         #[arg(long)]
         strict: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgical paragraph editing (replace-text, insert-after, insert-before, delete-para)
     Edit {
@@ -672,9 +646,6 @@ enum Commands {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Track Changes statistics and dry-run/live accept-all with orphan math diagnostics
     Review {
@@ -708,9 +679,6 @@ enum Commands {
         range: Option<String>,
         #[command(flatten)]
         scope: ScopeFilterArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// DrawingML figure inspection, replacement, insertion, and auto cross-ref management
     Figure {
@@ -748,9 +716,6 @@ enum Commands {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Concatenate multiple .docx documents onto a base .docx with ID, style, and media remapping
     Merge {
@@ -780,9 +745,6 @@ enum Commands {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Split a .docx manuscript by heading level, section break, or paragraph range into valid standalone .docx files
     Split {
@@ -809,9 +771,6 @@ enum Commands {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Restore a .docx file from its single rolling *.backup_session.docx backup
     #[command(visible_alias = "restore-backup")]
@@ -827,9 +786,6 @@ enum Commands {
         /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// List, add, or delete footnotes and endnotes
     Footnote {
@@ -878,9 +834,6 @@ enum Commands {
         keep_metadata: bool,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// List, add, or validate external hyperlinks
     Link {
@@ -976,9 +929,6 @@ enum Commands {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Sync leading front-matter (title, authors+superscripts, affiliations, corresponding author) from a source .docx into sibling target .docx files
     SyncFrontmatter {
@@ -999,16 +949,9 @@ enum Commands {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
-    Doctor {
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor {},
     /// Generate shell completion script for bash, zsh, fish, or powershell
     Completions {
         /// Target shell (`bash`, `zsh`, `fish`, or `powershell`)
@@ -1098,9 +1041,6 @@ enum EditCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert a new styled paragraph after the anchor paragraph
     InsertAfter {
@@ -1143,9 +1083,6 @@ enum EditCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Parse Markdown (headings, lists, tables, $...$/$$...$$ math) and append OOXML blocks via PatchSet
     AppendMd {
@@ -1178,9 +1115,6 @@ enum EditCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Split a paragraph at an anchor or character offset while preserving run styles, bookmarks, and Track Changes
     SplitPara {
@@ -1214,9 +1148,6 @@ enum EditCmd {
         track_args: TrackArgs,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1226,9 +1157,6 @@ enum TableCmd {
     List {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Read a table's cells in Markdown or JSON
     Read {
@@ -1238,7 +1166,7 @@ enum TableCmd {
         #[arg(long, default_value_t = 0)]
         table: usize,
         /// Output format (`md` or `json`)
-        #[arg(long, value_enum, default_value_t = ReadFormat::Md)]
+        #[arg(long, value_enum, default_value_t = ReadFormat::Md, conflicts_with = "json")]
         format: ReadFormat,
     },
     /// Update a cell's content while preserving borders, widths, and styles
@@ -1254,14 +1182,17 @@ enum TableCmd {
         /// 0-based column index
         #[arg(long)]
         col: usize,
-        /// New cell text (or inline Markdown/`$math$` when `--markup` is set)
+        /// New cell text (supports inline Markdown/`$math$` unless `--plain` is set)
         #[arg(long)]
         text: String,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Parse inline Markdown (`**bold**`, `*italic*`, `^sup^`, `~sub~`, `$math$`) in `--text`
+        /// Treat `--text` as literal plain text without inline Markdown/math parsing
         #[arg(long)]
+        plain: bool,
+        /// Deprecated no-op: inline Markdown/`$math$` is now parsed by default (conflicts with `--plain`)
+        #[arg(long, hide = true, conflicts_with = "plain")]
         markup: bool,
         /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
@@ -1286,7 +1217,7 @@ enum TableCmd {
         /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
-        /// Delimited cell values for the new row (split by `--delimiter`)
+        /// Delimited cell values for the new row (split by `--delimiter`; supports inline Markdown/`$math$` unless `--plain` is set)
         #[arg(long)]
         cells: String,
         /// Column delimiter splitting `--cells` (default `|`)
@@ -1295,8 +1226,11 @@ enum TableCmd {
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Parse inline Markdown/`$math$` in each cell value
+        /// Treat `--cells` values as literal plain text without inline Markdown/math parsing
         #[arg(long)]
+        plain: bool,
+        /// Deprecated no-op: inline Markdown/`$math$` is now parsed by default (conflicts with `--plain`)
+        #[arg(long, hide = true, conflicts_with = "plain")]
         markup: bool,
         /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
@@ -1386,9 +1320,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert a new row before --before-row cloning exact border and cell styles
     InsertRow {
@@ -1400,7 +1331,7 @@ enum TableCmd {
         /// 0-based row index before which the new row is inserted (alias `--row`)
         #[arg(long, alias = "row")]
         before_row: usize,
-        /// Delimited cell values for the inserted row (split by `--delimiter`)
+        /// Delimited cell values for the inserted row (split by `--delimiter`; supports inline Markdown/`$math$` unless `--plain` is set)
         #[arg(long)]
         cells: String,
         /// Column delimiter splitting `--cells` (default `|`)
@@ -1409,8 +1340,11 @@ enum TableCmd {
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Parse inline Markdown/`$math$` in each cell value
+        /// Treat `--cells` values as literal plain text without inline Markdown/math parsing
         #[arg(long)]
+        plain: bool,
+        /// Deprecated no-op: inline Markdown/`$math$` is now parsed by default (conflicts with `--plain`)
+        #[arg(long, hide = true, conflicts_with = "plain")]
         markup: bool,
         /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
@@ -1427,9 +1361,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Delete a table row by index
     DeleteRow {
@@ -1462,9 +1393,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Merge a rectangular range of cells (r1,c1)..(r2,c2) using gridSpan and vMerge
     Merge {
@@ -1497,9 +1425,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Split a horizontally/vertically merged cell back into individual cells
     Split {
@@ -1526,9 +1451,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Set custom column widths (twips or percentages) syncing w:tblGrid and w:tcW
     Widths {
@@ -1555,9 +1477,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Set row/cell/table properties (tblHeader, cantSplit, shading, vAlign, hAlign, preset, tblCellMar)
     Props {
@@ -1620,9 +1539,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert and evaluate a Word formula field (=SUM/AVERAGE/COUNT/MIN/MAX(...)) in a table cell
     SetFormula {
@@ -1652,9 +1568,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Export a table to RFC-4180 CSV, TSV, Markdown, or JSON (normalizing gridSpan/vMerge)
     Export {
@@ -1669,9 +1582,6 @@ enum TableCmd {
         /// Write exported table to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Create and insert a styled <w:tbl> from an RFC-4180 CSV or TSV file
     FromCsv {
@@ -1704,9 +1614,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Convert a table to body paragraphs in reading order
     ConvertToText {
@@ -1727,9 +1634,6 @@ enum TableCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1739,9 +1643,6 @@ enum ReviewCmd {
     Stats {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// List every Track Changes revision with id, kind, author, date, paragraph, and text
     List {
@@ -1752,9 +1653,6 @@ enum ReviewCmd {
         part: Option<String>,
         #[command(flatten)]
         scope: ScopeFilterArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Selectively accept revisions by --id or --author
     Accept {
@@ -1781,9 +1679,6 @@ enum ReviewCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Selectively reject revisions by --id or --author (or --all)
     Reject {
@@ -1813,9 +1708,6 @@ enum ReviewCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Accept all revisions (or simulate with --dry-run to catch orphan math and spacing bugs)
     AcceptAll {
@@ -1839,9 +1731,6 @@ enum ReviewCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Reject all Track Changes revisions (restores deletions/snapshots, removes insertions/moves)
     RejectAll {
@@ -1862,9 +1751,6 @@ enum ReviewCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Summarize Track Changes revisions per author (counts, word deltas, paragraph hotspots)
     Summary {
@@ -1879,9 +1765,6 @@ enum ReviewCmd {
         /// Target OOXML part (`body`, `all`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// 3-way merge non-conflicting co-author Track Changes and comments
     MergeFeedback {
@@ -1906,9 +1789,6 @@ enum ReviewCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Export a clean submission-ready .docx from a tracked manuscript without modifying the source
     ExportClean {
@@ -1932,9 +1812,6 @@ enum ReviewCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1947,9 +1824,6 @@ enum CommentsCmd {
         /// Show only unresolved comments (`done="0"`)
         #[arg(long)]
         unresolved_only: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Add a comment (or reply) anchored to a paragraph, multi-paragraph range, or target substring
     Add {
@@ -1991,9 +1865,6 @@ enum CommentsCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Mark a comment resolved (or --reopen to mark unresolved) in commentsExtended.xml
     Resolve {
@@ -2017,9 +1888,6 @@ enum CommentsCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Selectively delete a comment by ID (optionally cascading to descendant replies)
     Delete {
@@ -2043,9 +1911,6 @@ enum CommentsCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Strip all comment anchors, references, and comments.xml parts cleanly
     Strip {
@@ -2080,9 +1945,6 @@ enum CommentsCmd {
         /// Write exported comment threads to this file instead of stdout
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2119,17 +1981,11 @@ enum CiteCmd {
         /// Maximum number of library entries to return (default `50`)
         #[arg(long, default_value_t = 50)]
         limit: usize,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Validate every citation payload (Zotero JSON escapes, EndNote XML, field balance)
     Validate {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Deep cross-part citation audit (duplicates, orphan fldChars, Track Changes, prefs, missing/stale/uncited, language & bibliography cross-check)
     Audit {
@@ -2150,9 +2006,6 @@ enum CiteCmd {
         /// Check live Zotero DB URIs against embedded itemData for language/original-*/author drift (`ZOTERO_DB_URI_DRIFT`)
         #[arg(long)]
         check_db_uri_drift: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgically repair broken Zotero RTF escapes, duplicate citationIDs, empty/desynced display runs, Track Changes hazards, and ZOTERO_PREF_* chunks
     Repair {
@@ -2176,9 +2029,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Convert dynamic citation/bibliography fields to static text for journal submission
     Unlink {
@@ -2199,9 +2049,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect discovered Zotero SQLite database path and item counts (read-only)
     DbInfo {
@@ -2211,9 +2058,6 @@ enum CiteCmd {
         /// Include per-library breakdown in the DB report
         #[arg(long)]
         list_libraries: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Search local Zotero SQLite, Better BibTeX JSON-RPC (--bbt), or external .bib/.ris/.json file (read-only)
     Search {
@@ -2253,9 +2097,6 @@ enum CiteCmd {
         /// Filter search by CSL/Zotero item type(s) (comma-separated or repeated)
         #[arg(long = "type", value_delimiter = ',')]
         item_types: Vec<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inject a live Zotero CSL field, yellow placeholder, or EndNote temporary citation
     Inject(Box<CiteInjectArgs>),
@@ -2281,9 +2122,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Append or remove keys inside an existing ADDIN ZOTERO_ITEM citation field
     Edit {
@@ -2333,9 +2171,6 @@ enum CiteCmd {
         allow_delete: bool,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Remove whole Zotero citation fields or specific item keys across body, footnotes, and endnotes
     Remove {
@@ -2360,9 +2195,6 @@ enum CiteCmd {
         style: Option<String>,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Recompute offline Zotero display labels (nature, author-year, gbt7714-numeric, gbt7714-author-year, ieee, apa7)
     SyncPreview {
@@ -2398,9 +2230,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgically sync embedded Zotero itemData fields from CSL-JSON and optionally detach stale live DB URIs
     SyncItemdata {
@@ -2427,9 +2256,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Export embedded Zotero (itemData) and EndNote (`<record>`) references to .bib, .ris, or CSL-JSON
     ExportBib {
@@ -2441,9 +2267,6 @@ enum CiteCmd {
         /// Export format (`bib`, `ris`, or `json` CSL-JSON; inferred from `--output` if omitted)
         #[arg(long)]
         format: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Convert temporary {Author, Year} or `[@key]` markers into live Zotero CSL fields
     UpgradeTemp {
@@ -2473,9 +2296,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Conservatively relink unlinked plain-text citations ((Author, Year) or `[1]`) to live Zotero CSL fields
     Relink {
@@ -2505,9 +2325,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Convert EndNote ADDIN EN.CITE fields into {Author, Year #RecNum} temporary markers
     UnformatEndnote {
@@ -2525,9 +2342,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect or update Zotero document preferences (ZOTERO_PREF_*) in docProps/custom.xml
     Prefs {
@@ -2571,9 +2385,6 @@ enum CiteCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// One-shot journal citation style switch (ZOTERO_PREF_* + CSL check + offline preview + optional bib sync)
     SwitchStyle {
@@ -2621,9 +2432,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Merge adjacent or explicitly selected Zotero CSL citation fields within the same paragraph
     Merge {
@@ -2650,9 +2458,6 @@ enum CiteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2669,9 +2474,6 @@ enum CiteStylesCmd {
         /// List built-in journal alias catalog instead of scanning installed `.csl` files
         #[arg(long)]
         builtin_only: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Search installed .csl styles and built-in journal aliases by keyword (or remote index with --remote)
     Search {
@@ -2692,9 +2494,6 @@ enum CiteStylesCmd {
         /// Explicit Zotero styles directory path
         #[arg(long)]
         styles_dir: Option<PathBuf>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Show metadata for a .csl file, installed style slug, Zotero URI, or journal alias
     Info {
@@ -2703,9 +2502,6 @@ enum CiteStylesCmd {
         /// Explicit Zotero styles directory path
         #[arg(long)]
         styles_dir: Option<PathBuf>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Validate a local .csl file header and atomically install it into Zotero styles directory
     Install {
@@ -2717,9 +2513,6 @@ enum CiteStylesCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Fetch a remote .csl style from Zotero Style Repository, csl-cn, custom repo URL, or direct URL
     Fetch {
@@ -2740,9 +2533,6 @@ enum CiteStylesCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Safely remove an installed .csl style by slug from the local styles directory
     Remove {
@@ -2754,9 +2544,6 @@ enum CiteStylesCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2766,9 +2553,6 @@ enum CitePrefsCmd {
     Get {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Update ZOTERO_PREF_* style, locale, fieldType, noteType, and boolean flags
     Set {
@@ -2810,9 +2594,6 @@ enum CitePrefsCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2822,9 +2603,6 @@ enum FigureCmd {
     List {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Replace an existing figure's image binary while preserving aspect ratio (supports PNG/JPEG)
     Replace {
@@ -2854,9 +2632,6 @@ enum FigureCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert a new DrawingML figure (full 4-piece package wiring) after a paragraph
     Insert {
@@ -2933,9 +2708,6 @@ enum FigureCmd {
         caption_align: Option<String>,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Collision-free simultaneous renumbering of Figure/Fig. citations in prose and captions
     Renumber {
@@ -2971,9 +2743,6 @@ enum FigureCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Auto-sync figure numbers (supports Fig. 1, fig1, Fig. S1, 图1-2, bilingual captions, ranges & lists)
     Sync {
@@ -3045,9 +2814,6 @@ enum FigureCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Audit embedded figures for DPI, PNG alpha transparency, aspect distortion, missing alt-text, margin overflow, and --source-dir SHA-256 staleness
     Audit {
@@ -3077,9 +2843,6 @@ enum FigureCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -3089,9 +2852,6 @@ enum XrefCmd {
     List {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Recompute native Word SEQ/REF/PAGEREF and TOC/TOF/LOT display text (quiet-open by default)
     Sync {
@@ -3112,9 +2872,6 @@ enum XrefCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -3145,9 +2902,6 @@ enum EqCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Link equation blocks and prose Eq. (N) / 式(1-2) mentions into bookmarks + SEQ/REF fields
     Link {
@@ -3168,9 +2922,6 @@ enum EqCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -3183,9 +2934,6 @@ enum FootnoteCmd {
         /// List endnotes (`word/endnotes.xml`) instead of footnotes
         #[arg(long)]
         endnote: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Add a footnote (or --endnote) anchored to a paragraph or after --after text
     Add {
@@ -3218,9 +2966,6 @@ enum FootnoteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Delete a footnote (or --endnote) by numeric ID
     Delete {
@@ -3247,9 +2992,6 @@ enum FootnoteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Migrate footnotes <-> endnotes with collision-free IDs (preserving citations & formatting)
     Convert {
@@ -3276,9 +3018,6 @@ enum FootnoteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Configure <w:footnotePr> / <w:endnotePr> numbering restart, format, and start on a section or settings.xml
     Props {
@@ -3311,9 +3050,6 @@ enum FootnoteCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -3326,9 +3062,6 @@ enum LinkCmd {
         /// Target OOXML part (`body`, `footnotes`, `endnotes`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Wrap target text in a paragraph as an external hyperlink
     Add {
@@ -3358,9 +3091,6 @@ enum LinkCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Atomically update an external hyperlink target URL in part .rels and optional display text
     Update {
@@ -3393,9 +3123,6 @@ enum LinkCmd {
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
         /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
         #[arg(long)]
         word_sync: bool,
@@ -3407,9 +3134,6 @@ enum LinkCmd {
         /// Target OOXML part (`body`, `all`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -3422,9 +3146,6 @@ enum ExportCmd {
         /// Destination PDF file path
         #[arg(short, long)]
         output: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Render .docx or .pdf pages to PNG images at --dpi
     Pages {
@@ -3436,9 +3157,6 @@ enum ExportCmd {
         /// Rasterization resolution in dots per inch (default `150`)
         #[arg(long, default_value_t = 150)]
         dpi: u32,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Export .docx to clean GFM Markdown (headings, lists, tables, OMML math, footnotes, comments, media)
     Md {
@@ -3462,9 +3180,6 @@ enum ExportCmd {
         /// Export only the section whose heading matches this substring
         #[arg(long)]
         section: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -3515,9 +3230,6 @@ enum MathCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// List `<m:oMath>` / `<m:oMathPara>` spans with index, paragraph location, display mode, and readable text
     List {
@@ -3528,9 +3240,6 @@ enum MathCmd {
         part: Option<String>,
         #[command(flatten)]
         scope: ScopeFilterArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgically replace an existing `<m:oMath>` / `<m:oMathPara>` span from LaTeX (with `W007`-safe `--track`)
     Replace {
@@ -3564,9 +3273,6 @@ enum MathCmd {
         track_args: TrackArgs,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgically delete an existing `<m:oMath>` / `<m:oMathPara>` span (with `W007`-safe `--track`)
     Delete {
@@ -3591,9 +3297,6 @@ enum MathCmd {
         track_args: TrackArgs,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -3608,9 +3311,6 @@ enum FormatCmd {
         range: Option<String>,
         #[command(flatten)]
         scope: FormatScopeArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgically update fonts, sizes (pt or 小四/五号), colors, and styles (preserves OMML & Zotero)
     Text {
@@ -3665,9 +3365,6 @@ enum FormatCmd {
         replace_font: Option<String>,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgically update paragraph alignment, line spacing, indents, and style IDs
     Para {
@@ -3746,9 +3443,6 @@ enum FormatCmd {
         clear_tabs: bool,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Update paper size (a4|letter), orientation, margins, line numbering, and CJK docGrid
     Page {
@@ -3829,9 +3523,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Apply a built-in typography preset (nature-manuscript | nature-cover-letter | cn-thesis)
     Preset {
@@ -3851,17 +3542,11 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// List document sections (<w:sectPr>) with orientation, size, margins, and page numbering
     Sections {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert a page break paragraph after target paragraph
     PageBreak {
@@ -3882,9 +3567,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert a page, column, or typed section break (continuous|column|even|odd|page|next-page) after target paragraph
     Break {
@@ -3908,9 +3590,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Wrap a paragraph range pA..pB inside its own Landscape section
     Landscape {
@@ -3931,9 +3610,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Configure page numbering format, restart value, and titlePg on a section
     PageNum {
@@ -3966,17 +3642,11 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// List styles defined in word/styles.xml
     Styles {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Create/update a named style (supports CN/EN aliases) and optionally apply to --range
     StyleSet {
@@ -4024,9 +3694,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Clear direct run formatting overrides across targeted paragraphs (keeps math/fields/superscript)
     Clear {
@@ -4045,9 +3712,6 @@ enum FormatCmd {
         anchor: Option<String>,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert a TOC, Table of Figures (TOF), or List of Tables (LOT) field (quiet-open, pure-Rust cached population by default)
     Toc {
@@ -4095,9 +3759,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Harden TOC1-TOC3 & TableofFigures styles with Latin+CJK fonts and right-aligned dot-leader tab stops
     TocStyles {
@@ -4124,9 +3785,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Harden Bibliography and Zotero Bibliography styles (Latin/CJK fonts, `snapToGrid=0`, hanging indent), clear stale paragraph-level `w:firstLine` / `w:firstLineChars`, and normalize `<w:pPr><w:rPr>`
     BibStyle {
@@ -4171,9 +3829,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Remove stray inline <w:outlineLvl> from non-heading paragraphs while preserving real headings
     CleanOutline {
@@ -4191,9 +3846,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Normalize OMML equation fonts (default Cambria Math), <m:sty>, and Unicode U+2212 minus signs
     Math {
@@ -4227,9 +3879,6 @@ enum FormatCmd {
         upright_tokens: Vec<String>,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect or upgrade Word `compatibilityMode` in `word/settings.xml` (e.g. `--upgrade 15` for Word 2013+/OMML)
     Compat {
@@ -4240,9 +3889,6 @@ enum FormatCmd {
         upgrade: Option<u32>,
         #[command(flatten)]
         commit: CommitArgs,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Set, update, or clear a VML header watermark (PowerPlusWaterMarkObject1)
     Watermark {
@@ -4281,9 +3927,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Set or clear <w:pgBorders> page borders on document sections
     PageBorder {
@@ -4322,9 +3965,6 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect word/fontTable.xml declarations, embedded font targets, and unembedded non-standard fonts (or clean unused entries)
     Fonts {
@@ -4345,21 +3985,16 @@ enum FormatCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum ListCmd {
     /// List native numbering.xml bulleted/numbered/outline paragraphs
+    #[command(alias = "list")]
     Ls {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Insert native Word numbering.xml list items (supports level:text items, --num-id continuation, and --restart)
     Add {
@@ -4398,9 +4033,6 @@ enum ListCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Rebind a range of numbered paragraphs onto a fresh <w:num> with <w:startOverride>
     Restart {
@@ -4424,9 +4056,6 @@ enum ListCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -4436,9 +4065,6 @@ enum HeaderFooterCmd {
     List {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Create or update a section header/footer (supports {{PAGE}}, {{NUMPAGES}}, {{STYLEREF:...}})
     Set {
@@ -4483,9 +4109,6 @@ enum HeaderFooterCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Unlink a section header/footer from earlier sections by cloning into a fresh part
     Unlink {
@@ -4509,9 +4132,6 @@ enum HeaderFooterCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -4521,9 +4141,6 @@ enum SdtCmd {
     List {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect full text and metadata of a single <w:sdt> Content Control
     Get {
@@ -4541,9 +4158,6 @@ enum SdtCmd {
         /// Content Control `<w:alias>` display title
         #[arg(long)]
         alias: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Update text inside a <w:sdt> Content Control (preserving <w:sdtPr>, dataBinding, tag, and rPr)
     Set {
@@ -4579,9 +4193,6 @@ enum SdtCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -4594,9 +4205,6 @@ enum TextboxCmd {
         /// Target OOXML part (`body`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Read paragraphs and full text of a single textbox
     Read {
@@ -4617,9 +4225,6 @@ enum TextboxCmd {
         /// Match textbox whose text contains this substring
         #[arg(long)]
         anchor: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Replace text inside a textbox while keeping <mc:Choice> and <mc:Fallback> synchronized
     ReplaceText {
@@ -4670,9 +4275,6 @@ enum TextboxCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -4685,9 +4287,6 @@ enum BookmarkCmd {
         /// Include internal Word bookmarks (`_GoBack`, `_Ref*`, etc.)
         #[arg(long)]
         all: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Add a <w:bookmarkStart>/<w:bookmarkEnd> pair wrapping target text or a whole paragraph
     Add {
@@ -4717,9 +4316,6 @@ enum BookmarkCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Delete a bookmark by --name or --id
     Delete {
@@ -4743,9 +4339,6 @@ enum BookmarkCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -4758,9 +4351,6 @@ enum TemplateCmd {
         /// Include `<w:sdt>` Content Controls when scanning placeholders
         #[arg(long)]
         include_sdt: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Substitute {{key}} scalar and {{#array}}...{{/array}} table-row placeholders from a JSON file
     Fill {
@@ -4796,9 +4386,6 @@ enum TemplateCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -4899,9 +4486,6 @@ struct CiteInjectArgs {
     /// Require the destination file's current SHA-256 hex digest to match before writing
     #[arg(long)]
     if_match: Option<String>,
-    /// Emit machine-readable JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -4950,9 +4534,6 @@ struct MetaSetArgs {
     /// Require the destination file's current SHA-256 hex digest to match before writing
     #[arg(long)]
     if_match: Option<String>,
-    /// Emit machine-readable JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -4961,9 +4542,6 @@ enum MetaCmd {
     Get {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Update core.xml, app.xml, and non-Zotero custom.xml properties (preserving ZOTERO_PREF_*)
     Set(Box<MetaSetArgs>),
@@ -4999,9 +4577,6 @@ enum StyleCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -5011,9 +4586,6 @@ enum ChartCmd {
     List {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect chart type, title, axes, series data, formulas, and embedded .xlsx link
     Inspect {
@@ -5022,9 +4594,6 @@ enum ChartCmd {
         /// 0-based chart index or part path (e.g. `0` or `word/charts/chart1.xml`)
         #[arg(long, default_value = "0")]
         index: String,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Surgically update chart title, series name, cached categories/values, and embedded .xlsx cells
     UpdateData {
@@ -5060,9 +4629,6 @@ enum ChartCmd {
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -5133,19 +4699,101 @@ fn main() -> ExitCode {
     output::run_with_broken_pipe_guard(run_main)
 }
 
+fn args_request_json<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.as_ref().to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if s == "--json" {
+            return true;
+        }
+        if let Some(val) = s.strip_prefix("--format=") {
+            if val.eq_ignore_ascii_case("json") {
+                return true;
+            }
+        } else if s == "--format"
+            && let Some(next) = iter.next()
+            && next
+                .as_ref()
+                .to_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("json"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cli_requests_json(cli: &Cli) -> bool {
+    if cli.json {
+        return true;
+    }
+    match &cli.command {
+        Commands::Read { format, .. } => matches!(format, ReadFormat::Json),
+        Commands::Table {
+            action: TableCmd::Read { format, .. },
+        } => matches!(format, ReadFormat::Json),
+        Commands::Table {
+            action: TableCmd::Export { format, .. },
+        }
+        | Commands::Review {
+            action: ReviewCmd::Summary { format, .. },
+        }
+        | Commands::Comments {
+            action: CommentsCmd::Export { format, .. },
+        }
+        | Commands::Cite {
+            action: CiteCmd::ExportBib { format, .. },
+        } => format
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("json")),
+        _ => false,
+    }
+}
+
+fn emit_json_error(err: &str, code: u8) {
+    use std::io::Write;
+    let payload = serde_json::json!({
+        "error": err,
+        "exit_code": code,
+    });
+    if let Ok(line) = serde_json::to_string(&payload) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "error: {}",
+            output::escape_terminal_multiline(err)
+        );
+    }
+}
+
 fn run_main() -> u8 {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
-            let code = if err.use_stderr() {
-                EXIT_RUNTIME_ERROR
+            if !err.use_stderr() {
+                let _ = err.print();
+                return EXIT_OK;
+            }
+            if args_request_json(std::env::args_os()) {
+                emit_json_error(err.to_string().trim_end(), EXIT_RUNTIME_ERROR);
             } else {
-                EXIT_OK
-            };
-            let _ = err.print();
-            return code;
+                let _ = err.print();
+            }
+            return EXIT_RUNTIME_ERROR;
         }
     };
+    let json = cli.json;
+    let json_error_mode = cli_requests_json(&cli);
     CLI_DIFF_PREVIEW.store(cli.diff, Ordering::Relaxed);
     CLI_NO_BACKUP.store(cli.no_backup, Ordering::Relaxed);
     let cfg = WordxConfig::load();
@@ -5161,7 +4809,6 @@ fn run_main() -> u8 {
             author,
             paper,
             force,
-            json,
         } => cmd_new_full(
             &file,
             &preset,
@@ -5174,8 +4821,8 @@ fn run_main() -> u8 {
             force,
             json,
         ),
-        Commands::Inspect { file, fast, json } => cmd_inspect(&file, fast, json),
-        Commands::Outline { file, part, json } => cmd_outline(&file, part.as_deref(), json),
+        Commands::Inspect { file, fast } => cmd_inspect(&file, fast, json),
+        Commands::Outline { file, part } => cmd_outline(&file, part.as_deref(), json),
         Commands::Stats {
             file,
             view,
@@ -5192,7 +4839,6 @@ fn run_main() -> u8 {
             dry_run,
             word_sync,
             if_match,
-            json,
         } => wordx_review::StatsView::parse(&view)
             .map_err(|e| e.to_string())
             .and_then(|parsed_view| {
@@ -5243,7 +4889,7 @@ fn run_main() -> u8 {
             },
             &scope.to_scope_query(),
             part.as_deref(),
-            format,
+            if json { ReadFormat::Json } else { format },
             view,
             limit,
             offset,
@@ -5256,7 +4902,6 @@ fn run_main() -> u8 {
             scope,
             regex,
             view,
-            json,
             limit,
             offset,
             max_chars,
@@ -5272,7 +4917,7 @@ fn run_main() -> u8 {
             offset,
             max_chars,
         ),
-        Commands::Validate { file, strict, json } => cmd_validate_with_opts(&file, strict, json),
+        Commands::Validate { file, strict } => cmd_validate_with_opts(&file, strict, json),
         Commands::Lint {
             file,
             profile,
@@ -5280,7 +4925,6 @@ fn run_main() -> u8 {
             range,
             scope,
             include_doc_issues,
-            json,
         } => {
             let prof = profile.map(Into::into).unwrap_or(cfg.default_profile);
             cmd_lint_with_scope(
@@ -5299,7 +4943,6 @@ fn run_main() -> u8 {
             fail_on,
             recursive,
             strict,
-            json,
         } => {
             let prof = profile.map(Into::into).unwrap_or(cfg.default_profile);
             cmd_check_dir(&target, prof, fail_on, recursive, strict, json)
@@ -5323,7 +4966,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_edit_replace_with_opts(
                 &file,
                 output.as_deref(),
@@ -5342,8 +4984,8 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            EditCmd::InsertAfter { args } => args.execute(false, &cfg),
-            EditCmd::InsertBefore { args } => args.execute(true, &cfg),
+            EditCmd::InsertAfter { args } => args.execute(false, &cfg, json),
+            EditCmd::InsertBefore { args } => args.execute(true, &cfg, json),
             EditCmd::DeletePara {
                 file,
                 para,
@@ -5355,7 +4997,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_edit_delete(
                 &file,
                 output.as_deref(),
@@ -5378,7 +5019,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_edit_append_md(
                 &file,
                 output.as_deref(),
@@ -5402,7 +5042,6 @@ fn run_main() -> u8 {
                 preserve_heading_props,
                 track_args,
                 commit,
-                json,
             } => {
                 let is_before = before.is_some();
                 let split_anchor = before.or(after);
@@ -5425,12 +5064,7 @@ fn run_main() -> u8 {
             }
         },
         Commands::Format { action } => match action {
-            FormatCmd::Inspect {
-                file,
-                range,
-                scope,
-                json,
-            } => cmd_format_inspect_with_scope(
+            FormatCmd::Inspect { file, range, scope } => cmd_format_inspect_with_scope(
                 &file,
                 range.as_deref(),
                 &scope.to_scope_query(),
@@ -5455,7 +5089,6 @@ fn run_main() -> u8 {
                 sync_numbering,
                 replace_font,
                 commit,
-                json,
             } => cmd_format_text_with_scope(
                 &file,
                 commit.output.as_deref(),
@@ -5506,7 +5139,6 @@ fn run_main() -> u8 {
                 outline_lvl,
                 clear_tabs,
                 commit,
-                json,
             } => cmd_format_para_with_scope(
                 &file,
                 commit.output.as_deref(),
@@ -5565,7 +5197,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_page(
                 &file,
                 output.as_deref(),
@@ -5600,7 +5231,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_preset(
                 &file,
                 output.as_deref(),
@@ -5608,7 +5238,7 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            FormatCmd::Sections { file, json } => cmd_format_sections(&file, json),
+            FormatCmd::Sections { file } => cmd_format_sections(&file, json),
             FormatCmd::PageBreak {
                 file,
                 after,
@@ -5616,7 +5246,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_page_break(
                 &file,
                 output.as_deref(),
@@ -5632,7 +5261,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_break(
                 &file,
                 output.as_deref(),
@@ -5648,7 +5276,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_landscape(
                 &file,
                 output.as_deref(),
@@ -5667,7 +5294,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_page_num(
                 &file,
                 output.as_deref(),
@@ -5679,7 +5305,7 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            FormatCmd::Styles { file, json } => cmd_format_styles(&file, json),
+            FormatCmd::Styles { file } => cmd_format_styles(&file, json),
             FormatCmd::StyleSet {
                 file,
                 style_id,
@@ -5696,7 +5322,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_style_set_with_opts(
                 &file,
                 output.as_deref(),
@@ -5720,7 +5345,6 @@ fn run_main() -> u8 {
                 range,
                 anchor,
                 commit,
-                json,
             } => cmd_format_clear_with_scope(
                 &file,
                 commit.output.as_deref(),
@@ -5748,7 +5372,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_toc_with_opts(
                 &file,
                 output.as_deref(),
@@ -5779,7 +5402,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_toc_styles(
                 &file,
                 output.as_deref(),
@@ -5804,7 +5426,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_bib_style(
                 &file,
                 output.as_deref(),
@@ -5830,7 +5451,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_clean_outline(
                 &file,
                 output.as_deref(),
@@ -5849,7 +5469,6 @@ fn run_main() -> u8 {
                 only_minus,
                 upright_tokens,
                 commit,
-                json,
             } => cmd_format_math_with_scope(
                 &file,
                 commit.output.as_deref(),
@@ -5870,7 +5489,6 @@ fn run_main() -> u8 {
                 file,
                 upgrade,
                 commit,
-                json,
             } => cmd_format_compat(
                 &file,
                 commit.output.as_deref(),
@@ -5891,7 +5509,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_watermark(
                 &file,
                 output.as_deref(),
@@ -5918,7 +5535,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_format_page_border(
                 &file,
                 output.as_deref(),
@@ -5939,7 +5555,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => {
                 if clean_unused {
                     cmd_format_fonts_clean(
@@ -5954,12 +5569,12 @@ fn run_main() -> u8 {
             }
         },
         Commands::Table { action } => match action {
-            TableCmd::List { file, json } => cmd_table_list(&file, json),
+            TableCmd::List { file } => cmd_table_list(&file, json),
             TableCmd::Read {
                 file,
                 table,
                 format,
-            } => cmd_table_read(&file, table, format),
+            } => cmd_table_read(&file, table, if json { ReadFormat::Json } else { format }),
             TableCmd::SetCell {
                 file,
                 table,
@@ -5967,7 +5582,8 @@ fn run_main() -> u8 {
                 col,
                 text,
                 output,
-                markup,
+                plain,
+                markup: _,
                 track,
                 author,
                 dry_run,
@@ -5980,10 +5596,11 @@ fn run_main() -> u8 {
                 row,
                 col,
                 &text,
-                markup,
+                !plain,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
             ),
             TableCmd::AppendRow {
                 file,
@@ -5991,7 +5608,8 @@ fn run_main() -> u8 {
                 cells,
                 delimiter,
                 output,
-                markup,
+                plain,
+                markup: _,
                 track,
                 author,
                 dry_run,
@@ -6003,10 +5621,11 @@ fn run_main() -> u8 {
                 table,
                 &cells,
                 &delimiter,
-                markup,
+                !plain,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
             ),
             TableCmd::Checkbox {
                 file,
@@ -6026,20 +5645,21 @@ fn run_main() -> u8 {
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
             ),
             TableCmd::Sync { args } => cmd_table_sync(
                 &args.file,
-                &args.to_cmd_opts(&cfg),
+                &args.to_cmd_opts(&cfg, json),
                 make_commit_args(&args.commit, &cfg),
             ),
             TableCmd::Reorder { args } => cmd_table_reorder(
                 &args.sync.file,
-                &args.to_cmd_opts(&cfg),
+                &args.to_cmd_opts(&cfg, json),
                 make_commit_args(&args.sync.commit, &cfg),
             ),
             TableCmd::Link { args } => cmd_table_link(
                 &args.file,
-                &args.to_cmd_opts(),
+                &args.to_cmd_opts(json),
                 make_commit_args(&args.commit, &cfg),
             ),
             TableCmd::Style {
@@ -6052,7 +5672,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_style(
                 &file,
                 output.as_deref(),
@@ -6070,13 +5689,13 @@ fn run_main() -> u8 {
                 cells,
                 delimiter,
                 output,
-                markup,
+                plain,
+                markup: _,
                 track,
                 author,
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_insert_row(
                 &file,
                 output.as_deref(),
@@ -6084,7 +5703,7 @@ fn run_main() -> u8 {
                 before_row,
                 &cells,
                 &delimiter,
-                markup,
+                !plain,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -6101,7 +5720,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_delete_row_tracked(
                 &file,
                 output.as_deref(),
@@ -6124,7 +5742,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_merge(
                 &file,
                 output.as_deref(),
@@ -6145,7 +5762,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_split(
                 &file,
                 output.as_deref(),
@@ -6164,7 +5780,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_widths(
                 &file,
                 output.as_deref(),
@@ -6195,7 +5810,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_props(
                 &file,
                 output.as_deref(),
@@ -6227,7 +5841,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_set_formula(
                 &file,
                 output.as_deref(),
@@ -6243,7 +5856,6 @@ fn run_main() -> u8 {
                 table,
                 format,
                 output,
-                json,
             } => cmd_table_export(&file, output.as_deref(), table, format.as_deref(), json),
             TableCmd::FromCsv {
                 file,
@@ -6256,7 +5868,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_from_csv(
                 &file,
                 output.as_deref(),
@@ -6275,7 +5886,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_table_convert_to_text(
                 &file,
                 output.as_deref(),
@@ -6293,7 +5903,6 @@ fn run_main() -> u8 {
             dry_run,
             word_sync,
             if_match,
-            json,
         } => cmd_batch(
             &file,
             output.as_deref(),
@@ -6305,13 +5914,10 @@ fn run_main() -> u8 {
             json,
         ),
         Commands::Review { action } => match action {
-            ReviewCmd::Stats { file, json } => cmd_review_stats(&file, json),
-            ReviewCmd::List {
-                file,
-                part,
-                scope,
-                json,
-            } => cmd_review_list_with_scope(&file, part.as_deref(), &scope.to_scope_query(), json),
+            ReviewCmd::Stats { file } => cmd_review_stats(&file, json),
+            ReviewCmd::List { file, part, scope } => {
+                cmd_review_list_with_scope(&file, part.as_deref(), &scope.to_scope_query(), json)
+            }
             ReviewCmd::Accept {
                 file,
                 ids,
@@ -6321,7 +5927,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => {
                 let commit = make_commit(dry_run, word_sync, &cfg, if_match);
                 match part.as_deref() {
@@ -6347,7 +5952,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => {
                 let commit = make_commit(dry_run, word_sync, &cfg, if_match);
                 match part.as_deref() {
@@ -6374,7 +5978,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => {
                 let commit = make_commit(dry_run, word_sync, &cfg, if_match);
                 match part.as_deref() {
@@ -6402,7 +6005,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => {
                 let commit = make_commit(dry_run, word_sync, &cfg, if_match);
                 match part.as_deref() {
@@ -6424,7 +6026,6 @@ fn run_main() -> u8 {
                 author,
                 format,
                 part,
-                json,
             } => match part.as_deref() {
                 Some(p) => cmd_review_summary_with_part(
                     &file,
@@ -6443,7 +6044,6 @@ fn run_main() -> u8 {
                 comments_only,
                 dry_run,
                 if_match,
-                json,
             } => cmd_review_merge_feedback(
                 &base,
                 &into,
@@ -6461,7 +6061,6 @@ fn run_main() -> u8 {
                 normalize_review_colors,
                 dry_run,
                 if_match,
-                json,
             } => cmd_review_export_clean(
                 &file,
                 &output,
@@ -6476,7 +6075,6 @@ fn run_main() -> u8 {
             CommentsCmd::List {
                 file,
                 unresolved_only,
-                json,
             } => cmd_comments_list(&file, unresolved_only, json),
             CommentsCmd::Add {
                 file,
@@ -6492,7 +6090,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_comments_add(
                 &file,
                 output.as_deref(),
@@ -6515,7 +6112,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_comments_resolve(
                 &file,
                 output.as_deref(),
@@ -6532,7 +6128,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_comments_delete(
                 &file,
                 output.as_deref(),
@@ -6551,6 +6146,7 @@ fn run_main() -> u8 {
                 &file,
                 output.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
             ),
             CommentsCmd::Export {
                 file,
@@ -6558,7 +6154,6 @@ fn run_main() -> u8 {
                 include_resolved,
                 author,
                 output,
-                json,
             } => cmd_comments_export(
                 &file,
                 format.as_deref(),
@@ -6580,7 +6175,6 @@ fn run_main() -> u8 {
                 tags,
                 item_types,
                 limit,
-                json,
             } => {
                 if list_libraries {
                     cmd_cite_list_libraries(db.as_deref(), cfg.zotero_db_path.as_deref(), json)
@@ -6623,7 +6217,7 @@ fn run_main() -> u8 {
                     }
                 }
             }
-            CiteCmd::Validate { file, json } => cmd_validate(&file, json),
+            CiteCmd::Validate { file } => cmd_validate(&file, json),
             CiteCmd::Audit {
                 file,
                 db,
@@ -6631,7 +6225,6 @@ fn run_main() -> u8 {
                 collection,
                 library,
                 check_db_uri_drift,
-                json,
             } => cmd_cite_audit_in_library_with_options(
                 &file,
                 db.as_deref(),
@@ -6650,7 +6243,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_repair_with_options(
                 &file,
                 output.as_deref(),
@@ -6668,7 +6260,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_unlink_with_opts(
                 &file,
                 &output,
@@ -6676,11 +6267,7 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            CiteCmd::DbInfo {
-                db,
-                list_libraries,
-                json,
-            } => cmd_cite_db_info_with_opts(
+            CiteCmd::DbInfo { db, list_libraries } => cmd_cite_db_info_with_opts(
                 db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 list_libraries,
@@ -6699,7 +6286,6 @@ fn run_main() -> u8 {
                 recursive,
                 tags,
                 item_types,
-                json,
             } => cmd_cite_search_with_bbt_and_library(
                 &query,
                 limit,
@@ -6752,7 +6338,6 @@ fn run_main() -> u8 {
                     dry_run,
                     word_sync,
                     if_match,
-                    json,
                 } = *args;
                 let parsed_mode = match mode.as_deref() {
                     Some(m) => parse_citation_mode(m),
@@ -6804,7 +6389,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_bib_init(
                 &file,
                 output.as_deref(),
@@ -6830,7 +6414,6 @@ fn run_main() -> u8 {
                 library,
                 allow_delete,
                 commit,
-                json,
             } => cmd_cite_edit_in_library_with_opts(
                 &file,
                 commit.output.as_deref(),
@@ -6861,7 +6444,6 @@ fn run_main() -> u8 {
                 no_trim_whitespace,
                 style,
                 commit,
-                json,
             } => cmd_cite_remove(
                 &file,
                 commit.output.as_deref(),
@@ -6887,7 +6469,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_sync_preview_with_csl(
                 &file,
                 output.as_deref(),
@@ -6909,7 +6490,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_sync_itemdata(
                 &file,
                 output.as_deref(),
@@ -6923,7 +6503,6 @@ fn run_main() -> u8 {
                 file,
                 output,
                 format,
-                json,
             } => cmd_cite_export_bib(&file, output.as_deref(), format.as_deref(), json),
             CiteCmd::UpgradeTemp {
                 file,
@@ -6935,7 +6514,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_upgrade_temp_in_library(
                 &file,
                 output.as_deref(),
@@ -6957,7 +6535,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_relink(
                 &file,
                 output.as_deref(),
@@ -6975,7 +6552,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_unformat_endnote(
                 &file,
                 output.as_deref(),
@@ -6983,7 +6559,7 @@ fn run_main() -> u8 {
                 json,
             ),
             CiteCmd::Prefs { action } => match action {
-                CitePrefsCmd::Get { file, json } => cmd_cite_prefs_get(&file, json),
+                CitePrefsCmd::Get { file } => cmd_cite_prefs_get(&file, json),
                 CitePrefsCmd::Set {
                     file,
                     style,
@@ -6998,7 +6574,6 @@ fn run_main() -> u8 {
                     dry_run,
                     word_sync,
                     if_match,
-                    json,
                 } => cmd_cite_prefs_set(
                     &file,
                     output.as_deref(),
@@ -7021,7 +6596,6 @@ fn run_main() -> u8 {
                     format,
                     styles_dir,
                     builtin_only,
-                    json,
                 } => cmd_cite_styles_list(
                     styles_dir.as_deref(),
                     format.as_deref(),
@@ -7035,7 +6609,6 @@ fn run_main() -> u8 {
                     index_url,
                     allow_http,
                     styles_dir,
-                    json,
                 } => {
                     if remote {
                         cmd_cite_styles_search_remote(
@@ -7054,16 +6627,13 @@ fn run_main() -> u8 {
                         cmd_cite_styles_search(&query, styles_dir.as_deref(), json)
                     }
                 }
-                CiteStylesCmd::Info {
-                    style,
-                    styles_dir,
-                    json,
-                } => cmd_cite_styles_info(&style, styles_dir.as_deref(), json),
+                CiteStylesCmd::Info { style, styles_dir } => {
+                    cmd_cite_styles_info(&style, styles_dir.as_deref(), json)
+                }
                 CiteStylesCmd::Install {
                     csl_file,
                     styles_dir,
                     dry_run,
-                    json,
                 } => cmd_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run, json),
                 CiteStylesCmd::Fetch {
                     slug_or_url,
@@ -7072,7 +6642,6 @@ fn run_main() -> u8 {
                     allow_http,
                     styles_dir,
                     dry_run,
-                    json,
                 } => cmd_cite_styles_fetch(
                     &slug_or_url,
                     styles_dir.as_deref(),
@@ -7089,7 +6658,6 @@ fn run_main() -> u8 {
                     slug,
                     styles_dir,
                     dry_run,
-                    json,
                 } => cmd_cite_styles_remove(&slug, styles_dir.as_deref(), dry_run, json),
             },
             CiteCmd::Import {
@@ -7103,7 +6671,6 @@ fn run_main() -> u8 {
                 split_cjk_names,
                 auto_language,
                 dry_run,
-                json,
             } => cmd_cite_import_with_opts(
                 &files,
                 &wordx_cite::CiteImportOptions {
@@ -7136,7 +6703,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_switch_style(
                 &file,
                 output.as_deref(),
@@ -7167,7 +6733,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_cite_merge(
                 &file,
                 output.as_deref(),
@@ -7205,7 +6770,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_math_insert_numbered(
                 &file,
                 output.as_deref(),
@@ -7218,12 +6782,9 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            MathCmd::List {
-                file,
-                part,
-                scope,
-                json,
-            } => cmd_math_list(&file, part.as_deref(), &scope.to_scope_query(), json),
+            MathCmd::List { file, part, scope } => {
+                cmd_math_list(&file, part.as_deref(), &scope.to_scope_query(), json)
+            }
             MathCmd::Replace {
                 file,
                 part,
@@ -7236,7 +6797,6 @@ fn run_main() -> u8 {
                 inline,
                 track_args,
                 commit,
-                json,
             } => cmd_math_replace(
                 &file,
                 commit.output.as_deref(),
@@ -7262,7 +6822,6 @@ fn run_main() -> u8 {
                 find,
                 track_args,
                 commit,
-                json,
             } => cmd_math_delete(
                 &file,
                 commit.output.as_deref(),
@@ -7282,7 +6841,6 @@ fn run_main() -> u8 {
             query,
             range,
             scope,
-            json,
         } => cmd_locate_with_scope_and_bridge(
             &file,
             query.as_deref(),
@@ -7292,7 +6850,7 @@ fn run_main() -> u8 {
             None,
         ),
         Commands::Figure { action } => match action {
-            FigureCmd::List { file, json } => cmd_figure_list(&file, json),
+            FigureCmd::List { file } => cmd_figure_list(&file, json),
             FigureCmd::Replace {
                 file,
                 figure,
@@ -7303,7 +6861,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_figure_replace(
                 &file,
                 output.as_deref(),
@@ -7336,7 +6893,6 @@ fn run_main() -> u8 {
                 caption_italic,
                 caption_align,
                 commit,
-                json,
             } => cmd_figure_insert_with_opts(
                 &file,
                 commit.output.as_deref(),
@@ -7373,7 +6929,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_figure_renumber(
                 &file,
                 output.as_deref(),
@@ -7388,17 +6943,17 @@ fn run_main() -> u8 {
             ),
             FigureCmd::Sync { args } => cmd_figure_sync(
                 &args.file,
-                &args.to_cmd_opts(&cfg),
+                &args.to_cmd_opts(&cfg, json),
                 make_commit_args(&args.commit, &cfg),
             ),
             FigureCmd::Reorder { args } => cmd_figure_reorder(
                 &args.sync.file,
-                &args.to_cmd_opts(&cfg),
+                &args.to_cmd_opts(&cfg, json),
                 make_commit_args(&args.sync.commit, &cfg),
             ),
             FigureCmd::Link { args } => cmd_figure_link(
                 &args.file,
-                &args.to_cmd_opts(),
+                &args.to_cmd_opts(json),
                 make_commit_args(&args.commit, &cfg),
             ),
             FigureCmd::Props {
@@ -7420,7 +6975,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_figure_props(
                 &file,
                 output.as_deref(),
@@ -7450,7 +7004,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_figure_audit_with_opts(
                 &file,
                 output.as_deref(),
@@ -7463,7 +7016,7 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Xref { action } => match action {
-            XrefCmd::List { file, json } => cmd_xref_list(&file, json),
+            XrefCmd::List { file } => cmd_xref_list(&file, json),
             XrefCmd::Sync {
                 file,
                 update_fields_on_open,
@@ -7471,7 +7024,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_xref_sync(
                 &file,
                 output.as_deref(),
@@ -7490,7 +7042,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_eq_sync(
                 &file,
                 output.as_deref(),
@@ -7507,7 +7058,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_eq_link(
                 &file,
                 output.as_deref(),
@@ -7524,7 +7074,6 @@ fn run_main() -> u8 {
             dry_run,
             word_sync,
             if_match,
-            json,
         } => cmd_diff(
             &old,
             &new,
@@ -7543,7 +7092,6 @@ fn run_main() -> u8 {
             dry_run,
             word_sync,
             if_match,
-            json,
         } => cmd_merge(
             &base,
             &parts,
@@ -7563,7 +7111,6 @@ fn run_main() -> u8 {
             force,
             dry_run,
             if_match,
-            json,
         } => cmd_split(
             &file,
             &out_dir,
@@ -7575,11 +7122,7 @@ fn run_main() -> u8 {
             json,
         ),
         Commands::Footnote { action } => match action {
-            FootnoteCmd::List {
-                file,
-                endnote,
-                json,
-            } => cmd_footnote_list(&file, endnote, json),
+            FootnoteCmd::List { file, endnote } => cmd_footnote_list(&file, endnote, json),
             FootnoteCmd::Add {
                 file,
                 para,
@@ -7591,7 +7134,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_footnote_add(
                 &file,
                 output.as_deref(),
@@ -7612,7 +7154,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_footnote_delete(
                 &file,
                 output.as_deref(),
@@ -7631,7 +7172,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_footnote_convert(
                 &file,
                 output.as_deref(),
@@ -7652,7 +7192,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_footnote_props(
                 &file,
                 output.as_deref(),
@@ -7680,7 +7219,6 @@ fn run_main() -> u8 {
             strip_metadata,
             keep_metadata,
             commit,
-            json,
         } => {
             let strip_metadata_opt = if strip_metadata {
                 Some(true)
@@ -7712,7 +7250,7 @@ fn run_main() -> u8 {
             )
         }
         Commands::Link { action } => match action {
-            LinkCmd::List { file, part, json } => cmd_link_list(&file, part.as_deref(), json),
+            LinkCmd::List { file, part } => cmd_link_list(&file, part.as_deref(), json),
             LinkCmd::Add {
                 file,
                 para,
@@ -7723,7 +7261,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_link_add(
                 &file,
                 output.as_deref(),
@@ -7745,7 +7282,6 @@ fn run_main() -> u8 {
                 output,
                 if_match,
                 dry_run,
-                json,
                 word_sync,
             } => cmd_link_update(
                 &file,
@@ -7759,16 +7295,11 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            LinkCmd::Check { file, part, json } => cmd_link_check(&file, part.as_deref(), json),
+            LinkCmd::Check { file, part } => cmd_link_check(&file, part.as_deref(), json),
         },
         Commands::Export { action } => match action {
-            ExportCmd::Pdf { file, output, json } => cmd_export_pdf(&file, &output, json),
-            ExportCmd::Pages {
-                file,
-                out_dir,
-                dpi,
-                json,
-            } => cmd_export_pages(&file, &out_dir, dpi, json),
+            ExportCmd::Pdf { file, output } => cmd_export_pdf(&file, &output, json),
+            ExportCmd::Pages { file, out_dir, dpi } => cmd_export_pages(&file, &out_dir, dpi, json),
             ExportCmd::Md {
                 file,
                 output,
@@ -7777,7 +7308,6 @@ fn run_main() -> u8 {
                 frontmatter,
                 include_comments,
                 section,
-                json,
             } => cmd_export_md_with_opts(
                 &file,
                 output.as_deref(),
@@ -7790,7 +7320,7 @@ fn run_main() -> u8 {
             ),
         },
         Commands::List { action } => match action {
-            ListCmd::Ls { file, json } => cmd_list_ls(&file, json),
+            ListCmd::Ls { file } => cmd_list_ls(&file, json),
             ListCmd::Add {
                 file,
                 kind,
@@ -7804,7 +7334,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_list_add(
                 &file,
                 output.as_deref(),
@@ -7826,7 +7355,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_list_restart(
                 &file,
                 output.as_deref(),
@@ -7837,20 +7365,19 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Header { action } => {
-            dispatch_header_footer(action, HeaderFooterSlot::Header, &cfg)
+            dispatch_header_footer(action, HeaderFooterSlot::Header, &cfg, json)
         }
         Commands::Footer { action } => {
-            dispatch_header_footer(action, HeaderFooterSlot::Footer, &cfg)
+            dispatch_header_footer(action, HeaderFooterSlot::Footer, &cfg, json)
         }
         Commands::Sdt { action } => match action {
-            SdtCmd::List { file, json } => cmd_sdt_list(&file, json),
+            SdtCmd::List { file } => cmd_sdt_list(&file, json),
             SdtCmd::Get {
                 file,
                 idx,
                 id,
                 tag,
                 alias,
-                json,
             } => cmd_sdt_get(
                 &file,
                 idx,
@@ -7871,7 +7398,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_sdt_set(
                 &file,
                 output.as_deref(),
@@ -7886,7 +7412,7 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Textbox { action } => match action {
-            TextboxCmd::List { file, part, json } => cmd_textbox_list(&file, part.as_deref(), json),
+            TextboxCmd::List { file, part } => cmd_textbox_list(&file, part.as_deref(), json),
             TextboxCmd::Read {
                 file,
                 part,
@@ -7894,7 +7420,6 @@ fn run_main() -> u8 {
                 id,
                 name,
                 anchor,
-                json,
             } => cmd_textbox_read(
                 &file,
                 part.as_deref(),
@@ -7921,7 +7446,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_textbox_replace_text(
                 &file,
                 output.as_deref(),
@@ -7941,7 +7465,7 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Bookmark { action } => match action {
-            BookmarkCmd::List { file, all, json } => cmd_bookmark_list(&file, all, json),
+            BookmarkCmd::List { file, all } => cmd_bookmark_list(&file, all, json),
             BookmarkCmd::Add {
                 file,
                 para,
@@ -7952,7 +7476,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_bookmark_add(
                 &file,
                 output.as_deref(),
@@ -7971,7 +7494,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_bookmark_delete(
                 &file,
                 output.as_deref(),
@@ -7982,11 +7504,9 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Template { action } => match action {
-            TemplateCmd::Inspect {
-                file,
-                include_sdt,
-                json,
-            } => cmd_template_inspect(&file, include_sdt, json),
+            TemplateCmd::Inspect { file, include_sdt } => {
+                cmd_template_inspect(&file, include_sdt, json)
+            }
             TemplateCmd::Fill {
                 file,
                 data,
@@ -7999,7 +7519,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_template_fill(
                 &file,
                 output.as_deref(),
@@ -8014,7 +7533,7 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Meta { action } => match action {
-            MetaCmd::Get { file, json } => cmd_meta_get(&file, json),
+            MetaCmd::Get { file } => cmd_meta_get(&file, json),
             MetaCmd::Set(args) => {
                 let MetaSetArgs {
                     file,
@@ -8032,7 +7551,6 @@ fn run_main() -> u8 {
                     dry_run,
                     word_sync,
                     if_match,
-                    json,
                 } = *args;
                 let parsed_custom = parse_custom_kv_args(&custom);
                 match parsed_custom {
@@ -8069,7 +7587,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_style_import(
                 &file,
                 output.as_deref(),
@@ -8082,8 +7599,8 @@ fn run_main() -> u8 {
             ),
         },
         Commands::Chart { action } => match action {
-            ChartCmd::List { file, json } => cmd_chart_list(&file, json),
-            ChartCmd::Inspect { file, index, json } => cmd_chart_inspect(&file, &index, json),
+            ChartCmd::List { file } => cmd_chart_list(&file, json),
+            ChartCmd::Inspect { file, index } => cmd_chart_inspect(&file, &index, json),
             ChartCmd::UpdateData {
                 file,
                 index,
@@ -8096,7 +7613,6 @@ fn run_main() -> u8 {
                 dry_run,
                 word_sync,
                 if_match,
-                json,
             } => cmd_chart_update_data(
                 &file,
                 output.as_deref(),
@@ -8122,7 +7638,6 @@ fn run_main() -> u8 {
             dry_run,
             word_sync,
             if_match,
-            json,
         } => cmd_sync_fields(
             &file,
             output.as_deref(),
@@ -8142,7 +7657,6 @@ fn run_main() -> u8 {
             check_only,
             dry_run,
             if_match,
-            json,
         } => cmd_sync_frontmatter(
             &source,
             &targets,
@@ -8151,13 +7665,12 @@ fn run_main() -> u8 {
             make_commit(dry_run, false, &cfg, if_match),
             json,
         ),
-        Commands::Doctor { json } => cmd_doctor(json),
+        Commands::Doctor {} => cmd_doctor(json),
         Commands::Undo {
             file,
             dry_run,
             if_match,
             word_sync,
-            json,
         } => cmd_undo(&file, if_match.as_deref(), dry_run, word_sync, json),
         Commands::Completions { shell } => {
             let bytes = render_completions(shell.into());
@@ -8190,20 +7703,29 @@ fn run_main() -> u8 {
     match result {
         Ok(()) => {
             if let Err(err) = output::flush_stdout_ignoring_broken_pipe() {
-                use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "error: failed flushing stdout: {err}");
+                let msg = format!("failed flushing stdout: {err}");
+                if json_error_mode {
+                    emit_json_error(&msg, EXIT_RUNTIME_ERROR);
+                } else {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "error: {msg}");
+                }
                 return EXIT_RUNTIME_ERROR;
             }
             EXIT_OK
         }
         Err(err) => {
-            use std::io::Write;
             let code = classify_error_exit_code(&err);
-            let _ = writeln!(
-                std::io::stderr(),
-                "error: {}",
-                output::escape_terminal_multiline(&err)
-            );
+            if json_error_mode {
+                emit_json_error(&err, code);
+            } else {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "error: {}",
+                    output::escape_terminal_multiline(&err)
+                );
+            }
             code
         }
     }
@@ -8213,9 +7735,10 @@ fn dispatch_header_footer(
     action: HeaderFooterCmd,
     slot: HeaderFooterSlot,
     cfg: &WordxConfig,
+    json: bool,
 ) -> Result<(), String> {
     match action {
-        HeaderFooterCmd::List { file, json } => cmd_header_footer_list(&file, slot, json),
+        HeaderFooterCmd::List { file } => cmd_header_footer_list(&file, slot, json),
         HeaderFooterCmd::Set {
             file,
             section,
@@ -8231,7 +7754,6 @@ fn dispatch_header_footer(
             dry_run,
             word_sync,
             if_match,
-            json,
         } => cmd_header_footer_set(
             &file,
             output.as_deref(),
@@ -8256,7 +7778,6 @@ fn dispatch_header_footer(
             dry_run,
             word_sync,
             if_match,
-            json,
         } => cmd_header_footer_unlink(
             &file,
             output.as_deref(),
@@ -8414,19 +7935,18 @@ mod tests {
                     "--json",
                 ])
                 .unwrap();
+                assert!(cli.json);
                 match cli.command {
                     Commands::Undo {
                         file,
                         dry_run,
                         if_match,
                         word_sync,
-                        json,
                     } => {
                         assert_eq!(file, PathBuf::from("paper.docx"));
                         assert!(dry_run);
                         assert_eq!(if_match.as_deref(), Some("abc123"));
                         assert!(word_sync);
-                        assert!(json);
                     }
                     _ => panic!("expected Commands::Undo"),
                 }
@@ -8434,19 +7954,18 @@ mod tests {
                 let alias_cli =
                     Cli::try_parse_from(["wordx", "restore-backup", "paper.docx", "--word-sync"])
                         .unwrap();
+                assert!(!alias_cli.json);
                 match alias_cli.command {
                     Commands::Undo {
                         file,
                         dry_run,
                         if_match,
                         word_sync,
-                        json,
                     } => {
                         assert_eq!(file, PathBuf::from("paper.docx"));
                         assert!(!dry_run);
                         assert_eq!(if_match, None);
                         assert!(word_sync);
-                        assert!(!json);
                     }
                     _ => panic!("expected Commands::Undo via restore-backup alias"),
                 }
@@ -8723,6 +8242,7 @@ mod tests {
                     "--json",
                 ])
                 .unwrap();
+                assert!(fonts_cli.json);
                 match fonts_cli.command {
                     Commands::Format {
                         action:
@@ -8730,14 +8250,12 @@ mod tests {
                                 clean_unused,
                                 output,
                                 dry_run,
-                                json,
                                 ..
                             },
                     } => {
                         assert!(clean_unused);
                         assert_eq!(output, Some(PathBuf::from("out.docx")));
                         assert!(dry_run);
-                        assert!(json);
                     }
                     _ => panic!("expected FormatCmd::Fonts"),
                 }
@@ -8804,17 +8322,15 @@ mod tests {
                     "--json",
                 ])
                 .unwrap();
+                assert!(audit_cli.json);
                 match audit_cli.command {
                     Commands::Cite {
                         action:
                             CiteCmd::Audit {
-                                check_db_uri_drift,
-                                json,
-                                ..
+                                check_db_uri_drift, ..
                             },
                     } => {
                         assert!(check_db_uri_drift);
-                        assert!(json);
                     }
                     _ => panic!("expected CiteCmd::Audit"),
                 }
@@ -8833,6 +8349,7 @@ mod tests {
                     "--json",
                 ])
                 .unwrap();
+                assert!(sid_cli.json);
                 match sid_cli.command {
                     Commands::Cite {
                         action:
@@ -8841,7 +8358,6 @@ mod tests {
                                 detach_stale_uris,
                                 detach_uris,
                                 dry_run,
-                                json,
                                 ..
                             },
                     } => {
@@ -8849,7 +8365,6 @@ mod tests {
                         assert!(detach_stale_uris);
                         assert_eq!(detach_uris, vec!["KEY1".to_string(), "KEY2".to_string()]);
                         assert!(dry_run);
-                        assert!(json);
                     }
                     _ => panic!("expected CiteCmd::SyncItemdata"),
                 }
@@ -8914,19 +8429,16 @@ mod tests {
                     "--json",
                 ])
                 .unwrap();
+                assert!(compat_cli.json);
                 match compat_cli.command {
                     Commands::Format {
                         action:
                             FormatCmd::Compat {
-                                upgrade,
-                                commit,
-                                json,
-                                ..
+                                upgrade, commit, ..
                             },
                     } => {
                         assert_eq!(upgrade, Some(15));
                         assert!(commit.dry_run);
-                        assert!(json);
                     }
                     _ => panic!("expected FormatCmd::Compat"),
                 }
@@ -9644,7 +9156,7 @@ mod tests {
                         args.track_args.track
                             && args.commit.dry_run
                             && args.commit.word_sync
-                            && args.json
+                            && sync.json
                     );
                     assert_eq!(args.track_args.author.as_deref(), Some("Rev"));
                     assert_eq!(args.commit.if_match.as_deref(), Some("abc"));
@@ -9709,8 +9221,218 @@ mod tests {
                     assert_eq!(largs.numbering.as_deref(), Some("flat"));
                     assert_eq!(largs.label.as_deref(), Some("Lbl"));
                     assert_eq!(largs.commit.output, Some(PathBuf::from("l.docx")));
-                    assert!(largs.commit.dry_run && largs.json);
+                    assert!(largs.commit.dry_run && link.json);
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn global_json_read_conflicts_table_plain_markup_and_list_alias_parse() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                // Global --json accepted before and after subcommands, including read & table read.
+                let read_after =
+                    Cli::try_parse_from(["wordx", "read", "paper.docx", "--json"]).unwrap();
+                assert!(read_after.json);
+                assert!(cli_requests_json(&read_after));
+
+                let read_before =
+                    Cli::try_parse_from(["wordx", "--json", "read", "paper.docx"]).unwrap();
+                assert!(read_before.json);
+
+                let table_read_json =
+                    Cli::try_parse_from(["wordx", "table", "read", "paper.docx", "--json"])
+                        .unwrap();
+                assert!(table_read_json.json);
+                assert!(cli_requests_json(&table_read_json));
+
+                let read_format_json =
+                    Cli::try_parse_from(["wordx", "read", "paper.docx", "--format", "json"])
+                        .unwrap();
+                assert!(!read_format_json.json);
+                assert!(cli_requests_json(&read_format_json));
+
+                // Conflicting --json and --format md/json are rejected by clap.
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "read",
+                        "paper.docx",
+                        "--json",
+                        "--format",
+                        "md",
+                    ])
+                    .is_err()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "table",
+                        "read",
+                        "paper.docx",
+                        "--json",
+                        "--format",
+                        "md",
+                    ])
+                    .is_err()
+                );
+
+                // Table set-cell / append-row / insert-row: --plain, hidden --markup, and conflict.
+                let sc_default = Cli::try_parse_from([
+                    "wordx",
+                    "table",
+                    "set-cell",
+                    "paper.docx",
+                    "--row",
+                    "0",
+                    "--col",
+                    "0",
+                    "--text",
+                    "**bold**",
+                    "--json",
+                ])
+                .unwrap();
+                assert!(sc_default.json);
+                assert!(matches!(
+                    sc_default.command,
+                    Commands::Table {
+                        action: TableCmd::SetCell {
+                            plain: false,
+                            markup: false,
+                            ..
+                        }
+                    }
+                ));
+
+                let sc_plain = Cli::try_parse_from([
+                    "wordx",
+                    "table",
+                    "set-cell",
+                    "paper.docx",
+                    "--row",
+                    "0",
+                    "--col",
+                    "0",
+                    "--text",
+                    "**bold**",
+                    "--plain",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    sc_plain.command,
+                    Commands::Table {
+                        action: TableCmd::SetCell {
+                            plain: true,
+                            markup: false,
+                            ..
+                        }
+                    }
+                ));
+
+                let sc_markup = Cli::try_parse_from([
+                    "wordx",
+                    "table",
+                    "set-cell",
+                    "paper.docx",
+                    "--row",
+                    "0",
+                    "--col",
+                    "0",
+                    "--text",
+                    "**bold**",
+                    "--markup",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    sc_markup.command,
+                    Commands::Table {
+                        action: TableCmd::SetCell {
+                            plain: false,
+                            markup: true,
+                            ..
+                        }
+                    }
+                ));
+
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "table",
+                        "set-cell",
+                        "paper.docx",
+                        "--row",
+                        "0",
+                        "--col",
+                        "0",
+                        "--text",
+                        "**bold**",
+                        "--plain",
+                        "--markup",
+                    ])
+                    .is_err()
+                );
+
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "table",
+                        "append-row",
+                        "paper.docx",
+                        "--cells",
+                        "a|b",
+                        "--plain",
+                        "--markup",
+                    ])
+                    .is_err()
+                );
+
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "table",
+                        "insert-row",
+                        "paper.docx",
+                        "--before-row",
+                        "1",
+                        "--cells",
+                        "a|b",
+                        "--plain",
+                        "--markup",
+                    ])
+                    .is_err()
+                );
+
+                // wordx list list alias for wordx list ls
+                let list_alias =
+                    Cli::try_parse_from(["wordx", "list", "list", "paper.docx", "--json"]).unwrap();
+                assert!(list_alias.json);
+                assert!(matches!(
+                    list_alias.command,
+                    Commands::List {
+                        action: ListCmd::Ls { .. }
+                    }
+                ));
+
+                // args_request_json raw argv detection for clap parse failures
+                assert!(args_request_json(["wordx", "read", "--json", "doc.docx"]));
+                assert!(args_request_json([
+                    "wordx", "read", "--format", "json", "doc.docx"
+                ]));
+                assert!(args_request_json([
+                    "wordx",
+                    "table",
+                    "read",
+                    "--format=JSON",
+                    "doc.docx"
+                ]));
+                assert!(!args_request_json([
+                    "wordx", "read", "--format", "md", "doc.docx"
+                ]));
+                assert!(!args_request_json(["wordx", "read", "--", "--json"]));
             })
             .unwrap()
             .join()
