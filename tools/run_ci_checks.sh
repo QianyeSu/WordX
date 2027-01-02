@@ -175,9 +175,14 @@ resolve_python() {
 }
 
 resolve_node() {
-  if ! command -v node >/dev/null 2>&1; then
-    echo "Error: Node.js ('node') not found on PATH (required for JavaScript syntax checks). Install Node.js or add 'node' to PATH." >&2
+  if command -v node >/dev/null 2>&1; then
+    HAS_NODE=1
+  elif [[ -n "${CI:-}" ]]; then
+    echo "Error: Node.js ('node') not found on PATH (required for JavaScript syntax checks in CI). Install Node.js or add 'node' to PATH." >&2
     exit 1
+  else
+    HAS_NODE=0
+    echo "Warning: Node.js ('node') not found on PATH; skipping JavaScript syntax checks locally (enforced in CI)." >&2
   fi
 }
 
@@ -212,12 +217,15 @@ run_tests() {
 
 run_guardrails() {
   export PYTHONDONTWRITEBYTECODE=1
+  HAS_NODE=0
   resolve_node
   resolve_python
 
-  echo "==> Checking JavaScript syntax"
-  node --check docs/app.js
-  node --check npm/wordx/bin/wordx.js
+  if [[ "${HAS_NODE}" -eq 1 ]]; then
+    echo "==> Checking JavaScript syntax"
+    node --check docs/app.js
+    node --check npm/wordx/bin/wordx.js
+  fi
 
   echo "==> Checking Git hook and repository shell script permissions and syntax"
   test -x .githooks/pre-commit
