@@ -9,20 +9,21 @@ ORIG_ARGS=("$@")
 
 usage() {
   cat <<'EOF'
-Usage: ./tools/run_ci_checks.sh [MODE...] [--base-ref <ref>] [--locked] [--offline]
+Usage: ./tools/run_ci_checks.sh [MODE...] [--base-ref <ref>] [--cpd-summary <path>] [--locked] [--offline]
 
 Modes (default: --all):
   --all              Run --rust-quality, --test, and --guardrails
   --rust-quality     Run rustfmt, warning-free rustdoc, and Tier 1 & Tier 2 Clippy (full matrix)
   --cross-os-clippy  Run cross-OS Tier 1 & Tier 2 Clippy checks
   --test             Run workspace tests with --profile fast-test and -D warnings
-  --guardrails       Run check_ci_guardrails.py self-test, static/PR-diff checks, and Rust CPD
+  --guardrails       Run JS/shell/Python syntax, manifest/asset/SVG checks, guardrails self-test, static/PR-diff checks, and Rust CPD
 
 Options:
-  --base-ref <ref>   Optional git base ref (e.g. origin/main) for PR-diff guardrail checks
-  --locked           Pass --locked to Cargo doc, clippy, and test commands
-  --offline          Pass --offline to Cargo doc, clippy, and test commands
-  -h, --help         Show this help message
+  --base-ref <ref>       Optional git base ref (e.g. origin/main) for PR-diff guardrail checks
+  --cpd-summary <path>   Optional Markdown summary output file for Rust CPD (defaults to GITHUB_STEP_SUMMARY if set)
+  --locked               Pass --locked to Cargo doc, clippy, and test commands
+  --offline              Pass --offline to Cargo doc, clippy, and test commands
+  -h, --help             Show this help message
 EOF
 }
 
@@ -33,6 +34,7 @@ RUN_TEST=0
 RUN_GUARDRAILS=0
 MODE_SELECTED=0
 BASE_REF=""
+CPD_SUMMARY=""
 CARGO_LOCKED=0
 CARGO_OFFLINE=0
 
@@ -75,6 +77,22 @@ while [[ $# -gt 0 ]]; do
       BASE_REF="${1#--base-ref=}"
       if [[ -z "${BASE_REF}" ]]; then
         echo "Error: --base-ref requires a non-empty git ref argument." >&2
+        exit 1
+      fi
+      shift
+      ;;
+    --cpd-summary)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --cpd-summary requires a non-empty file path argument." >&2
+        exit 1
+      fi
+      CPD_SUMMARY="$2"
+      shift 2
+      ;;
+    --cpd-summary=*)
+      CPD_SUMMARY="${1#--cpd-summary=}"
+      if [[ -z "${CPD_SUMMARY}" ]]; then
+        echo "Error: --cpd-summary requires a non-empty file path argument." >&2
         exit 1
       fi
       shift
@@ -151,7 +169,14 @@ resolve_python() {
   elif command -v python >/dev/null 2>&1 && python -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 0) else 1)' >/dev/null 2>&1; then
     PYTHON_CMD=(python)
   else
-    echo "Error: Python 3 interpreter not found (tried 'python3', 'py -3', 'python')." >&2
+    echo "Error: Python 3 interpreter not found on PATH (tried 'python3', 'py -3', 'python'). Install Python 3 or add it to PATH." >&2
+    exit 1
+  fi
+}
+
+resolve_node() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Error: Node.js ('node') not found on PATH (required for JavaScript syntax checks). Install Node.js or add 'node' to PATH." >&2
     exit 1
   fi
 }
@@ -187,7 +212,68 @@ run_tests() {
 
 run_guardrails() {
   export PYTHONDONTWRITEBYTECODE=1
+  resolve_node
   resolve_python
+
+  echo "==> Checking JavaScript syntax"
+  node --check docs/app.js
+  node --check npm/wordx/bin/wordx.js
+
+  echo "==> Checking Git hook and CI script permissions and syntax"
+  test -x .githooks/pre-commit
+  sh -n .githooks/pre-commit
+  test -x tools/run_ci_checks.sh
+  bash -n tools/run_ci_checks.sh
+
+  echo "==> Compile-checking Python release and guardrail scripts"
+  (
+    pycache_dir="$(mktemp -d "${TMPDIR:-/tmp}/wordx-pycache.XXXXXX")"
+    trap 'rm -rf "${pycache_dir}"' EXIT
+    PYTHONPYCACHEPREFIX="${pycache_dir}" "${PYTHON_CMD[@]}" -B -m py_compile \
+      tools/release/stage_npm.py \
+      tools/release/render_formula.py \
+      tools/check_ci_guardrails.py
+  )
+
+  echo "==> Validating Cargo version, npm manifest structure, and docs assets"
+  "${PYTHON_CMD[@]}" -B - <<'PY'
+import json
+import pathlib
+import tomllib
+
+cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+ver = cargo["workspace"]["package"]["version"]
+assert ver, "Cargo.toml workspace version must be non-empty"
+
+npm_meta = json.loads(pathlib.Path("npm/wordx/package.json").read_text(encoding="utf-8"))
+assert npm_meta["bin"]["wordx"] == "bin/wordx.js", npm_meta
+assert npm_meta["repository"]["url"] == "git+https://github.com/QianyeSu/WordX.git", npm_meta
+expected_platforms = {
+    "wordx-darwin-arm64",
+    "wordx-darwin-x64",
+    "wordx-linux-x64",
+    "wordx-linux-arm64",
+    "wordx-win32-x64",
+}
+assert set(npm_meta.get("optionalDependencies", {}).keys()) == expected_platforms, npm_meta
+
+assert pathlib.Path(".readthedocs.yaml").is_file(), "missing .readthedocs.yaml"
+assert pathlib.Path("docs/index.html").is_file(), "missing docs/index.html"
+assert pathlib.Path("docs/assets/wordx-promo.mp4").is_file(), "missing docs/assets/wordx-promo.mp4"
+print(f"RELEASE_MANIFEST_OK cargo_version={ver}")
+PY
+
+  echo "==> Validating SVG XML well-formedness"
+  "${PYTHON_CMD[@]}" -B - <<'PY'
+import pathlib
+import xml.etree.ElementTree as ET
+
+svgs = sorted(pathlib.Path("docs/assets").glob("*.svg"))
+assert svgs, "no SVGs found in docs/assets"
+for svg in svgs:
+    ET.parse(svg)
+print(f"SVG_XML_OK count={len(svgs)}")
+PY
 
   echo "==> Running CI guardrails self-test"
   "${PYTHON_CMD[@]}" -B tools/check_ci_guardrails.py --self-test
@@ -200,7 +286,12 @@ run_guardrails() {
   fi
 
   echo "==> Running Rust copy-paste duplication (CPD) guard"
-  "${PYTHON_CMD[@]}" -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5
+  local effective_cpd_summary="${CPD_SUMMARY:-${GITHUB_STEP_SUMMARY:-}}"
+  local cpd_args=(--cpd --cpd-threshold 0.5)
+  if [[ -n "${effective_cpd_summary}" ]]; then
+    cpd_args+=(--cpd-summary "${effective_cpd_summary}")
+  fi
+  "${PYTHON_CMD[@]}" -B tools/check_ci_guardrails.py "${cpd_args[@]}"
 }
 
 if [[ "${RUN_RUST_QUALITY}" -eq 1 ]]; then

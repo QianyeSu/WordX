@@ -35,7 +35,7 @@ Any code or skill contribution must respect WordX's core architectural invariant
    ```bash
    git config core.hooksPath .githooks
    ```
-   The hook inspects staged files and runs only matching fast checks (`cargo fmt --all -- --check`, `node --check`, zero-disk-write `python3 -B` AST syntax check, and `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py`) without triggering heavy Cargo builds. You can also run it manually on staged changes via `./.githooks/pre-commit` (or `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to include local Rust copy-paste duplication checks).
+   The hook inspects staged files and runs only matching fast checks (`cargo fmt --all -- --check`, `node --check`, zero-disk-write `python3 -B` AST syntax check, executable and shell syntax checks for `.githooks/pre-commit` and `tools/run_ci_checks.sh`, `npm/wordx/package.json` manifest structure validation, `docs/assets/*.svg` XML well-formedness, `tools/check_ci_guardrails.py --self-test` when `tools/check_ci_guardrails.py` is staged, and `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --staged`) without triggering heavy Cargo builds. You can also run it manually on staged changes via `./.githooks/pre-commit` (or `WORDX_PRECOMMIT_CPD=1 ./.githooks/pre-commit` to include local Rust copy-paste duplication checks).
 4. **Run the full check suite locally before opening a PR**:
    - macOS (runs Cargo builds in RAM to avoid SSD write amplification):
      ```bash
@@ -45,8 +45,8 @@ Any code or skill contribution must respect WordX's core architectural invariant
      ```bash
      ./tools/run_ci_checks.sh --locked
      ```
-   - Pass `--base-ref origin/main` (e.g. `./tools/run_ci_checks.sh --locked --base-ref origin/main`) to also run PR-diff hygiene checks against `origin/main`.
-   - The script mirrors CI by running formatting (`cargo fmt --all -- --check`), warning-free rustdoc (`RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`), Tier 1 and Tier 2 Clippy across the workspace feature matrix (`--locked`), `fast-test` workspace tests (`RUSTFLAGS="-D warnings" cargo test --locked --profile fast-test --workspace`), and `tools/check_ci_guardrails.py` (self-test, privacy/hygiene checks, and `--cpd`).
+   - Pass `--base-ref origin/main` (e.g. `./tools/run_ci_checks.sh --locked --base-ref origin/main`) to also run PR-diff hygiene checks against `origin/main`, or run `./tools/run_ci_checks.sh --guardrails --base-ref origin/main` to run only the static `docs-check` and guardrail checks.
+   - The script mirrors CI by running formatting (`cargo fmt --all -- --check`), warning-free rustdoc (`RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`), Tier 1 and Tier 2 Clippy across the workspace feature matrix (`--locked`), `fast-test` workspace tests (`RUSTFLAGS="-D warnings" cargo test --locked --profile fast-test --workspace`), and `--guardrails` (all CI `docs-check` static checks except `actionlint`: JS syntax via `node --check`, hook and CI script executable/syntax checks, Python `py_compile`, Cargo version / npm manifest / docs asset validation, SVG XML well-formedness, and `tools/check_ci_guardrails.py` self-test, privacy/hygiene/workflow/PR-diff checks, and `--cpd`).
    - When adding or updating dependencies in `Cargo.toml`, refresh and commit `Cargo.lock` (for example via `cargo update --workspace` or `./tools/with_ramdisk.sh cargo check --workspace`) before running `--locked` checks.
 
 ## Security Vulnerabilities
