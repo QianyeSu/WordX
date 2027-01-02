@@ -22,37 +22,8 @@ const CONNECT_TIMEOUT_MS: u64 = 1500;
 const IO_TIMEOUT_MS: u64 = 3000;
 const MAX_SESSION_RETRY: usize = 2;
 
-#[derive(Debug, Clone)]
-pub struct ZoteroImportOptions {
-    pub collection: Option<String>,
-    pub tags: Vec<String>,
-    pub db: Option<PathBuf>,
-    pub config_db: Option<PathBuf>,
-    pub port: Option<u16>,
-    pub skip_duplicates: bool,
-    pub dry_run: bool,
-    /// Split 2–4 character unsplit CJK personal names into `(lastName, firstName)` instead
-    /// of emitting single-field `{"name": full}` creators. Institutional names are excluded.
-    pub split_cjk_names: bool,
-}
-
-impl Default for ZoteroImportOptions {
-    fn default() -> Self {
-        Self {
-            collection: None,
-            tags: Vec::new(),
-            db: None,
-            config_db: None,
-            port: None,
-            skip_duplicates: true,
-            dry_run: false,
-            split_cjk_names: false,
-        }
-    }
-}
-
-/// Extended options for `cite import` supporting `--auto-language` normalization
-/// and `--library` scoping without breaking existing [`ZoteroImportOptions`] literals.
+/// Options for `cite import` including `--auto-language` normalization
+/// and `--library` scoping.
 #[derive(Debug, Clone)]
 pub struct CiteImportOptions {
     pub collection: Option<String>,
@@ -87,29 +58,6 @@ impl Default for CiteImportOptions {
             auto_language: false,
             library: None,
         }
-    }
-}
-
-impl From<&ZoteroImportOptions> for CiteImportOptions {
-    fn from(opts: &ZoteroImportOptions) -> Self {
-        Self {
-            collection: opts.collection.clone(),
-            tags: opts.tags.clone(),
-            db: opts.db.clone(),
-            config_db: opts.config_db.clone(),
-            port: opts.port,
-            skip_duplicates: opts.skip_duplicates,
-            dry_run: opts.dry_run,
-            split_cjk_names: opts.split_cjk_names,
-            auto_language: false,
-            library: None,
-        }
-    }
-}
-
-impl From<ZoteroImportOptions> for CiteImportOptions {
-    fn from(opts: ZoteroImportOptions) -> Self {
-        Self::from(&opts)
     }
 }
 
@@ -734,12 +682,6 @@ fn append_creators_from_array(
     }
 }
 
-/// Converts a parsed `BibEntry` into a Zotero Connector `saveItems` JSON object
-/// (emitting unsplit CJK personal names as single-field `"name"` creators).
-pub fn bib_entry_to_connector_item(entry: &BibEntry, extra_tags: &[String]) -> Value {
-    bib_entry_to_connector_item_with_options(entry, extra_tags, false)
-}
-
 /// Converts a parsed `BibEntry` into a Zotero Connector `saveItems` JSON object,
 /// optionally splitting 2–4 character CJK personal names into `(lastName, firstName)`.
 pub fn bib_entry_to_connector_item_with_options(
@@ -1313,17 +1255,6 @@ pub fn parse_cite_import_with_opts(
     Ok(parsed_entries)
 }
 
-/// Imports entries from `.bib`, `.ris`, or CSL-JSON `.json` files into a running
-/// local Zotero Desktop instance via its HTTP Connector API (`127.0.0.1:<port>`),
-/// deduplicating against `zotero.sqlite` (when available) and within the batch.
-pub fn import_bib_files_to_zotero(
-    files: &[PathBuf],
-    opts: &ZoteroImportOptions,
-) -> Result<ZoteroImportReport, CiteError> {
-    let ext_opts = CiteImportOptions::from(opts);
-    import_bib_files_to_zotero_with_opts(files, &ext_opts)
-}
-
 /// Imports entries from `.bib`, `.ris`, or CSL-JSON `.json` files into Zotero
 /// using extended [`CiteImportOptions`] (`auto_language`, `library` dedup scoping).
 pub fn import_bib_files_to_zotero_with_opts(
@@ -1666,8 +1597,11 @@ mod tests {
 "#;
         let bib_entries = parse_bibtex(bib).unwrap();
         assert_eq!(bib_entries.len(), 1);
-        let mapped_bib =
-            bib_entry_to_connector_item(&bib_entries[0], &["adaptive-mesh".to_string()]);
+        let mapped_bib = bib_entry_to_connector_item_with_options(
+            &bib_entries[0],
+            &["adaptive-mesh".to_string()],
+            false,
+        );
         assert_eq!(mapped_bib["itemType"], "journalArticle");
         assert_eq!(
             mapped_bib["title"],
@@ -1693,7 +1627,7 @@ mod tests {
 
         let ris = "TY  - BOOK\nTI  - Atmospheric Dynamics\nAU  - Held, Isaac M.\nPY  - 2019\nPB  - Princeton Press\nER  -\n";
         let ris_entries = parse_ris(ris).unwrap();
-        let mapped_ris = bib_entry_to_connector_item(&ris_entries[0], &[]);
+        let mapped_ris = bib_entry_to_connector_item_with_options(&ris_entries[0], &[], false);
         assert_eq!(mapped_ris["itemType"], "book");
         assert_eq!(mapped_ris["title"], "Atmospheric Dynamics");
         assert_eq!(mapped_ris["creators"][0]["lastName"], "Held");
@@ -1713,7 +1647,7 @@ mod tests {
             "keyword": "climate, assessment"
         }]"#;
         let csl_entries = parse_csl_json(csl).unwrap();
-        let mapped_csl = bib_entry_to_connector_item(&csl_entries[0], &[]);
+        let mapped_csl = bib_entry_to_connector_item_with_options(&csl_entries[0], &[], false);
         assert_eq!(mapped_csl["itemType"], "report");
         assert_eq!(
             mapped_csl["creators"][0]["name"],
@@ -1774,12 +1708,12 @@ mod tests {
         )
         .unwrap();
 
-        let opts = ZoteroImportOptions {
+        let opts = CiteImportOptions {
             db: Some(db_path),
             dry_run: true,
             ..Default::default()
         };
-        let report = import_bib_files_to_zotero(&[bib_path], &opts).unwrap();
+        let report = import_bib_files_to_zotero_with_opts(&[bib_path], &opts).unwrap();
         assert_eq!(report.total_parsed, 5);
         assert_eq!(report.imported_count, 2);
         assert_eq!(report.skipped_count, 3);
@@ -1867,7 +1801,7 @@ mod tests {
             }
         });
 
-        let opts = ZoteroImportOptions {
+        let opts = CiteImportOptions {
             collection: Some("Adaptive Paper".to_string()),
             tags: vec!["dataset-a".to_string(), "adaptive".to_string()],
             db: Some(db_path),
@@ -1876,7 +1810,7 @@ mod tests {
             dry_run: false,
             ..Default::default()
         };
-        let report = import_bib_files_to_zotero(&[bib_path], &opts).unwrap();
+        let report = import_bib_files_to_zotero_with_opts(&[bib_path], &opts).unwrap();
         handle.join().unwrap();
 
         assert_eq!(report.port, port);
@@ -1941,7 +1875,7 @@ mod tests {
         assert!(unreach_err.contains("127.0.0.1:0"));
         assert!(unreach_err.contains("Zotero Desktop"));
 
-        // Held 503 listener exercises import_bib_files_to_zotero unavailable-port handling deterministically.
+        // Held 503 listener exercises import_bib_files_to_zotero_with_opts unavailable-port handling deterministically.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let unavailable_port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
@@ -1953,13 +1887,13 @@ mod tests {
             let _ = stream.flush();
         });
 
-        let opts = ZoteroImportOptions {
+        let opts = CiteImportOptions {
             port: Some(unavailable_port),
             skip_duplicates: false,
             dry_run: false,
             ..Default::default()
         };
-        let err = import_bib_files_to_zotero(&[bib_path], &opts)
+        let err = import_bib_files_to_zotero_with_opts(&[bib_path], &opts)
             .unwrap_err()
             .to_string();
         handle.join().unwrap();
@@ -2005,7 +1939,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
 
         // Default (split_cjk_names = false): single-field {"name": ...}, never {"firstName": "", "lastName": ...}
-        let unsplit = bib_entry_to_connector_item(&entries[0], &[]);
+        let unsplit = bib_entry_to_connector_item_with_options(&entries[0], &[], false);
         let creators_unsplit = unsplit["creators"].as_array().unwrap();
         assert_eq!(
             creators_unsplit[0],
@@ -2109,7 +2043,7 @@ mod tests {
             year: "2025".to_string(),
             csl_json: json!({ "type": "article-journal", "title": "Fallback CJK Author" }),
         };
-        let fb_unsplit = bib_entry_to_connector_item(&fallback_entry, &[]);
+        let fb_unsplit = bib_entry_to_connector_item_with_options(&fallback_entry, &[], false);
         assert_eq!(
             fb_unsplit["creators"][0],
             json!({ "creatorType": "author", "name": "欧阳明" })
@@ -2133,14 +2067,14 @@ mod tests {
 
         let (port, recorded, handle) = spawn_standard_connector_server();
 
-        let opts = ZoteroImportOptions {
+        let opts = CiteImportOptions {
             port: Some(port),
             skip_duplicates: false,
             dry_run: false,
             split_cjk_names: true,
             ..Default::default()
         };
-        let rep = import_bib_files_to_zotero(&[ris_path], &opts).unwrap();
+        let rep = import_bib_files_to_zotero_with_opts(&[ris_path], &opts).unwrap();
         handle.join().unwrap();
         assert_eq!(rep.imported_count, 1);
 
@@ -2420,11 +2354,11 @@ mod tests {
         let bib_entries = parse_bibtex(bib).unwrap();
         assert_eq!(bib_entries.len(), 2);
 
-        let newton = bib_entry_to_connector_item(&bib_entries[0], &[]);
+        let newton = bib_entry_to_connector_item_with_options(&bib_entries[0], &[], false);
         assert_eq!(newton["place"], "London");
         assert_eq!(newton["date"], "1687");
 
-        let linnaeus = bib_entry_to_connector_item(&bib_entries[1], &[]);
+        let linnaeus = bib_entry_to_connector_item_with_options(&bib_entries[1], &[], false);
         assert_eq!(linnaeus["place"], "Leiden");
         assert_eq!(linnaeus["date"], "1735");
 
@@ -2443,7 +2377,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            bib_entry_to_connector_item(&csl_place, &[])["place"],
+            bib_entry_to_connector_item_with_options(&csl_place, &[], false)["place"],
             "Geneva"
         );
 
@@ -2461,7 +2395,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            bib_entry_to_connector_item(&csl_address, &[])["place"],
+            bib_entry_to_connector_item_with_options(&csl_address, &[], false)["place"],
             "Zurich"
         );
 
@@ -2478,7 +2412,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            bib_entry_to_connector_item(&csl_location, &[])["place"],
+            bib_entry_to_connector_item_with_options(&csl_location, &[], false)["place"],
             "Basel"
         );
     }
@@ -2601,7 +2535,7 @@ mod tests {
                 ]
             }),
         };
-        let conn = bib_entry_to_connector_item(&entry, &[]);
+        let conn = bib_entry_to_connector_item_with_options(&entry, &[], false);
         assert_eq!(
             conn["creators"],
             json!([

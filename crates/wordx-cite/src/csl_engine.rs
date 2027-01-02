@@ -1632,11 +1632,6 @@ fn find_parent_csl_file(
 }
 
 impl CompiledCslStyle {
-    /// Parses a CSL 1.0.2 stylesheet from an XML string (without resolving external parent files).
-    pub fn parse_xml(xml: &str) -> Result<Self, CiteError> {
-        Self::parse_xml_with_path(xml, None)
-    }
-
     /// Compiles a CSL 1.0.2 stylesheet from a file path, resolving `<link rel="independent-parent"/>`
     /// from `styles_dir`, the file's parent directory, or (when `styles_dir` is `None`) the
     /// discovered Zotero styles directory.
@@ -1724,7 +1719,10 @@ impl CompiledCslStyle {
         )
     }
 
-    fn parse_xml_with_path(xml: &str, file_path: Option<&Path>) -> Result<Self, CiteError> {
+    pub(crate) fn parse_xml_with_path(
+        xml: &str,
+        file_path: Option<&Path>,
+    ) -> Result<Self, CiteError> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
 
@@ -6055,7 +6053,7 @@ mod tests {
 
     #[test]
     fn renders_nature_numeric_superscript_with_collapse_and_rich_bib() {
-        let style = CompiledCslStyle::parse_xml(nature_like_csl()).unwrap();
+        let style = CompiledCslStyle::parse_xml_with_path(nature_like_csl(), None).unwrap();
         let a1 = make_article(
             "K1",
             vec![("Smith", "Alice"), ("Doe", "Bob")],
@@ -6116,7 +6114,7 @@ mod tests {
 
     #[test]
     fn renders_gbt7714_chinese_and_english_numeric() {
-        let style = CompiledCslStyle::parse_xml(gbt7714_numeric_csl()).unwrap();
+        let style = CompiledCslStyle::parse_xml_with_path(gbt7714_numeric_csl(), None).unwrap();
         let zh = make_article(
             "ZH1",
             vec![("张", "三"), ("李", "四"), ("王", "五"), ("赵", "六")],
@@ -6172,7 +6170,8 @@ mod tests {
 
     #[test]
     fn renders_apa_author_date_with_year_suffix_suppress_author_and_locator() {
-        let style = CompiledCslStyle::parse_xml(apa_like_author_date_csl()).unwrap();
+        let style =
+            CompiledCslStyle::parse_xml_with_path(apa_like_author_date_csl(), None).unwrap();
         let s1 = make_article(
             "S1",
             vec![("Smith", "Alice"), ("Doe", "Bob")],
@@ -6289,7 +6288,7 @@ mod tests {
     </layout>
   </bibliography>
 </style>"#;
-        let style = CompiledCslStyle::parse_xml(csl).unwrap();
+        let style = CompiledCslStyle::parse_xml_with_path(csl, None).unwrap();
         let a1 = make_article(
             "K1",
             vec![("Smith", "A")],
@@ -6332,7 +6331,7 @@ mod tests {
   </bibliography>
 </style>"#;
 
-        let style = CompiledCslStyle::parse_xml(macro_sort_csl).unwrap();
+        let style = CompiledCslStyle::parse_xml_with_path(macro_sort_csl, None).unwrap();
         // Two 2-author papers (< names-min 3) must NOT truncate to 1 author, so second author
         // decides order (Beta < Zebra) even when Zebra has an earlier title ("A-Zebra" < "Z-Beta").
         // Two 3-author papers (>= names-min 3) DO truncate to 1 author ("Smith et al.", which sorts
@@ -6404,7 +6403,7 @@ mod tests {
             r#"<key macro="author" names-min="3" names-use-first="1"/>"#,
             r#"<key variable="author" names-min="3" names-use-first="1"/>"#,
         );
-        let var_style = CompiledCslStyle::parse_xml(&var_sort_csl).unwrap();
+        let var_style = CompiledCslStyle::parse_xml_with_path(&var_sort_csl, None).unwrap();
         let var_doc = var_style.render_document(
             &[CslCitationInput {
                 items: vec![two_auth_z, three_auth_omega, two_auth_b, three_auth_alpha],
@@ -6443,7 +6442,7 @@ mod tests {
   </citation>
 </style>"#;
 
-        let style = CompiledCslStyle::parse_xml(csl_min3).unwrap();
+        let style = CompiledCslStyle::parse_xml_with_path(csl_min3, None).unwrap();
         let a1 = make_article(
             "A1",
             vec![("Smith", "Alice"), ("Doe", "Bob"), ("Jones", "Carol")],
@@ -6480,7 +6479,7 @@ mod tests {
             r#"et-al-min="3" et-al-use-first="1""#,
             r#"et-al-min="4" et-al-use-first="2""#,
         );
-        let style4 = CompiledCslStyle::parse_xml(&csl_min4_first2).unwrap();
+        let style4 = CompiledCslStyle::parse_xml_with_path(&csl_min4_first2, None).unwrap();
         let b1 = make_article(
             "B1",
             vec![
@@ -6585,7 +6584,7 @@ mod tests {
         );
         let item_nd = make_undated("D4", "Undated");
 
-        let desc_style = CompiledCslStyle::parse_xml(desc_csl).unwrap();
+        let desc_style = CompiledCslStyle::parse_xml_with_path(desc_csl, None).unwrap();
         let desc_doc = desc_style.render_document(
             &[CslCitationInput {
                 items: vec![
@@ -6604,7 +6603,7 @@ mod tests {
         );
 
         let asc_csl = desc_csl.replace(r#"sort="descending""#, r#"sort="ascending""#);
-        let asc_style = CompiledCslStyle::parse_xml(&asc_csl).unwrap();
+        let asc_style = CompiledCslStyle::parse_xml_with_path(&asc_csl, None).unwrap();
         let asc_doc = asc_style.render_document(
             &[CslCitationInput {
                 items: vec![item_nd, item_2024, item_2020, item_bce],
@@ -6893,7 +6892,7 @@ mod tests {
             note_index: 0,
         }];
 
-        let asc_style = CompiledCslStyle::parse_xml(asc_csl).unwrap();
+        let asc_style = CompiledCslStyle::parse_xml_with_path(asc_csl, None).unwrap();
         let asc_doc = asc_style.render_document(&inputs, key_fn);
         // Ascending: Alpha (2019 < 2022 < undated), then Beta (2020), then missing author last.
         assert_eq!(
@@ -6912,7 +6911,7 @@ mod tests {
             "(2019 for details; cf. Alpha, 2022, p. 5; Alpha; Beta, 2020, p. 12; 2021)"
         );
 
-        let desc_style = CompiledCslStyle::parse_xml(&desc_csl).unwrap();
+        let desc_style = CompiledCslStyle::parse_xml_with_path(&desc_csl, None).unwrap();
         let desc_doc = desc_style.render_document(&inputs, key_fn);
         // Descending: Beta (2020) before Alpha (2022 > 2019 > undated), and missing author still last.
         assert_eq!(
@@ -6951,7 +6950,7 @@ mod tests {
     <layout suffix="."><text variable="title"/></layout>
   </bibliography>
 </style>"#;
-        let scale_style = CompiledCslStyle::parse_xml(bib_only_csl).unwrap();
+        let scale_style = CompiledCslStyle::parse_xml_with_path(bib_only_csl, None).unwrap();
 
         let make_batch = |n: usize| -> Vec<Value> {
             (0..n)

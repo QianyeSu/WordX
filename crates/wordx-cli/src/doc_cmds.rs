@@ -9,7 +9,8 @@ use wordx_bridge::{
 };
 use wordx_cite::{
     PreviewCiteStyle, SyncPreviewReport, read_zotero_prefs, redact_home_path,
-    resolve_journal_style, resolve_zotero_port, validate_citations,
+    resolve_journal_style, resolve_journal_style_slug_or_uri, resolve_zotero_port,
+    validate_citations,
 };
 use wordx_omml::strip_outer_math_delimiters;
 use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
@@ -4677,6 +4678,8 @@ pub fn cmd_chart_update_data(
 pub struct SyncFieldsOptions {
     pub offline_cite_preview: bool,
     pub cite_style: Option<String>,
+    pub styles_dir: Option<PathBuf>,
+    pub disallow_direct_csl_file: bool,
     pub word_refresh: bool,
     pub zotero_refresh: bool,
     pub zotero_port: Option<u16>,
@@ -4752,12 +4755,21 @@ fn ensure_sync_fields_settings(pkg: &mut DocxPackage) -> Result<(bool, bool), St
 fn resolve_sync_preview_style(
     pkg: &DocxPackage,
     explicit: Option<&str>,
+    styles_dir: Option<&Path>,
+    disallow_direct_csl_file: bool,
 ) -> Result<(PreviewCiteStyle, String), String> {
+    let resolve_ref = |style_ref: &str| {
+        if disallow_direct_csl_file {
+            resolve_journal_style_slug_or_uri(style_ref, styles_dir)
+        } else {
+            resolve_journal_style(style_ref, styles_dir)
+        }
+    };
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(mode) = crate::cite_cmds::parse_preview_cite_style(raw) {
             return Ok((mode, format!("{mode:?}")));
         }
-        let resolved = resolve_journal_style(raw, None).map_err(|e| e.to_string())?;
+        let resolved = resolve_ref(raw).map_err(|e| e.to_string())?;
         return Ok((
             resolved.preview_style,
             format!("{:?}", resolved.preview_style),
@@ -4769,7 +4781,7 @@ fn resolve_sync_preview_style(
         && let Ok(Some(prefs)) = read_zotero_prefs(Some(&custom_xml))
         && let Some(style_uri) = prefs.style_id.as_deref()
     {
-        if let Ok(resolved) = resolve_journal_style(style_uri, None) {
+        if let Ok(resolved) = resolve_ref(style_uri) {
             return Ok((
                 resolved.preview_style,
                 format!("{:?}", resolved.preview_style),
@@ -4903,8 +4915,12 @@ fn run_sync_fields_inner(
     }
 
     let (cite_style_used, cite_preview) = if opts.offline_cite_preview {
-        let (style_mode, style_label) =
-            resolve_sync_preview_style(&pkg, opts.cite_style.as_deref())?;
+        let (style_mode, style_label) = resolve_sync_preview_style(
+            &pkg,
+            opts.cite_style.as_deref(),
+            opts.styles_dir.as_deref(),
+            opts.disallow_direct_csl_file,
+        )?;
         let rep = crate::cite_cmds::apply_cite_sync_preview_with_opts(&mut pkg, style_mode, true)?;
         (Some(style_label), Some(rep))
     } else {
@@ -5048,6 +5064,7 @@ pub fn cmd_sync_fields(
         zotero_refresh,
         zotero_port,
         update_fields_on_open,
+        ..Default::default()
     };
     let rep = apply_sync_fields_full(input, dest, &opts, commit)?;
     let sha256_after = if rep.dry_run {
@@ -6195,6 +6212,7 @@ mod tests {
             zotero_refresh: false,
             zotero_port: None,
             update_fields_on_open: false,
+            ..Default::default()
         };
         let rep =
             apply_sync_fields_full(&doc_path, &doc_path, &opts, CommitOptions::default()).unwrap();
@@ -6803,23 +6821,33 @@ mod tests {
             apply_export_md(&docx_path, Some(&md_path), Some(&media_dir), "final", false).unwrap();
 
         let reopened = DocxPackage::open(&docx_path).unwrap();
-        let expected = wordx_review::export_markdown(
+        let mut expected_media: std::collections::BTreeMap<String, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        let expected = wordx_review::export_markdown_with_ext_opts(
             &PkgStore(&reopened),
-            &ExportMarkdownOptions {
-                view: MarkdownView::Final,
-                frontmatter: false,
-                extract_media_prefix: Some("media".to_string()),
+            &wordx_review::ExportMarkdownExtOptions {
+                base: ExportMarkdownOptions {
+                    view: MarkdownView::Final,
+                    frontmatter: false,
+                    extract_media_prefix: Some("media".to_string()),
+                },
+                include_comments: false,
+                para_range: None,
+            },
+            &mut |rel_path, bytes| {
+                expected_media.insert(rel_path.to_string(), bytes.to_vec());
+                Ok(())
             },
         )
         .unwrap();
 
-        assert_eq!(rep.media_files_written, expected.media_extracted.len());
+        assert_eq!(rep.media_files_written, expected_media.len());
         assert_eq!(rep.media_files_written, 2);
         assert_eq!(md_text, expected.markdown);
         assert_eq!(fs::read_to_string(&md_path).unwrap(), expected.markdown);
-        for item in &expected.media_extracted {
-            let fname = item.rel_path.rsplit('/').next().unwrap();
-            assert_eq!(fs::read(media_dir.join(fname)).unwrap(), item.bytes);
+        for (rel_path, bytes) in &expected_media {
+            let fname = rel_path.rsplit('/').next().unwrap();
+            assert_eq!(fs::read(media_dir.join(fname)).unwrap(), *bytes);
         }
         assert!(!media_dir.join("unused.png").exists());
     }

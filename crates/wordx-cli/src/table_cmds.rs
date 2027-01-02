@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
@@ -7,7 +7,7 @@ use wordx_review::{
     CellMarginsSpec, CellVAlign, CrossDocRenumberOptions, EditOptions, EditReport,
     EquationSyncReport, LinkEquationXrefReport, LinkTableXrefReport, RichMode, TableExportFormat,
     TableExportReport, TableFormulaReport, TableFromCsvOptions, TableFromCsvReport, TableHAlign,
-    TablePreset, TablePropsSpec, TableReorderReport, TableScope, TableSyncReport,
+    TablePreset, TablePropsSpec, TableReorderReport, TableScope, TableSyncReport, XrefOptions,
     link_equation_xrefs_with_opts, link_table_xrefs_with_opts, reorder_tables_by_label,
     sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_convert_to_text,
     table_delete_row_tracked, table_export, table_from_csv, table_insert_row, table_merge_cells,
@@ -17,100 +17,74 @@ use wordx_span::DocumentIndex;
 
 use crate::commands::{CommitOptions, commit_package};
 use crate::figure_cmds::{
-    apply_cross_docs_renumber, build_xref_opts, emit_cross_doc_write_json, parse_label_list,
-    print_dangling_and_cross_docs, print_sync_details,
+    CrossDocUpdateOutcome, XrefEntity, XrefLinkCmdOptions, XrefReorderCmdOptions,
+    XrefReorderOptions, XrefSyncCmdOptions, apply_entity_xref_link, apply_entity_xref_reorder,
+    apply_entity_xref_sync, build_xref_opts, cmd_entity_xref_link, cmd_entity_xref_reorder,
+    cmd_entity_xref_sync, mutate_document_xml, print_dangling_and_cross_docs, print_sync_details,
+    run_package_cmd, xref_edit_options,
 };
 use crate::output::{emit_write_json, escape_terminal_multiline, escape_terminal_text};
 
-pub fn apply_table_sync(
-    pkg: &mut DocxPackage,
-    scope: &str,
-    numbering: Option<&str>,
-    chapter: Option<&str>,
-    custom_label: Option<&str>,
-    track: bool,
-    author: &str,
-) -> Result<TableSyncReport, String> {
-    let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
-    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let opts = EditOptions {
-        track_changes: track,
-        author: author.to_string(),
-        date_iso: None,
-        mode: RichMode::Markup,
-        allow_citation_delete: false,
-        word_diff: true,
-        preserve_heading_props: false,
-    };
-    let (updated, rep) = sync_tables_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
-        .map_err(|e| e.to_string())?;
-    if updated != doc_xml {
-        pkg.set_part_string("word/document.xml", &updated);
+struct TableXrefEntity;
+
+impl XrefEntity for TableXrefEntity {
+    type Scope = TableScope;
+    type SyncReport = TableSyncReport;
+    type ReorderReport = TableReorderReport;
+    type LinkReport = LinkTableXrefReport;
+
+    const CROSS_DOC_LABEL: &'static str = "table";
+
+    fn parse_scope(scope: &str) -> Result<Self::Scope, String> {
+        TableScope::parse(scope).map_err(|e| e.to_string())
     }
-    Ok(rep)
-}
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_table_sync(
-    input: &Path,
-    output: Option<&Path>,
-    scope: &str,
-    numbering: Option<&str>,
-    chapter: Option<&str>,
-    custom_label: Option<&str>,
-    cross_docs: &[PathBuf],
-    track: bool,
-    author: &str,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    let dest = output.unwrap_or(input);
-    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_sync(
-        &mut pkg,
-        scope,
-        numbering,
-        chapter,
-        custom_label,
-        track,
-        author,
-    )?;
-    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
-    let cross_reports = if cross_docs.is_empty() {
-        Vec::new()
-    } else {
-        let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
-        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
-        apply_cross_docs_renumber(
-            cross_docs,
-            "table",
-            &rep.number_mapping,
-            &CrossDocRenumberOptions {
-                table_scope: Some(parsed_scope),
-                numbering: xref_opts.numbering,
-                chapter: xref_opts.chapter,
-                custom_label: xref_opts.custom_label,
-                track_changes: track,
-                author: author.to_string(),
-                ..Default::default()
-            },
-            &commit,
-        )?
-    };
+    fn set_cross_doc_scope(opts: &mut CrossDocRenumberOptions, scope: Self::Scope) {
+        opts.table_scope = Some(scope);
+    }
 
-    if json_out {
-        emit_cross_doc_write_json(
-            &rep,
-            &cross_reports,
-            dest,
-            commit.dry_run,
-            save_rep.as_ref(),
-        )?;
-    } else {
-        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+    fn sync_xml(
+        doc_xml: &str,
+        scope: Self::Scope,
+        edit_opts: &EditOptions,
+        xref_opts: &XrefOptions,
+    ) -> Result<(String, Self::SyncReport), String> {
+        sync_tables_auto_with_opts(doc_xml, scope, edit_opts, xref_opts).map_err(|e| e.to_string())
+    }
+
+    fn reorder_xml(
+        doc_xml: &str,
+        scope: Self::Scope,
+        new_order: Option<&[String]>,
+        delete: &[String],
+        edit_opts: &EditOptions,
+        xref_opts: &XrefOptions,
+    ) -> Result<(String, Self::ReorderReport), String> {
+        reorder_tables_by_label(doc_xml, scope, new_order, delete, edit_opts, xref_opts)
+            .map_err(|e| e.to_string())
+    }
+
+    fn link_xml(
+        doc_xml: &str,
+        scope: Self::Scope,
+        xref_opts: &XrefOptions,
+    ) -> Result<(String, Self::LinkReport), String> {
+        link_table_xrefs_with_opts(doc_xml, scope, xref_opts).map_err(|e| e.to_string())
+    }
+
+    fn sync_cross_doc_info(rep: &Self::SyncReport) -> (&[(usize, usize)], &[usize]) {
+        (&rep.number_mapping, &[])
+    }
+
+    fn reorder_cross_doc_info(rep: &Self::ReorderReport) -> (&[(usize, usize)], &[usize]) {
+        (&rep.sync.number_mapping, &rep.deleted)
+    }
+
+    fn print_sync_report(
+        prefix: &str,
+        rep: &Self::SyncReport,
+        cross_reports: &[CrossDocUpdateOutcome],
+    ) {
         println!(
             "{prefix} Synced {:?} table scope ({}): {} table(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
             rep.scope,
@@ -125,129 +99,16 @@ pub fn cmd_table_sync(
             &rep.label_mapping,
             &rep.number_mapping,
             &rep.dangling_refs,
-            &cross_reports,
+            cross_reports,
             false,
         );
     }
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-pub fn apply_table_reorder(
-    pkg: &mut DocxPackage,
-    scope: &str,
-    order_spec: Option<&str>,
-    delete_spec: Option<&str>,
-    numbering: Option<&str>,
-    chapter: Option<&str>,
-    custom_label: Option<&str>,
-    track: bool,
-    author: &str,
-) -> Result<TableReorderReport, String> {
-    let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
-    let order_vec = parse_label_list(order_spec);
-    let delete_vec = parse_label_list(delete_spec);
-    if order_vec.is_empty() && delete_vec.is_empty() {
-        return Err(
-            "specify at least one of --order <comma-list> or --delete <comma-list>".to_string(),
-        );
-    }
-    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
-    let new_order = if order_vec.is_empty() {
-        None
-    } else {
-        Some(order_vec.as_slice())
-    };
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let opts = EditOptions {
-        track_changes: track,
-        author: author.to_string(),
-        date_iso: None,
-        mode: RichMode::Markup,
-        allow_citation_delete: false,
-        word_diff: true,
-        preserve_heading_props: false,
-    };
-    let (updated, rep) = reorder_tables_by_label(
-        &doc_xml,
-        parsed_scope,
-        new_order,
-        &delete_vec,
-        &opts,
-        &xref_opts,
-    )
-    .map_err(|e| e.to_string())?;
-    if updated != doc_xml {
-        pkg.set_part_string("word/document.xml", &updated);
-    }
-    Ok(rep)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_table_reorder(
-    input: &Path,
-    output: Option<&Path>,
-    scope: &str,
-    order_spec: Option<&str>,
-    delete_spec: Option<&str>,
-    numbering: Option<&str>,
-    chapter: Option<&str>,
-    custom_label: Option<&str>,
-    cross_docs: &[PathBuf],
-    track: bool,
-    author: &str,
-    commit: CommitOptions,
-    json_out: bool,
-) -> Result<(), String> {
-    let dest = output.unwrap_or(input);
-    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_reorder(
-        &mut pkg,
-        scope,
-        order_spec,
-        delete_spec,
-        numbering,
-        chapter,
-        custom_label,
-        track,
-        author,
-    )?;
-    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
-    let cross_reports = if cross_docs.is_empty() {
-        Vec::new()
-    } else {
-        let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
-        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
-        apply_cross_docs_renumber(
-            cross_docs,
-            "table",
-            &rep.sync.number_mapping,
-            &CrossDocRenumberOptions {
-                deleted_numbers: rep.deleted.clone(),
-                table_scope: Some(parsed_scope),
-                numbering: xref_opts.numbering,
-                chapter: xref_opts.chapter,
-                custom_label: xref_opts.custom_label,
-                track_changes: track,
-                author: author.to_string(),
-                ..Default::default()
-            },
-            &commit,
-        )?
-    };
-
-    if json_out {
-        emit_cross_doc_write_json(
-            &rep,
-            &cross_reports,
-            dest,
-            commit.dry_run,
-            save_rep.as_ref(),
-        )?;
-    } else {
-        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+    fn print_reorder_report(
+        prefix: &str,
+        rep: &Self::ReorderReport,
+        cross_reports: &[CrossDocUpdateOutcome],
+    ) {
         println!(
             "{prefix} Reordered tables ({}, deleted={:?}, remaining={}, sync replacements={})",
             rep.sync.numbering_mode,
@@ -255,9 +116,58 @@ pub fn cmd_table_reorder(
             rep.sync.tables_detected,
             rep.sync.replacements
         );
-        print_dangling_and_cross_docs(&rep.sync.dangling_refs, &cross_reports);
+        print_dangling_and_cross_docs(&rep.sync.dangling_refs, cross_reports);
     }
-    Ok(())
+
+    fn print_link_report(prefix: &str, rep: &Self::LinkReport) {
+        println!(
+            "{prefix} Linked {} table caption SEQ field(s) and {} prose REF field(s) (quiet-open)",
+            rep.captions_linked, rep.prose_refs_linked
+        );
+    }
+}
+
+pub fn apply_table_sync(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
+    track: bool,
+    author: &str,
+) -> Result<TableSyncReport, String> {
+    apply_entity_xref_sync::<TableXrefEntity>(
+        pkg,
+        scope,
+        numbering,
+        chapter,
+        custom_label,
+        track,
+        author,
+    )
+}
+
+pub fn cmd_table_sync(
+    input: &Path,
+    opts: &XrefSyncCmdOptions<'_>,
+    commit: CommitOptions,
+) -> Result<(), String> {
+    cmd_entity_xref_sync::<TableXrefEntity>(input, opts, commit)
+}
+
+pub fn apply_table_reorder(
+    pkg: &mut DocxPackage,
+    opts: &XrefReorderOptions<'_>,
+) -> Result<TableReorderReport, String> {
+    apply_entity_xref_reorder::<TableXrefEntity>(pkg, opts)
+}
+
+pub fn cmd_table_reorder(
+    input: &Path,
+    opts: &XrefReorderCmdOptions<'_>,
+    commit: CommitOptions,
+) -> Result<(), String> {
+    cmd_entity_xref_reorder::<TableXrefEntity>(input, opts, commit)
 }
 
 pub fn apply_table_link(
@@ -266,44 +176,15 @@ pub fn apply_table_link(
     numbering: Option<&str>,
     custom_label: Option<&str>,
 ) -> Result<LinkTableXrefReport, String> {
-    let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
-    let xref_opts = build_xref_opts(numbering, None, custom_label)?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let (updated, rep) = link_table_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts)
-        .map_err(|e| e.to_string())?;
-    if updated != doc_xml {
-        pkg.set_part_string("word/document.xml", &updated);
-    }
-    Ok(rep)
+    apply_entity_xref_link::<TableXrefEntity>(pkg, scope, numbering, custom_label)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_table_link(
     input: &Path,
-    output: Option<&Path>,
-    scope: &str,
-    numbering: Option<&str>,
-    custom_label: Option<&str>,
+    opts: &XrefLinkCmdOptions<'_>,
     commit: CommitOptions,
-    json_out: bool,
 ) -> Result<(), String> {
-    let dest = output.unwrap_or(input);
-    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_link(&mut pkg, scope, numbering, custom_label)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
-
-    if json_out {
-        emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-    } else {
-        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
-        println!(
-            "{prefix} Linked {} table caption SEQ field(s) and {} prose REF field(s) (quiet-open)",
-            rep.captions_linked, rep.prose_refs_linked
-        );
-    }
-    Ok(())
+    cmd_entity_xref_link::<TableXrefEntity>(input, opts, commit)
 }
 
 pub fn apply_table_style(
@@ -572,24 +453,10 @@ pub fn apply_eq_sync(
     author: &str,
 ) -> Result<EquationSyncReport, String> {
     let xref_opts = build_xref_opts(numbering, None, None)?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let opts = EditOptions {
-        track_changes: track,
-        author: author.to_string(),
-        date_iso: None,
-        mode: RichMode::Markup,
-        allow_citation_delete: false,
-        word_diff: true,
-        preserve_heading_props: false,
-    };
-    let (updated, rep) =
-        sync_equations_auto_with_opts(&doc_xml, &opts, &xref_opts).map_err(|e| e.to_string())?;
-    if updated != doc_xml {
-        pkg.set_part_string("word/document.xml", &updated);
-    }
-    Ok(rep)
+    let opts = xref_edit_options(track, author);
+    mutate_document_xml(pkg, |doc_xml| {
+        sync_equations_auto_with_opts(doc_xml, &opts, &xref_opts)
+    })
 }
 
 pub fn cmd_eq_sync(
@@ -601,34 +468,33 @@ pub fn cmd_eq_sync(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let dest = output.unwrap_or(input);
-    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_eq_sync(&mut pkg, numbering, track, author)?;
-    let save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
-
-    if json_out {
-        emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-    } else {
-        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
-        println!(
-            "{prefix} Synced {} equation(s) ({}): {} eqArr updated, {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
-            rep.equations_detected,
-            rep.numbering_mode,
-            rep.eq_arr_updated,
-            rep.replacements,
-            rep.paragraphs_modified,
-            rep.native_xrefs_updated,
-            rep.dangling_refs.len()
-        );
-        print_sync_details(
-            &rep.label_mapping,
-            &rep.number_mapping,
-            &rep.dangling_refs,
-            &[],
-            true,
-        );
-    }
-    Ok(())
+    run_package_cmd(
+        input,
+        output,
+        track,
+        commit,
+        json_out,
+        |pkg| apply_eq_sync(pkg, numbering, track, author),
+        |prefix, rep| {
+            println!(
+                "{prefix} Synced {} equation(s) ({}): {} eqArr updated, {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+                rep.equations_detected,
+                rep.numbering_mode,
+                rep.eq_arr_updated,
+                rep.replacements,
+                rep.paragraphs_modified,
+                rep.native_xrefs_updated,
+                rep.dangling_refs.len()
+            );
+            print_sync_details(
+                &rep.label_mapping,
+                &rep.number_mapping,
+                &rep.dangling_refs,
+                &[],
+                true,
+            );
+        },
+    )
 }
 
 pub fn apply_eq_link(
@@ -636,15 +502,9 @@ pub fn apply_eq_link(
     numbering: Option<&str>,
 ) -> Result<LinkEquationXrefReport, String> {
     let xref_opts = build_xref_opts(numbering, None, None)?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        link_equation_xrefs_with_opts(&doc_xml, &xref_opts).map_err(|e| e.to_string())?;
-    if updated != doc_xml {
-        pkg.set_part_string("word/document.xml", &updated);
-    }
-    Ok(rep)
+    mutate_document_xml(pkg, |doc_xml| {
+        link_equation_xrefs_with_opts(doc_xml, &xref_opts)
+    })
 }
 
 pub fn cmd_eq_link(
@@ -654,21 +514,20 @@ pub fn cmd_eq_link(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let dest = output.unwrap_or(input);
-    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_eq_link(&mut pkg, numbering)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
-
-    if json_out {
-        emit_write_json(&rep, dest, commit.dry_run, save_rep.as_ref())?;
-    } else {
-        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
-        println!(
-            "{prefix} Linked {} equation(s) and {} prose REF field(s) (quiet-open)",
-            rep.equations_linked, rep.prose_refs_linked
-        );
-    }
-    Ok(())
+    run_package_cmd(
+        input,
+        output,
+        false,
+        commit,
+        json_out,
+        |pkg| apply_eq_link(pkg, numbering),
+        |prefix, rep| {
+            println!(
+                "{prefix} Linked {} equation(s) and {} prose REF field(s) (quiet-open)",
+                rep.equations_linked, rep.prose_refs_linked
+            );
+        },
+    )
 }
 
 #[derive(Debug, Serialize)]

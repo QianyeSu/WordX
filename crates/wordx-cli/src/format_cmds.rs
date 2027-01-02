@@ -18,16 +18,16 @@ use wordx_review::{
     SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec,
     TextFormatSpec, TocInsertOptions, TocKind, UnlinkHeaderFooterResult, WatermarkResult,
     WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
-    clean_stray_outline_levels, clean_unused_fonts_in_font_table, clear_direct_formatting,
-    create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
-    ensure_styles_in_rels, format_math_in_scope, format_para_with_clear_tabs, format_preset,
-    format_text, harden_bibliography_paragraphs_with_opts, harden_bibliography_styles,
-    harden_toc_styles, insert_or_refresh_toc_field_with_opts, insert_section_break,
-    list_headers_footers, list_sections, list_styles, normalize_color, parse_font_size_pt,
-    parse_length_twips, parse_toc_level_range, replace_font_in_font_table, replace_font_in_xml,
-    resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
-    sync_line_number_character_style, unlink_header_footer, update_section_layout,
-    wrap_range_as_landscape_section,
+    clean_stray_outline_levels, clean_unused_fonts_in_font_table,
+    clear_direct_formatting_for_indices, create_or_update_style, default_minimal_styles_xml,
+    ensure_styles_in_content_types, ensure_styles_in_rels, format_math_in_scope,
+    format_para_with_clear_tabs, format_preset, format_text,
+    harden_bibliography_paragraphs_with_opts, harden_bibliography_styles, harden_toc_styles,
+    insert_or_refresh_toc_field_with_opts, insert_section_break, list_headers_footers,
+    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
+    parse_toc_level_range, replace_font_in_font_table, replace_font_in_xml, resolve_style_id,
+    set_header_footer, set_page_border, set_section_page_numbers, sync_line_number_character_style,
+    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 use wordx_span::settings::{
@@ -2072,9 +2072,17 @@ pub fn apply_format_clear(pkg: &mut DocxPackage, range: &str) -> Result<usize, S
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let (s, e) = parse_range(Some(range), idx.paragraphs.len())?;
-    let updated = clear_direct_formatting(&doc_xml, s, e).map_err(|e| e.to_string())?;
+    if s >= idx.paragraphs.len() {
+        return Err(format!(
+            "range_start p{s} out of range (0..{})",
+            idx.paragraphs.len()
+        ));
+    }
+    let indices: Vec<usize> = (s..e).collect();
+    let updated =
+        clear_direct_formatting_for_indices(&doc_xml, &idx, &indices).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
-    Ok(e.saturating_sub(s))
+    Ok(indices.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2092,7 +2100,7 @@ pub fn cmd_format_clear_with_scope(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut doc_xml = pkg
+    let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let styles_xml = pkg.read_part_string("word/styles.xml").ok();
@@ -2108,20 +2116,10 @@ pub fn cmd_format_clear_with_scope(
         scope_query,
     )?;
     let indices = resolve_scope(&idx, &scope).map_err(|e| e.to_string())?;
-    let mut count = 0usize;
-    let mut run_idx = 0usize;
-    while run_idx < indices.len() {
-        let start = indices[run_idx];
-        let mut end = start + 1;
-        while run_idx + 1 < indices.len() && indices[run_idx + 1] == end {
-            run_idx += 1;
-            end += 1;
-        }
-        doc_xml = clear_direct_formatting(&doc_xml, start, end).map_err(|e| e.to_string())?;
-        count += end - start;
-        run_idx += 1;
-    }
-    pkg.set_part_string("word/document.xml", &doc_xml);
+    let count = indices.len();
+    let updated =
+        clear_direct_formatting_for_indices(&doc_xml, &idx, &indices).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     #[derive(Serialize)]

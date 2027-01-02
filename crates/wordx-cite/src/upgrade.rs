@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use quick_xml::Reader;
@@ -29,7 +30,7 @@ pub struct UpgradedTempCitation {
     pub display_text: String,
 }
 
-/// Summary returned by `upgrade_temp_citations` / `upgrade_temp_citations_in_parts`.
+/// Summary returned by `upgrade_temp_citations_in_parts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeTempReport {
     pub markers_upgraded: usize,
@@ -38,32 +39,335 @@ pub struct UpgradeTempReport {
     pub warnings: Vec<String>,
 }
 
-/// Upgrades `{Author, Year}`, `{Author, Year #RecNum}`, and `[@citekey]` temporary markers
-/// in a single OOXML part into live `ADDIN ZOTERO_ITEM CSL_CITATION` fields via `PatchSet`.
-pub fn upgrade_temp_citations(
-    doc_xml: &str,
-    library: &[BibEntry],
-    superscript: bool,
-) -> Result<(String, UpgradeTempReport), CiteError> {
-    let (mut parts, mut rep) =
-        upgrade_temp_citations_in_parts(&[("word/document.xml", doc_xml)], library, superscript)?;
-    for u in &mut rep.upgraded {
-        u.part = None;
-    }
-    let updated = parts
-        .pop()
-        .map(|(_, xml)| xml)
-        .unwrap_or_else(|| doc_xml.to_string());
-    Ok((updated, rep))
+#[cfg(test)]
+thread_local! {
+    static DOCUMENT_INDEX_PARSE_LOG: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Upgrades temporary citation markers across multiple OOXML parts (`word/document.xml`,
-/// `word/footnotes.xml`, `word/endnotes.xml`). Returns modified `(part_name, updated_xml)` pairs.
+fn parse_part_document_index(part_name: &str, xml: &str) -> Result<DocumentIndex, CiteError> {
+    #[cfg(test)]
+    DOCUMENT_INDEX_PARSE_LOG.with(|log| log.borrow_mut().push(part_name.to_string()));
+    #[cfg(not(test))]
+    let _ = part_name;
+    Ok(DocumentIndex::parse(xml)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexMode {
+    TempUpgrade,
+    FullRelink,
+}
+
+struct EntryBibMeta {
+    norm_first_author: String,
+    has_known_first_author: bool,
+    title_joined: String,
+    title_word_count: usize,
+    sig_title_words: Vec<String>,
+    container_title_joined: Option<String>,
+    normalized_author_surnames: Vec<String>,
+}
+
+struct LibraryLookupIndex<'a> {
+    entries: &'a [BibEntry],
+    by_citekey: HashMap<&'a str, usize>,
+    by_record_number: HashMap<Cow<'a, str>, Vec<usize>>,
+    by_year: HashMap<&'a str, Vec<usize>>,
+    by_first_author_ascii: HashMap<String, Vec<usize>>,
+    by_first_author_exact: HashMap<&'a str, Vec<usize>>,
+    by_doi: HashMap<String, Vec<usize>>,
+    by_year_and_surname: HashMap<&'a str, HashMap<String, Vec<usize>>>,
+    by_surname_token: HashMap<String, Vec<usize>>,
+    unindexed_year_entries: Vec<usize>,
+    bib_meta: Vec<EntryBibMeta>,
+}
+
+fn push_unique_sorted(list: &mut Vec<usize>, idx: usize) {
+    if list.last() != Some(&idx) {
+        list.push(idx);
+    }
+}
+
+fn is_4digit_ascii_year(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn union_sorted_slices(a: &[usize], b: &[usize]) -> Vec<usize> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+fn intersect_sorted_slices(a: &[usize], b: &[usize]) -> Vec<usize> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if small.len().saturating_mul(8) < large.len() {
+        let mut out = Vec::with_capacity(small.len());
+        for &idx in small {
+            if large.binary_search(&idx).is_ok() {
+                out.push(idx);
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::with_capacity(small.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+impl<'a> LibraryLookupIndex<'a> {
+    fn new_for_temp_upgrade(entries: &'a [BibEntry]) -> Self {
+        Self::build(entries, IndexMode::TempUpgrade)
+    }
+
+    fn new_for_relink(entries: &'a [BibEntry]) -> Self {
+        Self::build(entries, IndexMode::FullRelink)
+    }
+
+    fn build(entries: &'a [BibEntry], mode: IndexMode) -> Self {
+        let is_temp = mode == IndexMode::TempUpgrade;
+        let is_relink = mode == IndexMode::FullRelink;
+
+        let mut by_citekey: HashMap<&'a str, usize> = if is_temp {
+            HashMap::with_capacity(entries.len().saturating_mul(2))
+        } else {
+            HashMap::new()
+        };
+        let mut by_record_number: HashMap<Cow<'a, str>, Vec<usize>> = if is_temp {
+            HashMap::with_capacity(entries.len().saturating_mul(2))
+        } else {
+            HashMap::new()
+        };
+        let mut by_year: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut by_first_author_ascii: HashMap<String, Vec<usize>> = if is_temp {
+            HashMap::with_capacity(entries.len())
+        } else {
+            HashMap::new()
+        };
+        let mut by_first_author_exact: HashMap<&'a str, Vec<usize>> = if is_temp {
+            HashMap::with_capacity(entries.len())
+        } else {
+            HashMap::new()
+        };
+
+        let mut by_doi: HashMap<String, Vec<usize>> = if is_relink {
+            HashMap::with_capacity(entries.len())
+        } else {
+            HashMap::new()
+        };
+        let mut by_year_and_surname: HashMap<&'a str, HashMap<String, Vec<usize>>> = HashMap::new();
+        let mut by_surname_token: HashMap<String, Vec<usize>> = if is_relink {
+            HashMap::with_capacity(entries.len())
+        } else {
+            HashMap::new()
+        };
+        let mut unindexed_year_entries: Vec<usize> = Vec::new();
+        let mut bib_meta: Vec<EntryBibMeta> = if is_relink {
+            Vec::with_capacity(entries.len())
+        } else {
+            Vec::new()
+        };
+
+        for (idx, e) in entries.iter().enumerate() {
+            let yr_trimmed = e.year.trim();
+            by_year.entry(yr_trimmed).or_default().push(idx);
+
+            if is_temp {
+                by_citekey.entry(e.key.as_str()).or_insert(idx);
+                by_citekey.entry(e.uri.as_str()).or_insert(idx);
+                if let Some(ck) = e.csl_json.get("citation-key").and_then(|v| v.as_str()) {
+                    by_citekey.entry(ck).or_insert(idx);
+                }
+
+                push_unique_sorted(
+                    by_record_number
+                        .entry(Cow::Borrowed(e.key.as_str()))
+                        .or_default(),
+                    idx,
+                );
+                for (colon_pos, _) in e.uri.match_indices(':') {
+                    let suffix = &e.uri[colon_pos + 1..];
+                    push_unique_sorted(
+                        by_record_number.entry(Cow::Borrowed(suffix)).or_default(),
+                        idx,
+                    );
+                }
+                if let Some(rec_val) = e.csl_json.get("_record_number") {
+                    match rec_val {
+                        Value::String(s) => {
+                            push_unique_sorted(
+                                by_record_number.entry(Cow::Borrowed(s.trim())).or_default(),
+                                idx,
+                            );
+                        }
+                        Value::Number(n) => {
+                            push_unique_sorted(
+                                by_record_number
+                                    .entry(Cow::Owned(n.to_string()))
+                                    .or_default(),
+                                idx,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+                let fa_trimmed = e.first_author.trim();
+                by_first_author_exact
+                    .entry(fa_trimmed)
+                    .or_default()
+                    .push(idx);
+                by_first_author_ascii
+                    .entry(fa_trimmed.to_ascii_lowercase())
+                    .or_default()
+                    .push(idx);
+            }
+
+            if is_relink {
+                if let Some(doi) = e
+                    .csl_json
+                    .get("DOI")
+                    .or_else(|| e.csl_json.get("doi"))
+                    .and_then(|v| v.as_str())
+                    .map(|d| strip_doi_prefix(d).to_ascii_lowercase())
+                    .filter(|d| !d.is_empty())
+                {
+                    by_doi.entry(doi).or_default().push(idx);
+                }
+
+                let norm_first_author = normalize_surname(&e.first_author);
+                let has_known_first_author =
+                    !e.first_author.trim().is_empty() && e.first_author != "Unknown";
+
+                {
+                    let year_bucket = by_year_and_surname.entry(yr_trimmed).or_default();
+                    let last_tok = norm_first_author.split_whitespace().last();
+                    if let Some(last) = last_tok
+                        && last != norm_first_author
+                    {
+                        push_unique_sorted(year_bucket.entry(last.to_string()).or_default(), idx);
+                    }
+                    push_unique_sorted(
+                        year_bucket.entry(norm_first_author.clone()).or_default(),
+                        idx,
+                    );
+                }
+
+                let mut needs_unindexed = !is_4digit_ascii_year(yr_trimmed);
+                if has_known_first_author {
+                    if let Some(tok) = norm_first_author
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                        .max_by_key(|w| w.len())
+                    {
+                        by_surname_token
+                            .entry(tok.to_string())
+                            .or_default()
+                            .push(idx);
+                    } else {
+                        needs_unindexed = true;
+                    }
+                }
+                if needs_unindexed {
+                    unindexed_year_entries.push(idx);
+                }
+
+                let title_words = normalize_alnum_words(&e.title);
+                let title_word_count = title_words.len();
+                let title_joined = title_words.join(" ");
+                let sig_title_words: Vec<String> =
+                    title_words.into_iter().filter(|w| w.len() >= 4).collect();
+
+                let container_title_joined = e
+                    .csl_json
+                    .get("container-title")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_alnum_words)
+                    .filter(|jw| !jw.is_empty())
+                    .map(|jw| jw.join(" "));
+
+                let normalized_author_surnames: Vec<String> = entry_authors_surnames(e)
+                    .into_iter()
+                    .map(|s| normalize_surname(&s))
+                    .collect();
+
+                bib_meta.push(EntryBibMeta {
+                    norm_first_author,
+                    has_known_first_author,
+                    title_joined,
+                    title_word_count,
+                    sig_title_words,
+                    container_title_joined,
+                    normalized_author_surnames,
+                });
+            }
+        }
+
+        Self {
+            entries,
+            by_citekey,
+            by_record_number,
+            by_year,
+            by_first_author_ascii,
+            by_first_author_exact,
+            by_doi,
+            by_year_and_surname,
+            by_surname_token,
+            unindexed_year_entries,
+            bib_meta,
+        }
+    }
+}
+
+/// Upgrades `{Author, Year}`, `{Author, Year #RecNum}`, and `[@citekey]` temporary markers
+/// across multiple OOXML parts (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`)
+/// into live `ADDIN ZOTERO_ITEM CSL_CITATION` fields via `PatchSet`.
+/// Returns modified `(part_name, updated_xml)` pairs.
 pub fn upgrade_temp_citations_in_parts(
     parts: &[(&str, &str)],
     library: &[BibEntry],
     superscript: bool,
 ) -> Result<(Vec<(String, String)>, UpgradeTempReport), CiteError> {
+    let lib_index = LibraryLookupIndex::new_for_temp_upgrade(library);
     let mut updated_parts = Vec::new();
     let mut upgraded = Vec::new();
     let mut warnings = Vec::new();
@@ -105,7 +409,7 @@ pub fn upgrade_temp_citations_in_parts(
                 let mut resolved_matches: Vec<ResolvedMatch> = Vec::new();
                 for m in raw_matches {
                     let marker_str = &cluster.combined_text[m.start..m.end];
-                    match resolve_marker(&m.parsed_items, library, marker_str) {
+                    match resolve_marker(&m.parsed_items, &lib_index, marker_str) {
                         Ok(items) => {
                             let cid = generate_citation_id();
                             let keys: Vec<String> =
@@ -585,25 +889,25 @@ fn extract_author_and_year_from_head(head: &str) -> (String, Option<String>, boo
 
 fn resolve_marker(
     queries: &[MarkerQuery],
-    library: &[BibEntry],
+    index: &LibraryLookupIndex<'_>,
     marker_raw: &str,
 ) -> Result<Vec<ResolvedCitationItem>, String> {
+    enum CandidatePool<'a> {
+        All,
+        Slice(&'a [usize]),
+        Owned(Vec<usize>),
+    }
+
     let mut resolved = Vec::with_capacity(queries.len());
     for q in queries {
         match q {
             MarkerQuery::CiteKey { key, spec } => {
-                let found = library
-                    .iter()
-                    .find(|e| {
-                        e.key == *key
-                            || e.uri == *key
-                            || e.csl_json
-                                .get("citation-key")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|ck| ck == key)
-                    })
-                    .cloned()
+                let found_idx = index
+                    .by_citekey
+                    .get(key.as_str())
+                    .copied()
                     .ok_or_else(|| format!("unmatched citekey '@{key}' in {marker_raw}"))?;
+                let found = index.entries[found_idx].clone();
                 let mut final_spec = spec.clone();
                 final_spec.key = found.key.clone();
                 resolved.push(ResolvedCitationItem {
@@ -617,33 +921,31 @@ fn resolve_marker(
                 rec_num,
                 spec,
             } => {
-                let mut candidates: Vec<&BibEntry> = library.iter().collect();
-                if let Some(rn) = rec_num {
-                    let by_rec: Vec<&BibEntry> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|e| {
-                            e.key == *rn
-                                || e.uri.ends_with(&format!(":{rn}"))
-                                || e.csl_json.get("_record_number").and_then(|v| match v {
-                                    Value::String(s) => Some(s.trim() == rn),
-                                    Value::Number(n) => Some(n.to_string() == *rn),
-                                    _ => None,
-                                }) == Some(true)
-                        })
-                        .collect();
-                    if !by_rec.is_empty() {
-                        candidates = by_rec;
-                    }
+                let mut candidates = CandidatePool::All;
+
+                if let Some(rn) = rec_num
+                    && let Some(by_rec) = index.by_record_number.get(rn.as_str())
+                    && !by_rec.is_empty()
+                {
+                    candidates = CandidatePool::Slice(by_rec);
                 }
+
                 if let Some(yr) = year {
-                    let by_yr: Vec<&BibEntry> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|e| e.year.trim() == yr)
-                        .collect();
-                    candidates = by_yr;
+                    let by_yr = index
+                        .by_year
+                        .get(yr.as_str())
+                        .map_or(&[][..], Vec::as_slice);
+                    candidates = match candidates {
+                        CandidatePool::All => CandidatePool::Slice(by_yr),
+                        CandidatePool::Slice(curr) => {
+                            CandidatePool::Owned(intersect_sorted_slices(curr, by_yr))
+                        }
+                        CandidatePool::Owned(curr) => {
+                            CandidatePool::Owned(intersect_sorted_slices(&curr, by_yr))
+                        }
+                    };
                 }
+
                 if !author_hint.is_empty() {
                     let clean_hint = author_hint
                         .trim()
@@ -655,37 +957,75 @@ fn resolve_marker(
                         .find(|s| !s.is_empty())
                         .unwrap_or(clean_hint)
                         .to_ascii_lowercase();
-                    let by_auth: Vec<&BibEntry> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|e| {
-                            let fa = e.first_author.trim().to_ascii_lowercase();
-                            fa == first_tok || e.first_author.trim() == clean_hint
-                        })
-                        .collect();
-                    candidates = by_auth;
+                    let ascii_hits = index
+                        .by_first_author_ascii
+                        .get(&first_tok)
+                        .map_or(&[][..], Vec::as_slice);
+                    let exact_hits = index
+                        .by_first_author_exact
+                        .get(clean_hint)
+                        .map_or(&[][..], Vec::as_slice);
+                    let auth_owned;
+                    let by_auth: &[usize] = if exact_hits.is_empty() {
+                        ascii_hits
+                    } else if ascii_hits.is_empty() {
+                        exact_hits
+                    } else {
+                        auth_owned = union_sorted_slices(ascii_hits, exact_hits);
+                        &auth_owned
+                    };
+
+                    candidates = match candidates {
+                        CandidatePool::All => CandidatePool::Owned(by_auth.to_vec()),
+                        CandidatePool::Slice(curr) => {
+                            CandidatePool::Owned(intersect_sorted_slices(curr, by_auth))
+                        }
+                        CandidatePool::Owned(curr) => {
+                            CandidatePool::Owned(intersect_sorted_slices(&curr, by_auth))
+                        }
+                    };
                 }
 
-                match candidates.len() {
-                    0 => return Err(format!("unmatched temporary marker {marker_raw}")),
-                    1 => {
-                        let entry = candidates[0].clone();
-                        let mut final_spec = spec.clone();
-                        final_spec.key = entry.key.clone();
-                        if final_spec.locator.is_some() && final_spec.label.is_none() {
-                            final_spec.label = Some("page".to_string());
+                let matched_idx = match &candidates {
+                    CandidatePool::All => match index.entries.len() {
+                        0 => return Err(format!("unmatched temporary marker {marker_raw}")),
+                        1 => 0,
+                        n => {
+                            return Err(format!(
+                                "ambiguous temporary marker {marker_raw} matched {n} entries"
+                            ));
                         }
-                        resolved.push(ResolvedCitationItem {
-                            entry,
-                            spec: final_spec,
-                        });
-                    }
-                    n => {
-                        return Err(format!(
-                            "ambiguous temporary marker {marker_raw} matched {n} entries"
-                        ));
-                    }
+                    },
+                    CandidatePool::Slice(s) => match s.len() {
+                        0 => return Err(format!("unmatched temporary marker {marker_raw}")),
+                        1 => s[0],
+                        n => {
+                            return Err(format!(
+                                "ambiguous temporary marker {marker_raw} matched {n} entries"
+                            ));
+                        }
+                    },
+                    CandidatePool::Owned(v) => match v.len() {
+                        0 => return Err(format!("unmatched temporary marker {marker_raw}")),
+                        1 => v[0],
+                        n => {
+                            return Err(format!(
+                                "ambiguous temporary marker {marker_raw} matched {n} entries"
+                            ));
+                        }
+                    },
+                };
+
+                let entry = index.entries[matched_idx].clone();
+                let mut final_spec = spec.clone();
+                final_spec.key = entry.key.clone();
+                if final_spec.locator.is_some() && final_spec.label.is_none() {
+                    final_spec.label = Some("page".to_string());
                 }
+                resolved.push(ResolvedCitationItem {
+                    entry,
+                    spec: final_spec,
+                });
             }
         }
     }
@@ -974,7 +1314,7 @@ fn collect_note_spans(part_name: &str, xml: &str) -> Vec<(u64, usize, usize)> {
     spans
 }
 
-/// Confidence tier emitted by [`relink_plain_citations`] for each scanned plain-text marker.
+/// Confidence tier emitted by [`relink_plain_citations_in_parts`] for each scanned plain-text marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelinkConfidence {
@@ -984,7 +1324,7 @@ pub enum RelinkConfidence {
     Unmatched,
 }
 
-/// Single plain-text citation marker evaluated by [`relink_plain_citations`].
+/// Single plain-text citation marker evaluated by [`relink_plain_citations_in_parts`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelinkMatchItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1005,7 +1345,7 @@ pub struct RelinkMatchItem {
     pub display_text: Option<String>,
 }
 
-/// Summary report produced by [`relink_plain_citations`] and [`relink_plain_citations_in_parts`].
+/// Summary report produced by [`relink_plain_citations_in_parts`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RelinkPlainReport {
     pub dry_run: bool,
@@ -1021,9 +1361,10 @@ pub struct RelinkPlainReport {
     pub warnings: Vec<String>,
 }
 
-/// Conservatively matches unlinked plain-text citation markers in `doc_xml` against
-/// `entries` (from Zotero SQLite or `.bib`/`.ris`/`.json`) and an optional in-document
-/// `References` / `Bibliography` numbered list.
+/// Conservatively matches unlinked plain-text citation markers across `word/document.xml`,
+/// `word/footnotes.xml`, and `word/endnotes.xml` against `entries` (from Zotero SQLite or
+/// `.bib`/`.ris`/`.json`) while sharing the main document's parsed `References` / `Bibliography`
+/// numbered list.
 ///
 /// Supports `(Author et al., Year)`, `(Author & Author, Year)`, `(Author, Year)`, and
 /// numeric `[1]` / `[1,2]` / superscript numbers (when backed by an in-document numbered
@@ -1031,41 +1372,26 @@ pub struct RelinkPlainReport {
 /// untouched. When `dry_run` is `true`, computes and returns the staged XML preview
 /// (for `--dry-run --diff` inspection) while marking `report.dry_run = true`,
 /// `markers_relinked = 0`, and `applied = false`.
-pub fn relink_plain_citations(
-    doc_xml: &str,
-    entries: &[BibEntry],
-    dry_run: bool,
-) -> Result<(String, RelinkPlainReport), CiteError> {
-    let (mut parts, mut rep) =
-        relink_plain_citations_in_parts(&[("word/document.xml", doc_xml)], entries, dry_run)?;
-    for it in &mut rep.items {
-        it.part = None;
-    }
-    let updated = parts
-        .pop()
-        .map(|(_, xml)| xml)
-        .unwrap_or_else(|| doc_xml.to_string());
-    Ok((updated, rep))
-}
-
-/// Multi-part variant of [`relink_plain_citations`] scanning `word/document.xml`,
-/// `word/footnotes.xml`, and `word/endnotes.xml` while sharing the main document's
-/// parsed `References` / `Bibliography` numbered list.
 pub fn relink_plain_citations_in_parts(
     parts: &[(&str, &str)],
     entries: &[BibEntry],
     dry_run: bool,
 ) -> Result<(Vec<(String, String)>, RelinkPlainReport), CiteError> {
-    // Parse numbered References / Bibliography from the main document part (if present).
-    let doc_xml_opt = parts
-        .iter()
-        .find(|(name, _)| *name == "word/document.xml")
-        .map(|(_, xml)| *xml)
-        .or_else(|| parts.first().map(|(_, xml)| *xml));
+    let lib_index = LibraryLookupIndex::new_for_relink(entries);
 
-    let (ref_map, ref_para_indices, references_parsed) = if let Some(main_xml) = doc_xml_opt {
-        let main_index = DocumentIndex::parse(main_xml)?;
-        parse_document_references(main_xml, &main_index, entries)?
+    // Parse numbered References / Bibliography from the main document part (if present).
+    let main_part_idx = parts
+        .iter()
+        .position(|(name, _)| *name == "word/document.xml")
+        .or_else(|| (!parts.is_empty()).then_some(0));
+
+    let mut main_doc_index: Option<DocumentIndex> = None;
+    let (ref_map, ref_para_indices, references_parsed) = if let Some(main_idx) = main_part_idx {
+        let (main_name, main_xml) = parts[main_idx];
+        let parsed = parse_part_document_index(main_name, main_xml)?;
+        let res = parse_document_references(main_xml, &parsed, &lib_index)?;
+        main_doc_index = Some(parsed);
+        res
     } else {
         (HashMap::new(), HashSet::new(), 0)
     };
@@ -1077,8 +1403,15 @@ pub fn relink_plain_citations_in_parts(
     };
     let mut updated_parts = Vec::new();
 
-    for &(part_name, xml) in parts {
-        let index = DocumentIndex::parse(xml)?;
+    for (part_idx, &(part_name, xml)) in parts.iter().enumerate() {
+        let index = if main_part_idx == Some(part_idx) {
+            match main_doc_index.take() {
+                Some(cached) => cached,
+                None => parse_part_document_index(part_name, xml)?,
+            }
+        } else {
+            parse_part_document_index(part_name, xml)?
+        };
         let note_spans = collect_note_spans(part_name, xml);
         let mut patches = PatchSet::new();
         let mut next_rev_id = index.revision_stats.max_id + 1;
@@ -1116,7 +1449,7 @@ pub fn relink_plain_citations_in_parts(
                 for cand in candidates {
                     report.markers_scanned += 1;
                     let marker_str = &cluster.combined_text[cand.start..cand.end];
-                    let outcome = resolve_plain_candidate(&cand, marker_str, entries, &ref_map);
+                    let outcome = resolve_plain_candidate(&cand, marker_str, &lib_index, &ref_map);
 
                     match outcome {
                         PlainResolution::Matched {
@@ -1450,7 +1783,7 @@ fn parse_numbered_reference_line(plain: &str) -> Option<(usize, &str)> {
 fn parse_document_references(
     doc_xml: &str,
     index: &DocumentIndex,
-    entries: &[BibEntry],
+    lib_index: &LibraryLookupIndex<'_>,
 ) -> Result<(HashMap<usize, RefListResolution>, HashSet<usize>, usize), CiteError> {
     let mut ref_map: HashMap<usize, RefListResolution> = HashMap::new();
     let mut ref_para_indices: HashSet<usize> = HashSet::new();
@@ -1482,11 +1815,11 @@ fn parse_document_references(
         if let Some((num, body)) = parse_numbered_reference_line(trimmed) {
             ref_para_indices.insert(para.index);
             next_auto_num = num;
-            ref_map.insert(num, match_reference_text(body, entries));
+            ref_map.insert(num, match_reference_text(body, lib_index));
         } else if has_num_pr {
             ref_para_indices.insert(para.index);
             next_auto_num += 1;
-            ref_map.insert(next_auto_num, match_reference_text(trimmed, entries));
+            ref_map.insert(next_auto_num, match_reference_text(trimmed, lib_index));
         } else if trimmed.len() >= 15 && extract_4digit_year(trimmed).is_some() {
             // Continuation or unnumbered ref-like paragraph inside References section: protect from relinking.
             ref_para_indices.insert(para.index);
@@ -1518,75 +1851,95 @@ fn normalize_alnum_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn match_reference_text(ref_body: &str, entries: &[BibEntry]) -> RefListResolution {
-    if entries.is_empty() {
+fn match_reference_text(ref_body: &str, index: &LibraryLookupIndex<'_>) -> RefListResolution {
+    if index.entries.is_empty() {
         return RefListResolution::Unmatched {
             reason: "reference library is empty".to_string(),
         };
     }
 
     // 1. Exact DOI match if present in reference line.
-    if let Some(ref_doi) = extract_doi_from_text(ref_body) {
-        let doi_hits: Vec<&BibEntry> = entries
-            .iter()
-            .filter(|e| {
-                e.csl_json
-                    .get("DOI")
-                    .or_else(|| e.csl_json.get("doi"))
-                    .and_then(|v| v.as_str())
-                    .map(|d| strip_doi_prefix(d).to_ascii_lowercase())
-                    .is_some_and(|d| d == ref_doi)
-            })
-            .collect();
+    if let Some(ref_doi) = extract_doi_from_text(ref_body)
+        && let Some(doi_hits) = index.by_doi.get(&ref_doi)
+    {
         if doi_hits.len() == 1 {
             return RefListResolution::Unique {
-                entry: doi_hits[0].clone(),
+                entry: index.entries[doi_hits[0]].clone(),
                 confidence: RelinkConfidence::High,
                 score: 0.99,
                 reason: format!("matched reference entry via DOI {ref_doi}"),
             };
         } else if doi_hits.len() > 1 {
             return RefListResolution::Ambiguous {
-                candidate_keys: doi_hits.iter().map(|e| e.key.clone()).collect(),
+                candidate_keys: doi_hits
+                    .iter()
+                    .map(|&idx| index.entries[idx].key.clone())
+                    .collect(),
                 reason: format!("DOI {ref_doi} matched {} library entries", doi_hits.len()),
             };
         }
     }
 
-    let ref_norm_joined = normalize_alnum_words(ref_body).join(" ");
-    let ref_words: HashSet<String> = normalize_alnum_words(ref_body).into_iter().collect();
+    let ref_norm_text = fold_latin_accents(ref_body).to_lowercase();
+    let ref_words_vec: Vec<&str> = ref_norm_text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let ref_norm_joined = ref_words_vec.join(" ");
+    let ref_words: HashSet<&str> = ref_words_vec.iter().copied().collect();
+
+    let mut candidate_indices: Vec<usize> = index.unindexed_year_entries.clone();
+    let mut seen_years: HashSet<&str> = HashSet::new();
+    for window in ref_body.as_bytes().windows(4) {
+        if window.iter().all(u8::is_ascii_digit)
+            && let Ok(yr) = std::str::from_utf8(window)
+            && seen_years.insert(yr)
+            && let Some(bucket) = index.by_year.get(yr)
+        {
+            candidate_indices.extend_from_slice(bucket);
+        }
+    }
+    for &tok in &ref_words {
+        if let Some(bucket) = index.by_surname_token.get(tok) {
+            candidate_indices.extend_from_slice(bucket);
+        }
+    }
+    candidate_indices.sort_unstable();
+    candidate_indices.dedup();
 
     let mut title_hits: Vec<(&BibEntry, bool, bool)> = Vec::new();
     let mut author_year_hits: Vec<(&BibEntry, bool, usize)> = Vec::new();
 
-    for entry in entries {
-        let yr_ok = !entry.year.trim().is_empty() && ref_body.contains(entry.year.trim());
-        let auth_ok = !entry.first_author.trim().is_empty()
-            && entry.first_author != "Unknown"
-            && author_surname_matches_text(&entry.first_author, ref_body);
+    for idx in candidate_indices {
+        let entry = &index.entries[idx];
+        let Some(meta) = index.bib_meta.get(idx) else {
+            continue;
+        };
 
-        let title_words = normalize_alnum_words(&entry.title);
-        let title_joined = title_words.join(" ");
-        let exact_title_hit = title_words.len() >= 2
-            && title_joined.len() >= 10
-            && ref_norm_joined.contains(&title_joined);
+        let yr_trimmed = entry.year.trim();
+        let yr_ok = !yr_trimmed.is_empty() && ref_body.contains(yr_trimmed);
+        let auth_ok = meta.has_known_first_author
+            && normalized_surname_matches_normalized_text(&meta.norm_first_author, &ref_norm_text);
 
-        let sig_words: Vec<&String> = title_words.iter().filter(|w| w.len() >= 4).collect();
-        let overlap_count = sig_words.iter().filter(|w| ref_words.contains(**w)).count();
-        let strong_title_overlap = !sig_words.is_empty()
-            && overlap_count * 10 >= sig_words.len() * 7
-            && overlap_count >= 2;
+        let exact_title_hit = meta.title_word_count >= 2
+            && meta.title_joined.len() >= 10
+            && ref_norm_joined.contains(&meta.title_joined);
 
-        if exact_title_hit && (yr_ok || auth_ok || entry.year.trim().is_empty()) {
+        if exact_title_hit && (yr_ok || auth_ok || yr_trimmed.is_empty()) {
             title_hits.push((entry, auth_ok, yr_ok));
         } else if auth_ok && yr_ok {
-            let journal_hit = entry
-                .csl_json
-                .get("container-title")
-                .and_then(|v| v.as_str())
-                .map(normalize_alnum_words)
-                .filter(|jw| !jw.is_empty())
-                .is_some_and(|jw| ref_norm_joined.contains(&jw.join(" ")));
+            let overlap_count = meta
+                .sig_title_words
+                .iter()
+                .filter(|w| ref_words.contains(w.as_str()))
+                .count();
+            let strong_title_overlap = !meta.sig_title_words.is_empty()
+                && overlap_count * 10 >= meta.sig_title_words.len() * 7
+                && overlap_count >= 2;
+            let journal_hit = meta
+                .container_title_joined
+                .as_deref()
+                .is_some_and(|j| ref_norm_joined.contains(j));
             author_year_hits.push((entry, journal_hit || strong_title_overlap, overlap_count));
         }
     }
@@ -2258,13 +2611,11 @@ fn normalize_surname(s: &str) -> String {
     fold_latin_accents(t).to_lowercase()
 }
 
-fn author_surname_matches_text(surname: &str, text: &str) -> bool {
-    let norm_sur = normalize_surname(surname);
+fn normalized_surname_matches_normalized_text(norm_sur: &str, norm_text: &str) -> bool {
     if norm_sur.is_empty() {
         return false;
     }
-    let norm_text = fold_latin_accents(text).to_lowercase();
-    for (idx, _) in norm_text.match_indices(&norm_sur) {
+    for (idx, _) in norm_text.match_indices(norm_sur) {
         let before_ok = idx == 0
             || !norm_text[..idx]
                 .chars()
@@ -2326,7 +2677,7 @@ enum PlainResolution {
 fn resolve_plain_candidate(
     cand: &PlainCandidate,
     marker_raw: &str,
-    entries: &[BibEntry],
+    index: &LibraryLookupIndex<'_>,
     ref_map: &HashMap<usize, RefListResolution>,
 ) -> PlainResolution {
     match &cand.kind {
@@ -2399,14 +2750,11 @@ fn resolve_plain_candidate(
 
             for seg in segs {
                 let target_a1 = normalize_surname(&seg.author1);
-                let year_hits: Vec<&BibEntry> = entries
-                    .iter()
-                    .filter(|e| e.year.trim() == seg.year)
-                    .filter(|e| {
-                        let fa = normalize_surname(&e.first_author);
-                        fa == target_a1 || fa.split_whitespace().last() == Some(target_a1.as_str())
-                    })
-                    .collect();
+                let year_hits: &[usize] = index
+                    .by_year_and_surname
+                    .get(seg.year.as_str())
+                    .and_then(|by_surname| by_surname.get(target_a1.as_str()))
+                    .map_or(&[], Vec::as_slice);
 
                 if year_hits.is_empty() {
                     return PlainResolution::Unmatched {
@@ -2417,15 +2765,17 @@ fn resolve_plain_candidate(
                     };
                 }
 
-                let (chosen, conf, score, rsn) = match seg.kind {
+                let (chosen_idx, conf, score, rsn) = match seg.kind {
                     AuthorPatternKind::TwoAuthors => {
                         let target_a2 = normalize_surname(seg.author2.as_deref().unwrap_or(""));
-                        let exact_two: Vec<&BibEntry> = year_hits
+                        let exact_two: Vec<usize> = year_hits
                             .iter()
                             .copied()
-                            .filter(|e| {
-                                let auths = entry_authors_surnames(e);
-                                auths.len() >= 2 && normalize_surname(&auths[1]) == target_a2
+                            .filter(|&idx| {
+                                index.bib_meta.get(idx).is_some_and(|meta| {
+                                    meta.normalized_author_surnames.len() >= 2
+                                        && meta.normalized_author_surnames[1] == target_a2
+                                })
                             })
                             .collect();
                         if exact_two.len() == 1 {
@@ -2442,7 +2792,10 @@ fn resolve_plain_candidate(
                             )
                         } else if exact_two.len() > 1 {
                             return PlainResolution::Ambiguous {
-                                candidate_keys: exact_two.iter().map(|e| e.key.clone()).collect(),
+                                candidate_keys: exact_two
+                                    .iter()
+                                    .map(|&idx| index.entries[idx].key.clone())
+                                    .collect(),
                                 reason: format!(
                                     "{} entries matched {} & {} ({})",
                                     exact_two.len(),
@@ -2452,7 +2805,10 @@ fn resolve_plain_candidate(
                                 ),
                             };
                         } else if year_hits.len() == 1
-                            && entry_authors_surnames(year_hits[0]).len() <= 1
+                            && index
+                                .bib_meta
+                                .get(year_hits[0])
+                                .is_some_and(|meta| meta.normalized_author_surnames.len() <= 1)
                         {
                             (
                                 year_hits[0],
@@ -2475,18 +2831,22 @@ fn resolve_plain_candidate(
                         }
                     }
                     AuthorPatternKind::EtAl => {
-                        let multi: Vec<&BibEntry> = year_hits
+                        let multi: Vec<usize> = year_hits
                             .iter()
                             .copied()
-                            .filter(|e| entry_authors_surnames(e).len() >= 2)
+                            .filter(|&idx| {
+                                index
+                                    .bib_meta
+                                    .get(idx)
+                                    .is_some_and(|meta| meta.normalized_author_surnames.len() >= 2)
+                            })
                             .collect();
-                        let pool = if !multi.is_empty() {
-                            &multi
-                        } else {
-                            &year_hits
-                        };
+                        let pool: &[usize] = if !multi.is_empty() { &multi } else { year_hits };
                         if pool.len() == 1 {
-                            let acount = entry_authors_surnames(pool[0]).len();
+                            let acount = index
+                                .bib_meta
+                                .get(pool[0])
+                                .map_or(0, |meta| meta.normalized_author_surnames.len());
                             if acount >= 3 {
                                 (
                                     pool[0],
@@ -2510,7 +2870,10 @@ fn resolve_plain_candidate(
                             }
                         } else {
                             return PlainResolution::Ambiguous {
-                                candidate_keys: pool.iter().map(|e| e.key.clone()).collect(),
+                                candidate_keys: pool
+                                    .iter()
+                                    .map(|&idx| index.entries[idx].key.clone())
+                                    .collect(),
                                 reason: format!(
                                     "{} entries matched {} et al. ({})",
                                     pool.len(),
@@ -2521,15 +2884,20 @@ fn resolve_plain_candidate(
                         }
                     }
                     AuthorPatternKind::Single => {
-                        let single_auth: Vec<&BibEntry> = year_hits
+                        let single_auth: Vec<usize> = year_hits
                             .iter()
                             .copied()
-                            .filter(|e| entry_authors_surnames(e).len() <= 1)
+                            .filter(|&idx| {
+                                index
+                                    .bib_meta
+                                    .get(idx)
+                                    .is_some_and(|meta| meta.normalized_author_surnames.len() <= 1)
+                            })
                             .collect();
-                        let pool = if !single_auth.is_empty() {
+                        let pool: &[usize] = if !single_auth.is_empty() {
                             &single_auth
                         } else {
-                            &year_hits
+                            year_hits
                         };
                         if pool.len() == 1 {
                             (
@@ -2543,7 +2911,10 @@ fn resolve_plain_candidate(
                             )
                         } else {
                             return PlainResolution::Ambiguous {
-                                candidate_keys: pool.iter().map(|e| e.key.clone()).collect(),
+                                candidate_keys: pool
+                                    .iter()
+                                    .map(|&idx| index.entries[idx].key.clone())
+                                    .collect(),
                                 reason: format!(
                                     "{} entries matched ({}, {})",
                                     pool.len(),
@@ -2554,6 +2925,8 @@ fn resolve_plain_candidate(
                         }
                     }
                 };
+
+                let chosen = &index.entries[chosen_idx];
 
                 if conf == RelinkConfidence::Medium {
                     min_conf = RelinkConfidence::Medium;
@@ -2627,7 +3000,12 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
 
-        let (updated, rep) = upgrade_temp_citations(doc, &lib, false).unwrap();
+        let (mut parts, rep) =
+            upgrade_temp_citations_in_parts(&[("word/document.xml", doc)], &lib, false).unwrap();
+        let updated = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.to_string());
         assert_eq!(rep.markers_upgraded, 2);
         assert_eq!(rep.warnings.len(), 1);
         assert!(updated.contains("{{user_var}}"));
@@ -2734,7 +3112,13 @@ mod tests {
         );
 
         // 1. Dry run returns staged XML preview while keeping markers_relinked == 0 and applied == false
-        let (dry_xml, dry_rep) = relink_plain_citations(&doc, &entries, true).unwrap();
+        let (mut dry_parts, dry_rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", &doc)], &entries, true)
+                .unwrap();
+        let dry_xml = dry_parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.clone());
         assert_ne!(dry_xml, doc);
         assert!(dry_xml.contains("ADDIN ZOTERO_ITEM CSL_CITATION"));
         assert!(dry_rep.dry_run);
@@ -2752,7 +3136,13 @@ mod tests {
         );
 
         // 2. Apply mode splices valid Zotero fields, skips ambiguous/unmatched, preserves live field & References list
-        let (applied_xml, rep) = relink_plain_citations(&doc, &entries, false).unwrap();
+        let (mut applied_parts, rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", &doc)], &entries, false)
+                .unwrap();
+        let applied_xml = applied_parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.clone());
         assert!(!rep.dry_run);
         assert_eq!(rep.markers_relinked, 5);
         assert_eq!(rep.ambiguous, 1);
@@ -2794,7 +3184,13 @@ mod tests {
             r#"<w:p><w:r><w:t>Flux is 10</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> and [1] without reference list, plus (in 2020).</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
-        let (out, rep) = relink_plain_citations(doc, &entries, false).unwrap();
+        let (mut parts, rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", doc)], &entries, false)
+                .unwrap();
+        let out = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.to_string());
         assert_eq!(out, doc);
         assert_eq!(rep.markers_relinked, 0);
         assert_eq!(rep.markers_scanned, 1);
@@ -2847,11 +3243,419 @@ mod tests {
             r#"<w:p><w:r><w:t xml:space="preserve">研究显示 (张三, 2020) 与 (张三等, 2020)，以及 (José, 2020) 和 (Müller, 2020)，见 (Figure 1: 示意图ab)。</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
-        let (updated, rep) = relink_plain_citations(doc, &entries, false).unwrap();
+        let (mut parts, rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", doc)], &entries, false)
+                .unwrap();
+        let updated = parts
+            .pop()
+            .map(|(_, xml)| xml)
+            .unwrap_or_else(|| doc.to_string());
         assert_eq!(rep.markers_relinked, 4);
         assert!(updated.contains("(Figure 1: 示意图ab)"));
         let idx = DocumentIndex::parse(&updated).unwrap();
         assert_eq!(idx.fields.len(), 4);
         assert!(validate_citations(&updated, &idx).is_ok());
+    }
+
+    fn synthetic_surname(mut n: usize) -> String {
+        let mut chars = [b'a'; 6];
+        for c in chars.iter_mut().rev() {
+            *c = b'a' + (n % 26) as u8;
+            n /= 26;
+        }
+        chars[0] = chars[0].to_ascii_uppercase();
+        String::from_utf8_lossy(&chars).into_owned()
+    }
+
+    fn build_large_scaling_fixture() -> (Vec<BibEntry>, String, String) {
+        let mut entries = Vec::with_capacity(5_000);
+        for i in 0..5_000usize {
+            let year = (1980 + (i % 46)).to_string();
+            let key = format!("RefKey{i:04}");
+            let author1 = synthetic_surname(i + 1);
+            let author2 = synthetic_surname((i * 7 + 3) % 5_000 + 5_001);
+            let author3 = synthetic_surname((i * 13 + 5) % 5_000 + 10_001);
+            let title = format!(
+                "Empirical Analysis of Circulation Pattern {i:04} in Coupled Climate Models"
+            );
+            let doi = if i % 2 == 0 {
+                format!("10.1000/wordx.scale.{i:04}")
+            } else {
+                String::new()
+            };
+            let mut csl = json!({
+                "id": format!("http://zotero.org/users/99/items/{key}"),
+                "citation-key": key,
+                "type": "article-journal",
+                "title": title,
+                "container-title": format!("Journal of Climate Dynamics Series {}", i % 25),
+                "author": [
+                    { "family": author1 },
+                    { "family": author2 },
+                    { "family": author3 }
+                ],
+                "DOI": doi,
+                "_record_number": (i + 1).to_string(),
+                "issued": { "date-parts": [[1980 + (i % 46)]] }
+            });
+            if i % 3 == 0 {
+                csl["author"] = json!([{ "family": author1 }]);
+            } else if i % 3 == 1 {
+                csl["author"] = json!([{ "family": author1 }, { "family": author2 }]);
+            }
+            entries.push(BibEntry {
+                key: key.clone(),
+                uri: format!("http://zotero.org/users/99/items/{key}"),
+                title,
+                first_author: author1,
+                year,
+                csl_json: csl,
+            });
+        }
+
+        // Build document with 200 temporary citation markers.
+        let mut temp_body = String::with_capacity(32_768);
+        for i in 0..200usize {
+            let idx = i * 25;
+            let e = &entries[idx];
+            let marker = match i % 3 {
+                0 => format!("[@{}]", e.key),
+                1 => format!("{{{}, {} #{}}}", e.first_author, e.year, idx + 1),
+                _ => format!("{{{}, {}}}", e.first_author, e.year),
+            };
+            temp_body.push_str(&format!(
+                "<w:p><w:r><w:t xml:space=\"preserve\">Observation {i} builds on {marker} for validation.</w:t></w:r></w:p>"
+            ));
+        }
+        let temp_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{temp_body}</w:body></w:document>"#
+        );
+
+        // Build document with 200 plain in-text citations + 200 numbered bibliography references.
+        let mut plain_body = String::with_capacity(65_536);
+        for i in 0..200usize {
+            let idx = i * 25;
+            let e = &entries[idx];
+            let cite = match i % 4 {
+                0 => format!("[{}]", i + 1),
+                1 if idx % 3 == 0 => format!("({}, {})", e.first_author, e.year),
+                1 => format!("({} et al., {})", e.first_author, e.year),
+                2 => format!("({} et al., {})", e.first_author, e.year),
+                _ => format!("({}, {})", e.first_author, e.year),
+            };
+            plain_body.push_str(&format!(
+                "<w:p><w:r><w:t xml:space=\"preserve\">Discussion {i} cites {cite} directly.</w:t></w:r></w:p>"
+            ));
+        }
+        plain_body.push_str("<w:p><w:r><w:t>References</w:t></w:r></w:p>");
+        for i in 0..200usize {
+            let idx = i * 25;
+            let e = &entries[idx];
+            let ref_line = if idx % 2 == 0 {
+                format!(
+                    "[{}] {}, A. ({}). {}. doi:10.1000/wordx.scale.{idx:04}",
+                    i + 1,
+                    e.first_author,
+                    e.year,
+                    e.title
+                )
+            } else {
+                format!(
+                    "[{}] {}, A. ({}). {}. Journal of Climate Dynamics Series {}.",
+                    i + 1,
+                    e.first_author,
+                    e.year,
+                    e.title,
+                    idx % 25
+                )
+            };
+            plain_body.push_str(&format!("<w:p><w:r><w:t>{ref_line}</w:t></w:r></w:p>"));
+        }
+        let plain_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{plain_body}</w:body></w:document>"#
+        );
+
+        (entries, temp_doc, plain_doc)
+    }
+
+    #[test]
+    #[ignore = "5,000-entry scaling benchmark; run with cargo test -p wordx-cite --release -- --ignored --nocapture"]
+    fn benchmark_large_library_upgrade_and_relink_scaling() {
+        let (entries, temp_doc, plain_doc) = build_large_scaling_fixture();
+        let runs = 5usize;
+
+        let mut upgrade_ms = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let start = std::time::Instant::now();
+            let (_, rep) = upgrade_temp_citations_in_parts(
+                &[("word/document.xml", &temp_doc)],
+                &entries,
+                false,
+            )
+            .unwrap();
+            upgrade_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(rep.markers_upgraded, 200);
+        }
+        upgrade_ms.sort_by(|a, b| a.total_cmp(b));
+        let upgrade_median = upgrade_ms[runs / 2];
+
+        let mut relink_ms = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let start = std::time::Instant::now();
+            let (_, rep) = relink_plain_citations_in_parts(
+                &[("word/document.xml", &plain_doc)],
+                &entries,
+                false,
+            )
+            .unwrap();
+            relink_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(rep.references_parsed, 200);
+            assert_eq!(rep.markers_relinked, 200);
+        }
+        relink_ms.sort_by(|a, b| a.total_cmp(b));
+        let relink_median = relink_ms[runs / 2];
+
+        println!(
+            "BENCH 5000 entries / 200 refs / 200 cites: upgrade_temp_citations_in_parts median={upgrade_median:.2}ms (all={upgrade_ms:?}), relink_plain_citations_in_parts median={relink_median:.2}ms (all={relink_ms:?})"
+        );
+        assert!(
+            upgrade_median < 90.0,
+            "upgrade_temp_citations_in_parts regressed: median={upgrade_median:.2}ms (expected < 90ms)"
+        );
+        assert!(
+            relink_median < 500.0,
+            "relink_plain_citations_in_parts regressed: median={relink_median:.2}ms (expected < 500ms)"
+        );
+    }
+
+    #[test]
+    fn upgrade_temp_preserves_duplicate_citekey_first_match_and_record_number_fallback() {
+        let mut entry0 = lib_entry("EntryZero", "Alpha", "2020", Some("10"));
+        entry0.uri = "SharedKey".to_string();
+        entry0.csl_json["citation-key"] = json!("AltZero");
+
+        let entry1 = lib_entry("SharedKey", "Beta", "2020", Some("11"));
+
+        let mut entry2 = lib_entry("EntryTwo", "Gamma", "2021", Some("12"));
+        entry2.csl_json["citation-key"] = json!("CiteKeyFirst");
+
+        let entry3 = lib_entry("CiteKeyFirst", "Delta", "2021", Some("13"));
+
+        let entry4 = lib_entry("Smith2020", "Smith", "2020", Some("41"));
+
+        let mut entry5 = lib_entry("Taylor2023a", "Taylor", "2023", None);
+        entry5.csl_json["_record_number"] = json!(72);
+        let mut entry6 = lib_entry("Taylor2023b", "Taylor", "2023", None);
+        entry6.uri = "urn:endnote:rec:99".to_string();
+
+        let lib = vec![entry0, entry1, entry2, entry3, entry4, entry5, entry6];
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Citekeys [@SharedKey] and [@CiteKeyFirst].</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Fallback {Smith, 2020 #999}, numeric rec {Taylor, 2023 #72}, uri suffix {Taylor, 2023 #99}.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let (_updated, rep) =
+            upgrade_temp_citations_in_parts(&[("word/document.xml", doc)], &lib, false).unwrap();
+        assert_eq!(rep.markers_upgraded, 5);
+        assert!(rep.warnings.is_empty());
+        assert_eq!(rep.upgraded[0].keys, vec!["EntryZero"]);
+        assert_eq!(rep.upgraded[1].keys, vec!["EntryTwo"]);
+        assert_eq!(rep.upgraded[2].keys, vec!["Smith2020"]);
+        assert_eq!(rep.upgraded[3].keys, vec!["Taylor2023a"]);
+        assert_eq!(rep.upgraded[4].keys, vec!["Taylor2023b"]);
+    }
+
+    #[test]
+    fn relink_indexed_matches_accented_cjk_two_author_et_al_doi_collision_and_empty_year_title() {
+        let mut entries = vec![
+            lib_entry_authors(
+                "Muller2020",
+                &["Müller", "Schmidt", "Weber"],
+                "2020",
+                "Alpine Glacier Mass Balance Variability",
+                "",
+            ),
+            lib_entry_authors(
+                "MullerSingle2020",
+                &["Müller"],
+                "2020",
+                "Solo Alpine Study",
+                "",
+            ),
+            lib_entry_authors(
+                "ChenWu2022",
+                &["Chen", "Wu"],
+                "2022",
+                "Coastal Upwelling Dynamics",
+                "",
+            ),
+            lib_entry_authors(
+                "ChenLi2022",
+                &["Chen", "Li"],
+                "2022",
+                "Shelf Mixing Dynamics",
+                "",
+            ),
+            lib_entry_authors(
+                "Zhang2021",
+                &["张三", "李四", "王五"],
+                "2021",
+                "青藏高原气候变化研究",
+                "",
+            ),
+            lib_entry_authors(
+                "DupDoiA",
+                &["Alpha"],
+                "2019",
+                "Duplicate DOI Paper Alpha",
+                "https://doi.org/10.1000/DUP.2019",
+            ),
+            lib_entry_authors(
+                "DupDoiB",
+                &["Beta"],
+                "2019",
+                "Duplicate DOI Paper Beta",
+                "doi:10.1000/dup.2019",
+            ),
+            BibEntry {
+                key: "NoYearTitle".to_string(),
+                uri: "http://zotero.org/users/99/items/NoYearTitle".to_string(),
+                title: "Undated Monograph on Ocean Thermodynamics".to_string(),
+                first_author: "Unknown".to_string(),
+                year: String::new(),
+                csl_json: json!({
+                    "id": "http://zotero.org/users/99/items/NoYearTitle",
+                    "citation-key": "NoYearTitle",
+                    "type": "book",
+                    "title": "Undated Monograph on Ocean Thermodynamics"
+                }),
+            },
+            lib_entry_authors(
+                "DeLaCruz2023",
+                &["De La Cruz"],
+                "2023",
+                "Andean Precipitation Regimes",
+                "",
+            ),
+        ];
+        // Add container-title to test journal hit metadata.
+        entries[0].csl_json["container-title"] = json!("Cryosphere Research");
+
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">See (Müller et al., 2020), (Müller, 2020), (Chen &amp; Wu, 2022), (张三等, 2021), (Cruz, 2023), [1], [2], and [3].</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[1] Alpha, A. (2019). Duplicate DOI Paper Alpha. doi:10.1000/dup.2019</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[2] Undated Monograph on Ocean Thermodynamics.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[3] Müller, H. (2020). Alpine Glacier Mass Balance Variability. Cryosphere Research.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let (_updated, rep) =
+            relink_plain_citations_in_parts(&[("word/document.xml", doc)], &entries, false)
+                .unwrap();
+        assert_eq!(rep.references_parsed, 3);
+        assert_eq!(rep.markers_relinked, 7);
+        assert_eq!(rep.ambiguous, 1);
+
+        let by_marker = |m: &str| {
+            rep.items
+                .iter()
+                .find(|it| it.marker == m)
+                .unwrap_or_else(|| panic!("missing marker {m}"))
+        };
+
+        assert_eq!(by_marker("(Müller et al., 2020)").keys, vec!["Muller2020"]);
+        assert_eq!(
+            by_marker("(Müller et al., 2020)").confidence,
+            RelinkConfidence::High
+        );
+        assert_eq!(by_marker("(Müller, 2020)").keys, vec!["MullerSingle2020"]);
+        assert_eq!(by_marker("(Chen & Wu, 2022)").keys, vec!["ChenWu2022"]);
+        assert_eq!(by_marker("(张三等, 2021)").keys, vec!["Zhang2021"]);
+        assert_eq!(by_marker("(Cruz, 2023)").keys, vec!["DeLaCruz2023"]);
+
+        let dup = by_marker("[1]");
+        assert_eq!(dup.confidence, RelinkConfidence::Ambiguous);
+        assert_eq!(dup.candidate_keys, vec!["DupDoiA", "DupDoiB"]);
+
+        let undated = by_marker("[2]");
+        assert_eq!(undated.confidence, RelinkConfidence::High);
+        assert_eq!(undated.keys, vec!["NoYearTitle"]);
+
+        let accented_ref = by_marker("[3]");
+        assert_eq!(accented_ref.confidence, RelinkConfidence::High);
+        assert_eq!(accented_ref.keys, vec!["Muller2020"]);
+    }
+
+    #[test]
+    fn relink_plain_citations_in_parts_parses_main_document_xml_only_once() {
+        let entries = vec![lib_entry_authors(
+            "Smith2020",
+            &["Smith", "Jones", "Taylor"],
+            "2020",
+            "Tropical Circulation Trends in Coupled Models",
+            "10.1038/s41558-020-0001",
+        )];
+
+        let main_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Main text cites (Smith et al., 2020).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[1] Smith, A., Jones, B., &amp; Taylor, C. (2020). Tropical Circulation Trends in Coupled Models. doi:10.1038/s41558-020-0001</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let footnotes = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:footnote w:id="1"><w:p><w:r><w:t xml:space="preserve">Footnote cites [1].</w:t></w:r></w:p></w:footnote>"#,
+            r#"</w:footnotes>"#,
+        );
+
+        DOCUMENT_INDEX_PARSE_LOG.with(|log| log.borrow_mut().clear());
+        let (updated_parts, rep) = relink_plain_citations_in_parts(
+            &[
+                ("word/document.xml", main_doc),
+                ("word/footnotes.xml", footnotes),
+            ],
+            &entries,
+            false,
+        )
+        .unwrap();
+        let parsed_parts = DOCUMENT_INDEX_PARSE_LOG.with(|log| log.borrow().clone());
+        assert_eq!(
+            parsed_parts,
+            vec!["word/document.xml", "word/footnotes.xml"]
+        );
+        assert_eq!(updated_parts.len(), 2);
+        assert_eq!(rep.references_parsed, 1);
+        assert_eq!(rep.markers_relinked, 2);
+
+        // Also verify when word/footnotes.xml precedes word/document.xml in the input slice.
+        DOCUMENT_INDEX_PARSE_LOG.with(|log| log.borrow_mut().clear());
+        let (_updated_parts2, rep2) = relink_plain_citations_in_parts(
+            &[
+                ("word/footnotes.xml", footnotes),
+                ("word/document.xml", main_doc),
+            ],
+            &entries,
+            false,
+        )
+        .unwrap();
+        let parsed_parts2 = DOCUMENT_INDEX_PARSE_LOG.with(|log| log.borrow().clone());
+        assert_eq!(
+            parsed_parts2
+                .iter()
+                .filter(|p| p.as_str() == "word/document.xml")
+                .count(),
+            1
+        );
+        assert_eq!(parsed_parts2.len(), 2);
+        assert_eq!(rep2.markers_relinked, 2);
     }
 }
