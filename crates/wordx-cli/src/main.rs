@@ -1023,9 +1023,6 @@ enum Commands {
         /// Preview target paths and config changes without writing to disk
         #[arg(long)]
         dry_run: bool,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
         /// Sandbox directory root(s) allowed for MCP file reads and writes (repeatable)
         #[arg(long = "allow-dir")]
         allow_dirs: Vec<PathBuf>,
@@ -7826,7 +7823,6 @@ fn run_main() -> u8 {
             skip_skill,
             force,
             dry_run,
-            json,
             allow_dirs,
             allow_read_dirs,
             allow_write_dirs,
@@ -7843,7 +7839,7 @@ fn run_main() -> u8 {
             force,
             no_backup: cli.no_backup,
             dry_run,
-            json,
+            json: cli.json,
             allow_dirs,
             allow_read_dirs,
             allow_write_dirs,
@@ -8165,6 +8161,7 @@ mod tests {
                 ])
                 .unwrap();
                 assert!(cli.no_backup);
+                assert!(cli.json);
                 match cli.command {
                     Commands::Setup {
                         client,
@@ -8173,7 +8170,6 @@ mod tests {
                         skip_skill,
                         force,
                         dry_run,
-                        json,
                         allow_dirs,
                         allow_read_dirs,
                         allow_write_dirs,
@@ -8189,7 +8185,6 @@ mod tests {
                         assert!(skip_skill);
                         assert!(force);
                         assert!(dry_run);
-                        assert!(json);
                         assert_eq!(allow_dirs, vec![PathBuf::from("workspace")]);
                         assert_eq!(allow_read_dirs, vec![PathBuf::from("refs")]);
                         assert_eq!(allow_write_dirs, vec![PathBuf::from("out")]);
@@ -8210,20 +8205,19 @@ mod tests {
                 ] {
                     let parsed = Cli::try_parse_from(["wordx", "setup", "--client", arg]).unwrap();
                     assert!(!parsed.no_backup);
+                    assert!(!parsed.json);
                     match parsed.command {
                         Commands::Setup {
                             client,
                             skip_skill,
                             force,
                             dry_run,
-                            json,
                             ..
                         } => {
                             assert_eq!(client, expected);
                             assert!(!skip_skill);
                             assert!(!force);
                             assert!(!dry_run);
-                            assert!(!json);
                         }
                         _ => panic!("expected Commands::Setup"),
                     }
