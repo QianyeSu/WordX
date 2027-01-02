@@ -51,15 +51,15 @@ fn global_json_read_format_parity_and_conflict_rejection() {
     assert_eq!(tbl_json.stdout, tbl_fmt.stdout);
     let _: serde_json::Value = serde_json::from_slice(&tbl_json.stdout).unwrap();
 
-    // Conflicting --json and --format md rejected with JSON error on stderr and exit 1
+    // Conflicting --json and --format md rejected with JSON error on stderr and exit 4 (usage error)
     let read_conflict = Command::new(bin)
         .args(["read", "--json", "--format", "md"])
         .arg(&doc)
         .output()
         .unwrap();
-    assert_eq!(read_conflict.status.code(), Some(1));
+    assert_eq!(read_conflict.status.code(), Some(4));
     let err_obj = parse_stderr_json_error(&read_conflict.stderr);
-    assert_eq!(err_obj["exit_code"], 1);
+    assert_eq!(err_obj["exit_code"], 4);
     assert!(err_obj["error"].as_str().is_some_and(|s| !s.is_empty()));
 
     let tbl_conflict = Command::new(bin)
@@ -67,9 +67,9 @@ fn global_json_read_format_parity_and_conflict_rejection() {
         .arg(&doc)
         .output()
         .unwrap();
-    assert_eq!(tbl_conflict.status.code(), Some(1));
+    assert_eq!(tbl_conflict.status.code(), Some(4));
     let tbl_err = parse_stderr_json_error(&tbl_conflict.stderr);
-    assert_eq!(tbl_err["exit_code"], 1);
+    assert_eq!(tbl_err["exit_code"], 4);
 }
 
 #[test]
@@ -381,14 +381,14 @@ fn list_alias_matches_ls_and_json_errors_preserve_semantic_exit_codes() {
     let err_fmt = parse_stderr_json_error(&missing_fmt.stderr);
     assert_eq!(err_fmt["exit_code"], 1);
 
-    // JSON error exit 1: clap parse failure with --json
+    // JSON error exit 4: clap parse failure with --json
     let parse_fail = Command::new(bin)
         .args(["table", "set-cell", "--json"])
         .output()
         .unwrap();
-    assert_eq!(parse_fail.status.code(), Some(1));
+    assert_eq!(parse_fail.status.code(), Some(4));
     let err_parse = parse_stderr_json_error(&parse_fail.stderr);
-    assert_eq!(err_parse["exit_code"], 1);
+    assert_eq!(err_parse["exit_code"], 4);
 
     // JSON error exit 2: lint --fail-on warning --json preserves stdout JSON report and stderr JSON error
     let lint_fail = Command::new(bin)
