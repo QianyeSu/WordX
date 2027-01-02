@@ -8,7 +8,7 @@ use crate::CiteError;
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 use crate::endnote::{extract_4digit_year, parse_endnote_en_cite_field, strip_doi_prefix};
 
-/// Output bibliography serialization format for `export_embedded_citations`.
+/// Output bibliography serialization format for `export_embedded_citations_in_parts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BibExportFormat {
@@ -44,15 +44,6 @@ pub fn parse_bib_export_format(raw: &str) -> Result<BibExportFormat, CiteError> 
             "unknown bibliography export format '{other}' (expected bib|ris|json)"
         ))),
     }
-}
-
-/// Extracts embedded Zotero (`itemData`) and EndNote (`<record>`) references from a
-/// single `word/document.xml` string and exports them in `format`.
-pub fn export_embedded_citations(
-    doc_xml: &str,
-    format: BibExportFormat,
-) -> Result<ExportedBibReport, CiteError> {
-    export_embedded_citations_in_parts(&[("word/document.xml", doc_xml)], format)
 }
 
 #[derive(Clone, Copy)]
@@ -1005,7 +996,11 @@ mod tests {
         let doc = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf}{en_same_title}</w:p></w:body></w:document>"#
         );
-        let rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+        let rep = export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            BibExportFormat::Bibtex,
+        )
+        .unwrap();
         assert_eq!(rep.raw_entries_found, 3);
         assert_eq!(rep.unique_entries, 2);
         assert_eq!(rep.keys, vec!["Smith2024", "Smith2024_2"]);
@@ -1033,7 +1028,11 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf1}{zf2}</w:p></w:body></w:document>"#
         );
 
-        let rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+        let rep = export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            BibExportFormat::Bibtex,
+        )
+        .unwrap();
         assert_eq!(rep.raw_entries_found, 2);
         assert_eq!(rep.unique_entries, 1);
         assert_eq!(rep.duplicates_collapsed, 1);
@@ -1069,7 +1068,11 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{zf}</w:p></w:body></w:document>"#
         );
 
-        let bib_rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+        let bib_rep = export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            BibExportFormat::Bibtex,
+        )
+        .unwrap();
         assert!(
             bib_rep
                 .content
@@ -1084,7 +1087,11 @@ mod tests {
             "van"
         );
 
-        let ris_rep = export_embedded_citations(&doc, BibExportFormat::Ris).unwrap();
+        let ris_rep = export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            BibExportFormat::Ris,
+        )
+        .unwrap();
         assert!(ris_rep.content.contains("AU  - Lee, Robert B., III"));
         let parsed_ris = parse_ris(&ris_rep.content).unwrap();
         assert_eq!(parsed_ris[0].csl_json["author"][0]["suffix"], "III");
@@ -1116,7 +1123,11 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{endnote_xml}</w:p></w:body></w:document>"#
         );
 
-        let json_rep = export_embedded_citations(&doc, BibExportFormat::CslJson).unwrap();
+        let json_rep = export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            BibExportFormat::CslJson,
+        )
+        .unwrap();
         let parsed_json: Vec<Value> = serde_json::from_str(&json_rep.content).unwrap();
         assert_eq!(
             parsed_json[0]["title"],
@@ -1141,7 +1152,11 @@ mod tests {
         );
         assert_eq!(parsed_json[0]["author"][5], json!({"literal": "张三"}));
 
-        let bib_rep = export_embedded_citations(&doc, BibExportFormat::Bibtex).unwrap();
+        let bib_rep = export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            BibExportFormat::Bibtex,
+        )
+        .unwrap();
         assert!(bib_rep.content.contains("Doe, III, Robert B."));
         assert!(bib_rep.content.contains("World Health Organization"));
         assert!(bib_rep.content.contains("李, 四"));
@@ -1152,7 +1167,11 @@ mod tests {
                 .contains("CH4 and in vivo warming (p < 0.01)")
         );
 
-        let ris_rep = export_embedded_citations(&doc, BibExportFormat::Ris).unwrap();
+        let ris_rep = export_embedded_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            BibExportFormat::Ris,
+        )
+        .unwrap();
         assert!(ris_rep.content.contains("AU  - Doe, Robert B., III"));
         assert!(ris_rep.content.contains("AU  - 李, 四"));
         assert!(

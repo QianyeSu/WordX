@@ -47,8 +47,8 @@ use crate::cite_cmds::{
     apply_cite_audit_in_library_with_wal_and_options, apply_cite_bib_init,
     apply_cite_edit_with_specs_in_library_with_opts, apply_cite_export_bib,
     apply_cite_import_with_opts, apply_cite_inject_with_bbt_and_library, apply_cite_merge,
-    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_relink, apply_cite_remove,
-    apply_cite_repair_with_options, apply_cite_styles_info, apply_cite_styles_install,
+    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_relink_with_styles_dir,
+    apply_cite_remove, apply_cite_repair_with_options, apply_cite_styles_install,
     apply_cite_styles_list, apply_cite_styles_remove, apply_cite_styles_search,
     apply_cite_styles_search_remote, apply_cite_switch_style, apply_cite_sync_itemdata,
     apply_cite_sync_preview_with_compiled_csl, apply_cite_sync_preview_with_csl,
@@ -88,11 +88,11 @@ use crate::edit_cmds::{
     apply_edit_append_md_ext,
 };
 use crate::figure_cmds::{
-    FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, apply_cross_docs_renumber,
-    apply_figure_audit_with_opts, apply_figure_fix_overflow, apply_figure_insert_extended,
-    apply_figure_link, apply_figure_props, apply_figure_renumber, apply_figure_reorder,
-    apply_figure_replace, apply_figure_sync, apply_xref_sync_with_opts, build_xref_opts,
-    parse_renumber_rule, rule_to_old_new_pairs,
+    FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, XrefReorderOptions,
+    apply_cross_docs_renumber, apply_figure_audit_with_opts, apply_figure_fix_overflow,
+    apply_figure_insert_extended, apply_figure_link, apply_figure_props, apply_figure_renumber,
+    apply_figure_reorder, apply_figure_replace, apply_figure_sync, apply_xref_sync_with_opts,
+    build_xref_opts, parse_renumber_rule, rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
@@ -633,9 +633,20 @@ fn validate_mcp_zotero_port(
     }
 }
 
+/// Typed result of validating an MCP CSL style reference.
+///
+/// Separates canonicalized, sandbox-validated filesystem paths from bare style slugs/aliases
+/// and remote Zotero style URIs so downstream MCP handlers never probe `SlugOrUri` values
+/// against the server process working directory via `Path::is_file()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum McpStyleRef {
+    File(PathBuf),
+    SlugOrUri(String),
+}
+
 /// Validates a CSL style reference (alias, Zotero style URI, or sandboxed `.csl` path)
 /// before any filesystem `.exists()` probe.
-fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, String> {
+fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<McpStyleRef, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty style identifier".to_string());
@@ -647,7 +658,7 @@ fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, Str
                 "invalid control character in style URI '{trimmed}'"
             ));
         }
-        return Ok(trimmed.to_string());
+        return Ok(McpStyleRef::SlugOrUri(trimmed.to_string()));
     }
     let p = Path::new(trimmed);
     validate_lexical_path(p)?;
@@ -663,9 +674,9 @@ fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, Str
         || trimmed.starts_with('~')
         || lower.ends_with(".csl");
     if looks_path_like {
-        return Ok(sandbox.check_read_path(p)?.display().to_string());
+        return Ok(McpStyleRef::File(sandbox.check_read_path(p)?));
     }
-    Ok(trimmed.to_string())
+    Ok(McpStyleRef::SlugOrUri(trimmed.to_string()))
 }
 
 fn check_dry_run_dest(
@@ -2188,7 +2199,14 @@ fn check_output_overwrite_policy(
                     .or_else(|| opt_str(args, "style"))
                     .or_else(|| opt_str(args, "slug"))
                 {
-                    let checked_ref = validate_mcp_style_ref(slug_raw, sandbox)?;
+                    let checked_ref = match validate_mcp_style_ref(slug_raw, sandbox)? {
+                        McpStyleRef::SlugOrUri(s) => s,
+                        McpStyleRef::File(_) => {
+                            return Err(format!(
+                                "styles_fetch requires a style slug or remote URL, not a local file path '{slug_raw}'"
+                            ));
+                        }
+                    };
                     let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
                     if let Some(expected_slug) = wordx_cite::csl_styles::expected_csl_fetch_slug(
                         &checked_ref,
@@ -2198,9 +2216,10 @@ fn check_output_overwrite_policy(
                     {
                         check_csl_slug_overwrite(&styles_dir, &expected_slug, opts.no_overwrite)?;
                     }
-                    if let Ok(resolved) =
-                        wordx_cite::resolve_journal_style(&checked_ref, Some(&styles_dir))
-                    {
+                    if let Ok(resolved) = wordx_cite::resolve_journal_style_slug_or_uri(
+                        &checked_ref,
+                        Some(&styles_dir),
+                    ) {
                         check_csl_slug_overwrite(&styles_dir, &resolved.slug, opts.no_overwrite)?;
                     }
                 }
@@ -2209,22 +2228,28 @@ fn check_output_overwrite_policy(
                 if let Some(style_raw) = opt_str(args, "style").filter(|s| !s.is_empty()) {
                     let style_checked = validate_mcp_style_ref(style_raw, sandbox)?;
                     let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
-                    let would_fetch = match wordx_cite::resolve_journal_style(
-                        &style_checked,
-                        Some(&styles_dir),
-                    ) {
-                        Ok(r) => !r.installed,
-                        Err(_) => true,
-                    };
-                    if would_fetch
-                        && let Some(expected_slug) =
-                            wordx_cite::csl_styles::expected_csl_fetch_slug(
-                                &style_checked,
-                                opt_str(args, "source"),
-                            )
-                            .map_err(|e| e.to_string())?
-                    {
-                        check_csl_slug_overwrite(&styles_dir, &expected_slug, opts.no_overwrite)?;
+                    if let McpStyleRef::SlugOrUri(ref style_slug) = style_checked {
+                        let would_fetch = match wordx_cite::resolve_journal_style_slug_or_uri(
+                            style_slug,
+                            Some(&styles_dir),
+                        ) {
+                            Ok(r) => !r.installed,
+                            Err(_) => true,
+                        };
+                        if would_fetch
+                            && let Some(expected_slug) =
+                                wordx_cite::csl_styles::expected_csl_fetch_slug(
+                                    style_slug,
+                                    opt_str(args, "source"),
+                                )
+                                .map_err(|e| e.to_string())?
+                        {
+                            check_csl_slug_overwrite(
+                                &styles_dir,
+                                &expected_slug,
+                                opts.no_overwrite,
+                            )?;
+                        }
                     }
                 }
             }
@@ -2787,6 +2812,192 @@ fn mcp_commit_package(
     Ok(sr)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DryRunPathPolicy {
+    RequireWrite,
+    AllowDryRunPreview,
+}
+
+struct McpMutationCtx {
+    input: PathBuf,
+    dest: PathBuf,
+    dry_run: bool,
+    commit_opts: CommitOptions,
+    pkg: DocxPackage,
+}
+
+impl McpMutationCtx {
+    fn resolve_dest(
+        sandbox: &McpSandbox,
+        input: &Path,
+        args: &Value,
+        dry_run: bool,
+        policy: DryRunPathPolicy,
+    ) -> Result<PathBuf, String> {
+        if dry_run && policy == DryRunPathPolicy::AllowDryRunPreview {
+            check_dry_run_dest(sandbox, input, opt_str(args, "output"))
+        } else {
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.to_path_buf());
+            sandbox.check_write_path(&dest_raw)
+        }
+    }
+
+    fn open(
+        args: &Value,
+        sandbox: &McpSandbox,
+        cfg: &WordxConfig,
+        policy: DryRunPathPolicy,
+    ) -> Result<Self, String> {
+        let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+        Self::open_checked(input, args, sandbox, cfg, policy)
+    }
+
+    fn open_checked(
+        input: PathBuf,
+        args: &Value,
+        sandbox: &McpSandbox,
+        cfg: &WordxConfig,
+        policy: DryRunPathPolicy,
+    ) -> Result<Self, String> {
+        let dry_run = opt_bool(args, "dry_run", false);
+        let dest = Self::resolve_dest(sandbox, &input, args, dry_run, policy)?;
+        Self::open_with_dest(input, dest, args, cfg)
+    }
+
+    fn open_with_dest(
+        input: PathBuf,
+        dest: PathBuf,
+        args: &Value,
+        cfg: &WordxConfig,
+    ) -> Result<Self, String> {
+        let dry_run = opt_bool(args, "dry_run", false);
+        let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+        let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+        Ok(Self {
+            input,
+            dest,
+            dry_run,
+            commit_opts,
+            pkg,
+        })
+    }
+
+    fn format_destination(sr: Option<wordx_pkg::SaveReport>) -> Option<String> {
+        sr.map(|r| r.destination.display().to_string())
+    }
+
+    fn format_redacted_destination(sr: Option<wordx_pkg::SaveReport>) -> Option<String> {
+        sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()))
+    }
+
+    fn commit_raw(
+        &mut self,
+        has_track_changes: bool,
+        write_hashes: &mut Option<WriteHashes>,
+    ) -> Result<Option<wordx_pkg::SaveReport>, String> {
+        mcp_commit_package(
+            &mut self.pkg,
+            &self.input,
+            &self.dest,
+            has_track_changes,
+            self.commit_opts.clone(),
+            write_hashes,
+        )
+    }
+
+    fn record_noop_hashes(&self, write_hashes: &mut Option<WriteHashes>) {
+        *write_hashes = Some(WriteHashes::from_commit(&self.dest, self.dry_run, None));
+    }
+
+    fn report_envelope<T: serde::Serialize>(
+        &self,
+        report: T,
+        sr: Option<wordx_pkg::SaveReport>,
+    ) -> Value {
+        json!({
+            "report": report,
+            "dry_run": self.dry_run,
+            "destination": Self::format_destination(sr)
+        })
+    }
+
+    fn attach_envelope(&self, payload: &mut Value, sr: Option<wordx_pkg::SaveReport>) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("dry_run".to_string(), json!(self.dry_run));
+            obj.insert(
+                "destination".to_string(),
+                json!(Self::format_destination(sr)),
+            );
+        }
+    }
+
+    fn commit_report<T: serde::Serialize>(
+        &mut self,
+        report: T,
+        has_track_changes: bool,
+        write_hashes: &mut Option<WriteHashes>,
+    ) -> Result<Value, String> {
+        let sr = self.commit_raw(has_track_changes, write_hashes)?;
+        Ok(self.report_envelope(report, sr))
+    }
+
+    fn commit_with_fields(
+        &mut self,
+        mut payload: Value,
+        has_track_changes: bool,
+        write_hashes: &mut Option<WriteHashes>,
+    ) -> Result<Value, String> {
+        let sr = self.commit_raw(has_track_changes, write_hashes)?;
+        self.attach_envelope(&mut payload, sr);
+        Ok(payload)
+    }
+
+    fn commit_with_fields_redacted(
+        &mut self,
+        mut payload: Value,
+        has_track_changes: bool,
+        write_hashes: &mut Option<WriteHashes>,
+    ) -> Result<Value, String> {
+        let sr = self.commit_raw(has_track_changes, write_hashes)?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("dry_run".to_string(), json!(self.dry_run));
+            obj.insert(
+                "destination".to_string(),
+                json!(Self::format_redacted_destination(sr)),
+            );
+        }
+        Ok(payload)
+    }
+
+    fn commit_if_raw(
+        &mut self,
+        should_commit: bool,
+        has_track_changes: bool,
+        write_hashes: &mut Option<WriteHashes>,
+    ) -> Result<Option<wordx_pkg::SaveReport>, String> {
+        if should_commit {
+            self.commit_raw(has_track_changes, write_hashes)
+        } else {
+            self.record_noop_hashes(write_hashes);
+            Ok(None)
+        }
+    }
+
+    fn commit_if_with_fields(
+        &mut self,
+        should_commit: bool,
+        mut payload: Value,
+        has_track_changes: bool,
+        write_hashes: &mut Option<WriteHashes>,
+    ) -> Result<Value, String> {
+        let sr = self.commit_if_raw(should_commit, has_track_changes, write_hashes)?;
+        self.attach_envelope(&mut payload, sr);
+        Ok(payload)
+    }
+}
+
 fn opt_nonneg_usize_strict(
     args: &Value,
     field: &str,
@@ -3114,16 +3325,24 @@ fn mcp_cite_relink(
     let style = opt_str(args, "style")
         .map(|s| validate_mcp_style_ref(s, sandbox))
         .transpose()?;
+    let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
+    let (style_arg, allow_direct_file) = match &style {
+        Some(McpStyleRef::File(p)) => (Some(p.display().to_string()), true),
+        Some(McpStyleRef::SlugOrUri(s)) => (Some(s.clone()), false),
+        None => (None, false),
+    };
     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
     let has_if_match = commit_opts.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let (rep, custom_props_updated) = apply_cite_relink(
+    let (rep, custom_props_updated) = apply_cite_relink_with_styles_dir(
         &mut pkg,
         explicit_db.as_deref(),
         None,
         bib_file.as_deref(),
         library,
-        style.as_deref(),
+        style_arg.as_deref(),
+        Some(&styles_dir),
+        allow_direct_file,
         dry_run,
     )?;
     let sr = if has_if_match
@@ -3408,28 +3627,22 @@ fn dispatch_tool_with_opts(
             };
             let sync_app_xml = opt_bool(args, "sync_app_xml", false);
             let (stats, filtered_meta, dry_run, destination) = if sync_app_xml {
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let (stats, filtered_meta) =
-                    build_stats_report_with_filter(&pkg, &opts, Some(&filter))?;
-                let dest_raw = opt_str(args, "output")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| input.clone());
-                let dest = sandbox.check_write_path(&dest_raw)?;
-                let dry_run = opt_bool(args, "dry_run", false);
-                apply_stats_sync_app_xml(&mut pkg, &stats)?;
-                let sr = mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
-                    false,
-                    mcp_commit_opts(args, cfg, dry_run),
-                    write_hashes,
+                let mut ctx = McpMutationCtx::open_checked(
+                    input,
+                    args,
+                    sandbox,
+                    cfg,
+                    DryRunPathPolicy::RequireWrite,
                 )?;
+                let (stats, filtered_meta) =
+                    build_stats_report_with_filter(&ctx.pkg, &opts, Some(&filter))?;
+                apply_stats_sync_app_xml(&mut ctx.pkg, &stats)?;
+                let sr = ctx.commit_raw(false, write_hashes)?;
                 (
                     stats,
                     filtered_meta,
-                    Some(dry_run),
-                    sr.map(|r| r.destination.display().to_string()),
+                    Some(ctx.dry_run),
+                    McpMutationCtx::format_destination(sr),
                 )
             } else {
                 let cached = doc_cache.get_or_load(&input)?;
@@ -4249,12 +4462,8 @@ fn dispatch_tool_with_opts(
                 serde_json::to_value(entries).map_err(|e| e.to_string())
             }
             Some("replace") => {
-                let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-                let dest_raw = opt_str(args, "output")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| input.clone());
-                let dest = sandbox.check_write_path(&dest_raw)?;
-                let dry_run = opt_bool(args, "dry_run", false);
+                let mut ctx =
+                    McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
                 let part_path = resolve_part_path(opt_str(args, "part"));
                 let new_latex = opt_str(args, "new_latex")
                     .or_else(|| opt_str(args, "latex"))
@@ -4276,8 +4485,8 @@ fn dispatch_tool_with_opts(
                 };
                 let track = opt_bool(args, "track", false);
                 let author = opt_str(args, "author").unwrap_or(&cfg.author);
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let xml = pkg
+                let xml = ctx
+                    .pkg
                     .read_part_string(&part_path)
                     .map_err(|e| e.to_string())?;
                 let selector = parse_math_selector(
@@ -4290,35 +4499,25 @@ fn dispatch_tool_with_opts(
                 let (updated, rep) =
                     replace_math_span(&xml, &selector, new_latex, display_override, track, author)
                         .map_err(|e| e.to_string())?;
-                pkg.set_part_string(&part_path, &updated);
-                let sr = mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
+                ctx.pkg.set_part_string(&part_path, &updated);
+                ctx.commit_with_fields(
+                    json!({
+                        "action": "replace",
+                        "part": part_path,
+                        "report": rep
+                    }),
                     track,
-                    mcp_commit_opts(args, cfg, dry_run),
                     write_hashes,
-                )?;
-                Ok(json!({
-                    "action": "replace",
-                    "part": part_path,
-                    "report": rep,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| r.destination.display().to_string())
-                }))
+                )
             }
             Some("delete") => {
-                let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-                let dest_raw = opt_str(args, "output")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| input.clone());
-                let dest = sandbox.check_write_path(&dest_raw)?;
-                let dry_run = opt_bool(args, "dry_run", false);
+                let mut ctx =
+                    McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
                 let part_path = resolve_part_path(opt_str(args, "part"));
                 let track = opt_bool(args, "track", false);
                 let author = opt_str(args, "author").unwrap_or(&cfg.author);
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let xml = pkg
+                let xml = ctx
+                    .pkg
                     .read_part_string(&part_path)
                     .map_err(|e| e.to_string())?;
                 let selector = parse_math_selector(
@@ -4330,22 +4529,16 @@ fn dispatch_tool_with_opts(
                 )?;
                 let (updated, rep) =
                     delete_math_span(&xml, &selector, track, author).map_err(|e| e.to_string())?;
-                pkg.set_part_string(&part_path, &updated);
-                let sr = mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
+                ctx.pkg.set_part_string(&part_path, &updated);
+                ctx.commit_with_fields(
+                    json!({
+                        "action": "delete",
+                        "part": part_path,
+                        "report": rep
+                    }),
                     track,
-                    mcp_commit_opts(args, cfg, dry_run),
                     write_hashes,
-                )?;
-                Ok(json!({
-                    "action": "delete",
-                    "part": part_path,
-                    "report": rep,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| r.destination.display().to_string())
-                }))
+                )
             }
             Some("insert_numbered") => mcp_math_insert_numbered(args, sandbox, cfg, write_hashes),
             None | Some("render") => {
@@ -4406,17 +4599,19 @@ fn dispatch_tool_with_opts(
                     }
                 }
             }
+            let mut ctx = McpMutationCtx::open_checked(
+                input,
+                args,
+                sandbox,
+                cfg,
+                DryRunPathPolicy::RequireWrite,
+            )?;
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
             if opt_str(args, "template_action") == Some("fill")
                 || args.get("template_data").is_some()
                 || opt_str(args, "template_data_file").is_some()
             {
-                let dest_raw = opt_str(args, "output")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| input.clone());
-                let dest = sandbox.check_write_path(&dest_raw)?;
-                let dry_run = opt_bool(args, "dry_run", false);
-                let track = opt_bool(args, "track", false);
-                let author = opt_str(args, "author").unwrap_or(&cfg.author);
                 let data: TemplateValue = if let Some(d) = args.get("template_data") {
                     serde_json::from_value(d.clone())
                         .map_err(|e| format!("invalid 'template_data': {e}"))?
@@ -4431,7 +4626,6 @@ fn dispatch_tool_with_opts(
                             .to_string(),
                     );
                 };
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                 let tpl_opts = TemplateFillOptions {
                     strict: opt_bool(args, "strict", false),
                     rich: opt_bool(args, "rich", false),
@@ -4440,28 +4634,9 @@ fn dispatch_tool_with_opts(
                     date_iso: None,
                     include_sdt: opt_bool(args, "include_sdt", false),
                 };
-                let rep = apply_template_fill(&mut pkg, &data, &tpl_opts)?;
-                let save_rep = mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
-                    track,
-                    mcp_commit_opts(args, cfg, dry_run),
-                    write_hashes,
-                )?;
-                return Ok(json!({
-                    "report": rep,
-                    "dry_run": dry_run,
-                    "destination": save_rep.map(|r| r.destination.display().to_string())
-                }));
+                let rep = apply_template_fill(&mut ctx.pkg, &data, &tpl_opts)?;
+                return ctx.commit_report(rep, track, write_hashes);
             }
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
-            let track = opt_bool(args, "track", false);
-            let author = opt_str(args, "author").unwrap_or(&cfg.author);
             let part_path = resolve_part_path(opt_str(args, "part"));
             let has_textbox_selector = opt_usize(args, "textbox_idx").is_some()
                 || opt_str(args, "textbox_id").is_some()
@@ -4495,9 +4670,8 @@ fn dispatch_tool_with_opts(
                     opt_str(args, "textbox_anchor"),
                 )
                 .map_err(|e| e.to_string())?;
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                 let rep = apply_textbox_replace(
-                    &mut pkg,
+                    &mut ctx.pkg,
                     &part_path,
                     &selector,
                     opt_str(args, "old"),
@@ -4505,26 +4679,14 @@ fn dispatch_tool_with_opts(
                     opt_bool(args, "all", false),
                     &opts,
                 )?;
-                let save_rep = mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
-                    track,
-                    mcp_commit_opts(args, cfg, dry_run),
-                    write_hashes,
-                )?;
-                return Ok(json!({
-                    "report": rep,
-                    "dry_run": dry_run,
-                    "destination": save_rep.map(|r| r.destination.display().to_string())
-                }));
+                return ctx.commit_report(rep, track, write_hashes);
             }
 
             let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
                 .map_err(|e| e.to_string())?;
 
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
+            let doc_xml = ctx
+                .pkg
                 .read_part_string(&part_path)
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
@@ -4552,32 +4714,14 @@ fn dispatch_tool_with_opts(
                     ));
                 }
             }
-            pkg.set_part_string(&part_path, &updated);
-            let save_rep = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                track,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": save_rep.map(|r| r.destination.display().to_string())
-            }))
+            ctx.pkg.set_part_string(&part_path, &updated);
+            ctx.commit_report(rep, track, write_hashes)
         }
         "wordx_edit_insert_paragraph" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
 
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             if let Some(action) = opt_str(args, "action") {
                 match action {
                     "insert" => {}
@@ -4608,7 +4752,8 @@ fn dispatch_tool_with_opts(
                             date_iso: None,
                             preserve_heading_props: opt_bool(args, "preserve_heading_props", false),
                         };
-                        let doc_xml = pkg
+                        let doc_xml = ctx
+                            .pkg
                             .read_part_string(&part_path)
                             .map_err(|e| e.to_string())?;
                         let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
@@ -4625,21 +4770,15 @@ fn dispatch_tool_with_opts(
                                 ));
                             }
                         }
-                        pkg.set_part_string(&part_path, &updated);
-                        let save_rep = mcp_commit_package(
-                            &mut pkg,
-                            &input,
-                            &dest,
+                        ctx.pkg.set_part_string(&part_path, &updated);
+                        return ctx.commit_with_fields(
+                            json!({
+                                "action": "split_para",
+                                "report": rep
+                            }),
                             track,
-                            mcp_commit_opts(args, cfg, dry_run),
                             write_hashes,
-                        )?;
-                        return Ok(json!({
-                            "action": "split_para",
-                            "report": rep,
-                            "dry_run": dry_run,
-                            "destination": save_rep.map(|r| r.destination.display().to_string())
-                        }));
+                        );
                     }
                     other => {
                         return Err(format!(
@@ -4657,26 +4796,14 @@ fn dispatch_tool_with_opts(
                     .or_else(|| opt_str(args, "para"))
                     .or_else(|| opt_str(args, "anchor"));
                 let rep = apply_edit_append_md_ext(
-                    &mut pkg,
+                    &mut ctx.pkg,
                     opt_str(args, "md"),
                     md_file.as_deref(),
                     after,
                     track,
                     author,
                 )?;
-                let save_rep = mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
-                    track,
-                    mcp_commit_opts(args, cfg, dry_run),
-                    write_hashes,
-                )?;
-                return Ok(json!({
-                    "report": AppendMdReportJson::from(rep),
-                    "dry_run": dry_run,
-                    "destination": save_rep.map(|r| r.destination.display().to_string())
-                }));
+                return ctx.commit_report(AppendMdReportJson::from(rep), track, write_hashes);
             }
 
             let before = match opt_str(args, "position").unwrap_or("after") {
@@ -4690,7 +4817,8 @@ fn dispatch_tool_with_opts(
             };
             let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
                 .map_err(|e| e.to_string())?;
-            let doc_xml = pkg
+            let doc_xml = ctx
+                .pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
@@ -4716,35 +4844,18 @@ fn dispatch_tool_with_opts(
                 &opts,
             )
             .map_err(|e| e.to_string())?;
-            pkg.set_part_string("word/document.xml", &updated);
-            let save_rep = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                track,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": save_rep.map(|r| r.destination.display().to_string())
-            }))
+            ctx.pkg.set_part_string("word/document.xml", &updated);
+            ctx.commit_report(rep, track, write_hashes)
         }
         "wordx_edit_delete_paragraph" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
             let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
                 .map_err(|e| e.to_string())?;
 
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
+            let doc_xml = ctx
+                .pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
@@ -4759,38 +4870,19 @@ fn dispatch_tool_with_opts(
             };
             let (updated, rep) = edit_delete_paragraph(&doc_xml, &idx, &selector, &opts)
                 .map_err(|e| e.to_string())?;
-            pkg.set_part_string("word/document.xml", &updated);
-            let save_rep = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                track,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": save_rep.map(|r| r.destination.display().to_string())
-            }))
+            ctx.pkg.set_part_string("word/document.xml", &updated);
+            ctx.commit_report(rep, track, write_hashes)
         }
         "wordx_table_edit" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
             let action = req_str(args, "action")?;
 
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-
             match action {
                 "set_cell" | "append_row" | "checkbox" => {
-                    let doc_xml = pkg
+                    let doc_xml = ctx
+                        .pkg
                         .read_part_string("word/document.xml")
                         .map_err(|e| e.to_string())?;
                     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
@@ -4848,20 +4940,8 @@ fn dispatch_tool_with_opts(
                             }
                             _ => unreachable!(),
                         };
-                    pkg.set_part_string("word/document.xml", &updated);
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.pkg.set_part_string("word/document.xml", &updated);
+                    ctx.commit_report(rep, track, write_hashes)
                 }
                 "insert_row" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -4877,7 +4957,7 @@ fn dispatch_tool_with_opts(
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
                     let rep = apply_table_insert_row(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         table,
                         before_row,
                         &cells,
@@ -4885,19 +4965,7 @@ fn dispatch_tool_with_opts(
                         track,
                         author,
                     )?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, track, write_hashes)
                 }
                 "delete_row" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -4905,43 +4973,19 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'row' for delete_row".to_string())?;
                     let allow_citation_delete = opt_bool(args, "allow_citation_delete", false);
                     let rep = apply_table_delete_row_tracked(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         table,
                         row,
                         allow_citation_delete,
                         track,
                         author,
                     )?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, track, write_hashes)
                 }
                 "convert_to_text" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
-                    let rep = apply_table_convert_to_text(&mut pkg, table)?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    let rep = apply_table_convert_to_text(&mut ctx.pkg, table)?;
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "style" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -4949,34 +4993,22 @@ fn dispatch_tool_with_opts(
                     let repeat_header = opt_bool(args, "repeat_header", true);
                     let cant_split = opt_bool(args, "cant_split", true);
                     let rep = apply_table_style_with_opts(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         table,
                         preset,
                         repeat_header,
                         cant_split,
                     )?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "sync" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
                     let numbering = opt_str(args, "numbering");
                     let chapter = opt_str(args, "chapter");
                     let custom_label = opt_str(args, "custom_label");
-                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, ctx.dry_run)?;
                     let rep = apply_table_sync(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         scope,
                         numbering,
                         chapter,
@@ -4984,14 +5016,7 @@ fn dispatch_tool_with_opts(
                         track,
                         author,
                     )?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts.clone(),
-                        write_hashes,
-                    )?;
+                    let save_rep = ctx.commit_raw(track, write_hashes)?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -5010,14 +5035,10 @@ fn dispatch_tool_with_opts(
                                 author: author.to_string(),
                                 ..Default::default()
                             },
-                            &commit_opts,
+                            &ctx.commit_opts,
                         )?
                     };
-                    let mut val = json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    });
+                    let mut val = ctx.report_envelope(rep, save_rep);
                     if !cross_reports.is_empty() {
                         val["cross_docs"] =
                             serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
@@ -5029,26 +5050,21 @@ fn dispatch_tool_with_opts(
                     let numbering = opt_str(args, "numbering");
                     let chapter = opt_str(args, "chapter");
                     let custom_label = opt_str(args, "custom_label");
-                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, ctx.dry_run)?;
                     let rep = apply_table_reorder(
-                        &mut pkg,
-                        scope,
-                        opt_str(args, "order"),
-                        opt_str(args, "delete"),
-                        numbering,
-                        chapter,
-                        custom_label,
-                        track,
-                        author,
+                        &mut ctx.pkg,
+                        &XrefReorderOptions {
+                            scope,
+                            order_spec: opt_str(args, "order"),
+                            delete_spec: opt_str(args, "delete"),
+                            numbering,
+                            chapter,
+                            custom_label,
+                            track,
+                            author,
+                        },
                     )?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts.clone(),
-                        write_hashes,
-                    )?;
+                    let save_rep = ctx.commit_raw(track, write_hashes)?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -5068,14 +5084,10 @@ fn dispatch_tool_with_opts(
                                 author: author.to_string(),
                                 ..Default::default()
                             },
-                            &commit_opts,
+                            &ctx.commit_opts,
                         )?
                     };
-                    let mut val = json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    });
+                    let mut val = ctx.report_envelope(rep, save_rep);
                     if !cross_reports.is_empty() {
                         val["cross_docs"] =
                             serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
@@ -5085,24 +5097,12 @@ fn dispatch_tool_with_opts(
                 "link" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
                     let rep = apply_table_link(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         scope,
                         opt_str(args, "numbering"),
                         opt_str(args, "custom_label"),
                     )?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "merge" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -5114,20 +5114,8 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'r2' for merge".to_string())?;
                     let c2 = opt_usize(args, "c2")
                         .ok_or_else(|| "missing 'c2' for merge".to_string())?;
-                    apply_table_merge(&mut pkg, table, r1, c1, r2, c2)?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": null,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    apply_table_merge(&mut ctx.pkg, table, r1, c1, r2, c2)?;
+                    ctx.commit_report(Value::Null, false, write_hashes)
                 }
                 "split" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -5135,20 +5123,8 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'row' for split".to_string())?;
                     let col = opt_usize(args, "col")
                         .ok_or_else(|| "missing 'col' for split".to_string())?;
-                    apply_table_split(&mut pkg, table, row, col)?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": null,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    apply_table_split(&mut ctx.pkg, table, row, col)?;
+                    ctx.commit_report(Value::Null, false, write_hashes)
                 }
                 "widths" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -5175,20 +5151,8 @@ fn dispatch_tool_with_opts(
                     } else {
                         return Err("missing 'widths' (array of positive integers or comma-separated string)".to_string());
                     };
-                    apply_table_widths(&mut pkg, table, &widths, percent)?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": null,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    apply_table_widths(&mut ctx.pkg, table, &widths, percent)?;
+                    ctx.commit_report(Value::Null, false, write_hashes)
                 }
                 "props" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -5241,20 +5205,8 @@ fn dispatch_tool_with_opts(
                         opt_u32_arg("margin_right")?,
                         args.get("fit_text").and_then(|v| v.as_bool()),
                     )?;
-                    let rep = apply_table_props(&mut pkg, table, &spec)?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    let rep = apply_table_props(&mut ctx.pkg, table, &spec)?;
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "set_formula" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -5263,20 +5215,8 @@ fn dispatch_tool_with_opts(
                     let col = opt_usize(args, "col")
                         .ok_or_else(|| "missing 'col' for set_formula".to_string())?;
                     let expr = req_str(args, "expr")?;
-                    let rep = apply_table_set_formula(&mut pkg, table, row, col, expr)?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    let rep = apply_table_set_formula(&mut ctx.pkg, table, row, col, expr)?;
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "from_csv" => {
                     let (csv_text, csv_path_opt) =
@@ -5298,37 +5238,20 @@ fn dispatch_tool_with_opts(
                     let delimiter =
                         resolve_csv_delimiter(opt_str(args, "delimiter"), csv_path_opt.as_deref())?;
                     let rep = apply_table_from_csv(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         &csv_text,
                         opt_str(args, "after"),
                         opt_str(args, "preset"),
                         opt_bool(args, "has_header", false),
                         delimiter,
                     )?;
-                    let save_rep = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 other => Err(format!("unknown table_edit action '{other}'")),
             }
         }
         "wordx_cite_inject" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
 
@@ -5402,9 +5325,8 @@ fn dispatch_tool_with_opts(
                     strict_zotero_sandbox,
                 )?)
             };
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let mut rep = apply_cite_inject_with_bbt_and_library(
-                &mut pkg,
+                &mut ctx.pkg,
                 opt_str(args, "part"),
                 args.get("note_id").and_then(|v| v.as_u64()),
                 opt_usize(args, "table"),
@@ -5429,62 +5351,39 @@ fn dispatch_tool_with_opts(
                 track,
                 author,
             )?;
-            let save_rep = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                track,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            rep.dry_run = dry_run;
-            rep.destination = save_rep.map(|r| r.destination.display().to_string());
+            let save_rep = ctx.commit_raw(track, write_hashes)?;
+            rep.dry_run = ctx.dry_run;
+            rep.destination = McpMutationCtx::format_destination(save_rep);
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_cite_unlink" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
-            let dry_run = opt_bool(args, "dry_run", false);
             let kinds_raw = opt_str(args, "kinds").unwrap_or("all");
             let scope = parse_unlink_scope(kinds_raw)?;
-            let has_if_match = opt_str(args, "if_match").is_some();
-
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_cite_unlink(&mut pkg, scope)?;
+            let mut ctx = McpMutationCtx::open_with_dest(input, dest, args, cfg)?;
+            let rep = apply_cite_unlink(&mut ctx.pkg, scope)?;
             let total_changed =
                 rep.fields_unlinked + rep.sdt_unlinked + rep.bookmarks_unlinked + rep.prefs_removed;
-            let save_rep = if total_changed > 0 || dest != input || has_if_match {
-                mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
-                    false,
-                    mcp_commit_opts(args, cfg, dry_run),
-                    write_hashes,
-                )?
-            } else {
-                *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                None
-            };
-            Ok(json!({
-                "fields_unlinked": rep.fields_unlinked,
-                "sdt_unlinked": rep.sdt_unlinked,
-                "bookmarks_unlinked": rep.bookmarks_unlinked,
-                "prefs_removed": rep.prefs_removed,
-                "dry_run": dry_run,
-                "destination": save_rep.map(|r| r.destination.display().to_string()),
-                "kinds": kinds_raw
-            }))
+            let should_commit = total_changed > 0
+                || ctx.dest != ctx.input
+                || ctx.commit_opts.expected_sha256.is_some();
+            ctx.commit_if_with_fields(
+                should_commit,
+                json!({
+                    "fields_unlinked": rep.fields_unlinked,
+                    "sdt_unlinked": rep.sdt_unlinked,
+                    "bookmarks_unlinked": rep.bookmarks_unlinked,
+                    "prefs_removed": rep.prefs_removed,
+                    "kinds": kinds_raw
+                }),
+                false,
+                write_hashes,
+            )
         }
         "wordx_figure_edit" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let action = req_str(args, "action")?;
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
 
             let width_cm = args.get("width_cm").and_then(|v| v.as_f64());
             let height_cm = args.get("height_cm").and_then(|v| v.as_f64());
@@ -5495,32 +5394,18 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing 'figure' index for replace".to_string())?;
                     let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
                     let mut rep =
-                        apply_figure_replace(&mut pkg, fig_idx, &img, width_cm, height_cm)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    rep.dry_run = dry_run;
-                    rep.destination = sr.map(|r| r.destination.display().to_string());
+                        apply_figure_replace(&mut ctx.pkg, fig_idx, &img, width_cm, height_cm)?;
+                    let sr = ctx.commit_raw(false, write_hashes)?;
+                    rep.dry_run = ctx.dry_run;
+                    rep.destination = McpMutationCtx::format_destination(sr);
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "insert" => {
                     let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
-                    let mut rep = mcp_apply_figure_insert(&mut pkg, &img, args)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    rep.dry_run = dry_run;
-                    rep.destination = sr.map(|r| r.destination.display().to_string());
+                    let mut rep = mcp_apply_figure_insert(&mut ctx.pkg, &img, args)?;
+                    let sr = ctx.commit_raw(false, write_hashes)?;
+                    rep.dry_run = ctx.dry_run;
+                    rep.destination = McpMutationCtx::format_destination(sr);
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "renumber" => {
@@ -5532,11 +5417,12 @@ fn dispatch_tool_with_opts(
                         .and_then(|v| v.as_i64())
                         .map(|d| d as isize);
                     let rule = parse_renumber_rule(from, delta, opt_str(args, "map"))?;
-                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, ctx.dry_run)?;
                     let pre_doc_xml = if cross_docs.is_empty() {
                         String::new()
                     } else {
-                        pkg.read_part_string("word/document.xml")
+                        ctx.pkg
+                            .read_part_string("word/document.xml")
                             .map_err(|e| e.to_string())?
                     };
                     let pairs = if cross_docs.is_empty() {
@@ -5544,16 +5430,8 @@ fn dispatch_tool_with_opts(
                     } else {
                         rule_to_old_new_pairs(&rule, &pre_doc_xml)
                     };
-                    let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts.clone(),
-                        write_hashes,
-                    )?;
+                    let rep = apply_figure_renumber(&mut ctx.pkg, &rule, track, author)?;
+                    let sr = ctx.commit_raw(track, write_hashes)?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -5566,14 +5444,10 @@ fn dispatch_tool_with_opts(
                                 author: author.to_string(),
                                 ..Default::default()
                             },
-                            &commit_opts,
+                            &ctx.commit_opts,
                         )?
                     };
-                    let mut val = json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    });
+                    let mut val = ctx.report_envelope(rep, sr);
                     if !cross_reports.is_empty() {
                         val["cross_docs"] =
                             serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
@@ -5588,9 +5462,9 @@ fn dispatch_tool_with_opts(
                     let chapter = opt_str(args, "chapter");
                     let custom_label =
                         opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
-                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, ctx.dry_run)?;
                     let rep = apply_figure_sync(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         scope,
                         numbering,
                         chapter,
@@ -5598,15 +5472,7 @@ fn dispatch_tool_with_opts(
                         track,
                         author,
                     )?;
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts.clone(),
-                        write_hashes,
-                    )?;
+                    let sr = ctx.commit_raw(track, write_hashes)?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -5625,14 +5491,10 @@ fn dispatch_tool_with_opts(
                                 author: author.to_string(),
                                 ..Default::default()
                             },
-                            &commit_opts,
+                            &ctx.commit_opts,
                         )?
                     };
-                    let mut val = json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    });
+                    let mut val = ctx.report_envelope(rep, sr);
                     if !cross_reports.is_empty() {
                         val["cross_docs"] =
                             serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
@@ -5647,27 +5509,21 @@ fn dispatch_tool_with_opts(
                     let chapter = opt_str(args, "chapter");
                     let custom_label =
                         opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
-                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, ctx.dry_run)?;
                     let rep = apply_figure_reorder(
-                        &mut pkg,
-                        scope,
-                        opt_str(args, "order"),
-                        opt_str(args, "delete"),
-                        numbering,
-                        chapter,
-                        custom_label,
-                        track,
-                        author,
+                        &mut ctx.pkg,
+                        &XrefReorderOptions {
+                            scope,
+                            order_spec: opt_str(args, "order"),
+                            delete_spec: opt_str(args, "delete"),
+                            numbering,
+                            chapter,
+                            custom_label,
+                            track,
+                            author,
+                        },
                     )?;
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts.clone(),
-                        write_hashes,
-                    )?;
+                    let sr = ctx.commit_raw(track, write_hashes)?;
                     let cross_reports = if cross_docs.is_empty() {
                         Vec::new()
                     } else {
@@ -5687,14 +5543,10 @@ fn dispatch_tool_with_opts(
                                 author: author.to_string(),
                                 ..Default::default()
                             },
-                            &commit_opts,
+                            &ctx.commit_opts,
                         )?
                     };
-                    let mut val = json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    });
+                    let mut val = ctx.report_envelope(rep, sr);
                     if !cross_reports.is_empty() {
                         val["cross_docs"] =
                             serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
@@ -5706,24 +5558,12 @@ fn dispatch_tool_with_opts(
                     let custom_label =
                         opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
                     let rep = apply_figure_link(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         scope,
                         opt_str(args, "numbering"),
                         custom_label,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "props" => {
                     let selector = FigureSelector::from_args(
@@ -5753,59 +5593,31 @@ fn dispatch_tool_with_opts(
                         wrap,
                         h_align,
                     };
-                    let rep = apply_figure_props(&mut pkg, &selector, &spec)?;
-                    let has_if_match = opt_str(args, "if_match").is_some();
-                    let sr = if rep.modified || dest != input || has_if_match {
-                        mcp_commit_package(
-                            &mut pkg,
-                            &input,
-                            &dest,
-                            false,
-                            mcp_commit_opts(args, cfg, dry_run),
-                            write_hashes,
-                        )?
-                    } else {
-                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                        None
-                    };
+                    let rep = apply_figure_props(&mut ctx.pkg, &selector, &spec)?;
+                    let should_commit = rep.modified
+                        || ctx.dest != ctx.input
+                        || ctx.commit_opts.expected_sha256.is_some();
+                    let sr = ctx.commit_if_raw(should_commit, false, write_hashes)?;
                     let out = FigurePropsCliReport {
                         report: rep,
-                        dry_run,
-                        destination: sr.map(|r| r.destination.display().to_string()),
+                        dry_run: ctx.dry_run,
+                        destination: McpMutationCtx::format_destination(sr),
                     };
                     serde_json::to_value(out).map_err(|e| e.to_string())
                 }
                 "fix_overflow" => {
-                    let rep = apply_figure_fix_overflow(&mut pkg)?;
-                    let has_if_match = opt_str(args, "if_match").is_some();
-                    let sr = if rep.modified || dest != input || has_if_match {
-                        mcp_commit_package(
-                            &mut pkg,
-                            &input,
-                            &dest,
-                            false,
-                            mcp_commit_opts(args, cfg, dry_run),
-                            write_hashes,
-                        )?
-                    } else {
-                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                        None
-                    };
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let rep = apply_figure_fix_overflow(&mut ctx.pkg)?;
+                    let should_commit = rep.modified
+                        || ctx.dest != ctx.input
+                        || ctx.commit_opts.expected_sha256.is_some();
+                    let sr = ctx.commit_if_raw(should_commit, false, write_hashes)?;
+                    Ok(ctx.report_envelope(rep, sr))
                 }
                 other => Err(format!("unknown figure_edit action '{other}'")),
             }
         }
         "wordx_format_apply" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dry_run = opt_bool(args, "dry_run", false);
             let target = opt_str(args, "target")
                 .or_else(|| opt_str(args, "action"))
                 .ok_or_else(|| "missing required string argument 'target'".to_string())?;
@@ -5835,22 +5647,10 @@ fn dispatch_tool_with_opts(
             } else {
                 None
             };
-            let dest = if (target == "compat" && compat_upgrade_mode.is_none())
-                || (dry_run
-                    && (matches!(
-                        target,
-                        "harden_bib_style" | "bib_style" | "clean_unused_fonts" | "compat"
-                    ) || is_replace_font))
-            {
-                check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
-            } else {
-                sandbox.check_write_path(&dest_raw)?
-            };
-
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            if target == "compat" {
-                let settings_existed = pkg.has_part("word/settings.xml");
-                let settings_xml = if settings_existed {
+            if target == "compat" && compat_upgrade_mode.is_none() {
+                let _ = check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?;
+                let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let settings_xml = if pkg.has_part("word/settings.xml") {
                     Some(
                         pkg.read_part_string("word/settings.xml")
                             .map_err(|e| e.to_string())?,
@@ -5858,44 +5658,60 @@ fn dispatch_tool_with_opts(
                 } else {
                     None
                 };
-                let Some(target_mode) = compat_upgrade_mode else {
-                    let mode_before = settings_xml.as_deref().and_then(parse_compatibility_mode);
-                    return Ok(json!({
-                        "action": "compat",
-                        "mode_before": mode_before,
-                        "mode_after": mode_before,
-                        "changed": false,
-                        "dry_run": false,
-                        "destination": Value::Null
-                    }));
+                let mode_before = settings_xml.as_deref().and_then(parse_compatibility_mode);
+                return Ok(json!({
+                    "action": "compat",
+                    "mode_before": mode_before,
+                    "mode_after": mode_before,
+                    "changed": false,
+                    "dry_run": false,
+                    "destination": Value::Null
+                }));
+            }
+            let policy = if matches!(
+                target,
+                "harden_bib_style" | "bib_style" | "clean_unused_fonts" | "compat"
+            ) || is_replace_font
+            {
+                DryRunPathPolicy::AllowDryRunPreview
+            } else {
+                DryRunPathPolicy::RequireWrite
+            };
+            let mut ctx = McpMutationCtx::open_checked(input, args, sandbox, cfg, policy)?;
+            if let Some(target_mode) = compat_upgrade_mode {
+                let settings_existed = ctx.pkg.has_part("word/settings.xml");
+                let settings_xml = if settings_existed {
+                    Some(
+                        ctx.pkg
+                            .read_part_string("word/settings.xml")
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
                 };
                 let (updated_settings, mode_before, changed) =
                     upgrade_compatibility_mode_in_settings(settings_xml.as_deref(), target_mode)
                         .map_err(|e| e.to_string())?;
-                if !dry_run && changed {
-                    pkg.set_part_string("word/settings.xml", &updated_settings);
+                if !ctx.dry_run && changed {
+                    ctx.pkg
+                        .set_part_string("word/settings.xml", &updated_settings);
                     if !settings_existed {
-                        ensure_settings_part_registered(&mut pkg)?;
+                        ensure_settings_part_registered(&mut ctx.pkg)?;
                     }
                 }
-                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if has_if_match
-                    || (!dry_run && (changed || opt_str(args, "output").is_some()))
-                {
-                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
-                } else {
-                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                    None
-                };
-                return Ok(json!({
-                    "action": "compat",
-                    "mode_before": mode_before,
-                    "mode_after": target_mode,
-                    "changed": changed,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| r.destination.display().to_string())
-                }));
+                let should_commit = ctx.commit_opts.expected_sha256.is_some()
+                    || (!ctx.dry_run && (changed || opt_str(args, "output").is_some()));
+                return ctx.commit_if_with_fields(
+                    should_commit,
+                    json!({
+                        "action": "compat",
+                        "mode_before": mode_before,
+                        "mode_after": target_mode,
+                        "changed": changed
+                    }),
+                    false,
+                    write_hashes,
+                );
             }
             if is_replace_font {
                 let (from, to) = if let Some(spec) = opt_str(args, "replace_font") {
@@ -5908,47 +5724,36 @@ fn dispatch_tool_with_opts(
                     }
                     (from.to_string(), to.to_string())
                 };
-                let mut rep = apply_replace_font(&mut pkg, &from, &to, dry_run)?;
-                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if has_if_match
-                    || (!dry_run && (rep.parts_updated > 0 || opt_str(args, "output").is_some()))
-                {
-                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
-                } else {
-                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                    None
-                };
-                rep.destination = sr.map(|r| r.destination.display().to_string());
+                let mut rep = apply_replace_font(&mut ctx.pkg, &from, &to, ctx.dry_run)?;
+                let should_commit = ctx.commit_opts.expected_sha256.is_some()
+                    || (!ctx.dry_run
+                        && (rep.parts_updated > 0 || opt_str(args, "output").is_some()));
+                let sr = ctx.commit_if_raw(should_commit, false, write_hashes)?;
+                rep.destination = McpMutationCtx::format_destination(sr);
                 return Ok(json!({
                     "action": target,
                     "report": rep,
-                    "dry_run": dry_run,
+                    "dry_run": ctx.dry_run,
                     "destination": rep.destination
                 }));
             }
             if target == "clean_unused_fonts" {
-                let rep = apply_clean_unused_fonts(&mut pkg, dry_run)?;
+                let rep = apply_clean_unused_fonts(&mut ctx.pkg, ctx.dry_run)?;
                 let changed = !rep.removed_fonts.is_empty() || rep.removed_rels > 0;
-                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if has_if_match
-                    || (!dry_run && (changed || opt_str(args, "output").is_some()))
-                {
-                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
-                } else {
-                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                    None
-                };
-                return Ok(json!({
-                    "action": "clean_unused_fonts",
-                    "removed_fonts": rep.removed_fonts,
-                    "kept_fonts": rep.kept_fonts,
-                    "removed_rels": rep.removed_rels,
-                    "report": rep,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| r.destination.display().to_string())
-                }));
+                let should_commit = ctx.commit_opts.expected_sha256.is_some()
+                    || (!ctx.dry_run && (changed || opt_str(args, "output").is_some()));
+                return ctx.commit_if_with_fields(
+                    should_commit,
+                    json!({
+                        "action": "clean_unused_fonts",
+                        "removed_fonts": rep.removed_fonts,
+                        "kept_fonts": rep.kept_fonts,
+                        "removed_rels": rep.removed_rels,
+                        "report": rep
+                    }),
+                    false,
+                    write_hashes,
+                );
             }
             if matches!(target, "harden_bib_style" | "bib_style") {
                 let hanging_indent = match args.get("hanging_indent") {
@@ -6000,40 +5805,31 @@ fn dispatch_tool_with_opts(
                     keep_next_bilingual: opt_bool(args, "keep_next_bilingual", false),
                     create_if_missing: args.get("create_if_missing").and_then(|v| v.as_bool()),
                     create_zotero_bibliography: opt_bool(args, "create_zotero_bibliography", false),
-                    dry_run,
+                    dry_run: ctx.dry_run,
                 };
-                let full = apply_format_bib_style_full(&mut pkg, &opts)?;
+                let full = apply_format_bib_style_full(&mut ctx.pkg, &opts)?;
                 let total_changed = full.total_changes();
-                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let has_if_match = commit_opts.expected_sha256.is_some();
-                let sr = if has_if_match
-                    || (!dry_run && (total_changed > 0 || opt_str(args, "output").is_some()))
-                {
-                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?
-                } else {
-                    *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                    None
-                };
-                let mut obj = json!({
+                let should_commit = ctx.commit_opts.expected_sha256.is_some()
+                    || (!ctx.dry_run && (total_changed > 0 || opt_str(args, "output").is_some()));
+                let mut payload = json!({
                     "action": target,
                     "styles_updated": full.styles.styles_updated,
                     "styles_created": full.styles.styles_created,
-                    "report": full.styles,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| r.destination.display().to_string())
+                    "report": full.styles
                 });
-                if let (Some(paras), Value::Object(map)) = (full.paragraphs, &mut obj) {
+                if let (Some(paras), Value::Object(map)) = (full.paragraphs, &mut payload) {
                     map.insert(
                         "paragraphs".to_string(),
                         serde_json::to_value(paras).map_err(|e| e.to_string())?,
                     );
                 }
-                return Ok(obj);
+                return ctx.commit_if_with_fields(should_commit, payload, false, write_hashes);
             }
-            let doc_xml = pkg
+            let doc_xml = ctx
+                .pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
-            let styles_xml = pkg.read_part_string("word/styles.xml").ok();
+            let styles_xml = ctx.pkg.read_part_string("word/styles.xml").ok();
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
             let (updated, rep) = match target {
@@ -6103,9 +5899,11 @@ fn dispatch_tool_with_opts(
                     };
                     let (updated, rep) =
                         format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
-                    if opt_bool(args, "sync_numbering", false) && pkg.has_part("word/numbering.xml")
+                    if opt_bool(args, "sync_numbering", false)
+                        && ctx.pkg.has_part("word/numbering.xml")
                     {
-                        let numbering_xml = pkg
+                        let numbering_xml = ctx
+                            .pkg
                             .read_part_string("word/numbering.xml")
                             .map_err(|e| e.to_string())?;
                         let target_paras = wordx_review::format::resolve_scope(&idx, &scope)
@@ -6121,7 +5919,7 @@ fn dispatch_tool_with_opts(
                             )
                             .map_err(|e| e.to_string())?;
                         if sync_rep.levels_updated > 0 {
-                            pkg.set_part_string("word/numbering.xml", &updated_nxml);
+                            ctx.pkg.set_part_string("word/numbering.xml", &updated_nxml);
                         }
                     }
                     (updated, rep)
@@ -6343,30 +6141,24 @@ fn dispatch_tool_with_opts(
                     };
                     let section = opt_nonneg_usize_strict(args, "section", "page")?;
                     let rep = apply_format_page_pkg_with_settings(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         section,
                         &spec,
                         mirror_margins,
                         even_odd,
                     )?;
-                    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+                    let settings_xml = ctx.pkg.read_part_string("word/settings.xml").ok();
                     let cur_mirror = parse_mirror_margins(settings_xml.as_deref());
                     let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    return ctx.commit_with_fields(
+                        json!({
+                            "report": rep,
+                            "mirror_margins": cur_mirror,
+                            "even_and_odd_headers": cur_even_odd
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "report": rep,
-                        "mirror_margins": cur_mirror,
-                        "even_and_odd_headers": cur_even_odd,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "preset" => {
                     let preset =
@@ -6375,59 +6167,41 @@ fn dispatch_tool_with_opts(
                 }
                 "page_break" => {
                     let after = req_str(args, "after")?;
-                    apply_format_page_break(&mut pkg, after)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    apply_format_page_break(&mut ctx.pkg, after)?;
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "page_break",
+                            "after": after
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "page_break",
-                        "after": after,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "break" => {
                     let after = req_str(args, "after")?;
                     let kind = req_str(args, "kind")?;
-                    apply_format_break(&mut pkg, after, kind)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    apply_format_break(&mut ctx.pkg, after, kind)?;
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "break",
+                            "after": after,
+                            "kind": kind
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "break",
-                        "after": after,
-                        "kind": kind,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "landscape" => {
                     let range = req_str(args, "range")?;
-                    let (start, end) = apply_format_landscape(&mut pkg, range)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    let (start, end) = apply_format_landscape(&mut ctx.pkg, range)?;
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "landscape",
+                            "range": format!("p{start}..p{end}")
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "landscape",
-                        "range": format!("p{start}..p{end}"),
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "page_num" => {
                     let section =
@@ -6441,25 +6215,24 @@ fn dispatch_tool_with_opts(
                     let title_pg = opt_bool_strict(args, "title_pg")?;
                     let even_odd = opt_even_odd(args)?;
                     apply_format_page_num_with_opts(
-                        &mut pkg, section, fmt, restart, title_pg, even_odd,
+                        &mut ctx.pkg,
+                        section,
+                        fmt,
+                        restart,
+                        title_pg,
+                        even_odd,
                     )?;
-                    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+                    let settings_xml = ctx.pkg.read_part_string("word/settings.xml").ok();
                     let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "page_num",
+                            "section": section,
+                            "even_and_odd_headers": cur_even_odd
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "page_num",
-                        "section": section,
-                        "even_and_odd_headers": cur_even_odd,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "style_set" => {
                     let style_id = opt_str(args, "style_id")
@@ -6477,7 +6250,7 @@ fn dispatch_tool_with_opts(
                         }
                     };
                     let rep = apply_format_style_set_with_opts(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         style_id,
                         opt_str(args, "range"),
                         opt_str(args, "font"),
@@ -6489,19 +6262,7 @@ fn dispatch_tool_with_opts(
                         opt_str(args, "align"),
                         opt_bool(args, "sync_numbering", false),
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    return ctx.commit_report(rep, false, write_hashes);
                 }
                 "clear" => {
                     let scope_query = parse_mcp_scope_query(args)?;
@@ -6517,21 +6278,15 @@ fn dispatch_tool_with_opts(
                     let cleared = indices.len();
                     let updated_doc = clear_direct_formatting_for_indices(&doc_xml, &idx, &indices)
                         .map_err(|e| e.to_string())?;
-                    pkg.set_part_string("word/document.xml", &updated_doc);
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.pkg.set_part_string("word/document.xml", &updated_doc);
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "clear",
+                            "paragraphs_cleared": cleared
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "clear",
-                        "paragraphs_cleared": cleared,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "toc" => {
                     let kind = opt_str(args, "kind").unwrap_or("toc");
@@ -6544,67 +6299,54 @@ fn dispatch_tool_with_opts(
                         update_fields_on_open: opt_bool(args, "update_fields_on_open", false),
                     };
                     let rep = apply_format_toc_with_opts(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         kind,
                         opt_str(args, "after"),
                         opt_str(args, "title"),
                         &toc_opts,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "toc",
+                            "kind": format!("{:?}", rep.kind),
+                            "report": rep
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "toc",
-                        "kind": format!("{:?}", rep.kind),
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "toc_styles" => {
                     let latin_font = opt_str(args, "latin_font").or_else(|| opt_str(args, "font"));
                     let cjk_font = opt_str(args, "cjk_font").or_else(|| opt_str(args, "east_asia"));
                     let levels = opt_str(args, "levels");
-                    let rep =
-                        apply_format_toc_styles(&mut pkg, latin_font, cjk_font, levels, dry_run)?;
-                    let styles_updated = rep.updated_styles.len() + rep.created_styles.len();
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
+                    let rep = apply_format_toc_styles(
+                        &mut ctx.pkg,
+                        latin_font,
+                        cjk_font,
+                        levels,
+                        ctx.dry_run,
                     )?;
-                    return Ok(json!({
-                        "action": "toc_styles",
-                        "styles_updated": styles_updated,
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    let styles_updated = rep.updated_styles.len() + rep.created_styles.len();
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "toc_styles",
+                            "styles_updated": styles_updated,
+                            "report": rep
+                        }),
+                        false,
+                        write_hashes,
+                    );
                 }
                 "clean_outline" => {
-                    let rep = apply_format_clean_outline(&mut pkg, dry_run)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    let rep = apply_format_clean_outline(&mut ctx.pkg, ctx.dry_run)?;
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "clean_outline",
+                            "report": rep
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "clean_outline",
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "math" => {
                     let font = opt_str(args, "font")
@@ -6645,22 +6387,16 @@ fn dispatch_tool_with_opts(
                         &opts,
                     )
                     .map_err(|e| e.to_string())?;
-                    pkg.set_part_string("word/document.xml", &updated_math);
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.pkg.set_part_string("word/document.xml", &updated_math);
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "math",
+                            "patched_paras": rep.patched_paras,
+                            "report": rep
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "math",
-                        "patched_paras": rep.patched_paras,
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "watermark" => {
                     let text = opt_str(args, "text");
@@ -6682,22 +6418,23 @@ fn dispatch_tool_with_opts(
                     let clear = opt_bool(args, "clear", false);
                     let section = opt_nonneg_usize_strict(args, "section", "watermark")?;
                     let rep = apply_format_watermark(
-                        &mut pkg, text, color, angle, font, size_pt, clear, section,
+                        &mut ctx.pkg,
+                        text,
+                        color,
+                        angle,
+                        font,
+                        size_pt,
+                        clear,
+                        section,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "watermark",
+                            "report": rep
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "watermark",
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 "page_border" => {
                     let style = opt_str(args, "style").unwrap_or("single");
@@ -6716,7 +6453,7 @@ fn dispatch_tool_with_opts(
                     let clear = opt_bool(args, "clear", false);
                     let section = opt_nonneg_usize_strict(args, "section", "page_border")?;
                     let rep = apply_format_page_border(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         style,
                         color,
                         sz,
@@ -6725,86 +6462,51 @@ fn dispatch_tool_with_opts(
                         clear,
                         section,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    return ctx.commit_with_fields(
+                        json!({
+                            "action": "page_border",
+                            "report": rep
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    return Ok(json!({
-                        "action": "page_border",
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }));
+                    );
                 }
                 other => return Err(format!("unknown format_apply target '{other}'")),
             };
 
-            pkg.set_part_string("word/document.xml", &updated);
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            ctx.pkg.set_part_string("word/document.xml", &updated);
+            ctx.commit_report(rep, false, write_hashes)
         }
         "wordx_review_accept_all" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let strip_comments = opt_bool(args, "strip_comments", false);
             let part = normalize_mcp_review_part(opt_str(args, "part"));
             let action = opt_str(args, "action").unwrap_or("accept");
 
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             match action {
                 "accept" => {
-                    let rep = apply_review_accept_all_with_part(&mut pkg, strip_comments, part)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    let rep =
+                        apply_review_accept_all_with_part(&mut ctx.pkg, strip_comments, part)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "action": "accept",
+                            "report": rep
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "action": "accept",
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "reject" => {
                     let rep =
-                        apply_review_reject_with_part(&mut pkg, Vec::new(), None, true, part)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                        apply_review_reject_with_part(&mut ctx.pkg, Vec::new(), None, true, part)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "action": "reject",
+                            "report": rep
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "action": "reject",
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 other => Err(format!(
                     "unknown wordx_review_accept_all action '{other}' (expected accept|reject)"
@@ -6812,17 +6514,11 @@ fn dispatch_tool_with_opts(
             }
         }
         "wordx_comments_add" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
 
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let res = apply_comments_add_with_range(
-                &mut pkg,
+                &mut ctx.pkg,
                 opt_str(args, "para"),
                 opt_str(args, "end_para"),
                 opt_str(args, "anchor"),
@@ -6832,22 +6528,16 @@ fn dispatch_tool_with_opts(
                 opt_str(args, "initials"),
                 opt_str(args, "reply_to"),
             )?;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
+            ctx.commit_with_fields(
+                json!({
+                    "comment_id": res.comment_id,
+                    "para_idx": res.para_idx,
+                    "para_id_hex": res.para_id_hex,
+                    "anchored_text": res.anchored_text
+                }),
                 false,
-                mcp_commit_opts(args, cfg, dry_run),
                 write_hashes,
-            )?;
-            Ok(json!({
-                "comment_id": res.comment_id,
-                "para_idx": res.para_idx,
-                "para_id_hex": res.para_id_hex,
-                "anchored_text": res.anchored_text,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            )
         }
         "wordx_xref_sync" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -6863,30 +6553,25 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(entries).map_err(|e| e.to_string())
                 }
                 "sync" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let update_fields_on_open = opt_bool(args, "update_fields_on_open", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let (rep, toc_rep) =
-                        apply_xref_sync_with_opts(&mut pkg, update_fields_on_open)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
                     )?;
-                    Ok(json!({
-                        "report": rep,
-                        "toc_report": toc_rep,
-                        "update_fields_enabled": update_fields_on_open,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let update_fields_on_open = opt_bool(args, "update_fields_on_open", false);
+                    let (rep, toc_rep) =
+                        apply_xref_sync_with_opts(&mut ctx.pkg, update_fields_on_open)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "report": rep,
+                            "toc_report": toc_rep,
+                            "update_fields_enabled": update_fields_on_open
+                        }),
+                        false,
+                        write_hashes,
+                    )
                 }
                 other => Err(format!(
                     "unknown wordx_xref_sync action '{other}' (expected list|sync)"
@@ -7053,51 +6738,26 @@ fn dispatch_tool_with_opts(
             }
 
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = if dry_run && action == "sync_fields" {
-                check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
+            let policy = if action == "sync_fields" {
+                DryRunPathPolicy::AllowDryRunPreview
             } else {
-                sandbox.check_write_path(&dest_raw)?
+                DryRunPathPolicy::RequireWrite
             };
+            let dest = McpMutationCtx::resolve_dest(sandbox, &input, args, dry_run, policy)?;
 
             match action {
                 "sync" => {
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let mut ctx = McpMutationCtx::open_with_dest(input, dest, args, cfg)?;
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
-                    let rep = apply_eq_sync(&mut pkg, opt_str(args, "numbering"), track, author)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let rep =
+                        apply_eq_sync(&mut ctx.pkg, opt_str(args, "numbering"), track, author)?;
+                    ctx.commit_report(rep, track, write_hashes)
                 }
                 "link" => {
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_eq_link(&mut pkg, opt_str(args, "numbering"))?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let mut ctx = McpMutationCtx::open_with_dest(input, dest, args, cfg)?;
+                    let rep = apply_eq_link(&mut ctx.pkg, opt_str(args, "numbering"))?;
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg, write_hashes),
                 "sync_fields" => {
@@ -7106,13 +6766,21 @@ fn dispatch_tool_with_opts(
                         allowed_zotero_port,
                         "zotero_port",
                     )?;
-                    let cite_style = opt_str(args, "cite_style")
+                    let cite_style_ref = opt_str(args, "cite_style")
                         .map(|s| validate_mcp_style_ref(s, sandbox))
                         .transpose()?;
+                    let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
+                    let (cite_style, disallow_direct_csl_file) = match cite_style_ref {
+                        Some(McpStyleRef::File(p)) => (Some(p.display().to_string()), false),
+                        Some(McpStyleRef::SlugOrUri(s)) => (Some(s), true),
+                        None => (None, true),
+                    };
                     let requested_zotero_refresh = opt_bool(args, "zotero_refresh", false);
                     let sync_opts = SyncFieldsOptions {
                         offline_cite_preview: opt_bool(args, "offline_cite_preview", false),
                         cite_style,
+                        styles_dir: Some(styles_dir),
+                        disallow_direct_csl_file,
                         word_refresh: opt_bool(args, "word_refresh", false),
                         zotero_refresh: requested_zotero_refresh && !dry_run,
                         zotero_port: port,
@@ -7226,27 +6894,17 @@ fn dispatch_tool_with_opts(
             let part = normalize_mcp_review_part(opt_str(args, "part"));
             match action {
                 "accept" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let ids = parse_review_ids_arg(args)?;
                     let author = opt_str(args, "author").map(str::to_string);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_review_accept_with_part(&mut pkg, ids, author, part)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let rep = apply_review_accept_with_part(&mut ctx.pkg, ids, author, part)?;
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "export_clean" => {
                     let out_raw = opt_str(args, "output").ok_or_else(|| {
@@ -7291,31 +6949,13 @@ fn dispatch_tool_with_opts(
             }
         }
         "wordx_review_reject" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let all = opt_bool(args, "all", false);
             let ids = parse_review_ids_arg(args)?;
             let author = opt_str(args, "author").map(str::to_string);
             let part = normalize_mcp_review_part(opt_str(args, "part"));
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_review_reject_with_part(&mut pkg, ids, author, all, part)?;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            let rep = apply_review_reject_with_part(&mut ctx.pkg, ids, author, all, part)?;
+            ctx.commit_report(rep, false, write_hashes)
         }
         "wordx_diff" => {
             let old_raw = opt_str(args, "old_file")
@@ -7324,25 +6964,12 @@ fn dispatch_tool_with_opts(
             let old_file = sandbox.check_read_path(Path::new(old_raw))?;
             let new_file = sandbox.check_read_path(Path::new(req_str(args, "new_file")?))?;
             let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
-            let dry_run = opt_bool(args, "dry_run", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
 
-            let mut pkg = DocxPackage::open(&old_file).map_err(|e| e.to_string())?;
-            let rep = apply_diff(&mut pkg, &new_file, author, None)?;
+            let mut ctx = McpMutationCtx::open_with_dest(old_file, dest, args, cfg)?;
+            let rep = apply_diff(&mut ctx.pkg, &new_file, author, None)?;
             let has_changes = rep.insertions > 0 || rep.deletions > 0;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &old_file,
-                &dest,
-                has_changes,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            ctx.commit_report(rep, has_changes, write_hashes)
         }
         "wordx_merge" => {
             let action = opt_str(args, "action");
@@ -7459,21 +7086,9 @@ fn dispatch_tool_with_opts(
                 ));
             }
 
-            let mut base_pkg = DocxPackage::open(&base).map_err(|e| e.to_string())?;
-            let rep = apply_merge(&mut base_pkg, &checked_parts, break_raw, preserve_styles)?;
-            let sr = mcp_commit_package(
-                &mut base_pkg,
-                &base,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            let mut ctx = McpMutationCtx::open_with_dest(base, dest, args, cfg)?;
+            let rep = apply_merge(&mut ctx.pkg, &checked_parts, break_raw, preserve_styles)?;
+            ctx.commit_report(rep, false, write_hashes)
         }
         "wordx_footnote" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -7499,97 +7114,89 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "add" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let res = apply_footnote_add(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         opt_str(args, "para"),
                         opt_str(args, "anchor"),
                         opt_str(args, "after"),
                         req_str(args, "text")?,
                         endnote,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.commit_with_fields(
+                        json!({
+                            "id": res.id,
+                            "kind": res.kind,
+                            "para_idx": res.para_idx
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "id": res.id,
-                        "kind": res.kind,
-                        "para_idx": res.para_idx,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "delete" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let id = args
                         .get("id")
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| "missing integer 'id' for footnote delete".to_string())?;
                     let allow_citation_delete = opt_bool(args, "allow_citation_delete", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
+                    apply_footnote_delete_with_opts(
+                        &mut ctx.pkg,
+                        id,
+                        endnote,
+                        allow_citation_delete,
                     )?;
-                    Ok(json!({
-                        "id": id,
-                        "endnote": endnote,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_with_fields(
+                        json!({
+                            "id": id,
+                            "endnote": endnote
+                        }),
+                        false,
+                        write_hashes,
+                    )
                 }
                 "convert" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let id = args.get("id").and_then(|v| v.as_u64());
                     let all = opt_bool(args, "all", false);
                     let to = req_str(args, "to")?;
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let res = apply_footnote_convert(&mut pkg, id, all, to)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    let res = apply_footnote_convert(&mut ctx.pkg, id, all, to)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "from_kind": res.from_kind,
+                            "to_kind": res.to_kind,
+                            "converted": res.converted
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "from_kind": res.from_kind,
-                        "to_kind": res.to_kind,
-                        "converted": res.converted,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "props" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let kind = opt_str(args, "kind").unwrap_or("footnote");
                     let section = opt_usize(args, "section");
                     let restart = opt_str(args, "restart");
@@ -7603,27 +7210,26 @@ fn dispatch_tool_with_opts(
                             Some(u32::try_from(n).map_err(|_| "num_start overflow".to_string())?)
                         }
                     };
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let res =
-                        apply_footnote_props(&mut pkg, kind, section, restart, num_fmt, num_start)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
+                    let res = apply_footnote_props(
+                        &mut ctx.pkg,
+                        kind,
+                        section,
+                        restart,
+                        num_fmt,
+                        num_start,
                     )?;
-                    Ok(json!({
-                        "kind": res.kind,
-                        "section_idx": res.section_idx,
-                        "target": res.target,
-                        "restart": res.restart,
-                        "num_fmt": res.num_fmt,
-                        "num_start": res.num_start,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_with_fields(
+                        json!({
+                            "kind": res.kind,
+                            "section_idx": res.section_idx,
+                            "target": res.target,
+                            "restart": res.restart,
+                            "num_fmt": res.num_fmt,
+                            "num_start": res.num_start
+                        }),
+                        false,
+                        write_hashes,
+                    )
                 }
                 other => Err(format!(
                     "unknown wordx_footnote action '{other}' (expected list|add|delete|convert|props)"
@@ -7631,58 +7237,34 @@ fn dispatch_tool_with_opts(
             }
         }
         "wordx_comments_resolve" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let comment_id = req_str(args, "id")?;
             let reopen = opt_bool(args, "reopen", false);
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let changed = apply_comments_resolve(&mut pkg, comment_id, !reopen)?;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
+            let changed = apply_comments_resolve(&mut ctx.pkg, comment_id, !reopen)?;
+            ctx.commit_with_fields(
+                json!({
+                    "comment_id": comment_id,
+                    "done": !reopen,
+                    "changed": changed
+                }),
                 false,
-                mcp_commit_opts(args, cfg, dry_run),
                 write_hashes,
-            )?;
-            Ok(json!({
-                "comment_id": comment_id,
-                "done": !reopen,
-                "changed": changed,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            )
         }
         "wordx_comments_delete" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let comment_id = req_str(args, "id")?;
             let cascade = opt_bool(args, "cascade", false);
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let res = apply_comments_delete(&mut pkg, comment_id, cascade)?;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
+            let res = apply_comments_delete(&mut ctx.pkg, comment_id, cascade)?;
+            ctx.commit_with_fields(
+                json!({
+                    "deleted_ids": res.deleted_ids,
+                    "reparented_ids": res.reparented_ids,
+                    "removed_doc_markers": res.removed_doc_markers
+                }),
                 false,
-                mcp_commit_opts(args, cfg, dry_run),
                 write_hashes,
-            )?;
-            Ok(json!({
-                "deleted_ids": res.deleted_ids,
-                "reparented_ids": res.reparented_ids,
-                "removed_doc_markers": res.removed_doc_markers,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            )
         }
         "wordx_sanitize" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -7692,11 +7274,13 @@ fn dispatch_tool_with_opts(
                 let rep = inspect_package_security_and_metadata(&pkg)?;
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
+            let mut ctx = McpMutationCtx::open_checked(
+                input,
+                args,
+                sandbox,
+                cfg,
+                DryRunPathPolicy::RequireWrite,
+            )?;
             let strip_metadata = match args.get("strip_metadata") {
                 None | Some(Value::Null) => None,
                 Some(Value::Bool(b)) => Some(*b),
@@ -7704,9 +7288,8 @@ fn dispatch_tool_with_opts(
                     return Err("invalid 'strip_metadata' (expected boolean)".to_string());
                 }
             };
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let rep = apply_sanitize_with_options(
-                &mut pkg,
+                &mut ctx.pkg,
                 SanitizeOptions {
                     anonymize_authors: opt_str(args, "anonymize_authors"),
                     strip_rsids: opt_bool(args, "strip_rsids", false),
@@ -7722,19 +7305,7 @@ fn dispatch_tool_with_opts(
                     strip_metadata,
                 },
             )?;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            ctx.commit_report(rep, false, write_hashes)
         }
         "wordx_link" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -7855,45 +7426,41 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "add" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let res = apply_link_add(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         opt_str(args, "para"),
                         opt_str(args, "anchor"),
                         req_str(args, "target_text")?,
                         req_str(args, "url")?,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.commit_with_fields(
+                        json!({
+                            "r_id": res.r_id,
+                            "url": res.url,
+                            "para_idx": res.para_idx,
+                            "target_text": res.target_text
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "r_id": res.r_id,
-                        "url": res.url,
-                        "para_idx": res.para_idx,
-                        "target_text": res.target_text,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "update" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let applied = apply_link_update(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         opt_str(args, "old_url"),
                         opt_str(args, "r_id"),
                         req_str(args, "new_url")?,
@@ -7901,26 +7468,20 @@ fn dispatch_tool_with_opts(
                         opt_str(args, "new_text"),
                         opt_str(args, "part"),
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.commit_with_fields(
+                        json!({
+                            "part": applied.part,
+                            "rels_part": applied.rels_part,
+                            "matched_r_ids": applied.result.matched_r_ids,
+                            "old_urls": applied.result.old_urls,
+                            "new_url": applied.result.new_url,
+                            "rels_updated": applied.result.rels_updated,
+                            "hyperlinks_matched": applied.result.hyperlinks_matched,
+                            "text_updated": applied.result.text_updated
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "part": applied.part,
-                        "rels_part": applied.rels_part,
-                        "matched_r_ids": applied.result.matched_r_ids,
-                        "old_urls": applied.result.old_urls,
-                        "new_url": applied.result.new_url,
-                        "rels_updated": applied.result.rels_updated,
-                        "hyperlinks_matched": applied.result.hyperlinks_matched,
-                        "text_updated": applied.result.text_updated,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 other => Err(format!(
                     "unknown wordx_link action '{other}' (expected list|add|update|check)"
@@ -8069,41 +7630,21 @@ fn dispatch_tool_with_opts(
             }
         }
         "wordx_cite_bib_init" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
             let rep =
-                apply_cite_bib_init(&mut pkg, opt_str(args, "after"), opt_str(args, "style"))?;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+                apply_cite_bib_init(&mut ctx.pkg, opt_str(args, "after"), opt_str(args, "style"))?;
+            ctx.commit_report(rep, false, write_hashes)
         }
         "wordx_cite_edit" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
             let dry_run = opt_bool(args, "dry_run", false);
             let action = opt_str(args, "action");
-            let dest = if dry_run && matches!(action, Some("relink" | "repair")) {
-                check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
+            let policy = if matches!(action, Some("relink" | "repair")) {
+                DryRunPathPolicy::AllowDryRunPreview
             } else {
-                sandbox.check_write_path(&dest_raw)?
+                DryRunPathPolicy::RequireWrite
             };
+            let dest = McpMutationCtx::resolve_dest(sandbox, &input, args, dry_run, policy)?;
 
             if action == Some("relink") {
                 return mcp_cite_relink(
@@ -8167,9 +7708,9 @@ fn dispatch_tool_with_opts(
                 let sync_previews = opt_bool(args, "sync_previews", true);
                 let style_mode = opt_str(args, "style_mode");
                 let trim_whitespace = opt_bool(args, "trim_whitespace", true);
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let mut ctx = McpMutationCtx::open_with_dest(input, dest, args, cfg)?;
                 let rep = apply_cite_remove(
-                    &mut pkg,
+                    &mut ctx.pkg,
                     &fields,
                     &keys,
                     track,
@@ -8178,20 +7719,14 @@ fn dispatch_tool_with_opts(
                     style_mode,
                     trim_whitespace,
                 )?;
-                let sr = mcp_commit_package(
-                    &mut pkg,
-                    &input,
-                    &dest,
+                return ctx.commit_with_fields_redacted(
+                    json!({
+                        "action": "remove",
+                        "report": rep
+                    }),
                     track,
-                    mcp_commit_opts(args, cfg, dry_run),
                     write_hashes,
-                )?;
-                return Ok(json!({
-                    "action": "remove",
-                    "report": rep,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()))
-                }));
+                );
             }
 
             let merge_adjacent = opt_bool(args, "merge_adjacent", false);
@@ -8207,16 +7742,14 @@ fn dispatch_tool_with_opts(
 
             if action == Some("merge") || merge_adjacent || !merge_fields.is_empty() {
                 let style_mode = opt_str(args, "style_mode");
-                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let rep = apply_cite_merge(&mut pkg, &merge_fields, merge_adjacent, style_mode)?;
-                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                let sr =
-                    mcp_commit_package(&mut pkg, &input, &dest, false, commit_opts, write_hashes)?;
-                return Ok(json!({
-                    "report": rep,
-                    "dry_run": dry_run,
-                    "destination": sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()))
-                }));
+                let mut ctx = McpMutationCtx::open_with_dest(input, dest, args, cfg)?;
+                let rep =
+                    apply_cite_merge(&mut ctx.pkg, &merge_fields, merge_adjacent, style_mode)?;
+                return ctx.commit_with_fields_redacted(
+                    json!({ "report": rep }),
+                    false,
+                    write_hashes,
+                );
             }
 
             if let Some(other) = action.filter(|a| *a != "edit") {
@@ -8280,9 +7813,9 @@ fn dispatch_tool_with_opts(
                 other => serde_json::to_string(other).ok(),
             });
             let allow_delete = opt_bool(args, "allow_delete", false);
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let mut ctx = McpMutationCtx::open_with_dest(input, dest, args, cfg)?;
             let rep = apply_cite_edit_with_specs_in_library_with_opts(
-                &mut pkg,
+                &mut ctx.pkg,
                 field,
                 &append_keys,
                 &remove_keys,
@@ -8300,19 +7833,7 @@ fn dispatch_tool_with_opts(
                 library,
                 allow_delete,
             )?;
-            let sr = mcp_commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-                write_hashes,
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            ctx.commit_report(rep, false, write_hashes)
         }
         "wordx_cite_sync_preview" => {
             let action = opt_str(args, "action").unwrap_or("sync");
@@ -8372,7 +7893,18 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing required 'style_ref' parameter".to_string())?;
                     let checked_style_ref = validate_mcp_style_ref(style_ref, sandbox)?;
                     let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
-                    let rep = apply_cite_styles_info(&checked_style_ref, Some(&styles_dir))?;
+                    let rep = match checked_style_ref {
+                        McpStyleRef::File(path) => {
+                            wordx_cite::parse_csl_style_file(&path).map_err(|e| e.to_string())?
+                        }
+                        McpStyleRef::SlugOrUri(slug_or_uri) => {
+                            wordx_cite::get_csl_style_info_slug_or_uri(
+                                &slug_or_uri,
+                                Some(&styles_dir),
+                            )
+                            .map_err(|e| e.to_string())?
+                        }
+                    };
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
                 "styles_install" => {
@@ -8392,7 +7924,14 @@ fn dispatch_tool_with_opts(
                         .or_else(|| opt_str(args, "style"))
                         .or_else(|| opt_str(args, "slug"))
                         .ok_or_else(|| "missing required 'slug_or_url' parameter".to_string())?;
-                    let checked_ref = validate_mcp_style_ref(slug_or_url, sandbox)?;
+                    let checked_ref = match validate_mcp_style_ref(slug_or_url, sandbox)? {
+                        McpStyleRef::SlugOrUri(s) => s,
+                        McpStyleRef::File(_) => {
+                            return Err(format!(
+                                "styles_fetch requires a style slug or remote URL, not a local file path '{slug_or_url}'"
+                            ));
+                        }
+                    };
                     let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
                     let dry_run = opt_bool(args, "dry_run", false);
                     let allow_http = opt_bool(args, "allow_http", false);
@@ -8526,11 +8065,13 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "prefs_set" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let patch = ZoteroPrefsPatch {
                         style_id: opt_str(args, "style").map(str::to_string),
                         locale: opt_str(args, "locale").map(str::to_string),
@@ -8545,31 +8086,26 @@ fn dispatch_tool_with_opts(
                         field_type: opt_str(args, "field_type").map(str::to_string),
                         note_type: opt_str(args, "note_type").map(str::to_string),
                     };
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let (prefs, changed, custom_props_created) =
-                        apply_cite_prefs_set(&mut pkg, &patch)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                        apply_cite_prefs_set(&mut ctx.pkg, &patch)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "prefs": prefs,
+                            "changed": changed,
+                            "custom_props_created": custom_props_created
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "prefs": prefs,
-                        "changed": changed,
-                        "custom_props_created": custom_props_created,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "sync" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let with_bib = opt_bool(args, "with_bib", false);
                     let bilingual = opt_bool(args, "bilingual", false);
                     let author_case =
@@ -8584,61 +8120,81 @@ fn dispatch_tool_with_opts(
                         Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
                         None => None,
                     };
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let sync_opts = wordx_cite::SyncPreviewOptions {
                         with_bib,
                         bilingual,
                         author_case,
                     };
-                    let rep = if let Some(ref raw_csl) = csl_ref {
-                        let csl_path = Path::new(raw_csl);
-                        if csl_path.is_file() {
+                    let rep = match csl_ref {
+                        Some(McpStyleRef::File(ref csl_path)) => {
                             let compiled = wordx_cite::CompiledCslStyle::from_file_sandboxed(
                                 csl_path,
                                 styles_dir.as_deref(),
                             )
                             .map_err(|e| e.to_string())?;
                             apply_cite_sync_preview_with_compiled_csl(
-                                &mut pkg, &compiled, sync_opts,
-                            )?
-                        } else {
-                            let effective_styles_dir =
-                                styles_dir.or_else(|| input.parent().map(Path::to_path_buf));
-                            apply_cite_sync_preview_with_csl(
-                                &mut pkg,
-                                mode,
-                                Some(raw_csl.as_str()),
-                                effective_styles_dir.as_deref(),
+                                &mut ctx.pkg,
+                                &compiled,
                                 sync_opts,
                             )?
                         }
-                    } else {
-                        apply_cite_sync_preview_with_csl(&mut pkg, mode, None, None, sync_opts)?
+                        Some(McpStyleRef::SlugOrUri(ref slug_or_uri)) => {
+                            let effective_styles_dir = match styles_dir {
+                                Some(d) => d,
+                                None => match ctx.input.parent().map(Path::to_path_buf) {
+                                    Some(p) => p,
+                                    None => resolve_mcp_styles_dir_for_read(args, sandbox)?,
+                                },
+                            };
+                            let resolved = wordx_cite::resolve_journal_style_slug_or_uri(
+                                slug_or_uri,
+                                Some(&effective_styles_dir),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let inst_raw = resolved
+                                .installed_path
+                                .as_deref()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "CSL style '{slug_or_uri}' has no local .csl file installed (pass a path to a .csl file or install it into --styles-dir)"
+                                    )
+                                })?;
+                            let expanded_inst = wordx_cite::expand_tilde(Path::new(inst_raw));
+                            let checked_inst = sandbox.check_read_path(&expanded_inst)?;
+                            if !checked_inst.is_file() {
+                                return Err(format!(
+                                    "CSL style '{slug_or_uri}' has no local .csl file installed (pass a path to a .csl file or install it into --styles-dir)"
+                                ));
+                            }
+                            let compiled = wordx_cite::CompiledCslStyle::from_file_sandboxed(
+                                &checked_inst,
+                                Some(&effective_styles_dir),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            apply_cite_sync_preview_with_compiled_csl(
+                                &mut ctx.pkg,
+                                &compiled,
+                                sync_opts,
+                            )?
+                        }
+                        None => apply_cite_sync_preview_with_csl(
+                            &mut ctx.pkg,
+                            mode,
+                            None,
+                            None,
+                            sync_opts,
+                        )?,
                     };
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "sync_itemdata" => {
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let dest = if dry_run {
-                        check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
-                    } else {
-                        let dest_raw = opt_str(args, "output")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| input.clone());
-                        sandbox.check_write_path(&dest_raw)?
-                    };
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::AllowDryRunPreview,
+                    )?;
                     let from_json_path = opt_str(args, "from_json");
                     let items_json_val = args.get("items_json").filter(|v| !v.is_null());
                     if from_json_path.is_some() && items_json_val.is_some() {
@@ -8711,60 +8267,49 @@ fn dispatch_tool_with_opts(
                                 .to_string(),
                         );
                     }
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let has_if_match = commit_opts.expected_sha256.is_some();
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let has_if_match = ctx.commit_opts.expected_sha256.is_some();
                     let rep = apply_cite_sync_itemdata(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         &csl_items,
                         &SyncItemDataOptions {
-                            dry_run,
+                            dry_run: ctx.dry_run,
                             detach_stale_uris,
                             detach_uris,
                         },
                     )?;
                     let changed =
                         rep.fields_updated > 0 || rep.items_updated > 0 || rep.uris_detached > 0;
-                    let sr = if has_if_match
-                        || (!dry_run && (changed || opt_str(args, "output").is_some()))
-                    {
-                        mcp_commit_package(
-                            &mut pkg,
-                            &input,
-                            &dest,
-                            false,
-                            commit_opts,
-                            write_hashes,
-                        )?
-                    } else {
-                        *write_hashes = Some(WriteHashes::from_commit(&dest, dry_run, None));
-                        None
-                    };
-                    Ok(json!({
-                        "action": "sync_itemdata",
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let should_commit = has_if_match
+                        || (!ctx.dry_run && (changed || opt_str(args, "output").is_some()));
+                    ctx.commit_if_with_fields(
+                        should_commit,
+                        json!({
+                            "action": "sync_itemdata",
+                            "report": rep
+                        }),
+                        false,
+                        write_hashes,
+                    )
                 }
                 "repair" => {
                     let dry_run = opt_bool(args, "dry_run", false);
-                    let dest = if dry_run {
-                        check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
-                    } else {
-                        let dest_raw = opt_str(args, "output")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| input.clone());
-                        sandbox.check_write_path(&dest_raw)?
-                    };
+                    let dest = McpMutationCtx::resolve_dest(
+                        sandbox,
+                        &input,
+                        args,
+                        dry_run,
+                        DryRunPathPolicy::AllowDryRunPreview,
+                    )?;
                     mcp_cite_repair(args, cfg, &input, &dest, dry_run, write_hashes, false)
                 }
                 "upgrade_temp" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let bib_file = match opt_str(args, "bib") {
                         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                         None => None,
@@ -8792,40 +8337,25 @@ fn dispatch_tool_with_opts(
                         resolve_mcp_zotero_db_optional(None, sandbox, cfg, strict_zotero_sandbox)?
                     };
                     let superscript = opt_bool(args, "superscript", false);
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_cite_upgrade_temp_in_library(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         explicit_db.as_deref(),
                         None,
                         bib_file.as_deref(),
                         library,
                         superscript,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "relink" => {
                     let dry_run = opt_bool(args, "dry_run", false);
-                    let dest = if dry_run {
-                        check_dry_run_dest(sandbox, &input, opt_str(args, "output"))?
-                    } else {
-                        let dest_raw = opt_str(args, "output")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| input.clone());
-                        sandbox.check_write_path(&dest_raw)?
-                    };
+                    let dest = McpMutationCtx::resolve_dest(
+                        sandbox,
+                        &input,
+                        args,
+                        dry_run,
+                        DryRunPathPolicy::AllowDryRunPreview,
+                    )?;
                     mcp_cite_relink(
                         args,
                         sandbox,
@@ -8839,27 +8369,15 @@ fn dispatch_tool_with_opts(
                     )
                 }
                 "unformat_endnote" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_unformat_endnote(&mut pkg)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
                     )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let rep = apply_cite_unformat_endnote(&mut ctx.pkg)?;
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 "switch_style" => {
                     let style_raw = req_str(args, "style")?;
@@ -8872,9 +8390,11 @@ fn dispatch_tool_with_opts(
                         if let Some(ref repo) = repo_url {
                             validate_mcp_remote_csl_url(repo, allow_http, true)?;
                         }
-                        let s_low = style_checked.to_ascii_lowercase();
-                        if s_low.starts_with("http://") || s_low.starts_with("https://") {
-                            validate_mcp_remote_csl_url(&style_checked, allow_http, false)?;
+                        if let McpStyleRef::SlugOrUri(ref style_slug) = style_checked {
+                            let s_low = style_slug.to_ascii_lowercase();
+                            if s_low.starts_with("http://") || s_low.starts_with("https://") {
+                                validate_mcp_remote_csl_url(style_slug, allow_http, false)?;
+                            }
                         }
                     }
                     let styles_dir = match opt_str(args, "styles_dir") {
@@ -8889,28 +8409,36 @@ fn dispatch_tool_with_opts(
                             if auto_fetch {
                                 Some(resolve_mcp_styles_dir_for_write(args, sandbox)?)
                             } else {
-                                let style_path = Path::new(&style_checked);
-                                Some(
-                                    style_path
+                                let fallback_dir = match &style_checked {
+                                    McpStyleRef::File(path) => path
                                         .parent()
-                                        .filter(|_| style_path.is_file())
                                         .or_else(|| input.parent())
                                         .unwrap_or(Path::new("."))
                                         .to_path_buf(),
-                                )
+                                    McpStyleRef::SlugOrUri(_) => {
+                                        input.parent().unwrap_or(Path::new(".")).to_path_buf()
+                                    }
+                                };
+                                Some(fallback_dir)
                             }
                         }
                     };
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let effective_no_overwrite = no_overwrite || !opt_bool(args, "overwrite", true);
                     let mut pre_fetched: Option<wordx_cite::StyleFetchReport> = None;
-                    if auto_fetch && !dry_run && effective_no_overwrite {
-                        let needs_fetch = match wordx_cite::resolve_journal_style(
-                            &style_checked,
+                    if auto_fetch
+                        && !ctx.dry_run
+                        && effective_no_overwrite
+                        && let McpStyleRef::SlugOrUri(ref style_slug) = style_checked
+                    {
+                        let needs_fetch = match wordx_cite::resolve_journal_style_slug_or_uri(
+                            style_slug,
                             styles_dir.as_deref(),
                         ) {
                             Ok(r) => !r.installed,
@@ -8926,7 +8454,7 @@ fn dispatch_tool_with_opts(
                             };
                             pre_fetched = Some(
                                 wordx_cite::csl_styles::fetch_csl_style_with_overwrite(
-                                    &style_checked,
+                                    style_slug,
                                     styles_dir.as_deref(),
                                     &fetch_opts,
                                     true,
@@ -8935,9 +8463,12 @@ fn dispatch_tool_with_opts(
                             );
                         }
                     }
-                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let (style_str, disallow_direct_csl_file) = match style_checked {
+                        McpStyleRef::File(p) => (p.display().to_string(), false),
+                        McpStyleRef::SlugOrUri(s) => (s, true),
+                    };
                     let switch_opts = CiteSwitchStyleOptions {
-                        style: style_checked,
+                        style: style_str,
                         locale: opt_str(args, "locale").map(str::to_string),
                         sync_preview: opt_bool(args, "sync_preview", true),
                         with_bib: opt_bool(args, "with_bib", false),
@@ -8948,25 +8479,17 @@ fn dispatch_tool_with_opts(
                         repo_url,
                         allow_http,
                         configured_sources: cfg.to_csl_source_overrides(),
-                        dry_run,
+                        dry_run: ctx.dry_run,
+                        disallow_direct_csl_file,
+                        sandbox_csl_loading: true,
                     };
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let mut rep = apply_cite_switch_style(&mut pkg, &switch_opts)?;
+                    let mut rep = apply_cite_switch_style(&mut ctx.pkg, &switch_opts)?;
                     if rep.auto_fetched.is_none() && pre_fetched.is_some() {
                         rep.auto_fetched = pre_fetched;
                     }
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        commit_opts,
-                        write_hashes,
-                    )?;
-                    rep.dry_run = dry_run;
-                    rep.destination = sr.map(|r| {
-                        wordx_cite::redact_home_path(&r.destination.display().to_string())
-                    });
+                    let sr = ctx.commit_raw(false, write_hashes)?;
+                    rep.dry_run = ctx.dry_run;
+                    rep.destination = McpMutationCtx::format_redacted_destination(sr);
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
@@ -8986,11 +8509,13 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "add" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let kind = opt_str(args, "kind").unwrap_or("bullet");
                     let items_arr =
                         args.get("items")
@@ -9008,55 +8533,43 @@ fn dispatch_tool_with_opts(
                         restart: opt_bool(args, "restart", false),
                         start: opt_usize(args, "start").map(|n| n as u64),
                     };
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let (rep, new_ids) = apply_list_add_with_opts(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         kind,
                         opt_str(args, "after"),
                         &parsed,
                         &list_opts,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.commit_with_fields(
+                        json!({
+                            "report": rep,
+                            "inserted_para_indices": new_ids
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "inserted_para_indices": new_ids,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "restart" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let range = req_str(args, "range")?;
                     let start = opt_usize(args, "start").map(|n| n as u64).unwrap_or(1);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let res = apply_list_restart(&mut pkg, range, start)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    let res = apply_list_restart(&mut ctx.pkg, range, start)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "new_num_id": res.new_num_id,
+                            "abstract_num_id": res.abstract_num_id,
+                            "start": res.start,
+                            "paragraphs_updated": res.paragraphs_updated
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "new_num_id": res.new_num_id,
-                        "abstract_num_id": res.abstract_num_id,
-                        "start": res.start,
-                        "paragraphs_updated": res.paragraphs_updated,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 other => Err(format!(
                     "unknown wordx_list action '{other}' (expected ls|add|restart)"
@@ -9078,15 +8591,16 @@ fn dispatch_tool_with_opts(
                     Ok(json!(rep))
                 }
                 "set" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let even_odd = opt_even_odd(args)?;
                     let res = apply_header_footer_set_with_even_odd(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         section_idx,
                         slot,
                         kind_raw,
@@ -9098,54 +8612,44 @@ fn dispatch_tool_with_opts(
                         opt_bool_strict(args, "title_pg")?,
                         even_odd,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.commit_with_fields(
+                        json!({
+                            "section_idx": res.section_idx,
+                            "slot": res.slot,
+                            "kind": res.kind,
+                            "r_id": res.r_id,
+                            "part_path": res.part_path,
+                            "created_new_part": res.created_new_part,
+                            "title_pg_enabled": res.title_pg_enabled,
+                            "even_and_odd_enabled": res.even_and_odd_enabled
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "section_idx": res.section_idx,
-                        "slot": res.slot,
-                        "kind": res.kind,
-                        "r_id": res.r_id,
-                        "part_path": res.part_path,
-                        "created_new_part": res.created_new_part,
-                        "title_pg_enabled": res.title_pg_enabled,
-                        "even_and_odd_enabled": res.even_and_odd_enabled,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "unlink" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let res = apply_header_footer_unlink(&mut pkg, section_idx, slot, kind_raw)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
                     )?;
-                    Ok(json!({
-                        "section_idx": res.section_idx,
-                        "slot": res.slot,
-                        "kind": res.kind,
-                        "old_r_id": res.old_r_id,
-                        "old_part_path": res.old_part_path,
-                        "new_r_id": res.new_r_id,
-                        "new_part_path": res.new_part_path,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let res =
+                        apply_header_footer_unlink(&mut ctx.pkg, section_idx, slot, kind_raw)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "section_idx": res.section_idx,
+                            "slot": res.slot,
+                            "kind": res.kind,
+                            "old_r_id": res.old_r_id,
+                            "old_part_path": res.old_part_path,
+                            "new_r_id": res.new_r_id,
+                            "new_part_path": res.new_part_path
+                        }),
+                        false,
+                        write_hashes,
+                    )
                 }
                 other => Err(format!(
                     "unknown wordx_header_footer action '{other}' (expected list|set|unlink)"
@@ -9174,16 +8678,17 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(detail).map_err(|e| e.to_string())
                 }
                 "set" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let text = req_str(args, "text")?;
                     let force = opt_bool(args, "force", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_sdt_set(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         opt_usize(args, "idx"),
                         opt_str(args, "id"),
                         opt_str(args, "tag"),
@@ -9191,19 +8696,7 @@ fn dispatch_tool_with_opts(
                         text,
                         force,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 other => Err(format!(
                     "unknown wordx_sdt action '{other}' (expected list|get|set)"
@@ -9222,64 +8715,54 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "add" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let name = req_str(args, "name")?;
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let res = apply_bookmark_add(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         opt_str(args, "para"),
                         opt_str(args, "anchor"),
                         name,
                         opt_str(args, "text"),
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.commit_with_fields(
+                        json!({
+                            "id": res.id,
+                            "name": res.name,
+                            "para_idx": res.para_idx
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "id": res.id,
-                        "name": res.name,
-                        "para_idx": res.para_idx,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "delete" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let res = apply_bookmark_delete(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         opt_str(args, "name"),
                         opt_str(args, "id"),
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    ctx.commit_with_fields(
+                        json!({
+                            "removed_starts": res.removed_starts,
+                            "removed_ends": res.removed_ends,
+                            "ids": res.ids,
+                            "names": res.names
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "removed_starts": res.removed_starts,
-                        "removed_ends": res.removed_ends,
-                        "ids": res.ids,
-                        "names": res.names,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 other => Err(format!(
                     "unknown wordx_bookmark action '{other}' (expected list|add|delete)"
@@ -9296,11 +8779,13 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "set" => {
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
 
                     let custom_pairs = match args.get("custom") {
                         Some(cval) => parse_custom_json_value(cval)?,
@@ -9320,32 +8805,27 @@ fn dispatch_tool_with_opts(
                         custom: custom_pairs,
                     };
 
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let res = apply_meta_set_pkg(&mut pkg, &spec)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
+                    let res = apply_meta_set_pkg(&mut ctx.pkg, &spec)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "core_fields_set": res.core_fields_set,
+                            "app_fields_set": res.app_fields_set,
+                            "custom_fields_set": res.custom_fields_set,
+                            "zotero_prefs_preserved": res.zotero_prefs_preserved
+                        }),
                         false,
-                        mcp_commit_opts(args, cfg, dry_run),
                         write_hashes,
-                    )?;
-                    Ok(json!({
-                        "core_fields_set": res.core_fields_set,
-                        "app_fields_set": res.app_fields_set,
-                        "custom_fields_set": res.custom_fields_set,
-                        "zotero_prefs_preserved": res.zotero_prefs_preserved,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    )
                 }
                 "style_import" => {
                     let from_path = sandbox.check_read_path(Path::new(req_str(args, "from")?))?;
-                    let dest_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let include_theme = opt_bool(args, "include_theme", false);
                     let overwrite = opt_bool(args, "overwrite", false);
 
@@ -9363,28 +8843,15 @@ fn dispatch_tool_with_opts(
                         _ => Vec::new(),
                     };
 
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let ref_pkg = DocxPackage::open(&from_path).map_err(|e| e.to_string())?;
                     let rep = apply_style_import_pkg(
-                        &mut pkg,
+                        &mut ctx.pkg,
                         &ref_pkg,
                         &style_ids,
                         include_theme,
                         overwrite,
                     )?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": rep,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    ctx.commit_report(rep, false, write_hashes)
                 }
                 other => Err(format!(
                     "unknown wordx_meta action '{other}' (expected get|set|style_import)"
@@ -9415,11 +8882,13 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(info).map_err(|e| e.to_string())
                 }
                 "update_data" => {
-                    let out_raw = opt_str(args, "output")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&out_raw)?;
-                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
                     let title = opt_str(args, "title").map(str::to_string);
                     let series = opt_usize(args, "series");
                     let series_name = opt_str(args, "series_name").map(str::to_string);
@@ -9492,21 +8961,8 @@ fn dispatch_tool_with_opts(
                         values,
                         categories,
                     };
-                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let report = apply_chart_update(&mut pkg, &index_str, &spec)?;
-                    let sr = mcp_commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        false,
-                        mcp_commit_opts(args, cfg, dry_run),
-                        write_hashes,
-                    )?;
-                    Ok(json!({
-                        "report": report,
-                        "dry_run": dry_run,
-                        "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    let report = apply_chart_update(&mut ctx.pkg, &index_str, &spec)?;
+                    ctx.commit_report(report, false, write_hashes)
                 }
                 other => Err(format!(
                     "unknown wordx_chart action '{other}' (expected list|inspect|update_data)"
@@ -9523,12 +8979,7 @@ fn mcp_math_insert_numbered(
     cfg: &WordxConfig,
     write_hashes: &mut Option<WriteHashes>,
 ) -> Result<Value, String> {
-    let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-    let dest_raw = opt_str(args, "output")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| input.clone());
-    let dest = sandbox.check_write_path(&dest_raw)?;
-    let dry_run = opt_bool(args, "dry_run", false);
+    let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
     let latex = req_str(args, "latex")?;
     let after = opt_str(args, "after");
     let before = opt_str(args, "before");
@@ -9536,21 +8987,8 @@ fn mcp_math_insert_numbered(
     let layout = opt_str(args, "layout");
     let seq = opt_bool(args, "seq", false);
 
-    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-    let rep = apply_math_insert_numbered(&mut pkg, after, before, latex, label, layout, seq)?;
-    let sr = mcp_commit_package(
-        &mut pkg,
-        &input,
-        &dest,
-        false,
-        mcp_commit_opts(args, cfg, dry_run),
-        write_hashes,
-    )?;
-    Ok(json!({
-        "report": rep,
-        "dry_run": dry_run,
-        "destination": sr.map(|r| r.destination.display().to_string())
-    }))
+    let rep = apply_math_insert_numbered(&mut ctx.pkg, after, before, latex, label, layout, seq)?;
+    ctx.commit_report(rep, false, write_hashes)
 }
 
 fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -22093,11 +21531,11 @@ mod tests {
         // 1. Untrimmed & lexical style_ref checks
         assert_eq!(
             validate_mcp_style_ref("  nature  ", &sandbox).unwrap(),
-            "nature"
+            McpStyleRef::SlugOrUri("nature".to_string())
         );
         assert_eq!(
             validate_mcp_style_ref("  http://www.zotero.org/styles/nature  ", &sandbox).unwrap(),
-            "http://www.zotero.org/styles/nature"
+            McpStyleRef::SlugOrUri("http://www.zotero.org/styles/nature".to_string())
         );
         let dotdot_outside = dir
             .join("..")
@@ -24131,7 +23569,7 @@ mod tests {
         // 2. validate_mcp_style_ref does NOT probe CWD via p.exists()
         assert_eq!(
             validate_mcp_style_ref("Cargo.toml", &rw).unwrap(),
-            "Cargo.toml"
+            McpStyleRef::SlugOrUri("Cargo.toml".to_string())
         );
         assert!(validate_mcp_style_ref("~/outside.csl", &rw).is_err());
 

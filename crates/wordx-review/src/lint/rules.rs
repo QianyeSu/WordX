@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use quick_xml::Reader;
@@ -243,6 +243,127 @@ pub(super) fn is_bibliography_style_name(name_or_id: &str) -> bool {
     )
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle_ascii_lower: &str) -> bool {
+    let needle = needle_ascii_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn is_title_or_subtitle_style_key(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("title")
+        || trimmed.eq_ignore_ascii_case("subtitle")
+        || trimmed == "标题"
+        || trimmed == "副标题"
+}
+
+fn is_caption_style_key(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    contains_ascii_case_insensitive(trimmed, "caption")
+        || trimmed.contains("图题")
+        || trimmed.contains("表题")
+}
+
+fn is_normal_like_style_id(sid: &str) -> bool {
+    let trimmed = sid.trim();
+    trimmed.eq_ignore_ascii_case("normal")
+        || trimmed.eq_ignore_ascii_case("a")
+        || trimmed.eq_ignore_ascii_case("bodytext")
+        || trimmed.eq_ignore_ascii_case("body text")
+        || trimmed == "正文"
+}
+
+fn is_normal_like_style_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("normal")
+        || trimmed.eq_ignore_ascii_case("body text")
+        || trimmed == "正文"
+}
+
+struct ResolvedStyleMeta {
+    style_eff: Option<crate::styles::StyleRuntimeInfo>,
+    is_heading: bool,
+    is_title: bool,
+    is_caption: bool,
+    is_ref_or_bib: bool,
+    is_bib: bool,
+    is_normal_like: bool,
+    inferred_outline_lvl: Option<u8>,
+}
+
+impl ResolvedStyleMeta {
+    fn none_fallback() -> Self {
+        Self {
+            style_eff: None,
+            is_heading: false,
+            is_title: false,
+            is_caption: false,
+            is_ref_or_bib: false,
+            is_bib: false,
+            is_normal_like: true,
+            inferred_outline_lvl: None,
+        }
+    }
+}
+
+fn resolve_style_meta(
+    sid: &str,
+    styles_cat: Option<&crate::styles::StylesRuntimeCatalog>,
+) -> ResolvedStyleMeta {
+    let style_eff = styles_cat.map(|cat| cat.resolve(sid));
+    let style_name = style_eff.as_ref().and_then(|s| s.name.as_deref());
+
+    let is_heading = styles_cat
+        .map(|c| c.is_heading_style(sid))
+        .unwrap_or_else(|| crate::stats::infer_heading_level_from_name(sid).is_some());
+    let is_title = is_title_or_subtitle_style_key(sid)
+        || style_name.is_some_and(is_title_or_subtitle_style_key);
+    let is_caption = is_caption_style_key(sid) || style_name.is_some_and(is_caption_style_key);
+    let is_ref_or_bib = is_reference_or_bibliography_style_name(sid)
+        || style_name.is_some_and(is_reference_or_bibliography_style_name);
+    let is_bib =
+        is_bibliography_style_name(sid) || style_name.is_some_and(is_bibliography_style_name);
+    let is_normal_like =
+        is_normal_like_style_id(sid) || style_name.is_some_and(is_normal_like_style_name);
+    let inferred_outline_lvl = style_eff
+        .as_ref()
+        .and_then(|s| s.outline_lvl)
+        .filter(|&l| l <= 8)
+        .or_else(|| {
+            if style_eff
+                .as_ref()
+                .and_then(|s| s.outline_lvl)
+                .is_some_and(|l| l >= 9)
+            {
+                None
+            } else {
+                crate::stats::infer_heading_level_from_name(sid)
+                    .map(|lvl| lvl.saturating_sub(1))
+                    .or_else(|| {
+                        style_name
+                            .and_then(crate::stats::infer_heading_level_from_name)
+                            .map(|lvl| lvl.saturating_sub(1))
+                    })
+            }
+        });
+
+    ResolvedStyleMeta {
+        style_eff,
+        is_heading,
+        is_title,
+        is_caption,
+        is_ref_or_bib,
+        is_bib,
+        is_normal_like,
+        inferred_outline_lvl,
+    }
+}
+
 pub(super) fn check_format_numbering_and_layout_rules_with_scan(
     xml: &str,
     numbering_xml: Option<&str>,
@@ -251,6 +372,29 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
     scan: &LintXmlScan,
     issues: &mut Vec<LintIssue>,
 ) {
+    let styles_cat = styles.runtime_catalog.as_ref();
+    check_format_numbering_and_layout_rules_with_scan_and_resolver(
+        xml,
+        numbering_xml,
+        index,
+        styles,
+        scan,
+        issues,
+        |sid| resolve_style_meta(sid, styles_cat),
+    );
+}
+
+fn check_format_numbering_and_layout_rules_with_scan_and_resolver<F>(
+    xml: &str,
+    numbering_xml: Option<&str>,
+    index: &DocumentIndex,
+    styles: &StylesLintCache,
+    scan: &LintXmlScan,
+    issues: &mut Vec<LintIssue>,
+    mut resolve_style: F,
+) where
+    F: FnMut(&str) -> ResolvedStyleMeta,
+{
     let styles_cat = styles.runtime_catalog.as_ref();
     let numbering_map = numbering_xml.and_then(|n| crate::numbering::inspect_numbering_map(n).ok());
     let toc_field_paras = collect_toc_field_para_indices(index);
@@ -265,6 +409,8 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
     let re_caps = hidden_caps_unit_panel_regex();
     let mut first_heading_num_by_lvl: BTreeMap<u8, (usize, u64)> = BTreeMap::new();
     let mut any_bib_para_flagged = false;
+    let mut resolved_style_cache: HashMap<&str, ResolvedStyleMeta> = HashMap::new();
+    let none_style_meta = ResolvedStyleMeta::none_fallback();
 
     for p in &index.paragraphs {
         let Some(scan) = para_scans.get(&p.index) else {
@@ -275,51 +421,21 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
                 .as_ref()
                 .and_then(|c| c.default_paragraph_style_id.as_deref())
         });
-        let style_eff = styles_cat
-            .as_ref()
-            .zip(eff_sid)
-            .map(|(cat, sid)| cat.resolve(sid));
-
-        let style_is_heading = eff_sid.is_some_and(|sid| {
-            styles_cat
-                .as_ref()
-                .map(|c| c.is_heading_style(sid))
-                .unwrap_or_else(|| crate::stats::infer_heading_level_from_name(sid).is_some())
-        });
-        let style_is_title = eff_sid.is_some_and(|sid| {
-            let low = sid.trim().to_ascii_lowercase();
-            matches!(low.as_str(), "title" | "subtitle" | "标题" | "副标题")
-                || style_eff
-                    .as_ref()
-                    .and_then(|s| s.name.as_deref())
-                    .is_some_and(|n| {
-                        matches!(
-                            n.trim().to_ascii_lowercase().as_str(),
-                            "title" | "subtitle" | "标题" | "副标题"
-                        )
-                    })
-        });
+        let style_meta = match eff_sid {
+            Some(sid) => resolved_style_cache
+                .entry(sid)
+                .or_insert_with(|| resolve_style(sid)),
+            None => &none_style_meta,
+        };
+        let style_eff = style_meta.style_eff.as_ref();
+        let style_is_heading = style_meta.is_heading;
+        let style_is_title = style_meta.is_title;
 
         let trimmed = p.final_text.trim();
-        let is_caption_para = is_standalone_caption_text(trimmed)
-            || eff_sid.is_some_and(|sid| {
-                let low = sid.trim().to_ascii_lowercase();
-                low.contains("caption") || low.contains("图题") || low.contains("表题")
-            })
-            || style_eff
-                .as_ref()
-                .and_then(|s| s.name.as_deref())
-                .is_some_and(|n| {
-                    let low = n.trim().to_ascii_lowercase();
-                    low.contains("caption") || low.contains("图题") || low.contains("表题")
-                });
+        let is_caption_para = style_meta.is_caption || is_standalone_caption_text(trimmed);
         let is_bib_para = scan.in_zotero_bibl_field
             || bib_field_paras.contains(&p.index)
-            || eff_sid.is_some_and(is_reference_or_bibliography_style_name)
-            || style_eff
-                .as_ref()
-                .and_then(|s| s.name.as_deref())
-                .is_some_and(is_reference_or_bibliography_style_name)
+            || style_meta.is_ref_or_bib
             || is_standalone_reference_entry(trimmed, p.span.slice(xml));
 
         // 1. FMT_STRAY_OUTLINE_LVL: inline <w:outlineLvl w:val="0..8"/> on non-heading / caption / bib paragraph.
@@ -376,17 +492,11 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
 
         // 3. CJK_LAYOUT_DRIFT (bibliography snapToGrid under active docGrid linePitch).
         if any_active_line_pitch {
-            let style_is_bib = eff_sid.is_some_and(|sid| {
-                is_bibliography_style_name(sid)
-                    || style_eff
-                        .as_ref()
-                        .and_then(|s| s.name.as_deref())
-                        .is_some_and(is_bibliography_style_name)
-            });
+            let style_is_bib = style_meta.is_bib;
             if scan.in_zotero_bibl_field || style_is_bib {
                 let eff_snap = scan
                     .inline_snap_to_grid
-                    .or_else(|| style_eff.as_ref().and_then(|s| s.snap_to_grid));
+                    .or_else(|| style_eff.and_then(|s| s.snap_to_grid));
                 if eff_snap != Some(false) {
                     any_bib_para_flagged = true;
                     issues.push(LintIssue {
@@ -446,57 +556,13 @@ pub(super) fn check_format_numbering_and_layout_rules_with_scan(
         }
 
         // 4. NUM_FONT_DESYNC & 5. NUM_DUPLICATE_HEADING for heading paragraphs.
-        let eff_outline_lvl = if scan.inline_outline_lvl.is_some_and(|l| l >= 9) {
-            None
-        } else {
-            scan.inline_outline_lvl
-                .filter(|&l| l <= 8)
-                .or_else(|| {
-                    style_eff
-                        .as_ref()
-                        .and_then(|s| s.outline_lvl)
-                        .filter(|&l| l <= 8)
-                })
-                .or_else(|| {
-                    if style_eff
-                        .as_ref()
-                        .and_then(|s| s.outline_lvl)
-                        .is_some_and(|l| l >= 9)
-                    {
-                        None
-                    } else {
-                        eff_sid
-                            .and_then(crate::stats::infer_heading_level_from_name)
-                            .map(|lvl| lvl.saturating_sub(1))
-                            .or_else(|| {
-                                style_eff
-                                    .as_ref()
-                                    .and_then(|s| s.name.as_deref())
-                                    .and_then(crate::stats::infer_heading_level_from_name)
-                                    .map(|lvl| lvl.saturating_sub(1))
-                            })
-                    }
-                })
+        let eff_outline_lvl = match scan.inline_outline_lvl {
+            Some(l) if l >= 9 => None,
+            Some(l) => Some(l),
+            None => style_meta.inferred_outline_lvl,
         };
 
-        let is_normal_like_style = match eff_sid {
-            None => true,
-            Some(sid) => {
-                let low = sid.trim().to_ascii_lowercase();
-                matches!(
-                    low.as_str(),
-                    "normal" | "a" | "bodytext" | "body text" | "正文"
-                ) || style_eff
-                    .as_ref()
-                    .and_then(|s| s.name.as_deref())
-                    .is_some_and(|n| {
-                        matches!(
-                            n.trim().to_ascii_lowercase().as_str(),
-                            "normal" | "body text" | "正文"
-                        )
-                    })
-            }
-        };
+        let is_normal_like_style = style_meta.is_normal_like;
         if !p.in_table
             && !p.in_textbox
             && !style_is_heading
@@ -830,5 +896,108 @@ pub(super) fn audit_toc_styles_with_catalog(cat: &TocStylesCatalog, issues: &mut
                 snippet: sid.clone(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lint::LintProfile;
+    use crate::lint::styles_cache::StylesLintCache;
+
+    #[test]
+    fn style_resolution_memoizes_per_distinct_style_id_across_repeated_paragraphs() {
+        let styles_xml = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CAPTION"><w:name w:val="Figure Caption"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let mut doc = String::from(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        for i in 0..12 {
+            doc.push_str(&format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Body paragraph {i}.</w:t></w:r></w:p>"#
+            ));
+        }
+        for i in 0..6 {
+            doc.push_str(&format!(
+                r#"<w:p><w:r><w:t>Default style fallback paragraph {i}.</w:t></w:r></w:p>"#
+            ));
+        }
+        for i in 0..5 {
+            doc.push_str(&format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>{}. Section</w:t></w:r></w:p>"#,
+                i + 1
+            ));
+        }
+        for i in 0..4 {
+            doc.push_str(&format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="CAPTION"/></w:pPr><w:r><w:t>Figure {}. Summary.</w:t></w:r></w:p>"#,
+                i + 1
+            ));
+        }
+        doc.push_str("</w:body></w:document>");
+
+        let index = DocumentIndex::parse(&doc).unwrap();
+        let styles = StylesLintCache::parse(Some(styles_xml));
+        let scan = LintXmlScan::scan(&doc, &index, &styles, LintProfile::Academic);
+        let styles_cat = styles.runtime_catalog.as_ref();
+
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut issues = Vec::new();
+        check_format_numbering_and_layout_rules_with_scan_and_resolver(
+            &doc,
+            None,
+            &index,
+            &styles,
+            &scan,
+            &mut issues,
+            |sid| {
+                *counts.entry(sid.to_string()).or_default() += 1;
+                resolve_style_meta(sid, styles_cat)
+            },
+        );
+
+        assert_eq!(counts.len(), 3, "expected 3 distinct styleIds: {counts:?}");
+        assert_eq!(counts.get("Normal"), Some(&1));
+        assert_eq!(counts.get("Heading1"), Some(&1));
+        assert_eq!(counts.get("CAPTION"), Some(&1));
+    }
+
+    #[test]
+    fn style_resolution_skips_resolver_when_effective_style_id_is_none() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>1.2 Unstyled Pseudo Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Unstyled body paragraph.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let index = DocumentIndex::parse(doc).unwrap();
+        let styles = StylesLintCache::parse(None);
+        let scan = LintXmlScan::scan(doc, &index, &styles, LintProfile::Academic);
+
+        let mut resolve_calls = 0usize;
+        let mut issues = Vec::new();
+        check_format_numbering_and_layout_rules_with_scan_and_resolver(
+            doc,
+            None,
+            &index,
+            &styles,
+            &scan,
+            &mut issues,
+            |sid| {
+                resolve_calls += 1;
+                resolve_style_meta(sid, None)
+            },
+        );
+
+        assert_eq!(resolve_calls, 0);
+        assert!(
+            issues.iter().any(|i| i.code == "FMT_TOC_PSEUDO_HEADING"),
+            "unstyled bold numbered paragraph should still be treated as normal-like: {issues:?}"
+        );
     }
 }

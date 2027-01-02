@@ -226,31 +226,26 @@ impl ComplexFieldScopeTracker {
     }
 }
 
-/// Scans `doc_xml[..para_start]` to recover any open complex field stack (`begin`..`end`)
-/// crossing into `para_span` from earlier paragraphs, ignoring `<mc:Fallback>` and
-/// isolating `<w:txbxContent>` scopes.
-fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<bool>, SpanError> {
-    if para_start > doc_xml.len() || !doc_xml.is_char_boundary(para_start) {
-        return Err(SpanError::InvalidSpan {
-            start: para_start,
-            end: para_start,
-            len: doc_xml.len(),
-        });
-    }
-    let prefix = &doc_xml[..para_start];
-    if !prefix.contains("fldChar") {
-        return Ok(Vec::new());
+fn scan_complex_fields_slice(
+    xml_slice: &str,
+    base_offset: usize,
+    record_paragraphs: bool,
+) -> Result<(Vec<bool>, Vec<(usize, Vec<bool>)>), SpanError> {
+    if !xml_slice.contains("fldChar") {
+        return Ok((Vec::new(), Vec::new()));
     }
 
-    let mut reader = Reader::from_str(prefix);
+    let mut reader = Reader::from_str(xml_slice);
     reader.config_mut().trim_text(false);
     let mut fallback_depth = 0usize;
     let mut tracker = ComplexFieldScopeTracker::new();
+    let mut per_para: Vec<(usize, Vec<bool>)> = Vec::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
+        let abs_offset = base_offset + ev_start;
         let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
-            offset: ev_start,
+            offset: abs_offset,
             detail: e.to_string(),
         })?;
         match ev {
@@ -266,6 +261,12 @@ fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<
                     continue;
                 }
                 tracker.handle_start(qname, e);
+                if record_paragraphs && qname == "w:p" {
+                    let incoming = tracker.current_stack();
+                    if !incoming.is_empty() {
+                        per_para.push((abs_offset, incoming.to_vec()));
+                    }
+                }
             }
             Event::Empty(ref e) => {
                 if fallback_depth > 0 {
@@ -289,7 +290,36 @@ fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<
         }
     }
 
-    Ok(tracker.into_current_stack())
+    Ok((tracker.into_current_stack(), per_para))
+}
+
+/// Scans `doc_xml[..para_start]` to recover any open complex field stack (`begin`..`end`)
+/// crossing into `para_span` from earlier paragraphs, ignoring `<mc:Fallback>` and
+/// isolating `<w:txbxContent>` scopes.
+fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<bool>, SpanError> {
+    if para_start > doc_xml.len() || !doc_xml.is_char_boundary(para_start) {
+        return Err(SpanError::InvalidSpan {
+            start: para_start,
+            end: para_start,
+            len: doc_xml.len(),
+        });
+    }
+    scan_complex_fields_slice(&doc_xml[..para_start], 0, false).map(|(stack, _)| stack)
+}
+
+/// Scans `container_span` (such as a `<w:txbxContent>` container inside `<mc:Fallback>`
+/// or standalone VML `<v:textbox>`) in a single forward pass to record non-empty incoming
+/// complex field separator stacks (`begin`..`end`) at each `<w:p>` opening tag.
+///
+/// Returns an empty vector immediately when `container_span` does not contain `"fldChar"`.
+/// Returned `(para_start, stack)` entries are sorted in ascending `para_start` byte order.
+pub fn scan_container_incoming_complex_fields(
+    doc_xml: &str,
+    container_span: ByteSpan,
+) -> Result<Vec<(usize, Vec<bool>)>, SpanError> {
+    let container_xml = validate_para_span(doc_xml, container_span)?;
+    scan_complex_fields_slice(container_xml, container_span.start, true)
+        .map(|(_, per_para)| per_para)
 }
 
 /// Extracts contiguous editable run clusters inside `para_span` with absolute
@@ -2978,5 +3008,76 @@ mod tests {
             with_field_ns <= baseline_ns * 4,
             "indexed scan with early Zotero field regressed to super-linear time: with_field={dur_with_field:?} vs no_field={dur_no_field:?}"
         );
+    }
+
+    #[test]
+    fn scan_container_incoming_complex_fields_tracks_multiparagraph_fields_and_skips_plain_containers()
+     {
+        // Plain container without any fldChar returns empty immediately.
+        let plain_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            r#"<w:txbxContent><w:p><w:r><w:t>Plain A</w:t></w:r></w:p><w:p><w:r><w:t>Plain B</w:t></w:r></w:p></w:txbxContent>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let plain_start = plain_doc.find("<w:txbxContent>").unwrap();
+        let plain_end = plain_doc.find("</w:txbxContent>").unwrap() + "</w:txbxContent>".len();
+        let plain_res = scan_container_incoming_complex_fields(
+            plain_doc,
+            ByteSpan {
+                start: plain_start,
+                end: plain_end,
+            },
+        )
+        .unwrap();
+        assert!(plain_res.is_empty());
+
+        // Multi-paragraph complex field inside <w:txbxContent>:
+        // p0 opens begin, p1 receives [false] and emits separate, p2 receives [true] and closes end, p3 receives [].
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            r#"<w:txbxContent>"#,
+            r#"<w:p><w:r><w:t>P0 </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF A </w:instrText></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>P1 result</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P2 tail</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> editable</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P3 clean</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let c_start = doc.find("<w:txbxContent>").unwrap();
+        let c_end = doc.find("</w:txbxContent>").unwrap() + "</w:txbxContent>".len();
+        let scanned = scan_container_incoming_complex_fields(
+            doc,
+            ByteSpan {
+                start: c_start,
+                end: c_end,
+            },
+        )
+        .unwrap();
+
+        let p1_start = doc[c_start..c_end]
+            .find(r#"<w:p><w:r><w:fldChar w:fldCharType="separate""#)
+            .unwrap()
+            + c_start;
+        let p2_start = doc[c_start..c_end]
+            .find(r#"<w:p><w:r><w:t>P2 tail"#)
+            .unwrap()
+            + c_start;
+        assert_eq!(
+            scanned,
+            vec![(p1_start, vec![false]), (p2_start, vec![true])]
+        );
+
+        // Invalid span returns SpanError::InvalidSpan.
+        let err = scan_container_incoming_complex_fields(
+            doc,
+            ByteSpan {
+                start: doc.len() + 1,
+                end: doc.len() + 2,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SpanError::InvalidSpan { .. }));
     }
 }

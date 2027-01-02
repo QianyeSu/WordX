@@ -25,6 +25,10 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "deny"
 collapsible_if = "deny"
 collapsible_match = "deny"
+chunks_exact_to_as_chunks = "deny"
+manual_is_multiple_of = "deny"
+manual_div_ceil = "deny"
+manual_clamp = "deny"
 
 [workspace.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate"] }

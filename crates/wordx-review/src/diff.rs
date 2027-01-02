@@ -239,21 +239,46 @@ fn diff_table_paragraphs(
     report: &mut DiffReport,
 ) -> Result<(), ReviewError> {
     let shared_tables = old_idx.tables.len().min(new_idx.tables.len());
-    for tbl_i in 0..shared_tables {
+    if shared_tables == 0 {
+        return Ok(());
+    }
+
+    let mut old_by_table: Vec<Vec<&ParagraphSpan>> = vec![Vec::new(); shared_tables];
+    for p in &old_idx.paragraphs {
+        if p.in_table
+            && !p.in_textbox
+            && let Some(tbl_i) = p.table_idx
+            && let Some(bucket) = old_by_table.get_mut(tbl_i)
+        {
+            bucket.push(p);
+        }
+    }
+
+    let mut new_by_table: Vec<Vec<&ParagraphSpan>> = vec![Vec::new(); shared_tables];
+    for p in &new_idx.paragraphs {
+        if p.in_table
+            && !p.in_textbox
+            && let Some(tbl_i) = p.table_idx
+            && let Some(bucket) = new_by_table.get_mut(tbl_i)
+        {
+            bucket.push(p);
+        }
+    }
+
+    for (old_paras, new_paras) in old_by_table.iter().zip(&new_by_table) {
+        if old_paras.is_empty() || new_paras.is_empty() {
+            continue;
+        }
         let mut old_cells: HashMap<(Option<usize>, Option<usize>), Vec<&ParagraphSpan>> =
             HashMap::new();
         let mut new_cells: HashMap<(Option<usize>, Option<usize>), Vec<&ParagraphSpan>> =
             HashMap::new();
 
-        for p in &old_idx.paragraphs {
-            if p.in_table && !p.in_textbox && p.table_idx == Some(tbl_i) {
-                old_cells.entry((p.row_idx, p.col_idx)).or_default().push(p);
-            }
+        for &p in old_paras {
+            old_cells.entry((p.row_idx, p.col_idx)).or_default().push(p);
         }
-        for p in &new_idx.paragraphs {
-            if p.in_table && !p.in_textbox && p.table_idx == Some(tbl_i) {
-                new_cells.entry((p.row_idx, p.col_idx)).or_default().push(p);
-            }
+        for &p in new_paras {
+            new_cells.entry((p.row_idx, p.col_idx)).or_default().push(p);
         }
 
         let mut keys: Vec<(Option<usize>, Option<usize>)> = old_cells.keys().copied().collect();
@@ -1717,7 +1742,7 @@ where
     let m = b.len();
     let n_i = n as isize;
     let m_i = m as isize;
-    let max_d = (n + m + 1) / 2;
+    let max_d = (n + m).div_ceil(2);
     let max_d_i = max_d as isize;
     let offset_i = max_d_i;
     let vec_len = 2 * max_d + 1;
@@ -2708,5 +2733,219 @@ mod tests {
             diff_documents(old_doc, new_doc, "Reviewer", Some("2026-12-01T00:00:00Z")).unwrap();
         let diff_idx = crate::track::assert_clean_ins_xml(&diffed, "diff_split_ins");
         assert_eq!(diff_idx.paragraphs[0].final_text, "alpha X gamma Y");
+    }
+
+    #[test]
+    fn multi_table_diff_handles_edits_unchanged_unequal_counts_and_textboxes() {
+        let old_doc = wrap_doc(concat!(
+            r#"<w:p><w:r><w:t>Report intro</w:t></w:r></w:p>"#,
+            // Table 0: 1 modified cell, 1 unchanged cell.
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>Metric A</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>10.5 ms</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            // Table 1: completely unchanged.
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>Constant</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>42</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            // Table 2: cell with nested textbox paragraph (must be ignored by table diff) + edited cell.
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:pict><v:rect id="CellBox"><v:textbox><w:txbxContent><w:p><w:r><w:t>Old textbox note</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Status pending</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+        ));
+
+        let new_doc = wrap_doc(concat!(
+            r#"<w:p><w:r><w:t>Report intro</w:t></w:r></w:p>"#,
+            // Table 0: cell (0,1) edited.
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>Metric A</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>8.2 ms</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            // Table 1: unchanged.
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>Constant</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>42</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            // Table 2: textbox text changed (ignored) + cell (0,1) edited.
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:pict><v:rect id="CellBox"><v:textbox><w:txbxContent><w:p><w:r><w:t>New textbox note</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Status complete</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            // Table 3: extra table beyond shared_tables (must not panic or alter counters).
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>Extra table cell</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+        ));
+
+        let old_idx = DocumentIndex::parse(&old_doc).unwrap();
+        let new_idx = DocumentIndex::parse(&new_doc).unwrap();
+        assert_eq!(old_idx.tables.len(), 3);
+        assert_eq!(new_idx.tables.len(), 4);
+        assert!(
+            old_idx
+                .paragraphs
+                .iter()
+                .any(|p| p.in_table && p.in_textbox && p.final_text == "Old textbox note"),
+            "fixture must include an in_table && in_textbox paragraph"
+        );
+
+        let (diffed, rep) =
+            diff_documents(&old_doc, &new_doc, "Reviewer", Some("2026-12-01T00:00:00Z")).unwrap();
+        wordx_span::verify_well_formed_xml(&diffed).unwrap();
+
+        // 1 body para unchanged + 3 unchanged regular table cells + 1 outer empty cell para holding the textbox = 5 unchanged;
+        // 2 modified regular table cells (Table 0 col 1: "10"->"8", "5"->"2"; Table 2 col 1: "pending"->"complete"); textbox para excluded.
+        assert_eq!(rep.paragraphs_unchanged, 5);
+        assert_eq!(rep.paragraphs_modified, 2);
+        assert_eq!(rep.paragraphs_inserted, 0);
+        assert_eq!(rep.paragraphs_deleted, 0);
+        assert_eq!(rep.insertions, 3);
+        assert_eq!(rep.deletions, 3);
+
+        let diff_idx = DocumentIndex::parse(&diffed).unwrap();
+        assert_eq!(
+            diff_idx.root_open_tag_span.slice(&diffed),
+            old_idx.root_open_tag_span.slice(&old_doc)
+        );
+        // Textbox paragraph inside Table 2 must remain untouched (no revision applied).
+        assert!(
+            diff_idx
+                .paragraphs
+                .iter()
+                .any(|p| p.in_table && p.in_textbox && p.final_text == "Old textbox note")
+        );
+
+        // Accept round-trip: all non-textbox paragraphs in body + shared tables match new_doc.
+        let (accepted, _) = accept_all_revisions(&diffed, &diff_idx).unwrap();
+        wordx_span::verify_well_formed_xml(&accepted).unwrap();
+        let acc_idx = DocumentIndex::parse(&accepted).unwrap();
+        let acc_regular: Vec<&str> = acc_idx
+            .paragraphs
+            .iter()
+            .filter(|p| !p.in_textbox)
+            .map(|p| p.final_text.as_str())
+            .collect();
+        let new_shared_regular: Vec<&str> = new_idx
+            .paragraphs
+            .iter()
+            .filter(|p| !p.in_textbox && p.table_idx.is_none_or(|ti| ti < 3))
+            .map(|p| p.final_text.as_str())
+            .collect();
+        assert_eq!(acc_regular, new_shared_regular);
+
+        // Reject round-trip: restores old_doc text across all paragraphs.
+        let (rejected, _) =
+            reject_revisions(&diffed, &diff_idx, &RevisionFilter::default(), true).unwrap();
+        wordx_span::verify_well_formed_xml(&rejected).unwrap();
+        let rej_idx = DocumentIndex::parse(&rejected).unwrap();
+        let rej_texts: Vec<&str> = rej_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect();
+        let old_texts: Vec<&str> = old_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect();
+        assert_eq!(rej_texts, old_texts);
+
+        // Edge case: shared_tables == 0 (old has 0 tables, new has 1 table).
+        let no_tbl_old = wrap_doc(r#"<w:p><w:r><w:t>Plain body</w:t></w:r></w:p>"#);
+        let one_tbl_new = wrap_doc(concat!(
+            r#"<w:p><w:r><w:t>Plain body</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        ));
+        let (zero_shared_diffed, zero_shared_rep) = diff_documents(
+            &no_tbl_old,
+            &one_tbl_new,
+            "Reviewer",
+            Some("2026-12-01T00:00:00Z"),
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&zero_shared_diffed).unwrap();
+        assert_eq!(zero_shared_diffed, no_tbl_old);
+        assert_eq!(zero_shared_rep.paragraphs_unchanged, 1);
+        assert_eq!(zero_shared_rep.paragraphs_modified, 0);
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_diff_many_tables() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        const TABLE_COUNT: usize = 100;
+        const ROWS_PER_TABLE: usize = 5;
+        const COLS_PER_TABLE: usize = 4;
+        const BODY_PARAS_PER_SECTION: usize = 30;
+        const ITERATIONS: usize = 20;
+
+        let build_doc = |edited: bool| {
+            let mut body = String::with_capacity(512 * 1024);
+            for t in 0..TABLE_COUNT {
+                for p in 0..BODY_PARAS_PER_SECTION {
+                    let _ = write!(
+                        body,
+                        r#"<w:p><w:r><w:t>Section {t:03} body paragraph {p:02} steady baseline content.</w:t></w:r></w:p>"#
+                    );
+                }
+                body.push_str("<w:tbl>");
+                for r in 0..ROWS_PER_TABLE {
+                    body.push_str("<w:tr>");
+                    for c in 0..COLS_PER_TABLE {
+                        let value = if edited && t % 10 == 0 && r == 0 && c == 1 {
+                            format!("T{t:03}R{r}C{c} updated")
+                        } else {
+                            format!("T{t:03}R{r}C{c} baseline")
+                        };
+                        let _ = write!(
+                            body,
+                            r#"<w:tc><w:p><w:r><w:t>{value}</w:t></w:r></w:p></w:tc>"#
+                        );
+                    }
+                    body.push_str("</w:tr>");
+                }
+                body.push_str("</w:tbl>");
+            }
+            wrap_doc(&body)
+        };
+
+        let old_doc = build_doc(false);
+        let new_doc = build_doc(true);
+
+        // Sanity-check fixture shape: 100 tables and 5,000 total paragraphs.
+        let old_idx = DocumentIndex::parse(&old_doc).unwrap();
+        assert_eq!(old_idx.tables.len(), TABLE_COUNT);
+        assert_eq!(old_idx.paragraphs.len(), 5_000);
+
+        // Warm-up run.
+        let (_, warmup_rep) =
+            diff_documents(&old_doc, &new_doc, "Bench", Some("2026-12-01T00:00:00Z")).unwrap();
+        assert_eq!(warmup_rep.paragraphs_modified, 10);
+        assert_eq!(warmup_rep.paragraphs_unchanged, 4_990);
+
+        let mut durations_us = Vec::with_capacity(ITERATIONS);
+        let mut last_rep = warmup_rep;
+        for _ in 0..ITERATIONS {
+            let start = Instant::now();
+            let (_, rep) =
+                diff_documents(&old_doc, &new_doc, "Bench", Some("2026-12-01T00:00:00Z")).unwrap();
+            durations_us.push(start.elapsed().as_micros());
+            last_rep = rep;
+        }
+        durations_us.sort_unstable();
+        let median_us = durations_us[ITERATIONS / 2];
+        let min_us = durations_us[0];
+        let max_us = durations_us[ITERATIONS - 1];
+        println!(
+            "bench_diff_many_tables ({ITERATIONS} iters, {TABLE_COUNT} tables, 5000 paras): \
+             median={:.2} ms, min={:.2} ms, max={:.2} ms, report={last_rep:?}",
+            median_us as f64 / 1_000.0,
+            min_us as f64 / 1_000.0,
+            max_us as f64 / 1_000.0,
+        );
     }
 }

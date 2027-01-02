@@ -3,8 +3,8 @@ use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, PatchSet, decode_general_ref, escape_xml_text,
-    extract_editable_clusters, extract_para_style_template, inject_ppr_revision_marker,
-    space_preserve_attr, verify_well_formed_xml,
+    extract_editable_clusters_with_context, extract_para_style_template,
+    inject_ppr_revision_marker, space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::edit::{
@@ -905,6 +905,7 @@ struct AnchorResolveCtx<'a> {
     para_idx: usize,
     para_final_text: &'a str,
     para_original_text: &'a str,
+    incoming_cf: &'a [bool],
     scan: &'a ParaScan,
 }
 
@@ -919,7 +920,8 @@ fn resolve_anchor_split(
         start: ctx.para_base,
         end: para_end,
     };
-    let clusters: Vec<EditableCluster> = extract_editable_clusters(ctx.doc_xml, para_span)?;
+    let clusters: Vec<EditableCluster> =
+        extract_editable_clusters_with_context(ctx.doc_xml, para_span, false, ctx.incoming_cf)?;
 
     let editable_clusters: Vec<&EditableCluster> = clusters
         .iter()
@@ -1315,6 +1317,7 @@ pub fn edit_split_paragraph(
             para_idx: para.index,
             para_final_text: &para.final_text,
             para_original_text: &para.original_text,
+            incoming_cf: index.incoming_complex_fields(para.span.start),
             scan: &scan,
         };
         resolve_anchor_split(&ctx, needle, opts.occurrence, opts.before)?
@@ -1811,5 +1814,79 @@ mod tests {
         let d_sect = direct.find("<w:sectPr>").unwrap();
         let d_chg = direct.find("<w:pPrChange").unwrap();
         assert!(d_rpr < d_sect && d_sect < d_chg, "{direct}");
+    }
+
+    #[test]
+    fn anchored_split_succeeds_after_earlier_body_field_and_rejects_cross_paragraph_field_anchor() {
+        // Case 1: Balanced complex field in p0, followed by editable target paragraph p1.
+        let doc_after_field = wrap_doc(concat!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Ref </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>1</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>First half. Second half.</w:t></w:r></w:p>"#,
+        ));
+        let idx1 = DocumentIndex::parse(&doc_after_field).unwrap();
+        let (updated, rep) = edit_split_paragraph(
+            &doc_after_field,
+            &idx1,
+            &ParaSelector::Index(1),
+            &SplitParaOptions {
+                anchor: Some("First half.".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.first_para_text, "First half.");
+        assert_eq!(rep.second_para_text, " Second half.");
+        verify_well_formed_xml(&updated).unwrap();
+
+        // Case 2: Cross-paragraph complex field opens in p0 and ends in p1.
+        // Anchored split on text inside the field result in p1 must be rejected,
+        // while anchored split on editable text after <w:fldChar w:fldCharType="end"/> succeeds.
+        let doc_cross_para_field = wrap_doc(concat!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> REF Sec1 </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Field part A</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>FIELD_RESULT_ANCHOR</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t> Editable lead. Editable tail.</w:t></w:r></w:p>"#,
+        ));
+        let idx2 = DocumentIndex::parse(&doc_cross_para_field).unwrap();
+        assert_eq!(
+            idx2.incoming_complex_fields(idx2.paragraphs[1].span.start),
+            &[true]
+        );
+
+        let err = edit_split_paragraph(
+            &doc_cross_para_field,
+            &idx2,
+            &ParaSelector::Index(1),
+            &SplitParaOptions {
+                anchor: Some("FIELD_RESULT_ANCHOR".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("protected") || err.to_string().contains("not found"),
+            "unexpected error: {err}"
+        );
+
+        let (split_ok, rep_ok) = edit_split_paragraph(
+            &doc_cross_para_field,
+            &idx2,
+            &ParaSelector::Index(1),
+            &SplitParaOptions {
+                anchor: Some("Editable lead.".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_ok.first_para_text.ends_with("Editable lead."));
+        assert_eq!(rep_ok.second_para_text, " Editable tail.");
+        verify_well_formed_xml(&split_ok).unwrap();
     }
 }

@@ -2,11 +2,10 @@ use serde_json::{Value, json};
 use wordx_cite::custom_props::ensure_zotero_prefs;
 use wordx_cite::detect::extract_zotero_json_slice;
 use wordx_cite::{
-    BibEntry, RepairOptions, SyncItemDataOptions, UnlinkScope, parse_endnote_en_cite_xml,
-    relink_plain_citations, relink_plain_citations_in_parts,
-    repair_citations_in_parts_with_options, sync_zotero_itemdata_in_parts,
-    unformat_endnote_citations, unlink_citations, unlink_citations_full, upgrade_temp_citations,
-    validate_citations,
+    BibEntry, RepairOptions, SyncItemDataOptions, UnlinkScope, parse_endnote_en_cite_field,
+    relink_plain_citations_in_parts, repair_citations_in_parts_with_options,
+    sync_zotero_itemdata_in_parts, unformat_endnote_citations_in_parts, unlink_citations,
+    unlink_citations_full, upgrade_temp_citations_in_parts, validate_citations,
 };
 use wordx_span::{DocumentIndex, RunStyle, verify_well_formed_xml};
 
@@ -304,7 +303,13 @@ fn upgrade_and_relink_inside_ins_avoid_duplicate_ids_and_empty_shells() {
         r#"<w:p><w:ins w:id="20" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>See [@Smith2020] and [@Taylor2023] end</w:t></w:r></w:ins></w:p>"#,
         "</w:body>",
     ));
-    let (up_xml, up_rep) = upgrade_temp_citations(&doc_upgrade, &lib, false).unwrap();
+    let (mut up_parts, up_rep) =
+        upgrade_temp_citations_in_parts(&[("word/document.xml", &doc_upgrade)], &lib, false)
+            .unwrap();
+    let up_xml = up_parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc_upgrade.clone());
     assert_eq!(up_rep.markers_upgraded, 3);
     verify_well_formed_xml(&up_xml).unwrap();
     let up_idx = DocumentIndex::parse(&up_xml).unwrap();
@@ -329,7 +334,13 @@ fn upgrade_and_relink_inside_ins_avoid_duplicate_ids_and_empty_shells() {
         r#"<w:p><w:ins w:id="40" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>See (Smith, 2020) and (Taylor, 2023) tail</w:t></w:r></w:ins></w:p>"#,
         "</w:body>",
     ));
-    let (rel_xml, rel_rep) = relink_plain_citations(&doc_relink, &lib, false).unwrap();
+    let (mut rel_parts, rel_rep) =
+        relink_plain_citations_in_parts(&[("word/document.xml", &doc_relink)], &lib, false)
+            .unwrap();
+    let rel_xml = rel_parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc_relink.clone());
     assert_eq!(rel_rep.markers_relinked, 3);
     verify_well_formed_xml(&rel_xml).unwrap();
     let rel_idx = DocumentIndex::parse(&rel_xml).unwrap();
@@ -499,7 +510,7 @@ fn endnote_multi_url_and_unformat_guards_reflist_revisions_and_anchors() {
         "<url>https://example.org/supplement</url>",
         "</related-urls></urls></record></Cite></EndNote>"
     );
-    let parsed = parse_endnote_en_cite_xml(instr).unwrap();
+    let parsed = parse_endnote_en_cite_field(instr, None).unwrap();
     let rec = parsed.cites[0].record.as_ref().unwrap();
     assert_eq!(
         rec.url.as_deref(),
@@ -525,8 +536,12 @@ fn endnote_multi_url_and_unformat_guards_reflist_revisions_and_anchors() {
         "</w:body>",
     ));
 
-    let idx = DocumentIndex::parse(&doc).unwrap();
-    let (unformatted, rep) = unformat_endnote_citations(&doc, &idx).unwrap();
+    let (mut parts, rep) =
+        unformat_endnote_citations_in_parts(&[("word/document.xml", &doc)]).unwrap();
+    let unformatted = parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc.clone());
     verify_well_formed_xml(&unformatted).unwrap();
     assert_eq!(rep.fields_unformatted, 1);
     assert_eq!(rep.bib_fields_removed, 1);
@@ -675,8 +690,13 @@ fn endnote_unformat_guards_enclosing_del_and_move_from_revisions() {
         en_reflist = en_reflist,
     ));
 
-    let idx = DocumentIndex::parse(&doc).unwrap();
-    let (unformatted, rep) = unformat_endnote_citations(&doc, &idx).unwrap();
+    let (mut parts, rep) =
+        unformat_endnote_citations_in_parts(&[("word/document.xml", &doc)]).unwrap();
+    assert!(parts.is_empty());
+    let unformatted = parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc.clone());
     verify_well_formed_xml(&unformatted).unwrap();
     assert_eq!(rep.fields_unformatted, 0);
     assert_eq!(rep.bib_fields_removed, 0);
@@ -716,8 +736,12 @@ fn unlink_begin_eq_sep_and_endnote_reflist_table_cell_boundaries() {
         "</w:tc>",
         "</w:tr></w:tbl></w:body>",
     ));
-    let idx_tc = DocumentIndex::parse(&doc_tc).unwrap();
-    let (unformatted, rep_tc) = unformat_endnote_citations(&doc_tc, &idx_tc).unwrap();
+    let (mut parts, rep_tc) =
+        unformat_endnote_citations_in_parts(&[("word/document.xml", &doc_tc)]).unwrap();
+    let unformatted = parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc_tc.clone());
     verify_well_formed_xml(&unformatted).unwrap();
     assert_eq!(rep_tc.bib_fields_removed, 1);
     assert!(!rep_tc.warnings.is_empty());
