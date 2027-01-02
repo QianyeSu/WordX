@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -783,9 +783,10 @@ fn view_text(p: &ParagraphSpan, view: StatsView) -> &str {
 }
 
 fn leading_section_num_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:(?:\d+(?:\.\d+)*|[IVX]+|[A-Z])\.\s+|\d+(?:\.\d+)*\s+)").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:\d+(?:\.\d+)*|[IVX]+|[A-Z])\.\s+|\d+(?:\.\d+)*\s+)").ok()
+    });
+    RE.as_ref()
 }
 
 fn normalize_section_heading(title: &str) -> String {
@@ -894,39 +895,34 @@ fn is_non_main_body_section_title(title: &str) -> bool {
         return true;
     }
 
-    static APPENDIX_COMPACT_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = APPENDIX_COMPACT_RE
-        .get_or_init(|| {
-            Regex::new(r"^(?:appendix\s*[a-z0-9]+|(?:附录|附錄)\s*[a-z0-9一二三四五六七八九十]+)\b")
-                .ok()
-        })
-        .as_ref()
-    else {
+    static APPENDIX_COMPACT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"^(?:appendix\s*[a-z0-9]+|(?:附录|附錄)\s*[a-z0-9一二三四五六七八九十]+)\b")
+            .ok()
+    });
+    let Some(re) = APPENDIX_COMPACT_RE.as_ref() else {
         return false;
     };
     re.is_match(&norm)
 }
 
 fn caption_subfig_punct_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)[a-z]\s*[|.:：—–]",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn caption_lead_prose_check_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)\s+([a-zA-Z]+)\b",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn is_caption_paragraph(p: &ParagraphSpan, text: &str, styles_meta: &StylesMeta) -> bool {

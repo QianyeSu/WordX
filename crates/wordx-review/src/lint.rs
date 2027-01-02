@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -136,9 +136,9 @@ pub fn lint_document(xml: &str, index: &DocumentIndex, profile: LintProfile) -> 
 }
 
 fn year_hyphen_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(1\d{3}|20\d{2})-(1\d{3}|20\d{2})\b").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\b(1\d{3}|20\d{2})-(1\d{3}|20\d{2})\b").ok());
+    RE.as_ref()
 }
 
 fn is_horizontal_ws(c: char) -> bool {
@@ -176,15 +176,14 @@ fn is_preceded_by_page_range_marker(prefix: &str) -> bool {
 }
 
 fn ascii_neg_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9_−–-])(-\d+(?:\.\d+)?)").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z0-9_−–-])(-\d+(?:\.\d+)?)").ok());
+    RE.as_ref()
 }
 
 fn upper_p_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\bP\s*[<=]\s*0\.\d+").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\bP\s*[<=]\s*0\.\d+").ok());
+    RE.as_ref()
 }
 
 pub fn lint_document_with_styles(
