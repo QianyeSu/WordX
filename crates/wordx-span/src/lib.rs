@@ -1,5 +1,6 @@
 pub mod index;
 pub mod patch;
+pub mod protect;
 pub mod runs;
 pub mod segments;
 pub mod settings;
@@ -17,6 +18,11 @@ pub use patch::{
     OMML_NS_URI, PatchOp, PatchSet, XmlWellFormedChecker, ensure_part_xmlns,
     find_body_end_insert_offset, verify_well_formed_part_xml, verify_well_formed_xml,
 };
+pub use protect::{
+    AgilePasswordHash, CRYPT_ALG_SID_SHA384, CRYPT_ALG_SID_SHA512, DEFAULT_AGILE_SALT_LEN,
+    DEFAULT_AGILE_SPIN_COUNT, DocumentProtectionHash, compute_agile_protection_hash,
+    generate_agile_password_hash, verify_agile_password_hash,
+};
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
 pub use segments::{
     BarrierKind, EditableCluster, EditableRun, InsWrapperInfo, ProtectedBarrier,
@@ -25,8 +31,10 @@ pub use segments::{
     extract_protected_barriers_with_opts, scan_container_incoming_complex_fields,
 };
 pub use settings::{
+    DocumentProtectionInfo, DocumentProtectionSpec, ProtectionMode, clear_document_protection,
     ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields,
-    remove_update_fields, strip_dirty_field_attrs,
+    parse_document_protection, parse_document_protection_with_hash, remove_update_fields,
+    set_document_protection, strip_dirty_field_attrs,
 };
 pub use streaming::{
     DocumentStats, StreamedPara, StreamingSearchHit, scan_paragraphs_streaming,

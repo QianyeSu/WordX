@@ -709,7 +709,8 @@ fn mcp_dry_run_write_hashes_if_match_and_protocol_checks() {
 
     // 14. math list range
     let r14 = parse_tool_payload(&resps[13]);
-    let math_arr = r14.as_array().unwrap();
+    assert_eq!(r14["total"], 1, "{r14}");
+    let math_arr = r14["items"].as_array().unwrap();
     assert_eq!(math_arr.len(), 1, "{r14}");
     assert_eq!(math_arr[0]["para_idx"], 1);
 

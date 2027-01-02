@@ -41,7 +41,7 @@ use crate::doc_cmds::{
     PreparedSplit, apply_footnote_delete_with_opts, apply_list_add, apply_meta_set_pkg,
     apply_sanitize, expand_self_closing_root_tag, parse_custom_json_value, prepare_split,
 };
-use crate::edit_cmds::apply_edit_append_md;
+use crate::edit_cmds::apply_edit_append_md_ext_with_opts;
 use crate::figure_cmds::{
     XrefReorderOptions, apply_figure_insert, apply_figure_renumber, apply_figure_reorder,
     apply_figure_replace, apply_figure_sync, parse_renumber_rule,
@@ -1023,6 +1023,9 @@ pub enum BatchOp {
         /// Path to a Markdown file to convert and insert.
         #[serde(default)]
         md_file: Option<PathBuf>,
+        /// Optional base directory for resolving relative local Markdown image paths (checked against MCP sandbox).
+        #[serde(default)]
+        resource_dir: Option<PathBuf>,
         /// Optional paragraph selector after which to insert the Markdown blocks.
         #[serde(default)]
         after: Option<String>,
@@ -2845,7 +2848,7 @@ pub fn execute_batch_script(
     config_zotero_db: Option<&Path>,
     commit: CommitOptions,
 ) -> Result<BatchSummary, String> {
-    let (summary, _stats) = execute_batch_script_with_stats(
+    execute_batch_script_with_sandbox(
         input,
         output,
         script,
@@ -2853,10 +2856,35 @@ pub fn execute_batch_script(
         cli_author,
         config_zotero_db,
         commit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_batch_script_with_sandbox(
+    input: &Path,
+    output: Option<&Path>,
+    script: BatchScript,
+    cli_track: Option<bool>,
+    cli_author: &str,
+    config_zotero_db: Option<&Path>,
+    commit: CommitOptions,
+    sandbox: Option<&crate::mcp::McpSandbox>,
+) -> Result<BatchSummary, String> {
+    let (summary, _stats) = execute_batch_script_with_stats_and_sandbox(
+        input,
+        output,
+        script,
+        cli_track,
+        cli_author,
+        config_zotero_db,
+        commit,
+        sandbox,
     )?;
     Ok(summary)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_batch_script_with_stats(
     input: &Path,
@@ -2866,6 +2894,29 @@ fn execute_batch_script_with_stats(
     cli_author: &str,
     config_zotero_db: Option<&Path>,
     commit: CommitOptions,
+) -> Result<(BatchSummary, BatchSessionStats), String> {
+    execute_batch_script_with_stats_and_sandbox(
+        input,
+        output,
+        script,
+        cli_track,
+        cli_author,
+        config_zotero_db,
+        commit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_batch_script_with_stats_and_sandbox(
+    input: &Path,
+    output: Option<&Path>,
+    script: BatchScript,
+    cli_track: Option<bool>,
+    cli_author: &str,
+    config_zotero_db: Option<&Path>,
+    commit: CommitOptions,
+    sandbox: Option<&crate::mcp::McpSandbox>,
 ) -> Result<(BatchSummary, BatchSessionStats), String> {
     let default_track = cli_track.or(script.track_changes).unwrap_or(false);
     let author = script.author.unwrap_or_else(|| cli_author.to_string());
@@ -4086,26 +4137,36 @@ fn execute_batch_script_with_stats(
             BatchOp::AppendMd {
                 md,
                 md_file,
+                resource_dir,
                 after,
                 track,
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
                 let rep = session.with_synced_package(&mut pkg, step_idx, "append_md", |pkg| {
-                    apply_edit_append_md(
+                    apply_edit_append_md_ext_with_opts(
                         pkg,
                         md.as_deref(),
                         md_file.as_deref(),
+                        resource_dir.as_deref(),
                         after.as_deref(),
                         use_track,
                         &author,
+                        sandbox,
                     )
                     .map_err(|e| format!("op[{step_idx}] append_md: {e}"))
                 })?;
-                details.push(format!(
-                    "append_md ({} paras, {} tables)",
-                    rep.paragraphs_inserted, rep.tables_inserted
-                ));
+                if rep.images_embedded > 0 || rep.images_skipped > 0 {
+                    details.push(format!(
+                        "append_md ({} paras, {} tables, {} images)",
+                        rep.base.paragraphs_inserted, rep.base.tables_inserted, rep.images_embedded
+                    ));
+                } else {
+                    details.push(format!(
+                        "append_md ({} paras, {} tables)",
+                        rep.base.paragraphs_inserted, rep.base.tables_inserted
+                    ));
+                }
             }
             BatchOp::MetaSet {
                 title,

@@ -20,6 +20,7 @@ Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, 
 - Inspect structure and `sha256`: `wordx inspect paper.docx --json` (`wordx_inspect`, `action: "inspect" | "list_documents"`) and `wordx outline paper.docx` (`wordx_outline`).
 - Read targeted slices: `wordx read paper.docx --para p10,p14` or `--range p0..p40` or `--section "Methods"` (`wordx_read`; use `part: "all"` for headers, footers, notes, and comments).
 - Search and count: `wordx search paper.docx "term"` (`wordx_search`) and `wordx stats paper.docx --json` (`wordx_stats`).
+- Pass global `--json` on any CLI subcommand (including `read` and `table read`) for machine-readable output and structured JSON errors on stderr.
 - Configure MCP via `wordx setup` or sandbox flags: `--allow-dir`, `--allow-read-dir`, `--allow-write-dir`, `--read-only`, `--no-overwrite`, `--author`, `--toolset`, `--untrusted-fence`.
 
 ### 2. Routine Edits, Formatting & Batching
@@ -63,7 +64,7 @@ Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, 
 - `wordx_list`: Inspect (`ls`), add, or restart numbered and bulleted lists (`word/numbering.xml`).
 - `wordx_sdt`: List, inspect (`get`), or update Structured Document Tags (`<w:sdt>`).
 - `wordx_bookmark`: List, add, or delete `<w:bookmarkStart>`/`<w:bookmarkEnd>` anchors.
-- `wordx_meta`: Read/update `docProps` metadata (`get`/`set`), import styles/theme (`style_import`), or roll back from session backup (`restore_backup`).
+- `wordx_meta`: Manage `docProps` (`get`/`set`), `style_import`, editing protection (`protect_get`/`protect_set`/`protect_clear`), or backup rollback (`restore_backup`).
 - `wordx_chart`: List, inspect, or update DrawingML chart data and embedded `.xlsx` sheets.
 
 ### `cite` (9 tools)

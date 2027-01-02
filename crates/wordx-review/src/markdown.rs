@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -13,6 +13,12 @@ use wordx_span::{
 use crate::ReviewError;
 use crate::comments::{CommentItem, parse_comments_full};
 use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::figure::{
+    FigureHAlign, FigureWrapMode, IMAGE_REL_TYPE, ImageFormat, ImageInfo, build_drawing_xml,
+    build_svg_drawing_xml_with_wrap, collect_drawing_names, compute_target_emu_with_max_width,
+    ensure_image_content_type, ensure_svg_content_type, next_doc_pr_id_across_parts,
+    next_media_paths, read_image_info, section_textwidth_emu,
+};
 use crate::footnotes::{NoteKind, ensure_notes_in_content_types, ensure_notes_in_rels, list_notes};
 use crate::layout::{find_body_bounds, find_body_section_slots};
 use crate::merge::{MergePackageRead, MergePackageWrite, find_root_open_tag_span, parse_rels};
@@ -143,13 +149,59 @@ impl Default for AppendMarkdownExtOptions {
     }
 }
 
-/// Extended summary returned by [`append_markdown_to_pkg_ext`].
+/// Default maximum byte size allowed for a single embedded Markdown image (16 MiB).
+pub const DEFAULT_MAX_MD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum cumulative media bytes embedded during a single Markdown import (64 MiB).
+pub const DEFAULT_MAX_MD_TOTAL_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Per-image and per-import byte limits for caller-injected Markdown image embedding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownImageLimits {
+    pub max_image_bytes: usize,
+    pub max_total_media_bytes: usize,
+}
+
+impl Default for MarkdownImageLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: DEFAULT_MAX_MD_IMAGE_BYTES,
+            max_total_media_bytes: DEFAULT_MAX_MD_TOTAL_MEDIA_BYTES,
+        }
+    }
+}
+
+/// Validated local image payload returned by a caller-injected Markdown image resolver.
+#[derive(Debug, Clone)]
+pub struct ResolvedMarkdownImage {
+    pub bytes: Vec<u8>,
+    /// Optional display name (for example the file stem); falls back to alt text or URL stem.
+    pub name: Option<String>,
+}
+
+/// Outcome of attempting to resolve a local Markdown image URL via a caller-injected resolver.
+#[derive(Debug, Clone)]
+pub enum MarkdownImageResolution {
+    /// Local image bytes resolved and ready for format inspection and DrawingML embedding.
+    Resolved(ResolvedMarkdownImage),
+    /// Image could not be resolved or was blocked (missing file, sandbox denial, size limit, etc.);
+    /// falls back to the italic placeholder text and records `reason` in `image_warnings`.
+    Skipped { reason: String },
+}
+
+/// Extended summary returned by [`append_markdown_to_pkg_ext`] and
+/// [`append_markdown_to_pkg_ext_with_image_resolver`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppendMarkdownExtReport {
     pub base: AppendMarkdownReport,
     pub footnotes_inserted: usize,
     pub callouts_inserted: usize,
     pub task_items_inserted: usize,
+    #[serde(default)]
+    pub images_embedded: usize,
+    #[serde(default)]
+    pub images_skipped: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_warnings: Vec<String>,
     pub frontmatter: Option<ParsedFrontmatter>,
 }
 
@@ -2952,6 +3004,238 @@ struct FootnoteCollector<'a> {
     ordered_notes: Vec<(u64, String)>,
 }
 
+type MarkdownImageResolverFn<'a> =
+    &'a mut dyn FnMut(&str) -> Result<MarkdownImageResolution, ReviewError>;
+
+struct MarkdownImageResolverInput<'a> {
+    resolver: MarkdownImageResolverFn<'a>,
+    limits: MarkdownImageLimits,
+    existing_entries: Vec<String>,
+    used_names: HashSet<String>,
+    next_doc_pr_id: u64,
+}
+
+#[derive(Clone)]
+struct CachedEmbeddedImage {
+    rid: String,
+    info: ImageInfo,
+    default_name: Option<String>,
+}
+
+struct ImageEmbedContext<'a> {
+    resolver: MarkdownImageResolverFn<'a>,
+    limits: MarkdownImageLimits,
+    total_media_bytes: usize,
+    existing_entries: Vec<String>,
+    used_names: HashSet<String>,
+    next_doc_pr_id: u64,
+    max_width_emu: u64,
+    cur_ct: &'a mut Option<String>,
+    new_media: Vec<(String, Vec<u8>)>,
+    cached_by_url: HashMap<String, CachedEmbeddedImage>,
+    images_embedded: usize,
+    images_skipped: usize,
+    image_warnings: Vec<String>,
+}
+
+fn url_filename_stem(url: &str) -> Option<&str> {
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if file_name.is_empty() {
+        return None;
+    }
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(file_name);
+    (!stem.is_empty()).then_some(stem)
+}
+
+fn format_image_placeholder_run(
+    alt_trimmed: &str,
+    url_trimmed: &str,
+    base_style: &RunStyle,
+) -> String {
+    let placeholder = match (alt_trimmed.is_empty(), url_trimmed.is_empty()) {
+        (false, false) => format!("[Image: {alt_trimmed} ({url_trimmed})]"),
+        (false, true) => format!("[Image: {alt_trimmed}]"),
+        (true, false) => format!("[Image: {url_trimmed}]"),
+        (true, true) => "[Image]".to_string(),
+    };
+    RunBuilder::from_style(&placeholder, base_style)
+        .italic(true)
+        .color("595959")
+        .build_xml()
+}
+
+fn standalone_local_image(pieces: &[MdInline]) -> Option<(&str, &str)> {
+    let mut found: Option<(&str, &str)> = None;
+    for piece in pieces {
+        match piece {
+            MdInline::Text { text, .. } if text.trim().is_empty() => {}
+            MdInline::Image { alt, url } if found.is_none() && !is_http_url(url.trim()) => {
+                found = Some((alt.as_str(), url.as_str()));
+            }
+            _ => return None,
+        }
+    }
+    found
+}
+
+impl ImageEmbedContext<'_> {
+    fn alloc_unique_name(&mut self, requested: &str) -> String {
+        let trimmed = requested.trim();
+        let base = if trimmed.is_empty() {
+            "Figure"
+        } else {
+            trimmed
+        };
+        if self.used_names.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if self.used_names.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn record_skip(&mut self, reason: String) {
+        self.images_skipped += 1;
+        self.image_warnings.push(reason);
+    }
+
+    fn embed_image_drawing(
+        &mut self,
+        alt_trimmed: &str,
+        url_trimmed: &str,
+        links: Option<&mut LinkCollector<'_>>,
+    ) -> Result<Option<String>, ReviewError> {
+        let Some(lc) = links else {
+            self.record_skip(format!(
+                "skipped image '{url_trimmed}': missing word/_rels/document.xml.rels"
+            ));
+            return Ok(None);
+        };
+
+        let cached = if let Some(entry) = self.cached_by_url.get(url_trimmed) {
+            entry.clone()
+        } else {
+            let resolved = match (self.resolver)(url_trimmed)? {
+                MarkdownImageResolution::Resolved(img) => img,
+                MarkdownImageResolution::Skipped { reason } => {
+                    self.record_skip(reason);
+                    return Ok(None);
+                }
+            };
+
+            let byte_len = resolved.bytes.len();
+            if byte_len > self.limits.max_image_bytes {
+                self.record_skip(format!(
+                    "skipped image '{url_trimmed}': size {byte_len} bytes exceeds per-image cap of {} bytes",
+                    self.limits.max_image_bytes
+                ));
+                return Ok(None);
+            }
+            if self.total_media_bytes.saturating_add(byte_len) > self.limits.max_total_media_bytes {
+                self.record_skip(format!(
+                    "skipped image '{url_trimmed}': adding {byte_len} bytes exceeds total media cap of {} bytes",
+                    self.limits.max_total_media_bytes
+                ));
+                return Ok(None);
+            }
+
+            let info = match read_image_info(&resolved.bytes) {
+                Ok(info) => info,
+                Err(err) => {
+                    self.record_skip(format!("skipped image '{url_trimmed}': {err}"));
+                    return Ok(None);
+                }
+            };
+
+            if let Some(ct) = self.cur_ct.take() {
+                let (updated_ct, _) = if info.format == ImageFormat::Svg {
+                    ensure_svg_content_type(&ct)?
+                } else {
+                    ensure_image_content_type(&ct, info.format.ext(), info.format.content_type())?
+                };
+                *self.cur_ct = Some(updated_ct);
+            }
+
+            let (media_path, rel_target) =
+                next_media_paths(&self.existing_entries, info.format.ext());
+            self.existing_entries.push(media_path.clone());
+
+            lc.next_rid += 1;
+            let rid = format!("rId{}", lc.next_rid);
+            lc.new_rels.push(format!(
+                r#"<Relationship Id="{}" Type="{IMAGE_REL_TYPE}" Target="{}"/>"#,
+                escape_xml_attr(&rid),
+                escape_xml_attr(&rel_target),
+            ));
+
+            self.total_media_bytes = self.total_media_bytes.saturating_add(byte_len);
+            self.new_media.push((media_path, resolved.bytes));
+
+            let entry = CachedEmbeddedImage {
+                rid,
+                info,
+                default_name: resolved.name,
+            };
+            self.cached_by_url
+                .insert(url_trimmed.to_string(), entry.clone());
+            entry
+        };
+
+        let (cx_emu, cy_emu) =
+            compute_target_emu_with_max_width(&cached.info, None, None, self.max_width_emu);
+        let doc_pr_id = self.next_doc_pr_id.max(1);
+        // `build_drawing_with_blip_xml` uses `doc_pr_id` for `<wp:docPr>` and `doc_pr_id + 1` for `<pic:cNvPr>`.
+        self.next_doc_pr_id = doc_pr_id.saturating_add(2);
+
+        let requested_name = if !alt_trimmed.is_empty() {
+            alt_trimmed
+        } else if let Some(ref name) = cached.default_name {
+            name.as_str()
+        } else {
+            url_filename_stem(url_trimmed).unwrap_or("Figure")
+        };
+        let fig_name = self.alloc_unique_name(requested_name);
+        let descr = (!alt_trimmed.is_empty()).then_some(alt_trimmed);
+
+        let drawing_xml = if cached.info.format == ImageFormat::Svg {
+            build_svg_drawing_xml_with_wrap(
+                None,
+                &cached.rid,
+                cx_emu,
+                cy_emu,
+                doc_pr_id,
+                &fig_name,
+                descr,
+                FigureWrapMode::Inline,
+                FigureHAlign::Center,
+            )
+        } else {
+            build_drawing_xml(
+                &cached.rid,
+                cx_emu,
+                cy_emu,
+                doc_pr_id,
+                &fig_name,
+                descr,
+                FigureWrapMode::Inline,
+                FigureHAlign::Center,
+            )
+        };
+        self.images_embedded += 1;
+        Ok(Some(drawing_xml))
+    }
+}
+
 fn inject_strike_into_rpr(rpr: &str) -> String {
     if rpr.contains("<w:strike") {
         return rpr.to_string();
@@ -3006,6 +3290,7 @@ fn compile_md_inline_to_ooxml(
     mut track: Option<&mut TrackChangeBuilder>,
     mut links: Option<&mut LinkCollector<'_>>,
     mut footnotes: Option<&mut FootnoteCollector<'_>>,
+    mut images: Option<&mut ImageEmbedContext<'_>>,
 ) -> Result<String, ReviewError> {
     let pieces = parse_md_inline(text);
     let mut out = String::new();
@@ -3183,17 +3468,23 @@ fn compile_md_inline_to_ooxml(
                     }
                 }
 
-                let placeholder = match (alt_trimmed.is_empty(), url_trimmed.is_empty()) {
-                    (false, false) => format!("[Image: {alt_trimmed} ({url_trimmed})]"),
-                    (false, true) => format!("[Image: {alt_trimmed}]"),
-                    (true, false) => format!("[Image: {url_trimmed}]"),
-                    (true, true) => "[Image]".to_string(),
-                };
-                let run_xml = RunBuilder::from_style(&placeholder, base_style)
-                    .italic(true)
-                    .color("595959")
-                    .build_xml();
-                buf.push_str(&run_xml);
+                if !is_http_url(url_trimmed)
+                    && let Some(ref mut img_ctx) = images
+                    && let Some(drawing_xml) = img_ctx.embed_image_drawing(
+                        alt_trimmed,
+                        url_trimmed,
+                        links.as_deref_mut(),
+                    )?
+                {
+                    buf.push_str(&format!("<w:r>{drawing_xml}</w:r>"));
+                    continue;
+                }
+
+                buf.push_str(&format_image_placeholder_run(
+                    alt_trimmed,
+                    url_trimmed,
+                    base_style,
+                ));
             }
         }
     }
@@ -3280,7 +3571,7 @@ fn build_footnotes_xml_from_notes(
     }
     let mut fragments = String::new();
     for (id, body) in notes {
-        let runs = compile_md_inline_to_ooxml(body, base_run_style, None, None, None)?;
+        let runs = compile_md_inline_to_ooxml(body, base_run_style, None, None, None, None)?;
         fragments.push_str(&format!(
             r#"<w:footnote w:id="{id}"><w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>{runs}</w:p></w:footnote>"#
         ));
@@ -3538,6 +3829,7 @@ struct CompiledBlocksOutput {
     updated_footnotes: Option<String>,
     updated_ct: Option<String>,
     updated_rels: Option<String>,
+    new_media: Vec<(String, Vec<u8>)>,
     report: AppendMarkdownExtReport,
 }
 
@@ -3553,6 +3845,8 @@ fn compile_markdown_blocks(
     base_ppr: &str,
     max_doc_fn_id: u64,
     max_rev_id: u64,
+    max_width_emu: u64,
+    image_resolver: Option<MarkdownImageResolverInput<'_>>,
     opts: &AppendMarkdownExtOptions,
 ) -> Result<CompiledBlocksOutput, ReviewError> {
     let (frontmatter, footnote_defs, blocks) = parse_md_document(markdown);
@@ -3563,6 +3857,7 @@ fn compile_markdown_blocks(
             updated_footnotes: None,
             updated_ct: None,
             updated_rels: None,
+            new_media: Vec::new(),
             report: AppendMarkdownExtReport {
                 base: AppendMarkdownReport {
                     paragraphs_inserted: 0,
@@ -3576,6 +3871,9 @@ fn compile_markdown_blocks(
                 footnotes_inserted: 0,
                 callouts_inserted: 0,
                 task_items_inserted: 0,
+                images_embedded: 0,
+                images_skipped: 0,
+                image_warnings: Vec::new(),
                 frontmatter,
             },
         });
@@ -3678,298 +3976,430 @@ fn compile_markdown_blocks(
         .map(|sid| format!(r#"<w:pStyle w:val="{}"/>"#, escape_xml_attr(&sid)))
         .unwrap_or_default();
 
-    for blk in blocks {
-        match blk {
-            MdBlock::Heading { level, text } => {
-                headings_inserted += 1;
-                paragraphs_inserted += 1;
-                let style_id = resolve_heading_style_id(styles_xml, level);
-                let outline_val = level.saturating_sub(1);
-                let mut ppr = format!(
-                    r#"<w:pPr><w:pStyle w:val="{}"/><w:keepNext/><w:outlineLvl w:val="{outline_val}"/></w:pPr>"#,
-                    escape_xml_attr(&style_id)
-                );
-                if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    ppr =
-                        inject_ppr_revision_marker(&ppr, "ins", pid, &opts.base.author, &date_iso);
-                }
-                let runs = compile_md_inline_to_ooxml(
-                    &text,
-                    base_run_style,
-                    tb.as_mut(),
-                    link_collector.as_mut(),
-                    use_footnotes.then_some(&mut footnote_collector),
-                )?;
-                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
-            }
-            MdBlock::DisplayMath { latex } => {
-                math_blocks_inserted += 1;
-                paragraphs_inserted += 1;
-                let omml = compile_validated_omml(&latex, true)?;
-                let ppr = if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    inject_ppr_revision_marker("<w:pPr/>", "ins", pid, &opts.base.author, &date_iso)
-                } else {
-                    String::new()
-                };
-                xml_out.push_str(&format!("<w:p>{ppr}{omml}</w:p>"));
-            }
-            MdBlock::CodeBlock { lines } => {
-                let mut code_style = base_run_style.clone();
-                code_style.font = "Courier New".to_string();
-                code_style.east_asia_font = None;
-                let base_code_ppr = if let Some(ref sid) = code_style_id {
-                    format!(
-                        r#"<w:pPr><w:pStyle w:val="{}"/></w:pPr>"#,
-                        escape_xml_attr(sid)
-                    )
-                } else {
-                    r#"<w:pPr><w:shd w:val="clear" w:color="auto" w:fill="F4F4F4"/></w:pPr>"#
-                        .to_string()
-                };
-                let iter_lines: Vec<String> = if lines.is_empty() {
-                    vec![String::new()]
-                } else {
-                    lines
-                };
-                for line in iter_lines {
+    let (new_media, images_embedded, images_skipped, image_warnings) = {
+        let mut image_ctx = image_resolver.map(|input| ImageEmbedContext {
+            resolver: input.resolver,
+            limits: input.limits,
+            total_media_bytes: 0,
+            existing_entries: input.existing_entries,
+            used_names: input.used_names,
+            next_doc_pr_id: input.next_doc_pr_id,
+            max_width_emu,
+            cur_ct: &mut cur_ct,
+            new_media: Vec::new(),
+            cached_by_url: HashMap::new(),
+            images_embedded: 0,
+            images_skipped: 0,
+            image_warnings: Vec::new(),
+        });
+
+        for blk in blocks {
+            match blk {
+                MdBlock::Heading { level, text } => {
+                    headings_inserted += 1;
                     paragraphs_inserted += 1;
+                    let style_id = resolve_heading_style_id(styles_xml, level);
+                    let outline_val = level.saturating_sub(1);
+                    let mut ppr = format!(
+                        r#"<w:pPr><w:pStyle w:val="{}"/><w:keepNext/><w:outlineLvl w:val="{outline_val}"/></w:pPr>"#,
+                        escape_xml_attr(&style_id)
+                    );
+                    if let Some(ref mut t) = tb {
+                        let pid = t.alloc_id();
+                        ppr = inject_ppr_revision_marker(
+                            &ppr,
+                            "ins",
+                            pid,
+                            &opts.base.author,
+                            &date_iso,
+                        );
+                    }
+                    let runs = compile_md_inline_to_ooxml(
+                        &text,
+                        base_run_style,
+                        tb.as_mut(),
+                        link_collector.as_mut(),
+                        use_footnotes.then_some(&mut footnote_collector),
+                        image_ctx.as_mut(),
+                    )?;
+                    xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                }
+                MdBlock::DisplayMath { latex } => {
+                    math_blocks_inserted += 1;
+                    paragraphs_inserted += 1;
+                    let omml = compile_validated_omml(&latex, true)?;
                     let ppr = if let Some(ref mut t) = tb {
                         let pid = t.alloc_id();
                         inject_ppr_revision_marker(
-                            &base_code_ppr,
+                            "<w:pPr/>",
                             "ins",
                             pid,
                             &opts.base.author,
                             &date_iso,
                         )
                     } else {
-                        base_code_ppr.clone()
-                    };
-                    let runs = if line.is_empty() {
                         String::new()
-                    } else {
-                        let run_xml = RunBuilder::from_style(&line, &code_style).build_xml();
-                        match tb.as_mut() {
-                            Some(t) => t.wrap_insertion(&run_xml)?,
-                            None => run_xml,
-                        }
                     };
-                    xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                    xml_out.push_str(&format!("<w:p>{ppr}{omml}</w:p>"));
                 }
-            }
-            MdBlock::ListItem {
-                ordered,
-                level,
-                text,
-            } => {
-                lists_inserted += 1;
-                paragraphs_inserted += 1;
-                let nid = if ordered {
-                    ordered_num_id.unwrap_or(1)
-                } else {
-                    bullet_num_id.unwrap_or(1)
-                };
-                let mut ppr = format!(
-                    r#"<w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{nid}"/></w:numPr></w:pPr>"#
-                );
-                if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    ppr =
-                        inject_ppr_revision_marker(&ppr, "ins", pid, &opts.base.author, &date_iso);
-                }
-                let runs = compile_md_inline_to_ooxml(
-                    &text,
-                    base_run_style,
-                    tb.as_mut(),
-                    link_collector.as_mut(),
-                    use_footnotes.then_some(&mut footnote_collector),
-                )?;
-                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
-            }
-            MdBlock::TaskItem {
-                checked,
-                level,
-                text,
-            } => {
-                lists_inserted += 1;
-                task_items_inserted += 1;
-                paragraphs_inserted += 1;
-                let indent_twips = 360usize * ((level as usize) + 1);
-                let mut ppr = format!(r#"<w:pPr><w:ind w:left="{indent_twips}"/></w:pPr>"#);
-                if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    ppr =
-                        inject_ppr_revision_marker(&ppr, "ins", pid, &opts.base.author, &date_iso);
-                }
-                let glyph = if checked { "☑" } else { "☐" };
-                let full_text = if text.is_empty() {
-                    glyph.to_string()
-                } else {
-                    format!("{glyph} {text}")
-                };
-                let runs = compile_md_inline_to_ooxml(
-                    &full_text,
-                    base_run_style,
-                    tb.as_mut(),
-                    link_collector.as_mut(),
-                    use_footnotes.then_some(&mut footnote_collector),
-                )?;
-                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
-            }
-            MdBlock::Table { alignments, rows } => {
-                tables_inserted += 1;
-                let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-                let col_w = (9000usize / col_count).max(1200);
-                let grid_cols: String = (0..col_count)
-                    .map(|_| format!(r#"<w:gridCol w:w="{col_w}"/>"#))
-                    .collect();
-                let mut rows_xml = String::new();
-                for (r_idx, r) in rows.iter().enumerate() {
-                    let tr_pr = if r_idx == 0 {
-                        "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>"
+                MdBlock::CodeBlock { lines } => {
+                    let mut code_style = base_run_style.clone();
+                    code_style.font = "Courier New".to_string();
+                    code_style.east_asia_font = None;
+                    let base_code_ppr = if let Some(ref sid) = code_style_id {
+                        format!(
+                            r#"<w:pPr><w:pStyle w:val="{}"/></w:pPr>"#,
+                            escape_xml_attr(sid)
+                        )
                     } else {
-                        "<w:trPr><w:cantSplit/></w:trPr>"
+                        r#"<w:pPr><w:shd w:val="clear" w:color="auto" w:fill="F4F4F4"/></w:pPr>"#
+                            .to_string()
                     };
-                    let mut cells_xml = String::new();
-                    for c_idx in 0..col_count {
-                        let cell_txt = r.get(c_idx).map(String::as_str).unwrap_or("");
-                        let runs = compile_md_inline_to_ooxml(
-                            cell_txt,
-                            base_run_style,
-                            tb.as_mut(),
-                            link_collector.as_mut(),
-                            use_footnotes.then_some(&mut footnote_collector),
-                        )?;
-                        let align = alignments
-                            .get(c_idx)
-                            .copied()
-                            .unwrap_or(TableColAlign::Default);
-                        let jc_xml = match align {
-                            TableColAlign::Left => r#"<w:pPr><w:jc w:val="left"/></w:pPr>"#,
-                            TableColAlign::Center => r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#,
-                            TableColAlign::Right => r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#,
-                            TableColAlign::Default => "",
-                        };
+                    let iter_lines: Vec<String> = if lines.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        lines
+                    };
+                    for line in iter_lines {
+                        paragraphs_inserted += 1;
                         let ppr = if let Some(ref mut t) = tb {
                             let pid = t.alloc_id();
-                            let base_cell_ppr = if jc_xml.is_empty() {
-                                "<w:pPr/>"
-                            } else {
-                                jc_xml
-                            };
                             inject_ppr_revision_marker(
-                                base_cell_ppr,
+                                &base_code_ppr,
                                 "ins",
                                 pid,
                                 &opts.base.author,
                                 &date_iso,
                             )
                         } else {
-                            jc_xml.to_string()
+                            base_code_ppr.clone()
                         };
-                        cells_xml.push_str(&format!(
-                            r#"<w:tc><w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/></w:tcPr><w:p>{ppr}{runs}</w:p></w:tc>"#
-                        ));
+                        let runs = if line.is_empty() {
+                            String::new()
+                        } else {
+                            let run_xml = RunBuilder::from_style(&line, &code_style).build_xml();
+                            match tb.as_mut() {
+                                Some(t) => t.wrap_insertion(&run_xml)?,
+                                None => run_xml,
+                            }
+                        };
+                        xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
                     }
-                    rows_xml.push_str(&format!("<w:tr>{tr_pr}{cells_xml}</w:tr>"));
                 }
-                xml_out.push_str(&format!(
-                    r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders></w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{rows_xml}</w:tbl>"#
-                ));
-            }
-            MdBlock::Blockquote { depth, text } => {
-                paragraphs_inserted += 1;
-                let indent_twips = 720usize * (depth.max(1) as usize);
-                let mut ppr = format!(
-                    r#"<w:pPr>{quote_style_attr}<w:pBdr><w:left w:val="single" w:sz="18" w:space="12" w:color="888888"/></w:pBdr><w:ind w:left="{indent_twips}"/></w:pPr>"#
-                );
-                if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    ppr =
-                        inject_ppr_revision_marker(&ppr, "ins", pid, &opts.base.author, &date_iso);
-                }
-                let runs = compile_md_inline_to_ooxml(
-                    &text,
-                    base_run_style,
-                    tb.as_mut(),
-                    link_collector.as_mut(),
-                    use_footnotes.then_some(&mut footnote_collector),
-                )?;
-                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
-            }
-            MdBlock::Callout { kind, text } => {
-                callouts_inserted += 1;
-                paragraphs_inserted += 1;
-                let (border_color, fill_color, tag_label) = kind.style_tokens();
-                let mut ppr = format!(
-                    r#"<w:pPr>{quote_style_attr}<w:pBdr><w:left w:val="single" w:sz="24" w:space="12" w:color="{border_color}"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="{fill_color}"/><w:spacing w:before="100" w:after="100"/><w:ind w:left="720"/></w:pPr>"#
-                );
-                if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    ppr =
-                        inject_ppr_revision_marker(&ppr, "ins", pid, &opts.base.author, &date_iso);
-                }
-                let header_run = RunBuilder::from_style(tag_label, base_run_style)
-                    .bold(true)
-                    .color(border_color)
-                    .build_xml();
-                let mut runs = match tb.as_mut() {
-                    Some(t) => t.wrap_insertion(&header_run)?,
-                    None => header_run,
-                };
-                if !text.trim().is_empty() {
-                    let br_run = "<w:r><w:br/></w:r>";
-                    match tb.as_mut() {
-                        Some(t) => runs.push_str(&t.wrap_insertion(br_run)?),
-                        None => runs.push_str(br_run),
+                MdBlock::ListItem {
+                    ordered,
+                    level,
+                    text,
+                } => {
+                    lists_inserted += 1;
+                    paragraphs_inserted += 1;
+                    let nid = if ordered {
+                        ordered_num_id.unwrap_or(1)
+                    } else {
+                        bullet_num_id.unwrap_or(1)
+                    };
+                    let mut ppr = format!(
+                        r#"<w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{nid}"/></w:numPr></w:pPr>"#
+                    );
+                    if let Some(ref mut t) = tb {
+                        let pid = t.alloc_id();
+                        ppr = inject_ppr_revision_marker(
+                            &ppr,
+                            "ins",
+                            pid,
+                            &opts.base.author,
+                            &date_iso,
+                        );
                     }
-                    let body_runs = compile_md_inline_to_ooxml(
+                    let runs = compile_md_inline_to_ooxml(
                         &text,
                         base_run_style,
                         tb.as_mut(),
                         link_collector.as_mut(),
                         use_footnotes.then_some(&mut footnote_collector),
+                        image_ctx.as_mut(),
                     )?;
-                    runs.push_str(&body_runs);
+                    xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
                 }
-                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
-            }
-            MdBlock::HorizontalRule => {
-                paragraphs_inserted += 1;
-                let mut ppr = r#"<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr></w:pPr>"#.to_string();
-                if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    ppr =
-                        inject_ppr_revision_marker(&ppr, "ins", pid, &opts.base.author, &date_iso);
-                }
-                xml_out.push_str(&format!("<w:p>{ppr}</w:p>"));
-            }
-            MdBlock::Paragraph { text } => {
-                paragraphs_inserted += 1;
-                let ppr = if let Some(ref mut t) = tb {
-                    let pid = t.alloc_id();
-                    let base = if base_ppr.is_empty() {
-                        "<w:pPr/>"
+                MdBlock::TaskItem {
+                    checked,
+                    level,
+                    text,
+                } => {
+                    lists_inserted += 1;
+                    task_items_inserted += 1;
+                    paragraphs_inserted += 1;
+                    let indent_twips = 360usize * ((level as usize) + 1);
+                    let mut ppr = format!(r#"<w:pPr><w:ind w:left="{indent_twips}"/></w:pPr>"#);
+                    if let Some(ref mut t) = tb {
+                        let pid = t.alloc_id();
+                        ppr = inject_ppr_revision_marker(
+                            &ppr,
+                            "ins",
+                            pid,
+                            &opts.base.author,
+                            &date_iso,
+                        );
+                    }
+                    let glyph = if checked { "☑" } else { "☐" };
+                    let full_text = if text.is_empty() {
+                        glyph.to_string()
                     } else {
-                        base_ppr
+                        format!("{glyph} {text}")
                     };
-                    inject_ppr_revision_marker(base, "ins", pid, &opts.base.author, &date_iso)
-                } else {
-                    base_ppr.to_string()
-                };
-                let runs = compile_md_inline_to_ooxml(
-                    &text,
-                    base_run_style,
-                    tb.as_mut(),
-                    link_collector.as_mut(),
-                    use_footnotes.then_some(&mut footnote_collector),
-                )?;
-                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                    let runs = compile_md_inline_to_ooxml(
+                        &full_text,
+                        base_run_style,
+                        tb.as_mut(),
+                        link_collector.as_mut(),
+                        use_footnotes.then_some(&mut footnote_collector),
+                        image_ctx.as_mut(),
+                    )?;
+                    xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                }
+                MdBlock::Table { alignments, rows } => {
+                    tables_inserted += 1;
+                    let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                    let col_w = (9000usize / col_count).max(1200);
+                    let grid_cols: String = (0..col_count)
+                        .map(|_| format!(r#"<w:gridCol w:w="{col_w}"/>"#))
+                        .collect();
+                    let mut rows_xml = String::new();
+                    for (r_idx, r) in rows.iter().enumerate() {
+                        let tr_pr = if r_idx == 0 {
+                            "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>"
+                        } else {
+                            "<w:trPr><w:cantSplit/></w:trPr>"
+                        };
+                        let mut cells_xml = String::new();
+                        for c_idx in 0..col_count {
+                            let cell_txt = r.get(c_idx).map(String::as_str).unwrap_or("");
+                            let runs = compile_md_inline_to_ooxml(
+                                cell_txt,
+                                base_run_style,
+                                tb.as_mut(),
+                                link_collector.as_mut(),
+                                use_footnotes.then_some(&mut footnote_collector),
+                                image_ctx.as_mut(),
+                            )?;
+                            let align = alignments
+                                .get(c_idx)
+                                .copied()
+                                .unwrap_or(TableColAlign::Default);
+                            let jc_xml = match align {
+                                TableColAlign::Left => r#"<w:pPr><w:jc w:val="left"/></w:pPr>"#,
+                                TableColAlign::Center => r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#,
+                                TableColAlign::Right => r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#,
+                                TableColAlign::Default => "",
+                            };
+                            let ppr = if let Some(ref mut t) = tb {
+                                let pid = t.alloc_id();
+                                let base_cell_ppr = if jc_xml.is_empty() {
+                                    "<w:pPr/>"
+                                } else {
+                                    jc_xml
+                                };
+                                inject_ppr_revision_marker(
+                                    base_cell_ppr,
+                                    "ins",
+                                    pid,
+                                    &opts.base.author,
+                                    &date_iso,
+                                )
+                            } else {
+                                jc_xml.to_string()
+                            };
+                            cells_xml.push_str(&format!(
+                                r#"<w:tc><w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/></w:tcPr><w:p>{ppr}{runs}</w:p></w:tc>"#
+                            ));
+                        }
+                        rows_xml.push_str(&format!("<w:tr>{tr_pr}{cells_xml}</w:tr>"));
+                    }
+                    xml_out.push_str(&format!(
+                        r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders></w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{rows_xml}</w:tbl>"#
+                    ));
+                }
+                MdBlock::Blockquote { depth, text } => {
+                    paragraphs_inserted += 1;
+                    let indent_twips = 720usize * (depth.max(1) as usize);
+                    let mut ppr = format!(
+                        r#"<w:pPr>{quote_style_attr}<w:pBdr><w:left w:val="single" w:sz="18" w:space="12" w:color="888888"/></w:pBdr><w:ind w:left="{indent_twips}"/></w:pPr>"#
+                    );
+                    if let Some(ref mut t) = tb {
+                        let pid = t.alloc_id();
+                        ppr = inject_ppr_revision_marker(
+                            &ppr,
+                            "ins",
+                            pid,
+                            &opts.base.author,
+                            &date_iso,
+                        );
+                    }
+                    let runs = compile_md_inline_to_ooxml(
+                        &text,
+                        base_run_style,
+                        tb.as_mut(),
+                        link_collector.as_mut(),
+                        use_footnotes.then_some(&mut footnote_collector),
+                        image_ctx.as_mut(),
+                    )?;
+                    xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                }
+                MdBlock::Callout { kind, text } => {
+                    callouts_inserted += 1;
+                    paragraphs_inserted += 1;
+                    let (border_color, fill_color, tag_label) = kind.style_tokens();
+                    let mut ppr = format!(
+                        r#"<w:pPr>{quote_style_attr}<w:pBdr><w:left w:val="single" w:sz="24" w:space="12" w:color="{border_color}"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="{fill_color}"/><w:spacing w:before="100" w:after="100"/><w:ind w:left="720"/></w:pPr>"#
+                    );
+                    if let Some(ref mut t) = tb {
+                        let pid = t.alloc_id();
+                        ppr = inject_ppr_revision_marker(
+                            &ppr,
+                            "ins",
+                            pid,
+                            &opts.base.author,
+                            &date_iso,
+                        );
+                    }
+                    let header_run = RunBuilder::from_style(tag_label, base_run_style)
+                        .bold(true)
+                        .color(border_color)
+                        .build_xml();
+                    let mut runs = match tb.as_mut() {
+                        Some(t) => t.wrap_insertion(&header_run)?,
+                        None => header_run,
+                    };
+                    if !text.trim().is_empty() {
+                        let br_run = "<w:r><w:br/></w:r>";
+                        match tb.as_mut() {
+                            Some(t) => runs.push_str(&t.wrap_insertion(br_run)?),
+                            None => runs.push_str(br_run),
+                        }
+                        let body_runs = compile_md_inline_to_ooxml(
+                            &text,
+                            base_run_style,
+                            tb.as_mut(),
+                            link_collector.as_mut(),
+                            use_footnotes.then_some(&mut footnote_collector),
+                            image_ctx.as_mut(),
+                        )?;
+                        runs.push_str(&body_runs);
+                    }
+                    xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                }
+                MdBlock::HorizontalRule => {
+                    paragraphs_inserted += 1;
+                    let mut ppr = r#"<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr></w:pPr>"#.to_string();
+                    if let Some(ref mut t) = tb {
+                        let pid = t.alloc_id();
+                        ppr = inject_ppr_revision_marker(
+                            &ppr,
+                            "ins",
+                            pid,
+                            &opts.base.author,
+                            &date_iso,
+                        );
+                    }
+                    xml_out.push_str(&format!("<w:p>{ppr}</w:p>"));
+                }
+                MdBlock::Paragraph { text } => {
+                    paragraphs_inserted += 1;
+                    if let Some(ref mut img_ctx) = image_ctx {
+                        let pieces = parse_md_inline(&text);
+                        if let Some((alt, url)) = standalone_local_image(&pieces) {
+                            let alt_trimmed = alt.trim();
+                            let url_trimmed = url.trim();
+                            if let Some(drawing_xml) = img_ctx.embed_image_drawing(
+                                alt_trimmed,
+                                url_trimmed,
+                                link_collector.as_mut(),
+                            )? {
+                                let base_fig_ppr = r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#;
+                                let ppr = if let Some(ref mut t) = tb {
+                                    let pid = t.alloc_id();
+                                    inject_ppr_revision_marker(
+                                        base_fig_ppr,
+                                        "ins",
+                                        pid,
+                                        &opts.base.author,
+                                        &date_iso,
+                                    )
+                                } else {
+                                    base_fig_ppr.to_string()
+                                };
+                                let run_xml = format!("<w:r>{drawing_xml}</w:r>");
+                                let runs = match tb.as_mut() {
+                                    Some(t) => t.wrap_insertion(&run_xml)?,
+                                    None => run_xml,
+                                };
+                                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                                continue;
+                            }
+                            let ppr = if let Some(ref mut t) = tb {
+                                let pid = t.alloc_id();
+                                let base = if base_ppr.is_empty() {
+                                    "<w:pPr/>"
+                                } else {
+                                    base_ppr
+                                };
+                                inject_ppr_revision_marker(
+                                    base,
+                                    "ins",
+                                    pid,
+                                    &opts.base.author,
+                                    &date_iso,
+                                )
+                            } else {
+                                base_ppr.to_string()
+                            };
+                            let run_xml = format_image_placeholder_run(
+                                alt_trimmed,
+                                url_trimmed,
+                                base_run_style,
+                            );
+                            let runs = match tb.as_mut() {
+                                Some(t) => t.wrap_insertion(&run_xml)?,
+                                None => run_xml,
+                            };
+                            xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                            continue;
+                        }
+                    }
+                    let ppr = if let Some(ref mut t) = tb {
+                        let pid = t.alloc_id();
+                        let base = if base_ppr.is_empty() {
+                            "<w:pPr/>"
+                        } else {
+                            base_ppr
+                        };
+                        inject_ppr_revision_marker(base, "ins", pid, &opts.base.author, &date_iso)
+                    } else {
+                        base_ppr.to_string()
+                    };
+                    let runs = compile_md_inline_to_ooxml(
+                        &text,
+                        base_run_style,
+                        tb.as_mut(),
+                        link_collector.as_mut(),
+                        use_footnotes.then_some(&mut footnote_collector),
+                        image_ctx.as_mut(),
+                    )?;
+                    xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+                }
             }
         }
-    }
+
+        match image_ctx {
+            Some(ctx) => (
+                ctx.new_media,
+                ctx.images_embedded,
+                ctx.images_skipped,
+                ctx.image_warnings,
+            ),
+            None => (Vec::new(), 0, 0, Vec::new()),
+        }
+    };
 
     let footnotes_inserted = footnote_collector.ordered_notes.len();
     let updated_footnotes = build_footnotes_xml_from_notes(
@@ -4006,6 +4436,7 @@ fn compile_markdown_blocks(
         updated_footnotes,
         updated_ct: cur_ct,
         updated_rels: cur_rels,
+        new_media,
         report: AppendMarkdownExtReport {
             base: AppendMarkdownReport {
                 paragraphs_inserted,
@@ -4019,6 +4450,9 @@ fn compile_markdown_blocks(
             footnotes_inserted,
             callouts_inserted,
             task_items_inserted,
+            images_embedded,
+            images_skipped,
+            image_warnings,
             frontmatter,
         },
     })
@@ -4080,6 +4514,16 @@ fn tc_needs_trailing_para(doc_xml: &str, insert_offset: usize) -> bool {
     }
 }
 
+struct AppendMarkdownCoreOutput {
+    updated_doc: String,
+    updated_num: Option<String>,
+    updated_footnotes: Option<String>,
+    updated_ct: Option<String>,
+    updated_rels: Option<String>,
+    new_media: Vec<(String, Vec<u8>)>,
+    report: AppendMarkdownExtReport,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_markdown_core_ext(
     doc_xml: &str,
@@ -4089,52 +4533,51 @@ fn append_markdown_core_ext(
     ct_xml: Option<&str>,
     rels_xml: Option<&str>,
     markdown: &str,
+    image_resolver: Option<MarkdownImageResolverInput<'_>>,
     opts: &AppendMarkdownExtOptions,
-) -> Result<
-    (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        AppendMarkdownExtReport,
-    ),
-    ReviewError,
-> {
+) -> Result<AppendMarkdownCoreOutput, ReviewError> {
     let idx = DocumentIndex::parse(doc_xml)?;
-    let (insert_offset, after_in_table, base_run_style, base_ppr) = if let Some(ref sel_str) =
-        opts.base.after
-    {
-        let sel = parse_flex_para_selector(sel_str)?;
-        let p = resolve_paragraph(&idx, &sel)?;
-        if p.in_textbox {
-            return Err(ReviewError::Edit(format!(
-                "cannot append markdown after textbox paragraph p{}",
-                p.index
-            )));
-        }
-        let tpl = extract_para_style_template(p.span.slice(doc_xml));
-        let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
-        (p.span.end, p.in_table, tpl.run_style, base_ppr)
-    } else {
-        let slots = find_body_section_slots(doc_xml)?;
-        let pos = if let Some(trailing) = slots.last().filter(|s| s.is_body_trailing) {
-            trailing.span.start
+    let (insert_offset, target_para_idx, after_in_table, base_run_style, base_ppr) =
+        if let Some(ref sel_str) = opts.base.after {
+            let sel = parse_flex_para_selector(sel_str)?;
+            let p = resolve_paragraph(&idx, &sel)?;
+            if p.in_textbox {
+                return Err(ReviewError::Edit(format!(
+                    "cannot append markdown after textbox paragraph p{}",
+                    p.index
+                )));
+            }
+            let tpl = extract_para_style_template(p.span.slice(doc_xml));
+            let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
+            (
+                p.span.end,
+                Some(p.index),
+                p.in_table,
+                tpl.run_style,
+                base_ppr,
+            )
         } else {
-            let (_, body_close) = find_body_bounds(doc_xml).ok_or_else(|| {
-                ReviewError::Xml("missing <w:body>...</w:body> in word/document.xml".to_string())
-            })?;
-            body_close
+            let slots = find_body_section_slots(doc_xml)?;
+            let pos = if let Some(trailing) = slots.last().filter(|s| s.is_body_trailing) {
+                trailing.span.start
+            } else {
+                let (_, body_close) = find_body_bounds(doc_xml).ok_or_else(|| {
+                    ReviewError::Xml(
+                        "missing <w:body>...</w:body> in word/document.xml".to_string(),
+                    )
+                })?;
+                body_close
+            };
+            let tpl = idx
+                .paragraphs
+                .last()
+                .map(|p| extract_para_style_template(p.span.slice(doc_xml)))
+                .unwrap_or_default();
+            let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
+            (pos, None, false, tpl.run_style, base_ppr)
         };
-        let tpl = idx
-            .paragraphs
-            .last()
-            .map(|p| extract_para_style_template(p.span.slice(doc_xml)))
-            .unwrap_or_default();
-        let base_ppr = crate::edit::strip_inserted_para_layout_props(&tpl.p_pr_xml);
-        (pos, false, tpl.run_style, base_ppr)
-    };
 
+    let max_width_emu = section_textwidth_emu(doc_xml, target_para_idx);
     let max_doc_fn_id = max_footnote_id_in_xml(doc_xml, "w:footnoteReference");
     let compiled = compile_markdown_blocks(
         markdown,
@@ -4147,11 +4590,21 @@ fn append_markdown_core_ext(
         &base_ppr,
         max_doc_fn_id,
         idx.revision_stats.max_id,
+        max_width_emu,
+        image_resolver,
         opts,
     )?;
 
     if compiled.xml_out.is_empty() {
-        return Ok((doc_xml.to_string(), None, None, None, None, compiled.report));
+        return Ok(AppendMarkdownCoreOutput {
+            updated_doc: doc_xml.to_string(),
+            updated_num: None,
+            updated_footnotes: None,
+            updated_ct: None,
+            updated_rels: None,
+            new_media: Vec::new(),
+            report: compiled.report,
+        });
     }
 
     let mut xml_out = compiled.xml_out;
@@ -4211,24 +4664,55 @@ fn append_markdown_core_ext(
     let updated_doc = patches.apply(&target_doc)?;
     verify_well_formed_xml(&updated_doc)?;
 
-    Ok((
+    Ok(AppendMarkdownCoreOutput {
         updated_doc,
-        compiled.updated_num,
-        compiled.updated_footnotes,
-        compiled.updated_ct,
-        compiled.updated_rels,
-        compiled.report,
-    ))
+        updated_num: compiled.updated_num,
+        updated_footnotes: compiled.updated_footnotes,
+        updated_ct: compiled.updated_ct,
+        updated_rels: compiled.updated_rels,
+        new_media: compiled.new_media,
+        report: compiled.report,
+    })
 }
 
 /// Extended Markdown -> `.docx` package insertion: supports YAML frontmatter propagation
 /// to `docProps/core.xml`, footnotes (`word/footnotes.xml`), GFM task lists, callout blocks,
 /// table column alignments, Headings 1–6, fenced code blocks (`Code` style), and
 /// `no_trailing_empty_para` for clean `--from-md` scaffolding.
+///
+/// Performs zero disk I/O: local Markdown images are rendered as italic text placeholders.
+/// To embed local images via a caller-controlled resolver, use
+/// [`append_markdown_to_pkg_ext_with_image_resolver`].
 pub fn append_markdown_to_pkg_ext<B: MergePackageWrite>(
     pkg: &mut B,
     markdown: &str,
     opts: &AppendMarkdownExtOptions,
+) -> Result<AppendMarkdownExtReport, ReviewError> {
+    append_markdown_to_pkg_ext_impl(pkg, markdown, opts, None)
+}
+
+/// Like [`append_markdown_to_pkg_ext`], but accepts a caller-injected image resolver for local
+/// Markdown images (`![alt](path)`), enforcing `image_limits` and embedding valid PNG, JPEG,
+/// and SVG images as DrawingML figures while keeping `wordx-review` free of direct disk I/O.
+pub fn append_markdown_to_pkg_ext_with_image_resolver<B, F>(
+    pkg: &mut B,
+    markdown: &str,
+    opts: &AppendMarkdownExtOptions,
+    image_limits: MarkdownImageLimits,
+    mut resolver: F,
+) -> Result<AppendMarkdownExtReport, ReviewError>
+where
+    B: MergePackageWrite,
+    F: FnMut(&str) -> Result<MarkdownImageResolution, ReviewError>,
+{
+    append_markdown_to_pkg_ext_impl(pkg, markdown, opts, Some((&mut resolver, image_limits)))
+}
+
+fn append_markdown_to_pkg_ext_impl<B: MergePackageWrite>(
+    pkg: &mut B,
+    markdown: &str,
+    opts: &AppendMarkdownExtOptions,
+    image_resolver: Option<(MarkdownImageResolverFn<'_>, MarkdownImageLimits)>,
 ) -> Result<AppendMarkdownExtReport, ReviewError> {
     let doc_xml = pkg.read_part_string("word/document.xml")?;
     let styles_xml = if pkg.has_part("word/styles.xml") {
@@ -4257,33 +4741,70 @@ pub fn append_markdown_to_pkg_ext<B: MergePackageWrite>(
         None
     };
 
-    let (updated_doc, updated_num, updated_fn, updated_ct, updated_rels, rep) =
-        append_markdown_core_ext(
-            &doc_xml,
-            styles_xml.as_deref(),
-            numbering_xml.as_deref(),
-            footnotes_xml.as_deref(),
-            ct_xml.as_deref(),
-            rels_xml.as_deref(),
-            markdown,
-            opts,
-        )?;
+    let resolver_input = if let Some((resolver, limits)) = image_resolver {
+        let existing_entries = pkg.part_names();
+        let mut extra_xml_parts = Vec::new();
+        for part_name in &existing_entries {
+            let is_drawing_part = ((part_name.starts_with("word/header")
+                || part_name.starts_with("word/footer"))
+                && part_name.ends_with(".xml"))
+                || matches!(
+                    part_name.as_str(),
+                    "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+                );
+            if is_drawing_part && let Ok(xml) = pkg.read_part_string(part_name) {
+                extra_xml_parts.push(xml);
+            }
+        }
+        let mut part_refs = Vec::with_capacity(1 + extra_xml_parts.len());
+        part_refs.push(doc_xml.as_str());
+        for xml in &extra_xml_parts {
+            part_refs.push(xml.as_str());
+        }
+        let next_doc_pr_id = next_doc_pr_id_across_parts(&part_refs);
+        let used_names = collect_drawing_names(&part_refs);
+        Some(MarkdownImageResolverInput {
+            resolver,
+            limits,
+            existing_entries,
+            used_names,
+            next_doc_pr_id,
+        })
+    } else {
+        None
+    };
 
-    if updated_doc != doc_xml {
-        pkg.set_part_string("word/document.xml", &updated_doc);
+    let out = append_markdown_core_ext(
+        &doc_xml,
+        styles_xml.as_deref(),
+        numbering_xml.as_deref(),
+        footnotes_xml.as_deref(),
+        ct_xml.as_deref(),
+        rels_xml.as_deref(),
+        markdown,
+        resolver_input,
+        opts,
+    )?;
+
+    if out.updated_doc != doc_xml {
+        pkg.set_part_string("word/document.xml", &out.updated_doc);
     }
-    if let Some(nxml) = updated_num {
+    if let Some(nxml) = out.updated_num {
         pkg.set_part_string("word/numbering.xml", &nxml);
     }
-    if let Some(fxml) = updated_fn {
+    if let Some(fxml) = out.updated_footnotes {
         pkg.set_part_string("word/footnotes.xml", &fxml);
     }
-    if let Some(ct) = updated_ct {
+    if let Some(ct) = out.updated_ct {
         pkg.set_part_string("[Content_Types].xml", &ct);
     }
-    if let Some(rels) = updated_rels {
+    if let Some(rels) = out.updated_rels {
         pkg.set_part_string("word/_rels/document.xml.rels", &rels);
     }
+    for (media_path, bytes) in out.new_media {
+        pkg.set_part_bytes(&media_path, bytes);
+    }
+    let rep = out.report;
 
     if opts.apply_frontmatter_to_core
         && let Some(ref fm) = rep.frontmatter
@@ -4411,9 +4932,9 @@ mod tests {
             no_trailing_empty_para: false,
             apply_frontmatter_to_core: false,
         };
-        let (updated_doc, _, _, _, _, rep) =
-            append_markdown_core_ext(doc_xml, None, None, None, None, None, markdown, &ext)?;
-        Ok((updated_doc, rep.base))
+        let out =
+            append_markdown_core_ext(doc_xml, None, None, None, None, None, markdown, None, &ext)?;
+        Ok((out.updated_doc, out.report.base))
     }
 
     #[test]
@@ -4959,6 +5480,8 @@ mod tests {
             "",
             0,
             0,
+            5_943_600,
+            None,
             &AppendMarkdownExtOptions::default(),
         )
         .unwrap();
@@ -5380,6 +5903,242 @@ mod tests {
         assert!(u2.contains(r#"<dc:description xml:lang="a>b">NewDesc</dc:description>"#));
     }
 
+    fn synthetic_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut b = Vec::with_capacity(33);
+        b.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        b.extend_from_slice(&13u32.to_be_bytes());
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&width.to_be_bytes());
+        b.extend_from_slice(&height.to_be_bytes());
+        b.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    fn synthetic_jpeg_bytes(width: u16, height: u16) -> Vec<u8> {
+        let mut b = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        b.extend_from_slice(&height.to_be_bytes());
+        b.extend_from_slice(&width.to_be_bytes());
+        b.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    fn synthetic_svg_bytes(width: u32, height: u32) -> Vec<u8> {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><rect width="{width}" height="{height}"/></svg>"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn append_markdown_with_image_resolver_embeds_png_jpeg_svg_and_inline_tracked_images() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+        let mut pkg = MemPkg::new()
+            .with_str("[Content_Types].xml", ct)
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels);
+
+        let png = synthetic_png_bytes(1600, 800);
+        let jpg = synthetic_jpeg_bytes(400, 200);
+        let svg = synthetic_svg_bytes(300, 150);
+
+        let md = concat!(
+            "![Main Chart](assets/chart.png)\n\n",
+            "![Photo](assets/photo.jpg)\n\n",
+            "![Vector](assets/diagram.svg)\n\n",
+            "Inline icon ![Icon](assets/chart.png) and remote ![Remote](https://example.org/fig.png).\n",
+        );
+
+        let mut resolver_calls: Vec<String> = Vec::new();
+        let rep = append_markdown_to_pkg_ext_with_image_resolver(
+            &mut pkg,
+            md,
+            &AppendMarkdownExtOptions {
+                base: AppendMarkdownOptions {
+                    after: None,
+                    track_changes: true,
+                    author: "Reviewer".to_string(),
+                    date_iso: Some("2026-01-01T00:00:00Z".to_string()),
+                },
+                no_trailing_empty_para: false,
+                apply_frontmatter_to_core: false,
+            },
+            MarkdownImageLimits::default(),
+            |url| {
+                resolver_calls.push(url.to_string());
+                match url {
+                    "assets/chart.png" => {
+                        Ok(MarkdownImageResolution::Resolved(ResolvedMarkdownImage {
+                            bytes: png.clone(),
+                            name: Some("chart".to_string()),
+                        }))
+                    }
+                    "assets/photo.jpg" => {
+                        Ok(MarkdownImageResolution::Resolved(ResolvedMarkdownImage {
+                            bytes: jpg.clone(),
+                            name: Some("photo".to_string()),
+                        }))
+                    }
+                    "assets/diagram.svg" => {
+                        Ok(MarkdownImageResolution::Resolved(ResolvedMarkdownImage {
+                            bytes: svg.clone(),
+                            name: Some("diagram".to_string()),
+                        }))
+                    }
+                    other => Ok(MarkdownImageResolution::Skipped {
+                        reason: format!("missing '{other}'"),
+                    }),
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.images_embedded, 4);
+        assert_eq!(rep.images_skipped, 0);
+        assert!(rep.image_warnings.is_empty());
+        // Remote HTTP(S) image must never hit the local resolver, and duplicate local URL is cached.
+        assert_eq!(
+            resolver_calls,
+            vec!["assets/chart.png", "assets/photo.jpg", "assets/diagram.svg"]
+        );
+
+        let updated_doc = pkg.read_part_string("word/document.xml").unwrap();
+        let updated_ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        let updated_rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        verify_well_formed_xml(&updated_doc).unwrap();
+        verify_well_formed_xml(&updated_ct).unwrap();
+        verify_well_formed_xml(&updated_rels).unwrap();
+
+        // Media parts, content types, and relationships wired cleanly.
+        assert!(pkg.has_part("word/media/image1.png"));
+        assert!(pkg.has_part("word/media/image2.jpg"));
+        assert!(pkg.has_part("word/media/image3.svg"));
+        assert!(updated_ct.contains(r#"Extension="png""#));
+        assert!(updated_ct.contains(r#"Extension="jpg""#));
+        assert!(updated_ct.contains(r#"Extension="svg""#));
+        assert!(updated_rels.contains(r#"Target="media/image1.png""#));
+        assert!(updated_rels.contains(r#"Target="media/image2.jpg""#));
+        assert!(updated_rels.contains(r#"Target="media/image3.svg""#));
+        assert!(updated_rels.contains(r#"Target="https://example.org/fig.png""#));
+
+        // Standalone figures centered; tracked insertions wrap drawings in <w:ins>.
+        assert!(updated_doc.contains(r#"<w:jc w:val="center"/>"#));
+        assert!(updated_doc.contains("<w:ins "));
+        assert!(updated_doc.contains("<w:drawing "));
+        assert!(updated_doc.contains("asvg:svgBlip"));
+
+        // Unique <wp:docPr> IDs across all 4 drawings.
+        let dupes =
+            crate::sanitize::find_duplicate_docpr_ids(&[("word/document.xml", &updated_doc)])
+                .unwrap();
+        assert!(dupes.is_empty(), "duplicate docPr IDs found: {dupes:?}");
+
+        // Wide PNG (1600px at 96 DPI = 15,240,000 EMU) must be clamped to section text width (9360 * 635 = 5,943,600 EMU).
+        let figs = crate::figure::list_figures(&updated_doc, Some(&updated_rels)).unwrap();
+        assert_eq!(figs.len(), 4);
+        assert_eq!(figs[0].cx_emu, Some(5_943_600));
+        assert_eq!(figs[0].cy_emu, Some(2_971_800));
+    }
+
+    #[test]
+    fn append_markdown_with_image_resolver_handles_unsupported_formats_and_byte_caps() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Start</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+        let mut pkg = MemPkg::new()
+            .with_str("[Content_Types].xml", ct)
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels);
+
+        let ok_png = synthetic_png_bytes(100, 50);
+        let mut big_png = synthetic_png_bytes(100, 50);
+        big_png.resize(200, 0);
+        let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 ".to_vec();
+
+        let md = concat!(
+            "![First OK](ok1.png)\n\n",
+            "![Unsupported WebP](anim.webp)\n\n",
+            "![Too Large](huge.png)\n\n",
+            "![Exceeds Total](ok2.png)\n\n",
+            "![Missing](missing.png)\n",
+        );
+
+        let rep = append_markdown_to_pkg_ext_with_image_resolver(
+            &mut pkg,
+            md,
+            &AppendMarkdownExtOptions::default(),
+            MarkdownImageLimits {
+                max_image_bytes: 120,
+                max_total_media_bytes: 50,
+            },
+            |url| match url {
+                "ok1.png" | "ok2.png" => {
+                    Ok(MarkdownImageResolution::Resolved(ResolvedMarkdownImage {
+                        bytes: ok_png.clone(),
+                        name: None,
+                    }))
+                }
+                "anim.webp" => Ok(MarkdownImageResolution::Resolved(ResolvedMarkdownImage {
+                    bytes: webp_bytes.clone(),
+                    name: None,
+                })),
+                "huge.png" => Ok(MarkdownImageResolution::Resolved(ResolvedMarkdownImage {
+                    bytes: big_png.clone(),
+                    name: None,
+                })),
+                other => Ok(MarkdownImageResolution::Skipped {
+                    reason: format!("image '{other}': file not found"),
+                }),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.images_embedded, 1);
+        assert_eq!(rep.images_skipped, 4);
+        assert_eq!(rep.image_warnings.len(), 4);
+        assert!(
+            rep.image_warnings
+                .iter()
+                .any(|w| w.contains("unsupported image format 'WebP'")),
+            "{:?}",
+            rep.image_warnings
+        );
+        assert!(
+            rep.image_warnings
+                .iter()
+                .any(|w| w.contains("per-image cap")),
+            "{:?}",
+            rep.image_warnings
+        );
+        assert!(
+            rep.image_warnings
+                .iter()
+                .any(|w| w.contains("total media cap")),
+            "{:?}",
+            rep.image_warnings
+        );
+        assert!(
+            rep.image_warnings
+                .iter()
+                .any(|w| w.contains("file not found")),
+            "{:?}",
+            rep.image_warnings
+        );
+
+        let updated_doc = pkg.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&updated_doc).unwrap();
+        assert!(updated_doc.contains("[Image: Unsupported WebP (anim.webp)]"));
+        assert!(updated_doc.contains("[Image: Too Large (huge.png)]"));
+        assert!(updated_doc.contains("[Image: Exceeds Total (ok2.png)]"));
+        assert!(updated_doc.contains("[Image: Missing (missing.png)]"));
+    }
+
     #[test]
     fn frontmatter_core_registration_expands_self_closing_roots_and_validates_image_urls() {
         let doc = concat!(
@@ -5459,5 +6218,40 @@ mod tests {
             matches!(err_no_rels, ReviewError::Edit(_)),
             "expected ReviewError::Edit, got {err_no_rels:?}"
         );
+    }
+
+    #[test]
+    fn external_http_images_are_not_counted_as_skipped_when_rels_missing() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        // Package intentionally omits `word/_rels/document.xml.rels` so `links` is `None`.
+        let mut pkg = MemPkg::new().with_str("word/document.xml", doc).with_str(
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#,
+        );
+        let md = "See ![Remote](https://example.com/chart.png) and ![Plain](http://example.com/pic.jpg).\n";
+        let report = append_markdown_to_pkg_ext_with_image_resolver(
+            &mut pkg,
+            md,
+            &AppendMarkdownExtOptions::default(),
+            MarkdownImageLimits::default(),
+            |url| panic!("local image resolver must not be invoked for HTTP URL: {url}"),
+        )
+        .unwrap();
+        assert_eq!(report.images_embedded, 0);
+        assert_eq!(report.images_skipped, 0);
+        assert!(
+            report.image_warnings.is_empty(),
+            "{:?}",
+            report.image_warnings
+        );
+
+        let updated = pkg.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+        assert!(updated.contains("[Image: Remote (https://example.com/chart.png)]"));
+        assert!(updated.contains("[Image: Plain (http://example.com/pic.jpg)]"));
     }
 }

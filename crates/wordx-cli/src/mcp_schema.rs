@@ -997,7 +997,19 @@ enum MetaAction {
     Get,
     Set,
     StyleImport,
+    ProtectGet,
+    ProtectSet,
+    ProtectClear,
     RestoreBackup,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+enum ProtectMode {
+    ReadOnly,
+    Comments,
+    TrackedChanges,
+    Forms,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1028,6 +1040,9 @@ struct WordxNewParams {
     /// Inline Markdown content (with optional YAML frontmatter) to populate into the new `.docx` (can be combined with `from_dotx`).
     #[serde(default)]
     md: Option<String>,
+    /// Optional base directory for resolving relative local Markdown image paths (checked against MCP sandbox).
+    #[serde(default)]
+    resource_dir: Option<String>,
     /// Strip template sample body paragraphs while preserving `sectPr`/styles/headers (when combined with `from_md`/`md`, replaces the template body cleanly without a trailing blank paragraph).
     #[serde(default)]
     clear_body: Option<bool>,
@@ -1526,6 +1541,9 @@ struct WordxEditInsertParagraphParams {
     /// Path to a Markdown file to convert and append via `PatchSet`.
     #[serde(default)]
     md_file: Option<String>,
+    /// Optional base directory for resolving relative local Markdown image paths (checked against MCP sandbox).
+    #[serde(default)]
+    resource_dir: Option<String>,
     /// Insertion position relative to the anchor paragraph (`after` or `before`; default `after`).
     #[serde(default)]
     position: Option<InsertPosition>,
@@ -3070,7 +3088,7 @@ struct WordxBookmarkParams {
 struct WordxMetaParams {
     /// Path to the `.docx` file.
     file: String,
-    /// Metadata operation (`get` reads properties, `set` updates properties, `style_import` imports styles/theme from `from`, `restore_backup` restores from the rolling session backup).
+    /// Metadata operation (`get` reads properties, `set` updates properties, `style_import` imports styles/theme from `from`, `protect_get`/`protect_set`/`protect_clear` manage `<w:documentProtection>`, `restore_backup` restores from the rolling session backup).
     action: MetaAction,
     /// Document title (`dc:title`) for `action="set"`.
     #[serde(default)]
@@ -3114,6 +3132,21 @@ struct WordxMetaParams {
     /// For `action="style_import"`: replace existing styles with matching IDs from the reference document (default false; independent of output file `overwrite`).
     #[serde(default)]
     overwrite_styles: Option<bool>,
+    /// Protection mode for `action="protect_set"` (`read-only`, `comments`, `tracked-changes`, `forms`).
+    #[serde(default)]
+    mode: Option<ProtectMode>,
+    /// Optional password for `action="protect_set"` or verification password for `action="protect_clear"` (never echoed).
+    #[serde(default)]
+    password: Option<String>,
+    /// Current protection password required when overwriting an existing password-protected document in `action="protect_set"` (never echoed).
+    #[serde(default)]
+    current_password: Option<String>,
+    /// Enforce formatting restrictions (`w:formatting="1"`) for `action="protect_set"`.
+    #[serde(default)]
+    formatting: Option<bool>,
+    /// Bypass password verification when overwriting or clearing a password-protected document (`action="protect_set"` or `"protect_clear"`).
+    #[serde(default)]
+    force: Option<bool>,
     #[serde(flatten)]
     mutation: MutationCommonParams,
 }
@@ -3506,7 +3539,7 @@ pub fn build_tool_definitions() -> Vec<Value> {
         ),
         typed_tool_def::<WordxMetaParams>(
             "wordx_meta",
-            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), import styles/theme from a reference .docx, or restore from the rolling session backup (*.backup_session.docx) via action='restore_backup'.",
+            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), import styles/theme from a reference .docx, inspect/set/clear Word document editing protection (<w:documentProtection>), or restore from the rolling session backup (*.backup_session.docx) via action='restore_backup'.",
         ),
         typed_tool_def::<WordxChartParams>(
             "wordx_chart",

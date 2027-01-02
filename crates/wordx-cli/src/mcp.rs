@@ -44,7 +44,7 @@ use wordx_span::settings::{
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
-use crate::batch::{BatchOp, BatchScript, execute_batch_script};
+use crate::batch::{BatchOp, BatchScript, execute_batch_script_with_sandbox};
 use crate::cite_cmds::{
     CiteSwitchStyleOptions, ZOTERO_WAL_UNCHECKPOINTED_WARNING,
     apply_cite_audit_in_library_with_predecoded, apply_cite_bib_init,
@@ -66,15 +66,15 @@ use crate::commands::build_lint_issues;
 use crate::commands::{
     CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
     StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
-    apply_new_from_dotx_and_md, apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
-    apply_template_inspect_with_predecoded, apply_textbox_replace, apply_undo_with_bridge,
-    build_inspect_report_fast, build_inspect_report_from_cached, build_lint_issues_with_predecoded,
-    build_outline_report_with_predecoded, build_read_page_with_scope,
-    build_stats_report_with_filter, build_stats_report_with_filter_predecoded,
-    build_validate_report_from_cached, collect_searchable_parts, commit_package,
-    detect_package_citations_with_predecoded, is_non_lock_docx, open_docx_counted, paginate_items,
-    parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
-    resolve_part_path, search_docx_parts_with_scope,
+    apply_new_from_dotx_and_md_with_opts, apply_new_from_md_with_opts, apply_stats_sync_app_xml,
+    apply_template_fill, apply_template_inspect_with_predecoded, apply_textbox_replace,
+    apply_undo_with_bridge, build_inspect_report_fast, build_inspect_report_from_cached,
+    build_lint_issues_with_predecoded, build_outline_report_with_predecoded,
+    build_read_page_with_scope, build_stats_report_with_filter,
+    build_stats_report_with_filter_predecoded, build_validate_report_from_cached,
+    collect_searchable_parts, commit_package, detect_package_citations_with_predecoded,
+    is_non_lock_docx, open_docx_counted, paginate_items, parse_doc_index_counted, parse_range,
+    parse_unlink_scope, rels_part_for_source, resolve_part_path, search_docx_parts_with_scope,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -92,7 +92,7 @@ use crate::doc_cmds::{
 };
 use crate::edit_cmds::{
     AppendMdReportJson, apply_comments_add_with_range, apply_comments_delete,
-    apply_edit_append_md_ext,
+    apply_edit_append_md_ext_with_opts,
 };
 use crate::figure_cmds::{
     FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, XrefReorderOptions,
@@ -113,6 +113,7 @@ use crate::format_cmds::{
     parse_twips_or_length,
 };
 use crate::output::WriteHashes;
+use crate::protect_cmds::{apply_protect_clear_pkg, apply_protect_get, apply_protect_set_pkg};
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
     apply_review_accept_with_part, apply_review_export_clean,
@@ -849,6 +850,63 @@ fn batch_op_tool_group(op: &BatchOp) -> &'static str {
     }
 }
 
+const SUPPORTED_BATCH_OPS: &[&str] = &[
+    "replace_text",
+    "insert_after",
+    "insert_before",
+    "delete_para",
+    "table_set_cell",
+    "table_append_row",
+    "checkbox",
+    "accept_all",
+    "strip_comments",
+    "unlink_citations",
+    "format_text",
+    "format_para",
+    "format_page",
+    "format_preset",
+    "cite_inject",
+    "figure_replace",
+    "figure_insert",
+    "figure_renumber",
+    "figure_sync",
+    "figure_reorder",
+    "comments_add",
+    "comments_resolve",
+    "table_sync",
+    "table_reorder",
+    "table_link",
+    "table_style",
+    "table_insert_row",
+    "table_delete_row",
+    "eq_sync",
+    "eq_link",
+    "review_accept",
+    "review_reject",
+    "footnote_add",
+    "footnote_delete",
+    "link_add",
+    "sanitize",
+    "cite_bib_init",
+    "cite_edit",
+    "cite_sync_preview",
+    "format_page_break",
+    "format_landscape",
+    "format_page_num",
+    "format_style_set",
+    "format_clear",
+    "format_toc",
+    "table_merge",
+    "table_split",
+    "table_widths",
+    "table_props",
+    "list_add",
+    "split",
+    "append_md",
+    "meta_set",
+    "header_footer_set",
+];
+
 fn batch_op_name(op: &BatchOp) -> &'static str {
     match op {
         BatchOp::ReplaceText { .. } => "replace_text",
@@ -1019,6 +1077,127 @@ pub enum McpErrorCode {
     InternalError,
 }
 
+impl McpErrorCode {
+    pub fn default_retryable(self) -> bool {
+        matches!(self, Self::ConflictSha256 | Self::FileLocked)
+    }
+
+    pub fn default_hint(self) -> &'static str {
+        match self {
+            Self::ConflictSha256 => {
+                "The document changed since your last read. Call wordx_inspect to fetch the current sha256, re-read affected content if needed, and retry with the updated if_match value."
+            }
+            Self::InvalidSelector => {
+                "Check the selector, index, action name, or required arguments against the document structure (for example via wordx_inspect, wordx_outline, or wordx_read) and retry with valid parameters."
+            }
+            Self::PathDenied => {
+                "Ensure the target path is inside the configured --allow-dir / --allow-read-dir / --allow-write-dir sandbox, avoid '..' traversal, and check --read-only or --no-overwrite server restrictions."
+            }
+            Self::OoxmlValidationFailed => {
+                "Run wordx_validate on the document to inspect structural or XML errors, or check that the input file is an unencrypted valid .docx package."
+            }
+            Self::FileLocked => {
+                "Close the document in Microsoft Word or wait for the other process to release the lock, then retry the operation."
+            }
+            Self::ToolsetDisabled => {
+                "This tool or batch operation is outside the active --toolset filter. Restart the MCP server with the required toolset enabled or use an enabled tool."
+            }
+            Self::ZipBombRejected => {
+                "The archive exceeded safe ZIP decompression limits. Verify the .docx file is not corrupted or maliciously compressed before retrying."
+            }
+            Self::InternalError => {
+                "Verify the input file path and arguments, inspect the error message, and run wordx_validate if the document may be malformed."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct McpErrorPayload {
+    code: McpErrorCode,
+    message: String,
+    retryable: bool,
+    hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
+}
+
+fn parse_table_out_of_range(err_msg: &str) -> Option<(usize, usize)> {
+    let rest = err_msg.strip_prefix("table index ")?;
+    let (idx_str, after_idx) = rest.split_once(" out of range")?;
+    let requested_table = idx_str.trim().parse::<usize>().ok()?;
+    let table_count = if let Some((_, after_avail)) = after_idx.split_once("available tables:") {
+        after_avail
+            .trim()
+            .trim_end_matches(')')
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())?
+    } else if let Some((_, after_range)) = after_idx.split_once("(0..") {
+        after_range
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())?
+    } else {
+        return None;
+    };
+    Some((requested_table, table_count))
+}
+
+fn build_mcp_error_payload(tool_name: &str, err_msg: &str) -> McpErrorPayload {
+    let code = classify_mcp_error(err_msg);
+    let retryable = code.default_retryable();
+    let mut hint = code.default_hint().to_string();
+    let mut details = None;
+
+    if let Some((requested_table, table_count)) = parse_table_out_of_range(err_msg) {
+        if table_count == 0 {
+            hint = "The document contains 0 tables. Call wordx_table_read without 'table' to confirm the available tables.".to_string();
+            details = Some(json!({
+                "requested_table": requested_table,
+                "table_count": 0,
+            }));
+        } else {
+            hint = format!(
+                "Valid table indices are 0..{table_count} ({table_count} table(s) available). Call wordx_table_read without 'table' to list all tables."
+            );
+            details = Some(json!({
+                "requested_table": requested_table,
+                "table_count": table_count,
+                "valid_range": format!("0..{table_count}"),
+            }));
+        }
+    } else if tool_name == "wordx_batch"
+        && (err_msg.contains("invalid 'ops' batch array")
+            || err_msg.contains("missing array argument 'ops'"))
+    {
+        hint = format!(
+            "Pass 'ops' as a JSON array of objects, each with a valid 'op' field. Supported ops: {}",
+            SUPPORTED_BATCH_OPS.join(", ")
+        );
+        details = Some(json!({
+            "supported_ops": SUPPORTED_BATCH_OPS,
+        }));
+    }
+
+    McpErrorPayload {
+        code,
+        message: err_msg.to_string(),
+        retryable,
+        hint,
+        details,
+    }
+}
+
+fn wrap_list_envelope<T: Serialize>(items: Vec<T>) -> Result<Value, String> {
+    let total = items.len();
+    let items_val = serde_json::to_value(items).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "total": total,
+        "items": items_val,
+    }))
+}
+
 fn classify_mcp_error(msg: &str) -> McpErrorCode {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("concurrent modification") || lower.contains("expected sha256") {
@@ -1042,6 +1221,8 @@ fn classify_mcp_error(msg: &str) -> McpErrorCode {
         McpErrorCode::PathDenied
     } else if lower.contains("selector")
         || lower.contains("out of range")
+        || lower.contains("invalid 'ops' batch array")
+        || lower.contains("missing array argument")
         || lower.contains("unknown wordx_")
         || lower.contains("unknown action")
         || lower.contains("unknown view")
@@ -1127,7 +1308,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
                     || opt_bool(args, "dry_run", false))
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
-        "wordx_meta" => opt_str(args, "action") == Some("get"),
+        "wordx_meta" => matches!(opt_str(args, "action"), Some("get" | "protect_get")),
         "wordx_chart" => matches!(opt_str(args, "action"), Some("list" | "inspect")),
         "wordx_eq_xref" => {
             (opt_str(args, "action") == Some("sync_frontmatter")
@@ -1865,7 +2046,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => {
-            !(opt_str(args, "action") == Some("get")
+            !(matches!(opt_str(args, "action"), Some("get" | "protect_get"))
                 || (opt_str(args, "action") == Some("restore_backup")
                     && opt_bool(args, "dry_run", false)))
         }
@@ -2622,27 +2803,44 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
 
                 match res {
                     Ok(val) => {
+                        let mut obj = match val {
+                            Value::Object(map) => map,
+                            other => {
+                                let mut map = serde_json::Map::new();
+                                map.insert("value".to_string(), other);
+                                map
+                            }
+                        };
+                        let fenced = opts.untrusted_fence && is_untrusted_doc_read(name, &args);
                         let compact =
-                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-                        let text = if opts.untrusted_fence && is_untrusted_doc_read(name, &args) {
+                            serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_string());
+                        let text = if fenced {
                             wrap_untrusted_fence(&compact)
                         } else {
                             compact
                         };
+                        if fenced {
+                            obj.insert("untrusted".to_string(), Value::Bool(true));
+                        }
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
                                 "content": [{ "type": "text", "text": text }],
+                                "structuredContent": Value::Object(obj),
                                 "isError": false
                             }
                         })
                     }
                     Err(err_msg) => {
-                        let code = classify_mcp_error(&err_msg);
-                        let payload = json!({
-                            "code": code,
-                            "message": err_msg,
+                        let err_payload = build_mcp_error_payload(name, &err_msg);
+                        let payload = serde_json::to_value(&err_payload).unwrap_or_else(|_| {
+                            json!({
+                                "code": err_payload.code,
+                                "message": err_payload.message,
+                                "retryable": err_payload.retryable,
+                                "hint": err_payload.hint,
+                            })
                         });
                         let payload_text =
                             serde_json::to_string(&payload).unwrap_or_else(|_| err_msg.clone());
@@ -3873,6 +4071,9 @@ fn dispatch_tool_with_opts(
                 if let Some(md_raw) = from_md {
                     let _ = sandbox.check_read_path(Path::new(md_raw))?;
                 }
+                if let Some(rd_raw) = opt_str(args, "resource_dir") {
+                    let _ = sandbox.check_read_path(Path::new(rd_raw))?;
+                }
                 let preset_str = if from_dotx.is_some() {
                     "dotx".to_string()
                 } else {
@@ -3911,15 +4112,21 @@ fn dispatch_tool_with_opts(
                         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                         None => None,
                     };
-                    apply_new_from_dotx_and_md(
+                    let resource_dir = match opt_str(args, "resource_dir") {
+                        Some(rd) => Some(sandbox.check_read_path(Path::new(rd))?),
+                        None => None,
+                    };
+                    apply_new_from_dotx_and_md_with_opts(
                         &dest,
                         &dotx_path,
                         md_path.as_deref(),
                         inline_md,
+                        resource_dir.as_deref(),
                         opt_bool(args, "clear_body", false),
                         opt_str(args, "title"),
                         creator,
                         force,
+                        Some(sandbox),
                     )?
                 } else {
                     apply_new_from_dotx(
@@ -3936,17 +4143,23 @@ fn dispatch_tool_with_opts(
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                     None => None,
                 };
+                let resource_dir = match opt_str(args, "resource_dir") {
+                    Some(rd) => Some(sandbox.check_read_path(Path::new(rd))?),
+                    None => None,
+                };
                 let preset = opt_str(args, "preset").unwrap_or("blank");
                 let paper = opt_str(args, "paper").unwrap_or("a4");
-                apply_new_from_md(
+                apply_new_from_md_with_opts(
                     &dest,
                     md_path.as_deref(),
                     inline_md,
+                    resource_dir.as_deref(),
                     preset,
                     paper,
                     opt_str(args, "title"),
                     creator,
                     force,
+                    Some(sandbox),
                 )?
             } else {
                 let preset = opt_str(args, "preset").unwrap_or("blank");
@@ -4405,14 +4618,24 @@ fn dispatch_tool_with_opts(
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
             if let Some(t_idx) = opt_usize(args, "table") {
-                let tbl = cached
-                    .doc_index
-                    .tables
-                    .get(t_idx)
-                    .ok_or_else(|| format!("table index {t_idx} out of range"))?;
+                let table_count = cached.doc_index.tables.len();
+                let tbl = cached.doc_index.tables.get(t_idx).ok_or_else(|| {
+                    if table_count == 0 {
+                        format!("table index {t_idx} out of range (available tables: 0)")
+                    } else {
+                        format!(
+                            "table index {t_idx} out of range (0..{table_count}; available tables: {table_count})"
+                        )
+                    }
+                })?;
                 let rows =
                     parse_table_structure(&cached.doc_xml, tbl.span).map_err(|e| e.to_string())?;
-                serde_json::to_value(rows).map_err(|e| e.to_string())
+                let total = rows.len();
+                Ok(json!({
+                    "table": t_idx,
+                    "total": total,
+                    "items": serde_json::to_value(rows).map_err(|e| e.to_string())?,
+                }))
             } else {
                 #[derive(Serialize)]
                 struct TblMeta {
@@ -4435,7 +4658,7 @@ fn dispatch_tool_with_opts(
                         parent_table_idx: t.parent_table_idx,
                     })
                     .collect();
-                serde_json::to_value(list).map_err(|e| e.to_string())
+                wrap_list_envelope(list)
             }
         }
         "wordx_cite_list" => {
@@ -4786,7 +5009,7 @@ fn dispatch_tool_with_opts(
                     .ok();
                 let figs = list_figures(&cached.doc_xml, rels_xml.as_deref())
                     .map_err(|e| e.to_string())?;
-                serde_json::to_value(figs).map_err(|e| e.to_string())
+                wrap_list_envelope(figs)
             }
         }
         "wordx_format_inspect" => {
@@ -4838,7 +5061,7 @@ fn dispatch_tool_with_opts(
                     let sections =
                         list_sections_with_settings(&cached.doc_xml, settings_xml.as_deref())
                             .map_err(|e| e.to_string())?;
-                    serde_json::to_value(sections).map_err(|e| e.to_string())
+                    wrap_list_envelope(sections)
                 }
                 "styles" => {
                     let styles = if cached.pkg.has_part("word/styles.xml") {
@@ -4850,7 +5073,7 @@ fn dispatch_tool_with_opts(
                     } else {
                         Vec::new()
                     };
-                    serde_json::to_value(styles).map_err(|e| e.to_string())
+                    wrap_list_envelope(styles)
                 }
                 "fonts" => {
                     let rep =
@@ -4891,7 +5114,7 @@ fn dispatch_tool_with_opts(
                     let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
                     entries.retain(|e| e.para_idx.is_some_and(|p| p >= rs && p < re_excl));
                 }
-                serde_json::to_value(entries).map_err(|e| e.to_string())
+                wrap_list_envelope(entries)
             }
             Some("replace") => {
                 let mut ctx =
@@ -5225,16 +5448,22 @@ fn dispatch_tool_with_opts(
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                     None => None,
                 };
+                let resource_dir = match opt_str(args, "resource_dir") {
+                    Some(rd) => Some(sandbox.check_read_path(Path::new(rd))?),
+                    None => None,
+                };
                 let after = opt_str(args, "after")
                     .or_else(|| opt_str(args, "para"))
                     .or_else(|| opt_str(args, "anchor"));
-                let rep = apply_edit_append_md_ext(
+                let rep = apply_edit_append_md_ext_with_opts(
                     &mut ctx.pkg,
                     opt_str(args, "md"),
                     md_file.as_deref(),
+                    resource_dir.as_deref(),
                     after,
                     track,
                     author,
+                    Some(sandbox),
                 )?;
                 return ctx.commit_report(AppendMdReportJson::from(rep), track, write_hashes);
             }
@@ -7006,7 +7235,7 @@ fn dispatch_tool_with_opts(
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
                     let entries = list_xrefs(&cached.doc_index);
-                    serde_json::to_value(entries).map_err(|e| e.to_string())
+                    wrap_list_envelope(entries)
                 }
                 "sync" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -7115,9 +7344,16 @@ fn dispatch_tool_with_opts(
                         *out_dir = sandbox.check_write_path(out_dir)?;
                     }
                     BatchOp::AppendMd {
-                        md_file: Some(p), ..
+                        md_file,
+                        resource_dir,
+                        ..
                     } => {
-                        *p = sandbox.check_read_path(p)?;
+                        if let Some(p) = md_file {
+                            *p = sandbox.check_read_path(p)?;
+                        }
+                        if let Some(rd) = resource_dir {
+                            *rd = sandbox.check_read_path(rd)?;
+                        }
                     }
                     _ => {}
                 }
@@ -7131,7 +7367,7 @@ fn dispatch_tool_with_opts(
                 author: opt_str(args, "author").map(str::to_string),
                 ops,
             };
-            let summary = execute_batch_script(
+            let summary = execute_batch_script_with_sandbox(
                 &input,
                 Some(&dest),
                 script,
@@ -7139,6 +7375,7 @@ fn dispatch_tool_with_opts(
                 &cfg.author,
                 None,
                 mcp_commit_opts(args, cfg, dry_run),
+                Some(sandbox),
             )?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
@@ -7586,7 +7823,7 @@ fn dispatch_tool_with_opts(
                     } else {
                         Vec::new()
                     };
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "add" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -7818,7 +8055,7 @@ fn dispatch_tool_with_opts(
                                 list_hyperlinks(part_xml, &rels_xml).map_err(|e| e.to_string())?,
                             );
                         }
-                        return serde_json::to_value(all_items).map_err(|e| e.to_string());
+                        return wrap_list_envelope(all_items);
                     }
                     let part_path = resolve_part_path(part_arg);
                     let rels_path = rels_part_for_source(&part_path);
@@ -7841,7 +8078,7 @@ fn dispatch_tool_with_opts(
                         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
                     };
                     let items = list_hyperlinks(part_xml, &rels_xml).map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "check" => {
                     if is_all_parts {
@@ -8981,7 +9218,7 @@ fn dispatch_tool_with_opts(
                     let num_xml = cached.pkg.read_part_string("word/numbering.xml").ok();
                     let items = list_numbered_paragraphs(&cached.doc_xml, num_xml.as_deref())
                         .map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "add" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -9138,7 +9375,7 @@ fn dispatch_tool_with_opts(
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
                     let items = sdt_list(&cached.doc_xml).map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "get" => {
                     let selector = SdtSelector::from_args(
@@ -9187,7 +9424,7 @@ fn dispatch_tool_with_opts(
                     let cached = doc_cache.get_or_load(&input)?;
                     let items = list_bookmarks(&cached.doc_xml, include_internal)
                         .map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "add" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -9334,6 +9571,74 @@ fn dispatch_tool_with_opts(
                     )?;
                     ctx.commit_report(rep, false, write_hashes)
                 }
+                "protect_get" => {
+                    let input = sandbox.check_read_path(raw_file)?;
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let info = apply_protect_get(&cached.pkg);
+                    serde_json::to_value(info).map_err(|e| e.to_string())
+                }
+                "protect_set" => {
+                    let input = sandbox.check_read_path(raw_file)?;
+                    let mode = req_str(args, "mode")?;
+                    let password = opt_str(args, "password");
+                    let current_password = opt_str(args, "current_password");
+                    let formatting = opt_bool(args, "formatting", false);
+                    let force = opt_bool(args, "force", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
+                    let res = apply_protect_set_pkg(
+                        &mut ctx.pkg,
+                        mode,
+                        password,
+                        current_password,
+                        formatting,
+                        force,
+                    )?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "protected": res.protected,
+                            "mode": res.mode,
+                            "enforced": res.enforced,
+                            "formatting": res.formatting,
+                            "password_protected": res.password_protected,
+                            "track_revisions_enabled": res.track_revisions_enabled,
+                            "settings_part_created": res.settings_part_created,
+                            "current_password_verified": res.current_password_verified,
+                            "force_bypassed": res.force_bypassed
+                        }),
+                        false,
+                        write_hashes,
+                    )
+                }
+                "protect_clear" => {
+                    let input = sandbox.check_read_path(raw_file)?;
+                    let password = opt_str(args, "password");
+                    let force = opt_bool(args, "force", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
+                    let res = apply_protect_clear_pkg(&mut ctx.pkg, password, force)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "cleared": res.cleared,
+                            "was_protected": res.was_protected,
+                            "previous_mode": res.previous_mode,
+                            "password_verified": res.password_verified,
+                            "force_bypassed": res.force_bypassed
+                        }),
+                        false,
+                        write_hashes,
+                    )
+                }
                 "restore_backup" => {
                     if opt_str(args, "output").is_some_and(|s| !s.is_empty()) {
                         return Err(
@@ -9364,7 +9669,7 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
-                    "unknown wordx_meta action '{other}' (expected get|set|style_import|restore_backup)"
+                    "unknown wordx_meta action '{other}' (expected get|set|style_import|protect_get|protect_set|protect_clear|restore_backup)"
                 )),
             }
         }
@@ -9384,7 +9689,7 @@ fn dispatch_tool_with_opts(
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
                     let charts = apply_chart_list(&cached.pkg)?;
-                    serde_json::to_value(charts).map_err(|e| e.to_string())
+                    wrap_list_envelope(charts)
                 }
                 "inspect" => {
                     let cached = doc_cache.get_or_load(&input)?;
@@ -10148,9 +10453,10 @@ mod tests {
         let r6: Value = serde_json::from_str(lines[5]).unwrap();
         let bms: Value =
             serde_json::from_str(r6["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(bms.as_array().unwrap().len(), 1);
-        assert_eq!(bms[0]["name"], "sec_concl");
-        assert_eq!(bms[0]["paired"], true);
+        assert_eq!(bms["total"], 1);
+        assert_eq!(bms["items"].as_array().unwrap().len(), 1);
+        assert_eq!(bms["items"][0]["name"], "sec_concl");
+        assert_eq!(bms["items"][0]["paired"], true);
 
         let r7: Value = serde_json::from_str(lines[6]).unwrap();
         let val_out: Value =
@@ -12405,7 +12711,8 @@ mod tests {
         let sections: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        let arr = sections.as_array().unwrap();
+        assert_eq!(sections["total"], 2);
+        let arr = sections["items"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[1]["section_type"], "continuous");
         assert_eq!(arr[1]["columns"], 2);
@@ -13204,7 +13511,8 @@ mod tests {
         let metas: Value =
             serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        let meta_arr = metas.as_array().unwrap();
+        assert_eq!(metas["total"], 2);
+        let meta_arr = metas["items"].as_array().unwrap();
         assert_eq!(meta_arr.len(), 2);
         assert_eq!(meta_arr[0]["nesting_depth"], 0);
         assert!(meta_arr[0].get("parent_table_idx").is_none());
@@ -13214,17 +13522,19 @@ mod tests {
         let outer_rows: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(outer_rows[0]["cells"][0]["has_nested_table"], true);
+        assert_eq!(outer_rows["table"], 0);
+        assert_eq!(outer_rows["items"][0]["cells"][0]["has_nested_table"], true);
         assert_eq!(
-            outer_rows[0]["cells"][0]["text"],
+            outer_rows["items"][0]["cells"][0]["text"],
             "Outer Edited\nOuter After"
         );
 
         let inner_rows: Value =
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(inner_rows[0]["cells"][0]["text"], "InnerCell0");
-        assert_eq!(inner_rows[0]["cells"][1]["text"], "InnerCell1");
+        assert_eq!(inner_rows["table"], 1);
+        assert_eq!(inner_rows["items"][0]["cells"][0]["text"], "InnerCell0");
+        assert_eq!(inner_rows["items"][0]["cells"][1]["text"], "InnerCell1");
 
         let val: Value =
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
@@ -19145,10 +19455,20 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(list_after[0]["url"], "https://example.org/new-repo");
-        assert_eq!(list_after[0]["text"], "https://example.org/new-repo");
-        assert_eq!(list_after[1]["url"], "https://example.org/old-custom");
-        assert_eq!(list_after[1]["text"], "Custom Label");
+        assert_eq!(list_after["total"], 2);
+        assert_eq!(
+            list_after["items"][0]["url"],
+            "https://example.org/new-repo"
+        );
+        assert_eq!(
+            list_after["items"][0]["text"],
+            "https://example.org/new-repo"
+        );
+        assert_eq!(
+            list_after["items"][1]["url"],
+            "https://example.org/old-custom"
+        );
+        assert_eq!(list_after["items"][1]["text"], "Custom Label");
 
         // Header1 update verified via part-scoped list.
         let hdr_list: Value = serde_json::from_str(
@@ -19157,8 +19477,15 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(hdr_list[0]["url"], "https://example.org/new-header");
-        assert_eq!(hdr_list[0]["text"], "https://example.org/new-header");
+        assert_eq!(hdr_list["total"], 1);
+        assert_eq!(
+            hdr_list["items"][0]["url"],
+            "https://example.org/new-header"
+        );
+        assert_eq!(
+            hdr_list["items"][0]["text"],
+            "https://example.org/new-header"
+        );
 
         // Full package validation passes cleanly.
         let val_payload: Value = serde_json::from_str(
@@ -22013,7 +22340,8 @@ mod tests {
         assert!(split_rep["sha256_after"].as_str().is_some());
 
         let list_rep = parse_json(2);
-        assert_eq!(list_rep.as_array().unwrap().len(), 1);
+        assert_eq!(list_rep["total"], 1);
+        assert_eq!(list_rep["items"].as_array().unwrap().len(), 1);
 
         let rep_rep = parse_json(3);
         assert!(rep_rep["sha256_after"].as_str().is_some());
@@ -22778,7 +23106,8 @@ mod tests {
         assert_eq!(r1["even_and_odd_headers"], true);
 
         let secs = parse_body(1);
-        let arr = secs.as_array().unwrap();
+        assert_eq!(secs["total"], 2);
+        let arr = secs["items"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["margins"]["gutter"], 284);
         assert_eq!(arr[1]["margins"]["gutter"], 400);
@@ -24661,6 +24990,622 @@ mod tests {
     }
 
     #[test]
+    fn mcp_object_envelopes_and_structured_content_with_untrusted_fence() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_obj_envelopes");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("envelopes.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Envelopes"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Intro</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>CellA</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let p = doc_path.display().to_string();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // Call all eleven previously bare-array MCP handlers (including sub-actions)
+        let calls = vec![
+            ("wordx_table_read", json!({ "file": &p })),
+            ("wordx_table_read", json!({ "file": &p, "table": 0 })),
+            ("wordx_figure_list", json!({ "file": &p })),
+            (
+                "wordx_format_inspect",
+                json!({ "file": &p, "action": "sections" }),
+            ),
+            (
+                "wordx_format_inspect",
+                json!({ "file": &p, "action": "styles" }),
+            ),
+            ("wordx_math_render", json!({ "file": &p, "action": "list" })),
+            ("wordx_xref_sync", json!({ "file": &p, "action": "list" })),
+            ("wordx_footnote", json!({ "file": &p, "action": "list" })),
+            ("wordx_link", json!({ "file": &p, "action": "list" })),
+            (
+                "wordx_link",
+                json!({ "file": &p, "action": "list", "part": "all" }),
+            ),
+            ("wordx_list", json!({ "file": &p, "action": "ls" })),
+            ("wordx_sdt", json!({ "file": &p, "action": "list" })),
+            ("wordx_bookmark", json!({ "file": &p, "action": "list" })),
+            ("wordx_chart", json!({ "file": &p, "action": "list" })),
+        ];
+
+        let mut reqs = String::new();
+        for (idx, (tool, args)) in calls.iter().enumerate() {
+            reqs.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                })
+            ));
+        }
+
+        // 1. Without --untrusted-fence: both content[0].text and structuredContent are JSON objects
+        let mut out_plain = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out_plain,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let plain_resps: Vec<Value> = String::from_utf8(out_plain)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(plain_resps.len(), calls.len());
+
+        for (idx, resp) in plain_resps.iter().enumerate() {
+            let tool = calls[idx].0;
+            assert_eq!(resp["result"]["isError"], false, "{tool} failed: {resp}");
+            let text_val: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert!(
+                text_val.is_object(),
+                "{tool} content[0].text must be a JSON object, got: {text_val}"
+            );
+            assert!(
+                text_val["items"].is_array(),
+                "{tool} envelope missing array 'items': {text_val}"
+            );
+            assert!(
+                text_val["total"].is_u64(),
+                "{tool} envelope missing integer 'total': {text_val}"
+            );
+            assert_eq!(
+                text_val["total"].as_u64().unwrap() as usize,
+                text_val["items"].as_array().unwrap().len(),
+                "{tool} total must equal items.len()"
+            );
+            let sc = &resp["result"]["structuredContent"];
+            assert!(sc.is_object(), "{tool} structuredContent must be an object");
+            assert_eq!(sc, &text_val, "{tool} structuredContent must match text");
+            assert!(
+                sc.get("untrusted").is_none(),
+                "{tool} unfenced structuredContent must not set untrusted"
+            );
+        }
+
+        // 2. With --untrusted-fence: content[0].text is XML-fenced, structuredContent is parseable object with untrusted=true
+        let fenced_opts = McpOptions {
+            untrusted_fence: true,
+            ..McpOptions::default()
+        };
+        let mut out_fenced = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out_fenced,
+            &sandbox,
+            &fenced_opts,
+            &cfg,
+        )
+        .unwrap();
+        let fenced_resps: Vec<Value> = String::from_utf8(out_fenced)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(fenced_resps.len(), calls.len());
+
+        for (idx, resp) in fenced_resps.iter().enumerate() {
+            let tool = calls[idx].0;
+            assert_eq!(resp["result"]["isError"], false, "{tool} failed: {resp}");
+            let raw_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                raw_text.starts_with("<untrusted_docx_content>\n")
+                    && raw_text.ends_with("\n</untrusted_docx_content>"),
+                "{tool} content[0].text must remain XML-fenced under --untrusted-fence: {raw_text}"
+            );
+            let sc = &resp["result"]["structuredContent"];
+            assert!(
+                sc.is_object(),
+                "{tool} fenced structuredContent must be a JSON object"
+            );
+            assert_eq!(
+                sc["untrusted"], true,
+                "{tool} fenced structuredContent must set untrusted=true: {sc}"
+            );
+            assert!(
+                sc["items"].is_array(),
+                "{tool} fenced structuredContent must expose items directly: {sc}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_error_recovery_hints_retryable_and_handler_details() {
+        // 1. All 8 McpErrorCode variants expose default retryable + non-empty hint
+        let all_codes = [
+            (McpErrorCode::ConflictSha256, true),
+            (McpErrorCode::FileLocked, true),
+            (McpErrorCode::InvalidSelector, false),
+            (McpErrorCode::PathDenied, false),
+            (McpErrorCode::OoxmlValidationFailed, false),
+            (McpErrorCode::ToolsetDisabled, false),
+            (McpErrorCode::ZipBombRejected, false),
+            (McpErrorCode::InternalError, false),
+        ];
+        for (code, expected_retryable) in all_codes {
+            assert_eq!(
+                code.default_retryable(),
+                expected_retryable,
+                "unexpected default_retryable for {code:?}"
+            );
+            assert!(
+                !code.default_hint().trim().is_empty(),
+                "empty default_hint for {code:?}"
+            );
+        }
+        assert!(
+            McpErrorCode::ConflictSha256
+                .default_hint()
+                .contains("wordx_inspect"),
+            "ConflictSha256 hint must direct caller to wordx_inspect"
+        );
+
+        // 2. Live MCP error responses for table out-of-range (0 tables & 1 table), batch invalid op, and ConflictSha256
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_err_hints");
+        let dir = _dir_guard.path().to_path_buf();
+        let no_tbl_doc = dir.join("no_tables.docx");
+        let one_tbl_doc = dir.join("one_table.docx");
+        apply_new(&no_tbl_doc, "blank", "a4", None, None, false).unwrap();
+        apply_new(&one_tbl_doc, "blank", "a4", None, None, false).unwrap();
+
+        let mut pkg = DocxPackage::open(&one_tbl_doc).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &one_tbl_doc,
+            &one_tbl_doc,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let p0 = no_tbl_doc.display().to_string();
+        let p1 = one_tbl_doc.display().to_string();
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p0, "table": 0 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p1, "table": 5 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &p1,
+                        "ops": [{ "op": "not_a_real_op" }]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": { "file": &p1, "para": "p0", "old": "Hello", "new": "Hi", "if_match": bad_sha }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        // Resp 1: 0-table document
+        let sc0 = &resps[0]["result"]["structuredContent"];
+        assert_eq!(resps[0]["result"]["isError"], true);
+        assert_eq!(sc0["code"], "INVALID_SELECTOR");
+        assert_eq!(sc0["retryable"], false);
+        assert!(sc0["hint"].as_str().unwrap().contains("0 tables"));
+        assert_eq!(sc0["details"]["table_count"], 0);
+        assert_eq!(sc0["details"]["requested_table"], 0);
+
+        // Resp 2: 1-table document, out-of-range index 5
+        let sc1 = &resps[1]["result"]["structuredContent"];
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(sc1["code"], "INVALID_SELECTOR");
+        assert_eq!(sc1["retryable"], false);
+        assert!(sc1["hint"].as_str().unwrap().contains("0..1"));
+        assert_eq!(sc1["details"]["table_count"], 1);
+        assert_eq!(sc1["details"]["requested_table"], 5);
+        assert_eq!(sc1["details"]["valid_range"], "0..1");
+
+        // Resp 3: wordx_batch invalid op
+        let sc2 = &resps[2]["result"]["structuredContent"];
+        assert_eq!(resps[2]["result"]["isError"], true);
+        assert_eq!(sc2["code"], "INVALID_SELECTOR");
+        assert_eq!(sc2["retryable"], false);
+        let batch_hint = sc2["hint"].as_str().unwrap();
+        assert!(batch_hint.contains("replace_text"));
+        assert!(batch_hint.contains("header_footer_set"));
+        let ops_list = sc2["details"]["supported_ops"].as_array().unwrap();
+        assert_eq!(ops_list.len(), SUPPORTED_BATCH_OPS.len());
+
+        // Resp 4: ConflictSha256
+        let sc3 = &resps[3]["result"]["structuredContent"];
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(sc3["code"], "CONFLICT_SHA256");
+        assert_eq!(sc3["retryable"], true);
+        assert!(sc3["hint"].as_str().unwrap().contains("wordx_inspect"));
+
+        // Verify content[0].text mirrors structuredContent on every error
+        for resp in &resps {
+            let parsed_text: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed_text, resp["result"]["structuredContent"]);
+        }
+    }
+
+    #[test]
+    fn mcp_markdown_import_embeds_allowed_images_and_blocks_sandbox_escapes() {
+        let _allowed_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_md_img_allowed");
+        let _outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_md_img_outside");
+        let allowed_dir = _allowed_guard.path();
+        let outside_dir = _outside_guard.path();
+        let assets_dir = allowed_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let mut ok_png = Vec::with_capacity(33);
+        ok_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        ok_png.extend_from_slice(&13u32.to_be_bytes());
+        ok_png.extend_from_slice(b"IHDR");
+        ok_png.extend_from_slice(&320u32.to_be_bytes());
+        ok_png.extend_from_slice(&160u32.to_be_bytes());
+        ok_png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mut secret_png = ok_png.clone();
+        secret_png.extend_from_slice(b"SECRET_PAYLOAD_OUTSIDE_SANDBOX");
+
+        let ok_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#;
+
+        fs::write(assets_dir.join("ok.png"), &ok_png).unwrap();
+        fs::write(assets_dir.join("ok.svg"), ok_svg).unwrap();
+        let outside_secret = outside_dir.join("secret.png");
+        fs::write(&outside_secret, &secret_png).unwrap();
+
+        let outside_rel = format!(
+            "../{}/secret.png",
+            outside_dir.file_name().unwrap().to_string_lossy()
+        );
+
+        #[cfg(unix)]
+        let symlink_md = {
+            let link_path = assets_dir.join("escape_link.png");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).unwrap();
+            "\n\n![SymlinkEscape](assets/escape_link.png)\n"
+        };
+        #[cfg(not(unix))]
+        let symlink_md = "";
+
+        let md_path = allowed_dir.join("draft.md");
+        fs::write(
+            &md_path,
+            format!(
+                "# Sandboxed Draft\n\n![Allowed](assets/ok.png)\n\n![Traversal]({outside_rel})\n\n![AbsOutside]({}){symlink_md}",
+                outside_secret.display()
+            ),
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[allowed_dir.to_path_buf()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. MCP `wordx_new` with `from_md`: embeds allowed image, blocks traversal, absolute outside, and symlink escape.
+        let doc_path = allowed_dir.join("from_md.docx");
+        let req_new = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": doc_path.display().to_string(),
+                        "from_md": md_path.display().to_string(),
+                        "force": true
+                    }
+                }
+            })
+        );
+        let mut out_new = Vec::new();
+        run_mcp_server(
+            Cursor::new(req_new.as_bytes()),
+            &mut out_new,
+            &sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let resp_new: Value =
+            serde_json::from_str(String::from_utf8(out_new).unwrap().trim()).unwrap();
+        assert_eq!(resp_new["result"]["isError"], false, "{resp_new}");
+        let new_payload: Value =
+            serde_json::from_str(resp_new["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let md_rep = &new_payload["markdown"];
+        assert_eq!(md_rep["images_embedded"], 1, "{md_rep}");
+        let expected_skipped = if cfg!(unix) { 3 } else { 2 };
+        assert_eq!(md_rep["images_skipped"], expected_skipped, "{md_rep}");
+        let warnings = md_rep["image_warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), expected_skipped);
+        for w in warnings {
+            assert!(
+                w.as_str().unwrap_or("").contains("access denied"),
+                "expected sandbox denial warning, got: {w}"
+            );
+        }
+
+        let pkg = DocxPackage::open(&doc_path).unwrap();
+        assert!(pkg.has_part("word/media/image1.png"));
+        assert!(!pkg.has_part("word/media/image2.png"));
+        assert_eq!(
+            pkg.read_part_bytes("word/media/image1.png").unwrap(),
+            ok_png
+        );
+
+        // 2. MCP `wordx_edit_insert_paragraph` with inline `md`, `resource_dir`, and `track: true`.
+        let outside_from_assets = format!(
+            "../../{}/secret.png",
+            outside_dir.file_name().unwrap().to_string_lossy()
+        );
+        let req_edit = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_insert_paragraph",
+                    "arguments": {
+                        "file": doc_path.display().to_string(),
+                        "md": format!("Tracked ![SVG](ok.svg) and blocked ![Esc]({outside_from_assets})."),
+                        "resource_dir": assets_dir.display().to_string(),
+                        "track": true
+                    }
+                }
+            })
+        );
+        let mut out_edit = Vec::new();
+        run_mcp_server(
+            Cursor::new(req_edit.as_bytes()),
+            &mut out_edit,
+            &sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let resp_edit: Value =
+            serde_json::from_str(String::from_utf8(out_edit).unwrap().trim()).unwrap();
+        assert_eq!(resp_edit["result"]["isError"], false, "{resp_edit}");
+        let sc: Value =
+            serde_json::from_str(resp_edit["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let edit_rep = &sc["report"];
+        assert_eq!(edit_rep["images_embedded"], 1, "{edit_rep}");
+        assert_eq!(edit_rep["images_skipped"], 1, "{edit_rep}");
+        assert!(
+            edit_rep["image_warnings"][0]
+                .as_str()
+                .unwrap_or("")
+                .contains("access denied"),
+            "{edit_rep}"
+        );
+
+        let pkg2 = DocxPackage::open(&doc_path).unwrap();
+        assert!(pkg2.has_part("word/media/image2.svg"));
+        let doc_xml2 = pkg2.read_part_string("word/document.xml").unwrap();
+        wordx_span::verify_well_formed_xml(&doc_xml2).unwrap();
+        assert!(doc_xml2.contains("<w:ins "));
+
+        // 3. MCP `wordx_batch` with `append_md` enforces McpSandbox on images too.
+        let req_batch = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": doc_path.display().to_string(),
+                        "ops": [
+                            {
+                                "op": "append_md",
+                                "md": format!("![BlockedBatch]({})", outside_secret.display()),
+                                "resource_dir": assets_dir.display().to_string()
+                            }
+                        ]
+                    }
+                }
+            })
+        );
+        let mut out_batch = Vec::new();
+        run_mcp_server(
+            Cursor::new(req_batch.as_bytes()),
+            &mut out_batch,
+            &sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let resp_batch: Value =
+            serde_json::from_str(String::from_utf8(out_batch).unwrap().trim()).unwrap();
+        assert_eq!(resp_batch["result"]["isError"], false, "{resp_batch}");
+        let pkg3 = DocxPackage::open(&doc_path).unwrap();
+        assert!(!pkg3.has_part("word/media/image3.png"));
+    }
+
+    #[test]
+    fn mcp_markdown_image_warnings_redact_canonical_host_paths() {
+        let _allowed_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_md_warn_allowed");
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_md_warn_outside");
+        let allowed_dir = _allowed_guard.path();
+        let outside_dir = _outside_guard.path();
+        let assets_dir = allowed_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let outside_secret = outside_dir.join("secret.png");
+        fs::write(&outside_secret, b"not_even_read").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = assets_dir.join("escape_link.png");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).unwrap();
+        }
+
+        let sandbox = McpSandbox::new(&[allowed_dir.to_path_buf()], false).unwrap();
+        let canon_allowed = fs::canonicalize(allowed_dir).unwrap();
+        let canon_outside = fs::canonicalize(outside_dir).unwrap();
+        let allowed_str = allowed_dir.to_string_lossy().to_string();
+        let canon_allowed_str = canon_allowed.to_string_lossy().to_string();
+        let outside_str = outside_dir.to_string_lossy().to_string();
+        let canon_outside_str = canon_outside.to_string_lossy().to_string();
+
+        let outside_rel = format!(
+            "../{}/secret.png",
+            outside_dir.file_name().unwrap().to_string_lossy()
+        );
+        let cases: Vec<(&str, &str)> = vec![
+            (&outside_rel, "access denied"),
+            ("missing.png", "file not found or inaccessible"),
+            ("assets", "not a regular file"),
+            #[cfg(unix)]
+            ("assets/escape_link.png", "access denied"),
+        ];
+
+        for (url, expected_reason) in cases {
+            let res = crate::edit_cmds::resolve_local_markdown_image(
+                url,
+                allowed_dir,
+                wordx_review::DEFAULT_MAX_MD_IMAGE_BYTES,
+                Some(&sandbox),
+            )
+            .unwrap();
+            let wordx_review::MarkdownImageResolution::Skipped { reason } = res else {
+                panic!("expected Skipped for '{url}'");
+            };
+            assert!(
+                reason.contains(expected_reason),
+                "expected '{expected_reason}' in warning for '{url}', got: {reason}"
+            );
+            assert!(
+                !reason.contains(&allowed_str) && !reason.contains(&canon_allowed_str),
+                "sandboxed warning leaked allowed host path for '{url}': {reason}"
+            );
+            assert!(
+                !reason.contains(&outside_str) && !reason.contains(&canon_outside_str),
+                "sandboxed warning leaked outside host path for '{url}': {reason}"
+            );
+        }
+
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+            && !allowed_str.starts_with(&home)
+        {
+            let home_url = format!("{}/private_img.png", home.trim_end_matches('/'));
+            let res = crate::edit_cmds::resolve_local_markdown_image(
+                &home_url,
+                allowed_dir,
+                wordx_review::DEFAULT_MAX_MD_IMAGE_BYTES,
+                Some(&sandbox),
+            )
+            .unwrap();
+            let wordx_review::MarkdownImageResolution::Skipped { reason } = res else {
+                panic!("expected Skipped for home path");
+            };
+            assert!(
+                reason.contains("~/private_img.png") && !reason.contains(&home),
+                "expected redacted home path in warning, got: {reason}"
+            );
+        }
+    }
+
+    #[test]
     fn wordx_meta_restore_backup_dry_run_live_if_match_cache_and_read_only() {
         let dir_guard = crate::config::TempDirGuard::create_unique("mcp_restore_backup");
         let dir = dir_guard.path().to_path_buf();
@@ -25443,5 +26388,260 @@ mod tests {
 
         // id 5: from_md + inline md remains mutually exclusive
         assert_eq!(resps[4]["result"]["isError"], true, "{}", resps[4]);
+    }
+
+    #[test]
+    fn mcp_wordx_meta_protect_supports_modes_passwords_overwrite_guard_force_and_read_only() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_protect");
+        let dir = _dir_guard.path().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("manuscript.docx");
+        wordx_pkg::create_new_docx(&doc_path, &wordx_pkg::NewDocOptions::default()).unwrap();
+        let doc_s = doc_path.display().to_string();
+        let secret = "TopSecret-Review-99!";
+        let new_secret = "RotatedSecret-88!";
+        let wrong_secret = "WrongSecret-00!";
+
+        // 1. Stays within the 50-tool MCP ceiling on `wordx_meta`
+        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_group("wordx_meta"), "core");
+
+        let cfg = WordxConfig::default();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+
+        // 2. protect_get -> unprotected; protect_set tracked-changes with password & formatting;
+        //    protect_get -> protected; protect_set overwrite without current_password -> error;
+        //    protect_set overwrite with wrong current_password -> error (never echoed);
+        //    protect_set overwrite with matching current_password -> ok;
+        //    protect_clear without password -> error; protect_clear with wrong password -> error;
+        //    protect_clear with matching rotated password -> ok;
+        //    protect_set read-only with password -> protect_clear with force=true -> ok.
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "tracked-changes",
+                        "password": secret,
+                        "formatting": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": { "file": &doc_s, "action": "protect_set", "mode": "comments" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "comments",
+                        "current_password": wrong_secret
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "comments",
+                        "current_password": secret,
+                        "password": new_secret
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear", "password": wrong_secret } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear", "password": new_secret } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": { "file": &doc_s, "action": "protect_set", "mode": "read-only", "password": secret }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear", "force": true } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains(secret),
+            "raw password leaked in MCP output"
+        );
+        assert!(
+            !out_str.contains(new_secret),
+            "rotated password leaked in MCP output"
+        );
+        assert!(
+            !out_str.contains(wrong_secret),
+            "wrong password leaked in MCP output"
+        );
+        let resps: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 11);
+
+        let payload = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let r1 = payload(&resps[0]);
+        assert_eq!(r1["protected"], false);
+        assert_eq!(r1["mode"], "none");
+
+        let r2 = payload(&resps[1]);
+        assert_eq!(resps[1]["result"]["isError"], false);
+        assert_eq!(r2["protected"], true);
+        assert_eq!(r2["mode"], "trackedChanges");
+        assert_eq!(r2["formatting"], true);
+        assert_eq!(r2["password_protected"], true);
+        assert_eq!(r2["track_revisions_enabled"], true);
+
+        let r3 = payload(&resps[2]);
+        assert_eq!(r3["protected"], true);
+        assert_eq!(r3["mode"], "trackedChanges");
+        assert_eq!(r3["enforced"], true);
+        assert_eq!(r3["formatting"], true);
+        assert_eq!(r3["password_protected"], true);
+
+        // Overwrite without current_password or with wrong current_password is blocked
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[4]["result"]["isError"], true);
+
+        // Overwrite with matching current_password succeeds
+        let r6 = payload(&resps[5]);
+        assert_eq!(resps[5]["result"]["isError"], false);
+        assert_eq!(r6["mode"], "comments");
+        assert_eq!(r6["current_password_verified"], true);
+        assert_eq!(r6["force_bypassed"], false);
+
+        assert_eq!(resps[6]["result"]["isError"], true);
+        assert_eq!(resps[7]["result"]["isError"], true);
+
+        let r9 = payload(&resps[8]);
+        assert_eq!(resps[8]["result"]["isError"], false);
+        assert_eq!(r9["cleared"], true);
+        assert_eq!(r9["password_verified"], true);
+        assert_eq!(r9["force_bypassed"], false);
+
+        assert_eq!(resps[9]["result"]["isError"], false);
+        let r11 = payload(&resps[10]);
+        assert_eq!(resps[10]["result"]["isError"], false);
+        assert_eq!(r11["cleared"], true);
+        assert_eq!(r11["password_verified"], false);
+        assert_eq!(r11["force_bypassed"], true);
+
+        // 3. --read-only allows action="protect_get" and blocks action="protect_set" and "protect_clear"
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let ro_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_set", "mode": "read-only" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear" } }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps[0]["result"]["isError"], false);
+        assert_eq!(ro_resps[1]["result"]["isError"], true);
+        assert_eq!(ro_resps[2]["result"]["isError"], true);
+
+        // 4. --no-overwrite blocks in-place protect_set, while dry_run behaves consistently
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let guard_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_set", "mode": "comments" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "forms",
+                        "output": dir.join("protected.docx").display().to_string(),
+                        "dry_run": true
+                    }
+                }
+            }),
+        );
+        let mut guard_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(guard_reqs.as_bytes()),
+            &mut guard_out,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let guard_resps: Vec<Value> = String::from_utf8(guard_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(guard_resps[0]["result"]["isError"], true);
+        assert_eq!(guard_resps[1]["result"]["isError"], false);
+        assert_eq!(payload(&guard_resps[1])["dry_run"], true);
+        assert!(!dir.join("protected.docx").exists());
     }
 }
