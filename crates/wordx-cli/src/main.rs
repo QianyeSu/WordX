@@ -8,6 +8,7 @@ mod figure_cmds;
 mod format_cmds;
 mod help;
 mod mcp;
+mod mcp_schema;
 mod output;
 mod protect_cmds;
 mod review_cmds;
