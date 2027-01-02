@@ -32,8 +32,8 @@ use wordx_review::{
     format_revision_summary_markdown, format_text, list_bookmarks, list_figures, list_hyperlinks,
     list_notes, list_numbered_paragraphs, list_styles, list_textboxes, list_xrefs, normalize_color,
     parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
-    parse_font_size_pt, parse_length_twips, parse_pt_value, read_textbox, sdt_get, sdt_list,
-    table_append_row, table_export, table_set_cell, toggle_checkbox,
+    parse_font_size_pt, parse_pt_value, read_textbox, sdt_get, sdt_list, table_append_row,
+    table_export, table_set_cell, toggle_checkbox,
 };
 use wordx_span::settings::{
     parse_compatibility_mode, parse_even_and_odd_headers, parse_mirror_margins,
@@ -108,6 +108,7 @@ use crate::format_cmds::{
     apply_header_footer_unlink, apply_replace_font, parse_outline_level_opt,
     parse_replace_font_spec, parse_tri_bool, parse_twips_or_length,
 };
+use crate::mcp_schema::build_tool_definitions;
 use crate::output::WriteHashes;
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
@@ -1103,7 +1104,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
             ) || opt_bool(args, "dry_run", false)
         }
         "wordx_format_apply" => {
-            let fmt_target = opt_str(args, "target").or_else(|| opt_str(args, "action"));
+            let fmt_target = opt_str(args, "action").or_else(|| opt_str(args, "target"));
             (fmt_target == Some("compat")
                 && args.get("upgrade").is_none_or(Value::is_null)
                 && args.get("mode").is_none_or(Value::is_null))
@@ -1699,7 +1700,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
             ) && opt_bool(args, "dry_run", false)))
         }
         "wordx_format_apply" => {
-            let fmt_target = opt_str(args, "target").or_else(|| opt_str(args, "action"));
+            let fmt_target = opt_str(args, "action").or_else(|| opt_str(args, "target"));
             if fmt_target == Some("compat")
                 && args.get("upgrade").is_none_or(Value::is_null)
                 && args.get("mode").is_none_or(Value::is_null)
@@ -2055,11 +2056,7 @@ fn check_output_overwrite_policy(
     if !tool_is_mutating(name, args) {
         return Ok(());
     }
-    let overwrite_arg = if name == "wordx_meta" && opt_str(args, "action") == Some("style_import") {
-        true
-    } else {
-        opt_bool(args, "overwrite", true)
-    };
+    let overwrite_arg = opt_bool(args, "overwrite", true);
     if !opts.no_overwrite && overwrite_arg {
         return Ok(());
     }
@@ -5214,17 +5211,21 @@ fn dispatch_tool_with_opts(
                     };
                     let rows = parse_indices_arg("rows")?;
                     let cols = parse_indices_arg("cols")?;
-                    let opt_u32_arg = |field: &str| -> Result<Option<u32>, String> {
+                    let opt_margin_arg = |field: &str| -> Result<Option<u32>, String> {
                         match args.get(field) {
-                            None => Ok(None),
-                            Some(v) => {
-                                let n = v.as_u64().ok_or_else(|| {
-                                    format!("{field} must be a non-negative integer")
+                            None | Some(Value::Null) => Ok(None),
+                            Some(Value::Number(n)) => {
+                                let v = n.as_u64().ok_or_else(|| {
+                                    format!("{field} must be a non-negative integer twips or length string")
                                 })?;
-                                u32::try_from(n)
+                                u32::try_from(v)
                                     .map(Some)
                                     .map_err(|_| format!("{field} overflow"))
                             }
+                            Some(Value::String(s)) => parse_twips_or_length(s).map(Some),
+                            Some(_) => Err(format!(
+                                "{field} must be a non-negative integer twips or length string"
+                            )),
                         }
                     };
                     let spec = build_table_props_spec(
@@ -5236,11 +5237,11 @@ fn dispatch_tool_with_opts(
                         opt_str(args, "v_align"),
                         opt_str(args, "h_align"),
                         opt_str(args, "preset"),
-                        opt_u32_arg("margin")?,
-                        opt_u32_arg("margin_top")?,
-                        opt_u32_arg("margin_bottom")?,
-                        opt_u32_arg("margin_left")?,
-                        opt_u32_arg("margin_right")?,
+                        opt_margin_arg("margin")?,
+                        opt_margin_arg("margin_top")?,
+                        opt_margin_arg("margin_bottom")?,
+                        opt_margin_arg("margin_left")?,
+                        opt_margin_arg("margin_right")?,
                         args.get("fit_text").and_then(|v| v.as_bool()),
                     )?;
                     let rep = apply_table_props(&mut ctx.pkg, table, &spec)?;
@@ -5606,7 +5607,7 @@ fn dispatch_tool_with_opts(
                 "props" => {
                     let selector = FigureSelector::from_args(
                         opt_usize(args, "index").or_else(|| opt_usize(args, "figure")),
-                        opt_str(args, "rid"),
+                        opt_str(args, "r_id").or_else(|| opt_str(args, "rid")),
                         opt_str(args, "caption"),
                     )
                     .map_err(|e| e.to_string())?;
@@ -5656,9 +5657,9 @@ fn dispatch_tool_with_opts(
         }
         "wordx_format_apply" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let target = opt_str(args, "target")
-                .or_else(|| opt_str(args, "action"))
-                .ok_or_else(|| "missing required string argument 'target'".to_string())?;
+            let target = opt_str(args, "action")
+                .or_else(|| opt_str(args, "target"))
+                .ok_or_else(|| "missing required string argument 'action'".to_string())?;
             let is_replace_font = target == "replace_font"
                 || (target == "text" && opt_str(args, "replace_font").is_some());
             let compat_upgrade_mode = if target == "compat" {
@@ -6054,10 +6055,24 @@ fn dispatch_tool_with_opts(
                         .map_err(|e| e.to_string())?
                 }
                 "page" => {
-                    let m = opt_str(args, "margin")
-                        .map(parse_length_twips)
-                        .transpose()
-                        .map_err(|e| e.to_string())?;
+                    let opt_page_margin = |field: &str| -> Result<Option<u32>, String> {
+                        match args.get(field) {
+                            None | Some(Value::Null) => Ok(None),
+                            Some(Value::Number(n)) => {
+                                let v = n.as_u64().ok_or_else(|| {
+                                    format!("invalid '{field}' (expected non-negative integer twips or length string)")
+                                })?;
+                                u32::try_from(v)
+                                    .map(Some)
+                                    .map_err(|_| format!("{field} overflow"))
+                            }
+                            Some(Value::String(s)) => parse_twips_or_length(s).map(Some),
+                            Some(_) => Err(format!(
+                                "invalid '{field}' (expected integer twips or length string)"
+                            )),
+                        }
+                    };
+                    let m = opt_page_margin("margin")?;
                     let ln_size_pt = match args.get("line_number_size") {
                         Some(Value::String(s)) => {
                             Some(parse_font_size_pt(s).map_err(|e| e.to_string())?)
@@ -6120,26 +6135,10 @@ fn dispatch_tool_with_opts(
                             .map(OrientationKind::parse)
                             .transpose()
                             .map_err(|e| e.to_string())?,
-                        margin_top: opt_str(args, "margin_top")
-                            .map(parse_length_twips)
-                            .transpose()
-                            .map_err(|e| e.to_string())?
-                            .or(m),
-                        margin_bottom: opt_str(args, "margin_bottom")
-                            .map(parse_length_twips)
-                            .transpose()
-                            .map_err(|e| e.to_string())?
-                            .or(m),
-                        margin_left: opt_str(args, "margin_left")
-                            .map(parse_length_twips)
-                            .transpose()
-                            .map_err(|e| e.to_string())?
-                            .or(m),
-                        margin_right: opt_str(args, "margin_right")
-                            .map(parse_length_twips)
-                            .transpose()
-                            .map_err(|e| e.to_string())?
-                            .or(m),
+                        margin_top: opt_page_margin("margin_top")?.or(m),
+                        margin_bottom: opt_page_margin("margin_bottom")?.or(m),
+                        margin_left: opt_page_margin("margin_left")?.or(m),
+                        margin_right: opt_page_margin("margin_right")?.or(m),
                         margin_gutter,
                         line_numbers: opt_str(args, "line_numbers")
                             .map(LineNumberMode::parse)
@@ -6702,7 +6701,10 @@ fn dispatch_tool_with_opts(
             }
 
             let script = BatchScript {
-                track_changes: args.get("track_changes").and_then(|v| v.as_bool()),
+                track_changes: args
+                    .get("track")
+                    .or_else(|| args.get("track_changes"))
+                    .and_then(|v| v.as_bool()),
                 author: opt_str(args, "author").map(str::to_string),
                 ops,
             };
@@ -7512,7 +7514,7 @@ fn dispatch_tool_with_opts(
                     let applied = apply_link_update(
                         &mut ctx.pkg,
                         opt_str(args, "old_url"),
-                        opt_str(args, "r_id"),
+                        opt_str(args, "r_id").or_else(|| opt_str(args, "rid")),
                         req_str(args, "new_url")?,
                         opt_bool(args, "update_text", false),
                         opt_str(args, "new_text"),
@@ -8877,7 +8879,10 @@ fn dispatch_tool_with_opts(
                         DryRunPathPolicy::RequireWrite,
                     )?;
                     let include_theme = opt_bool(args, "include_theme", false);
-                    let overwrite = opt_bool(args, "overwrite", false);
+                    let overwrite_styles = args
+                        .get("overwrite_styles")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| opt_bool(args, "overwrite", false));
 
                     let style_ids: Vec<String> = match args.get("styles") {
                         Some(Value::Array(arr)) => arr
@@ -8899,7 +8904,7 @@ fn dispatch_tool_with_opts(
                         &ref_pkg,
                         &style_ids,
                         include_theme,
-                        overwrite,
+                        overwrite_styles,
                     )?;
                     ctx.commit_report(rep, false, write_hashes)
                 }
@@ -9041,1327 +9046,9 @@ fn mcp_math_insert_numbered(
     ctx.commit_report(rep, false, write_hashes)
 }
 
-fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": {
-            "type": "object",
-            "properties": properties,
-            "required": required,
-        }
-    })
-}
-
 pub fn tool_definitions() -> &'static [Value] {
     static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(build_tool_definitions);
     &TOOLS
-}
-
-fn build_tool_definitions() -> Vec<Value> {
-    let mut defs = vec![
-        tool_def(
-            "wordx_new",
-            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter), a .dotx template (from_dotx), or Markdown (from_md/md).",
-            json!({
-                "file": { "type": "string" },
-                "preset": { "type": "string", "enum": ["blank", "academic-en", "academic-zh", "nature", "cover-letter"] },
-                "from_dotx": { "type": "string", "description": "Path to a macro-free .dotx Word template" },
-                "from_md": { "type": "string", "description": "Path to a Markdown file (with optional YAML frontmatter) to populate into the new .docx" },
-                "md": { "type": "string", "description": "Inline Markdown content (with optional YAML frontmatter) to populate into the new .docx" },
-                "clear_body": { "type": "boolean", "description": "Replace template body content with a single empty paragraph while preserving sectPr/styles/headers" },
-                "title": { "type": "string" },
-                "author": { "type": "string" },
-                "paper": { "type": "string", "enum": ["a4", "letter"] },
-                "force": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_inspect",
-            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats (pass fast=true to stream without full DocumentIndex allocation).",
-            json!({
-                "file": { "type": "string" },
-                "fast": { "type": "boolean", "description": "Use streaming scanner without full DocumentIndex construction or citation validation" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_outline",
-            "Inspect structural heading hierarchy (p_idx, paraId, style, level), section spans, and per-section table/figure counts.",
-            json!({
-                "file": { "type": "string" },
-                "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_stats",
-            "Compute EN/CJK word counts, character counts, reading time, structural totals, optional per-section/body-only filtered breakdowns, and optionally sync docProps/app.xml.",
-            json!({
-                "file": { "type": "string" },
-                "view": { "type": "string", "enum": ["final", "original"] },
-                "by_section": { "type": "boolean" },
-                "exclude_tables": { "type": "boolean" },
-                "include_footnotes": { "type": "boolean" },
-                "section": { "type": "string", "description": "Optional heading query to scope word/structure counts to a single section" },
-                "body_only": { "type": "boolean", "description": "Exclude References/Bibliography, Acknowledgements, Supplementary, Figure/Table captions, and Appendices" },
-                "exclude_refs": { "type": "boolean" },
-                "exclude_captions": { "type": "boolean" },
-                "exclude_sections": { "description": "Comma-separated section heading names or array of section headings to exclude" },
-                "sync_app_xml": { "type": "boolean" },
-                "output": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_read",
-            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, para (string or array of selectors), range, section, style, contains, body_only, headings_only, tables_only, inline_tables, include_notes, include_comments, and cursor/byte-budget pagination.",
-            json!({
-                "file": { "type": "string" },
-                "para": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional paragraph selector or array of selectors (p10, p10,p14, p20-p22, p20..p22, id:<paraId>, bm:<name>)" },
-                "range": { "type": "string", "description": "Optional range like p0..p40" },
-                "section": { "type": "string", "description": "Optional heading query to scope read output to a specific section" },
-                "style": { "type": "string", "description": "Optional paragraph style filter (case-insensitive substring)" },
-                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
-                "body_only": { "type": "boolean" },
-                "headings_only": { "type": "boolean" },
-                "tables_only": { "type": "boolean" },
-                "part": { "type": "string", "description": "Optional part: body|all|header1|footer1|footnotes|endnotes|comments|word/..." },
-                "view": { "type": "string", "enum": ["final", "original", "markup"] },
-                "inline_tables": { "type": "boolean", "description": "Collapse table rows into compact pipe-delimited single items" },
-                "include_notes": { "type": "boolean", "description": "Attach referenced footnote and endnote snippets to matching paragraphs" },
-                "include_comments": { "type": "boolean", "description": "Attach anchored reviewer comment snippets to matching paragraphs" },
-                "textbox": { "type": "string", "enum": ["list", "read"], "description": "Optional textbox inspection mode (list all textboxes or read one selected textbox)" },
-                "textbox_idx": { "type": "integer", "minimum": 0 },
-                "textbox_id": { "type": "string" },
-                "textbox_name": { "type": "string" },
-                "textbox_anchor": { "type": "string" },
-                "template_inspect": { "type": "boolean" },
-                "include_sdt": { "type": "boolean" },
-                "limit": { "type": "integer", "minimum": 1 },
-                "offset": { "type": "integer", "minimum": 0 },
-                "cursor": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256 }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_search",
-            "Search paragraphs in a .docx part (optionally scoped by para/range/section/style/contains/body_only/headings_only/tables_only) by literal substring or regex with cursor/byte-budget pagination.",
-            json!({
-                "file": { "type": "string" },
-                "pattern": { "type": "string" },
-                "part": { "type": "string", "description": "Optional part: body|all|header1|footer1|footnotes|endnotes|comments|word/..." },
-                "para": { "type": ["string", "array"], "items": { "type": "string" } },
-                "range": { "type": "string" },
-                "section": { "type": "string", "description": "Optional heading query to scope search to a single section" },
-                "style": { "type": "string" },
-                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
-                "body_only": { "type": "boolean" },
-                "headings_only": { "type": "boolean" },
-                "tables_only": { "type": "boolean" },
-                "regex": { "type": "boolean" },
-                "view": { "type": "string", "enum": ["final", "original", "markup"] },
-                "limit": { "type": "integer", "minimum": 1 },
-                "offset": { "type": "integer", "minimum": 0 },
-                "cursor": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256 }
-            }),
-            &["file", "pattern"],
-        ),
-        tool_def(
-            "wordx_validate",
-            "Validate OOXML well-formedness, mc:Ignorable namespaces, duplicate ZIP entries/docPr IDs, unused media bloat, and all Zotero/EndNote/Mendeley/NoteExpress fields.",
-            json!({
-                "file": { "type": "string" },
-                "strict": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_lint",
-            "Run general, academic, nature, or submission manuscript linter (optionally scoped by para/range/section/style/contains) with top-level profile, summary, and cursor/byte-budget pagination.",
-            json!({
-                "file": { "type": "string" },
-                "profile": { "type": "string", "enum": ["general", "academic", "nature", "submission"] },
-                "para": { "type": ["string", "array"], "items": { "type": "string" } },
-                "range": { "type": "string" },
-                "section": { "type": "string" },
-                "style": { "type": "string" },
-                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
-                "body_only": { "type": "boolean" },
-                "headings_only": { "type": "boolean" },
-                "tables_only": { "type": "boolean" },
-                "include_doc_issues": { "type": "boolean" },
-                "limit": { "type": "integer", "minimum": 1 },
-                "offset": { "type": "integer", "minimum": 0 },
-                "cursor": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256 }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_comments_list",
-            "List review comments from word/comments.xml (action=list, default) or export threaded Response-to-Reviewers reports in Markdown/CSV/JSON (action=export).",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "export"] },
-                "format": { "type": "string", "enum": ["md", "csv", "json"] },
-                "include_resolved": { "type": "boolean" },
-                "author": { "type": "string" },
-                "unresolved_only": { "type": "boolean" },
-                "limit": { "type": "integer", "minimum": 1 },
-                "offset": { "type": "integer", "minimum": 0 },
-                "cursor": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256 }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_table_read",
-            "List tables in a .docx file, read cell matrix of a table, or export normalized table data as CSV/TSV/Markdown/JSON.",
-            json!({
-                "file": { "type": "string" },
-                "table": { "type": "integer", "minimum": 0 },
-                "format": { "type": "string", "enum": ["csv", "tsv", "md", "json"] }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_cite_list",
-            "List detected citation and bibliography fields in a .docx file, export embedded Zotero/EndNote references (export=bib|ris|json), list personal/group Zotero libraries (list_libraries=true), or list filtered Zotero/bib library entries with pagination.",
-            json!({
-                "file": { "type": "string" },
-                "export": { "type": "string", "enum": ["bib", "ris", "json"] },
-                "output": { "type": "string" },
-                "db": { "type": "string" },
-                "bib": { "type": "string" },
-                "library": { "type": "string" },
-                "group": { "type": "string" },
-                "list_libraries": { "type": "boolean" },
-                "collection": { "type": "string" },
-                "recursive": { "type": "boolean" },
-                "tag": { "description": "Filter by tag name or array of tag names" },
-                "type": { "description": "Filter by Zotero itemType name or array of itemType names" },
-                "limit": { "type": "integer", "minimum": 1 },
-                "offset": { "type": "integer", "minimum": 0 },
-                "cursor": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256 },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &[],
-        ),
-        tool_def(
-            "wordx_cite_db_info",
-            "Inspect local Zotero SQLite database discovery path, userID, item counts, and optionally personal/group libraries (list_libraries=true) (read-only).",
-            json!({
-                "db": { "type": "string" },
-                "list_libraries": { "type": "boolean" }
-            }),
-            &[],
-        ),
-        tool_def(
-            "wordx_cite_search",
-            "Search local Zotero SQLite (including extra field DOI/PMID/PMCID/arXiv/Citation Key, personal/group library filter, recursive collection, tag, and item type filters), Better BibTeX JSON-RPC (bbt=true), or an external .bib/.ris/.json file (read-only).",
-            json!({
-                "query": { "type": "string" },
-                "limit": { "type": "integer", "minimum": 1 },
-                "db": { "type": "string" },
-                "bib": { "type": "string" },
-                "bbt": { "type": "boolean" },
-                "bbt_url": { "type": "string" },
-                "library": { "type": "string" },
-                "group": { "type": "string" },
-                "list_libraries": { "type": "boolean" },
-                "collection": { "type": "string" },
-                "recursive": { "type": "boolean" },
-                "tag": { "description": "Filter by Zotero tag name or array of tag names" },
-                "type": { "description": "Filter by Zotero itemType name or array of itemType names" }
-            }),
-            &[],
-        ),
-        tool_def(
-            "wordx_cite_audit",
-            "Deep cross-part citation integrity audit: duplicate citationIDs, orphan fldChars, Track Changes hazards, ZOTERO_PREF_* checks, BCP-47 language tags, modified citation lock states, live Zotero DB URI drift (check_db_uri_drift=true), in-text vs bibliography cross-checks, and missing/stale/uncited reference items (read-only).",
-            json!({
-                "file": { "type": "string" },
-                "db": { "type": "string" },
-                "bib": { "type": "string" },
-                "library": { "type": "string" },
-                "group": { "type": "string" },
-                "collection": { "type": "string" },
-                "check_db_uri_drift": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_figure_list",
-            "List DrawingML figures with paragraph index, rId, media target, and dimensions, or audit DPI/alpha/aspect-ratio/source-dir SHA-256 staleness (audit=true).",
-            json!({
-                "file": { "type": "string" },
-                "audit": { "type": "boolean" },
-                "source_dir": { "type": "string" },
-                "min_dpi": { "type": "number" },
-                "require_opaque": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_format_inspect",
-            "Inspect page layout (including gutter, mirror_margins, even_and_odd_headers, and per-section margins), fonts, sizes, colors, alignment (optionally scoped by para/range/section/style/contains), section breaks, style definitions, or word/fontTable.xml embedded fonts (action='fonts').",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["inspect", "sections", "styles", "fonts"] },
-                "para": { "type": ["string", "array"], "items": { "type": "string" } },
-                "range": { "type": "string" },
-                "section": { "type": "string" },
-                "style": { "type": "string" },
-                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
-                "body_only": { "type": "boolean" },
-                "headings_only": { "type": "boolean" },
-                "tables_only": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_math_render",
-            "Compile LaTeX-subset expression into native Word OMML (<m:oMath> / <m:oMathPara>), insert a section-aware numbered display equation when 'file' is provided, or list/replace/delete OMML equations via action=list|replace|delete.",
-            json!({
-                "action": { "type": "string", "enum": ["render", "insert_numbered", "list", "replace", "delete"] },
-                "latex": { "type": "string" },
-                "new_latex": { "type": "string" },
-                "display": { "type": "boolean" },
-                "inline": { "type": "boolean" },
-                "numbered": { "type": "boolean" },
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "part": { "type": "string" },
-                "index": { "type": "integer", "minimum": 0 },
-                "para": { "type": ["string", "array"], "items": { "type": "string" } },
-                "range": { "type": "string" },
-                "section": { "type": "string" },
-                "style": { "type": "string" },
-                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
-                "body_only": { "type": "boolean" },
-                "headings_only": { "type": "boolean" },
-                "tables_only": { "type": "boolean" },
-                "nth": { "type": "integer", "minimum": 1 },
-                "find": { "type": "string" },
-                "after": { "type": "string" },
-                "before": { "type": "string" },
-                "label": { "type": "string" },
-                "layout": { "type": "string", "enum": ["tabs", "table"] },
-                "seq": { "type": "boolean" },
-                "track": { "type": "boolean" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &[],
-        ),
-        tool_def(
-            "wordx_edit_replace_text",
-            "Surgically replace text inside a target paragraph or textbox (including across protected <m:oMath>/field barriers via visible-text anchors or {{MATH}}/{{FIELD}}/{{BARRIER}} placeholders while keeping math & fields untouched), or inspect/fill {{key}} template placeholders across body/tables/headers/footers/notes (supporting rich markup, table-row cloning, --strict, Track Changes, and if_match).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "part": { "type": "string" },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "textbox_idx": { "type": "integer", "minimum": 0 },
-                "textbox_id": { "type": "string" },
-                "textbox_name": { "type": "string" },
-                "textbox_anchor": { "type": "string" },
-                "old": { "type": "string" },
-                "new": { "type": "string" },
-                "all": { "type": "boolean" },
-                "plain": { "type": "boolean" },
-                "track": { "type": "boolean" },
-                "word_diff": { "type": "boolean" },
-                "include_sdt": { "type": "boolean" },
-                "preserve_vert_align": { "type": "boolean", "description": "Preserve matching inline <w:vertAlign> superscript/subscript spans when replacing text (especially with plain=true)" },
-                "author": { "type": "string" },
-                "template_action": { "type": "string", "enum": ["inspect", "fill"] },
-                "template_data": { "type": "object" },
-                "template_data_file": { "type": "string" },
-                "strict": { "type": "boolean" },
-                "rich": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_edit_insert_paragraph",
-            "Insert a new style-matched paragraph before/after an anchor (default action=insert), parse and append Markdown (md/md_file) blocks via PatchSet, or split an existing paragraph into two (action=split_para).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["insert", "split_para"] },
-                "part": { "type": "string" },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "after": { "type": "string" },
-                "before": { "type": "string" },
-                "at_char": { "type": "integer", "minimum": 0 },
-                "occurrence": { "type": "integer", "minimum": 1 },
-                "text": { "type": "string" },
-                "md": { "type": "string" },
-                "md_file": { "type": "string" },
-                "position": { "type": "string", "enum": ["after", "before"] },
-                "plain": { "type": "boolean" },
-                "track": { "type": "boolean" },
-                "preserve_heading_props": { "type": "boolean", "description": "Preserve cloned <w:keepNext/> and <w:outlineLvl> from heading anchors (default false)" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_edit_delete_paragraph",
-            "Delete a paragraph (with Track Changes support and citation guard).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "allow_citation_delete": { "type": "boolean" },
-                "track": { "type": "boolean" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_table_edit",
-            "Modify table cells, insert/append/delete rows, convert tables to text paragraphs, merge/split cells, set column widths, set row/cell/table props (including presets and horizontal alignment), evaluate/set formula fields, apply presets (three-line/apa/ieee/grid), sync/reorder/link table xrefs, or toggle checkboxes.",
-            {
-                let mut m = match json!({
-                    "file": { "type": "string" },
-                    "output": { "type": "string" },
-                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "convert_to_text", "merge", "split", "widths", "props", "style", "set_formula", "from_csv", "sync", "reorder", "link", "checkbox"] },
-                    "table": { "type": "integer" },
-                    "row": { "type": "integer" },
-                    "before_row": { "type": "integer" },
-                    "col": { "type": "integer" },
-                    "r1": { "type": "integer" },
-                    "c1": { "type": "integer" },
-                    "r2": { "type": "integer" },
-                    "c2": { "type": "integer" },
-                    "widths": { "type": ["array", "string"] },
-                    "percent": { "type": "boolean" },
-                    "rows": { "type": ["array", "string"] },
-                    "cols": { "type": ["array", "string"] },
-                    "tbl_header": { "type": "boolean" },
-                    "cant_split": { "type": "boolean" },
-                    "fit_text": { "type": "boolean" },
-                    "repeat_header": { "type": "boolean" },
-                    "shading": { "type": "string" },
-                    "v_align": { "type": "string", "enum": ["top", "center", "bottom"] },
-                    "h_align": { "type": "string", "enum": ["left", "center", "right"] },
-                    "expr": { "type": "string" }
-                }) {
-                    Value::Object(map) => map,
-                    _ => unreachable!(),
-                };
-                if let Value::Object(extra) = json!({
-                    "margin": { "type": "integer", "minimum": 0 },
-                    "margin_top": { "type": "integer", "minimum": 0 },
-                    "margin_bottom": { "type": "integer", "minimum": 0 },
-                    "margin_left": { "type": "integer", "minimum": 0 },
-                    "margin_right": { "type": "integer", "minimum": 0 },
-                    "text": { "type": "string" },
-                    "cells": { "type": "array", "items": { "type": "string" } },
-                    "csv": { "type": "string" },
-                    "csv_file": { "type": "string" },
-                    "after": { "type": "string" },
-                    "has_header": { "type": "boolean" },
-                    "delimiter": { "type": "string" },
-                    "preset": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
-                    "order": { "type": "string" },
-                    "delete": { "type": "string" },
-                    "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
-                    "chapter": { "type": "string" },
-                    "custom_label": { "type": "string" },
-                    "cross_docs": { "type": "array", "items": { "type": "string" } },
-                    "label": { "type": "string" },
-                    "checked": { "type": "boolean" },
-                    "markup": { "type": "boolean" },
-                    "allow_citation_delete": { "type": "boolean" },
-                    "track": { "type": "boolean" },
-                    "author": { "type": "string" },
-                    "word_sync": { "type": "boolean" },
-                    "if_match": { "type": "string" },
-                    "dry_run": { "type": "boolean" }
-                }) {
-                    m.extend(extra);
-                }
-                Value::Object(m)
-            },
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_cite_inject",
-            "Inject a live Zotero CSL field, yellow placeholder, or EndNote CWYW temporary citation into body, footnotes/endnotes, or table cells (supports note_id, table/row/col, locator, label, prefix, suffix, suppress_author, and item_specs).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "part": { "type": "string", "enum": ["body", "footnotes", "endnotes"] },
-                "note_id": { "type": "integer", "minimum": 1 },
-                "table": { "type": "integer", "minimum": 0 },
-                "row": { "type": "integer", "minimum": 0 },
-                "col": { "type": "integer", "minimum": 0 },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "after": { "type": "string" },
-                "keys": { "type": "array", "items": { "type": "string" } },
-                "label": { "type": "string" },
-                "display": { "type": "string" },
-                "locator": { "type": "string" },
-                "locator_label": { "type": "string" },
-                "prefix": { "type": "string" },
-                "suffix": { "type": "string" },
-                "suppress_author": { "type": "boolean" },
-                "item_specs": { "type": "array", "items": { "type": "object" } },
-                "mode": { "type": "string", "enum": ["live", "placeholder", "endnote"] },
-                "db": { "type": "string" },
-                "bib": { "type": "string" },
-                "bbt": { "type": "boolean" },
-                "bbt_url": { "type": "string" },
-                "library": { "type": "string" },
-                "group": { "type": "string" },
-                "style": { "type": "string" },
-                "superscript": { "type": "boolean" },
-                "track": { "type": "boolean" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_cite_unlink",
-            "Unlink dynamic citation fields into plain static text for journal submission.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "kinds": { "type": "string", "enum": ["all", "zotero", "endnote", "mendeley", "noteexpress"] },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "output"],
-        ),
-        tool_def(
-            "wordx_figure_edit",
-            "Replace figure media, insert DrawingML figure, edit properties (alt-text, title, resize/scale, wrap, align), fix margin overflows, renumber, sync auto, physically reorder/delete, or link native SEQ/REF xrefs.",
-            {
-                let mut m = match json!({
-                    "file": { "type": "string" },
-                    "output": { "type": "string" },
-                    "action": { "type": "string", "enum": ["replace", "insert", "renumber", "sync", "reorder", "link", "props", "fix_overflow"] },
-                    "figure": { "type": "integer" },
-                    "index": { "type": "integer", "minimum": 0 },
-                    "rid": { "type": "string" },
-                    "image": { "type": "string" },
-                    "para": { "type": "string" },
-                    "anchor": { "type": "string" },
-                    "width_cm": { "type": "number" },
-                    "width_pt": { "type": "number" },
-                    "width_in": { "type": "number" },
-                    "height_cm": { "type": "number" },
-                    "scale": { "type": "number" },
-                    "allow_overflow": { "type": "boolean" },
-                    "caption": { "type": "string" },
-                    "name": { "type": "string", "description": "Optional DrawingML wp:docPr/@name (automatically deduplicated if already present)" },
-                    "caption_style": { "type": "string" },
-                    "caption_font": { "type": "string" },
-                    "caption_font_ea": { "type": "string" },
-                    "caption_east_asia": { "type": "string" },
-                    "caption_size": { "type": ["number", "string"] },
-                    "caption_bold": { "type": "boolean" },
-                    "caption_italic": { "type": "boolean" },
-                    "caption_align": { "type": "string", "enum": ["left", "center", "right"] }
-                }) {
-                    Value::Object(map) => map,
-                    _ => unreachable!(),
-                };
-                if let Value::Object(extra) = json!({
-                    "keep_with_caption": { "type": "boolean" },
-                    "no_keep_with_caption": { "type": "boolean" },
-                    "descr": { "type": "string" },
-                    "title": { "type": "string" },
-                    "wrap": { "type": "string", "enum": ["inline", "top-bottom", "square", "tight", "through", "behind", "in-front"] },
-                    "align": { "type": "string", "enum": ["left", "center", "right"] },
-                    "h_align": { "type": "string", "enum": ["left", "center", "right"] },
-                    "from": { "type": "integer" },
-                    "delta": { "type": "integer" },
-                    "map": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
-                    "order": { "type": "string" },
-                    "delete": { "type": "string" },
-                    "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
-                    "chapter": { "type": "string" },
-                    "label": { "type": "string" },
-                    "cross_docs": { "type": "array", "items": { "type": "string" } },
-                    "track": { "type": "boolean" },
-                    "author": { "type": "string" },
-                    "word_sync": { "type": "boolean" },
-                    "if_match": { "type": "string" },
-                    "dry_run": { "type": "boolean" }
-                }) {
-                    m.extend(extra);
-                }
-                Value::Object(m)
-            },
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_comments_add",
-            "Add a reviewer comment (or threaded reply) anchored to a paragraph, multi-paragraph range (end_para), or target substring.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "para": { "type": "string" },
-                "end_para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "target_text": { "type": "string" },
-                "text": { "type": "string" },
-                "author": { "type": "string" },
-                "initials": { "type": "string" },
-                "reply_to": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "text"],
-        ),
-        tool_def(
-            "wordx_xref_sync",
-            "List native Word SEQ/REF cross-reference fields or sync SEQ/REF/PAGEREF & TOC/TOF/LOT display text (quiet-open by default; optional update_fields_on_open).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "sync"] },
-                "update_fields_on_open": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_format_apply",
-            "Apply text/para/page/math formatting, inspect or upgrade w:compat mode (target=compat), package-wide font rename (replace_font), unused fontTable cleanup (clean_unused_fonts), presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style & paragraph hardening (bib_style/harden_bib_style also clears stale paragraph w:firstLine/w:firstLineChars and normalizes <w:pPr><w:rPr>), or stray outline-level cleanup.",
-            {
-                let mut m = match json!({
-                    "file": { "type": "string" },
-                    "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "compat", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "bib_style", "harden_bib_style", "clean_outline", "clean_unused_fonts", "replace_font", "math", "watermark", "page_border"] },
-                    "all": { "type": "boolean" },
-                    "include_tables": { "type": "boolean" },
-                    "range": { "type": "string" },
-                    "para": { "type": ["string", "array"], "items": { "type": "string" } },
-                    "style": { "type": "string" },
-                    "contains": { "type": "string" },
-                    "body_only": { "type": "boolean" },
-                    "headings_only": { "type": "boolean" },
-                    "tables_only": { "type": "boolean" },
-                    "clear_tabs": { "type": "boolean" },
-                    "upgrade": { "type": "integer", "minimum": 11 },
-                    "mode": { "type": "integer", "minimum": 11 },
-                    "anchor": { "type": "string" },
-                    "after": { "type": "string" },
-                    "style_id": { "type": "string" },
-                    "font": { "type": "string" },
-                    "east_asia": { "type": "string" },
-                    "replace_font": { "type": "string" },
-                    "size": { "type": ["string", "number"] },
-                    "color": { "type": "string" },
-                    "bold": { "type": "boolean" },
-                    "italic": { "type": "boolean" },
-                    "caps": { "type": ["boolean", "string"] },
-                    "underline": { "type": "string" },
-                    "highlight": { "type": "string" },
-                    "clear_char_spacing": { "type": "boolean" },
-                    "sync_numbering": { "type": "boolean" },
-                    "align": { "type": "string" },
-                    "line_spacing": { "type": "string" }
-                }) {
-                    Value::Object(map) => map,
-                    _ => unreachable!(),
-                };
-                if let Value::Object(extra) = json!({
-                    "space_before": { "type": ["number", "string"] },
-                    "space_after": { "type": ["number", "string"] },
-                    "first_line": { "type": "string" },
-                    "hanging": { "type": "string" },
-                    "left_indent": { "type": "string" },
-                    "right_indent": { "type": "string" },
-                    "set_style": { "type": "string" },
-                    "keep_next": { "type": "boolean" },
-                    "keep_lines": { "type": "boolean" },
-                    "page_break_before": { "type": "boolean" },
-                    "widow_control": { "type": "boolean" },
-                    "auto_space_cjk": { "type": "boolean" },
-                    "kinsoku": { "type": "boolean" },
-                    "overflow_punct": { "type": "boolean" },
-                    "bidi": { "type": "boolean" },
-                    "suppress_line_numbers": { "type": "boolean" },
-                    "outline_lvl": { "type": ["integer", "string"] },
-                    "paper": { "type": "string" },
-                    "orientation": { "type": "string" },
-                    "margin": { "type": "string" },
-                    "margin_top": { "type": "string" },
-                    "margin_bottom": { "type": "string" },
-                    "margin_left": { "type": "string" },
-                    "margin_right": { "type": "string" },
-                    "gutter": { "type": ["integer", "string"], "description": "For target=page: binding gutter margin in twips or length string (e.g. '284', '0.2in', '0.5cm')" },
-                    "mirror_margins": { "type": "boolean", "description": "For target=page: enable/disable <w:mirrorMargins/> in word/settings.xml" },
-                    "even_odd": { "type": "boolean", "description": "For target=page or target=page_num: enable/disable <w:evenAndOddHeaders/> in word/settings.xml" }
-                }) {
-                    m.extend(extra);
-                }
-                if let Value::Object(extra) = json!({
-                    "line_numbers": { "type": "string" },
-                    "line_number_font": { "type": "string" },
-                    "line_number_size": { "type": ["number", "string"] },
-                    "line_number_color": { "type": "string" },
-                    "doc_grid": { "type": "string" },
-                    "lines_per_page": { "type": "integer", "minimum": 1 },
-                    "chars_per_line": { "type": "integer", "minimum": 1 },
-                    "columns": { "type": "integer", "minimum": 1 },
-                    "col_space": { "type": ["integer", "string"] },
-                    "col_sep": { "type": "boolean" },
-                    "preset": { "type": "string" },
-                    "section": { "type": ["string", "integer"], "description": "0-based section index for page-layout targets, or heading substring filter for text/para/math/clear" },
-                    "format": { "type": "string" },
-                    "restart": { "type": "integer", "minimum": 1 },
-                    "title_pg": { "type": "boolean" },
-                    "kind": { "type": "string" },
-                    "title": { "type": "string" },
-                    "levels": { "type": "string" },
-                    "label": { "type": "string" },
-                    "populate": { "type": "boolean" },
-                    "wrap_sdt": { "type": "boolean" },
-                    "harden_styles": { "type": "boolean" },
-                    "update_fields_on_open": { "type": "boolean" },
-                    "latin_font": { "type": "string" },
-                    "cjk_font": { "type": "string" },
-                    "fix_minus": { "type": "boolean", "description": "For target=math: convert ASCII '-' inside <m:t> to Unicode minus '−' (U+2212); defaults to false" },
-                    "normalize_sty": { "type": "boolean", "description": "For target=math: normalize <m:sty> and split merged operator/Roman-identifier math runs; defaults to true" },
-                    "only_minus": { "type": "boolean", "description": "For target=math: strictly convert ASCII '-' inside <m:t> to Unicode minus '−' (U+2212) without mutating <m:sty> or font tags; defaults to false" },
-                    "upright_tokens": { "type": ["string", "array"], "items": { "type": "string" }, "description": "For target=math: additional tokens to force upright (<m:sty m:val=\"p\"/>), comma-separated string or array (e.g. 'O,A,c')" },
-                    "text": { "type": "string" },
-                    "angle": { "type": "integer" },
-                    "clear": { "type": "boolean" },
-                    "sz": { "type": "integer", "minimum": 1 },
-                    "space": { "type": "integer", "minimum": 0 },
-                    "offset_from": { "type": "string", "enum": ["page", "text"] },
-                    "word_sync": { "type": "boolean" },
-                    "if_match": { "type": "string" },
-                    "dry_run": { "type": "boolean" }
-                }) {
-                    m.extend(extra);
-                }
-                if let Value::Object(extra) = json!({
-                    "hanging_indent": { "type": ["integer", "string"] },
-                    "space_before_twips": { "type": "integer", "minimum": 0 },
-                    "space_after_twips": { "type": "integer", "minimum": 0 },
-                    "keep_next_bilingual": { "type": "boolean" },
-                    "from": { "type": "string" },
-                    "to": { "type": "string" },
-                    "create_if_missing": { "type": "boolean" },
-                    "create_zotero_bibliography": { "type": "boolean" }
-                }) {
-                    m.extend(extra);
-                }
-                Value::Object(m)
-            },
-            &["file", "target"],
-        ),
-        tool_def(
-            "wordx_review_accept_all",
-            "Accept or reject all Track Changes revisions across reviewable parts (or a specific --part) with hazard detection.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["accept", "reject"] },
-                "strip_comments": { "type": "boolean" },
-                "part": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_batch",
-            "Execute a multi-step sequence of surgical edits as a single validated atomic transaction.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "ops": { "type": "array" },
-                "track_changes": { "type": "boolean" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "ops"],
-        ),
-        tool_def(
-            "wordx_eq_xref",
-            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, link into native bookmarks + SEQ/REF fields, insert a numbered display equation (action='insert_numbered'), synchronize updateFields/SEQ/REF/PAGEREF/Zotero previews (action='sync_fields'), or check/sync manuscript front-matter across target documents (action='sync_frontmatter').",
-            json!({
-                "file": { "type": "string" },
-                "source": { "type": "string" },
-                "target": { "type": "string" },
-                "targets": { "type": "array", "items": { "type": "string" } },
-                "paragraphs": { "type": "integer", "minimum": 1 },
-                "check_only": { "type": "boolean" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "link", "insert_numbered", "sync_fields", "sync_frontmatter"] },
-                "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
-                "latex": { "type": "string" },
-                "after": { "type": "string" },
-                "before": { "type": "string" },
-                "label": { "type": "string" },
-                "layout": { "type": "string", "enum": ["tabs", "table"] },
-                "seq": { "type": "boolean" },
-                "offline_cite_preview": { "type": "boolean" },
-                "cite_style": { "type": "string" },
-                "word_refresh": { "type": "boolean" },
-                "zotero_refresh": { "type": "boolean" },
-                "zotero_port": { "type": "integer" },
-                "update_fields_on_open": { "type": "boolean" },
-                "track": { "type": "boolean" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["action"],
-        ),
-        tool_def(
-            "wordx_review_list",
-            "List Track Changes revisions across reviewable parts (optionally scoped by para/range/section/style/contains) with pagination, or aggregate per-author word deltas and paragraph hotspots (summary=true, format=md|json).",
-            json!({
-                "file": { "type": "string" },
-                "summary": { "type": "boolean" },
-                "format": { "type": "string", "enum": ["md", "json"] },
-                "author": { "type": "string" },
-                "part": { "type": "string" },
-                "para": { "type": ["string", "array"], "items": { "type": "string" } },
-                "range": { "type": "string" },
-                "section": { "type": "string" },
-                "style": { "type": "string" },
-                "contains": { "type": "string", "description": "Optional paragraph text filter (case-sensitive substring)" },
-                "body_only": { "type": "boolean" },
-                "headings_only": { "type": "boolean" },
-                "tables_only": { "type": "boolean" },
-                "limit": { "type": "integer", "minimum": 1 },
-                "offset": { "type": "integer", "minimum": 0 },
-                "cursor": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256 }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_review_accept",
-            "Selectively accept Track Changes revisions matching ids, author, and/or part, or export a clean submission-ready copy (action=\"export_clean\").",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["accept", "export_clean"] },
-                "ids": { "type": "array", "items": { "type": ["string", "integer"] } },
-                "author": { "type": "string" },
-                "part": { "type": "string" },
-                "strip_hidden": { "type": "boolean" },
-                "strip_comments": { "type": "boolean" },
-                "normalize_review_colors": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_review_reject",
-            "Selectively reject Track Changes revisions matching ids, author, and/or part (or all=true).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "ids": { "type": "array", "items": { "type": ["string", "integer"] } },
-                "author": { "type": "string" },
-                "all": { "type": "boolean" },
-                "part": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_diff",
-            "Compare two .docx files and emit word-level Track Changes redlines onto old_file base.",
-            json!({
-                "old_file": { "type": "string" },
-                "new_file": { "type": "string" },
-                "output": { "type": "string" },
-                "author": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["old_file", "new_file", "output"],
-        ),
-        tool_def(
-            "wordx_merge",
-            "Concatenate one or more .docx documents onto a base .docx while remapping relationships, media, numbering, bookmarks, docPr IDs, footnotes/endnotes, and styles, split a .docx into standalone .docx chapters/sections/ranges (action='split'), or 3-way merge co-author Track Changes and comments (action='merge_feedback').",
-            json!({
-                "action": { "type": "string", "enum": ["merge", "split", "merge_feedback"] },
-                "base": { "type": "string" },
-                "into": { "type": "string" },
-                "from": { "type": "string" },
-                "file": { "type": "string" },
-                "parts": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-                "output": { "type": "string" },
-                "out_dir": { "type": "string" },
-                "split_by": { "type": "string", "enum": ["heading1", "heading2", "section"] },
-                "ranges": { "type": "string" },
-                "prefix": { "type": "string" },
-                "break": { "type": "string", "enum": ["page", "section", "none"] },
-                "preserve_styles": { "type": "boolean" },
-                "comments_only": { "type": "boolean" },
-                "force": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &[],
-        ),
-        tool_def(
-            "wordx_footnote",
-            "List, add, delete, convert (footnote<->endnote), or configure numbering props (restart/num_fmt/num_start) on footnotes/endnotes.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "add", "delete", "convert", "props"] },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "after": { "type": "string" },
-                "text": { "type": "string" },
-                "id": { "type": "integer" },
-                "all": { "type": "boolean" },
-                "to": { "type": "string", "enum": ["footnote", "endnote"] },
-                "kind": { "type": "string", "enum": ["footnote", "endnote"] },
-                "section": { "type": "integer", "minimum": 0 },
-                "restart": { "type": "string", "enum": ["continuous", "each-sect", "each-page", "eachSect", "eachPage"] },
-                "num_fmt": { "type": "string", "enum": ["decimal", "lowerRoman", "upperRoman", "lowerLetter", "upperLetter", "chicago"] },
-                "num_start": { "type": "integer", "minimum": 1 },
-                "endnote": { "type": "boolean" },
-                "allow_citation_delete": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_comments_resolve",
-            "Mark a comment resolved (or reopen=true) in word/commentsExtended.xml.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "id": { "type": "string" },
-                "reopen": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "id"],
-        ),
-        tool_def(
-            "wordx_comments_delete",
-            "Selectively delete a comment by ID (optionally cascading to replies) across document/comments XML parts.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "id": { "type": "string" },
-                "cascade": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "id"],
-        ),
-        tool_def(
-            "wordx_sanitize",
-            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, strip rsid attributes, prune unreferenced media/rels, fix duplicate wp:docPr IDs, strip hidden text runs (<w:vanish/>/<w:webHidden/>), clear <w:updateFields> & dirty field flags, and strip VBA macros, remote templates, or tracking/dangerous external links.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "inspect_only": { "type": "boolean" },
-                "anonymize_authors": { "type": "string" },
-                "strip_rsids": { "type": "boolean" },
-                "prune_unused_media": { "type": "boolean" },
-                "fix_docpr_ids": { "type": "boolean" },
-                "strip_macros": { "type": "boolean" },
-                "strip_external_templates": { "type": "boolean" },
-                "strip_tracking_links": { "type": "boolean" },
-                "strip_hidden_text": { "type": "boolean" },
-                "clear_update_fields": { "type": "boolean" },
-                "strip_metadata": { "type": "boolean", "description": "Explicitly strip (true) or preserve (false) core.xml/app.xml metadata; defaults to preserving metadata when maintenance-only flags are set" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_link",
-            "List, add, update, or validate external hyperlinks against part .rels (word/_rels/document.xml.rels or header/footer/footnote/endnote .rels).",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "add", "update", "check"] },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "target_text": { "type": "string" },
-                "url": { "type": "string" },
-                "old_url": { "type": "string" },
-                "new_url": { "type": "string" },
-                "r_id": { "type": "string" },
-                "update_text": { "type": "boolean" },
-                "new_text": { "type": "string" },
-                "part": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" },
-                "no_backup": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_export",
-            "Export .docx to PDF, GFM Markdown (with optional media extraction, YAML frontmatter, comments, and section scoping), or render .docx/.pdf pages to PNG images.",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["pdf", "pages", "md"] },
-                "output": { "type": "string" },
-                "out_dir": { "type": "string" },
-                "extract_media": { "type": "string" },
-                "view": { "type": "string", "enum": ["final", "original", "markup"] },
-                "frontmatter": { "type": "boolean" },
-                "include_comments": { "type": "boolean" },
-                "section": { "type": "string" },
-                "dpi": { "type": "integer", "minimum": 1 },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_cite_bib_init",
-            "Insert an auto-updating Zotero bibliography field and sync custom document properties.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "after": { "type": "string" },
-                "style": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file"],
-        ),
-        tool_def(
-            "wordx_cite_edit",
-            "Append, remove, or update per-item CSL attributes (locator/label/prefix/suffix/suppress_author/update_attrs) inside an existing Zotero CSL citation field, merge multiple/adjacent Zotero fields via merge_fields/merge_adjacent, repair fields/Track Changes hazards (action=repair), or conservatively relink plain-text citations to live Zotero fields (action=relink).",
-            {
-                let mut m = match json!({
-                    "file": { "type": "string" },
-                    "output": { "type": "string" },
-                    "action": { "type": "string", "enum": ["edit", "remove", "merge", "repair", "relink"] },
-                    "field": { "type": "string" },
-                    "fields": { "type": "array", "items": { "type": "string" } },
-                    "field_ids": { "type": "array", "items": { "type": "string" } },
-                    "keys": { "type": "array", "items": { "type": "string" } },
-                    "merge_fields": { "type": "array", "items": { "type": "string" } },
-                    "merge_adjacent": { "type": "boolean" },
-                    "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
-                    "append_keys": { "type": "array", "items": { "type": "string" } },
-                    "remove_keys": { "type": "array", "items": { "type": "string" } },
-                    "allow_delete": { "type": "boolean", "description": "For action=edit with remove_keys, delete the entire citation field when removing all items" },
-                    "track": { "type": "boolean" },
-                    "author": { "type": "string" },
-                    "sync_previews": { "type": "boolean" },
-                    "trim_whitespace": { "type": "boolean" }
-                }) {
-                    Value::Object(map) => map,
-                    _ => unreachable!(),
-                };
-                if let Value::Object(extra) = json!({
-                    "locator": { "type": "string" },
-                    "label": { "type": "string" },
-                    "prefix": { "type": "string" },
-                    "suffix": { "type": "string" },
-                    "suppress_author": { "type": "boolean" },
-                    "item_specs": { "type": "array", "items": { "type": "object" } },
-                    "update_attrs": { "type": "array", "items": { "type": "object" } },
-                    "db": { "type": "string" },
-                    "bib": { "type": "string" },
-                    "library": { "type": "string" },
-                    "group": { "type": "string" },
-                    "style": { "type": "string" },
-                    "unwrap_track_hazards": { "type": "boolean" },
-                    "harden_bib_style": { "type": "boolean" },
-                    "word_sync": { "type": "boolean" },
-                    "if_match": { "type": "string" },
-                    "dry_run": { "type": "boolean" }
-                }) {
-                    m.extend(extra);
-                }
-                Value::Object(m)
-            },
-            &["file"],
-        ),
-        tool_def(
-            "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), sync embedded Zotero itemData from CSL-JSON and detach stale live DB URIs (action=sync_itemdata), switch journal citation style one-shot (action=switch_style, optional auto_fetch), repair broken Zotero fields and Track Changes hazards (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), relink plain-text citations to live Zotero fields (action=relink), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install/fetch/remove CSL journal styles (action=styles_list|styles_search|styles_info|styles_install|styles_fetch|styles_remove), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
-            {
-                let mut m = match json!({
-                    "file": { "type": "string" },
-                    "files": { "type": "array", "items": { "type": "string" } },
-                    "action": { "type": "string", "enum": ["sync", "sync_itemdata", "switch_style", "prefs_get", "prefs_set", "repair", "upgrade_temp", "relink", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "styles_fetch", "styles_remove", "import"] },
-                    "output": { "type": "string" },
-                    "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
-                    "sync_preview": { "type": "boolean" },
-                    "with_bib": { "type": "boolean" },
-                    "bilingual": { "type": "boolean" },
-                    "author_case": { "type": "string", "enum": ["upper", "title"] },
-                    "from_json": { "type": "string" },
-                    "items_json": { "type": ["array", "object", "string"] },
-                    "detach_stale_uris": { "type": "boolean" },
-                    "detach_uris": { "type": ["array", "string"] },
-                    "init_bib_after": { "type": "string" },
-                    "word_sync": { "type": "boolean" },
-                    "db": { "type": "string" },
-                    "bib": { "type": "string" },
-                    "library": { "type": "string" },
-                    "group": { "type": "string" },
-                    "collection": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "port": { "type": "integer" }
-                }) {
-                    Value::Object(map) => map,
-                    _ => unreachable!(),
-                };
-                if let Value::Object(extra) = json!({
-                    "skip_duplicates": { "type": "boolean" },
-                    "split_cjk_names": { "type": "boolean" },
-                    "auto_language": { "type": "boolean" },
-                    "unwrap_track_hazards": { "type": "boolean" },
-                    "harden_bib_style": { "type": "boolean" },
-                    "superscript": { "type": "boolean" },
-                    "style": { "type": "string" },
-                    "csl": { "type": "string" },
-                    "style_ref": { "type": "string" },
-                    "styles_dir": { "type": "string" },
-                    "slug_or_url": { "type": "string" },
-                    "slug": { "type": "string" },
-                    "source": { "type": "string" },
-                    "repo_url": { "type": "string" },
-                    "index_url": { "type": "string" },
-                    "allow_http": { "type": "boolean" },
-                    "remote": { "type": "boolean" },
-                    "auto_fetch": { "type": "boolean" },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "query": { "type": "string" },
-                    "csl_file": { "type": "string" },
-                    "format": { "type": "string" },
-                    "builtin_only": { "type": "boolean" },
-                    "locale": { "type": "string" },
-                    "has_bibliography": { "type": "boolean" },
-                    "delay_citation_updates": { "type": "boolean" },
-                    "automatic_journal_abbreviations": { "type": "boolean" },
-                    "store_references": { "type": "boolean" },
-                    "field_type": { "type": "string" },
-                    "note_type": { "type": "string" },
-                    "if_match": { "type": "string" },
-                    "dry_run": { "type": "boolean" }
-                }) {
-                    m.extend(extra);
-                }
-                Value::Object(m)
-            },
-            &[],
-        ),
-        tool_def(
-            "wordx_list",
-            "List numbered/bulleted paragraphs, insert multi-level Word lists (with num_id continuation or restart/start), or restart an existing paragraph range.",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["ls", "add", "restart"] },
-                "output": { "type": "string" },
-                "kind": { "type": "string", "enum": ["bullet", "decimal", "outline"] },
-                "after": { "type": "string" },
-                "items": { "type": "array", "items": { "type": "string" } },
-                "num_id": { "type": "integer", "minimum": 1 },
-                "restart": { "type": "boolean" },
-                "start": { "type": "integer", "minimum": 0 },
-                "range": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_header_footer",
-            "List, create/edit, or unlink per-section headers and footers (default/first/even) with PAGE/NUMPAGES/STYLEREF fields.",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "set", "unlink"] },
-                "slot": { "type": "string", "enum": ["header", "footer"] },
-                "section": { "type": "integer", "minimum": 0 },
-                "kind": { "type": "string", "enum": ["default", "first", "even"] },
-                "text": { "type": "string" },
-                "align": { "type": "string", "enum": ["left", "center", "right", "both"] },
-                "page_num": { "type": "boolean" },
-                "num_pages": { "type": "boolean" },
-                "style_ref": { "type": "string" },
-                "title_pg": { "type": "boolean" },
-                "even_odd": { "type": "boolean", "description": "Enable/disable <w:evenAndOddHeaders/> in word/settings.xml" },
-                "output": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_sdt",
-            "Inspect or update Content Controls (<w:sdt>) while preserving <w:sdtPr> metadata (refuses locked/citation controls unless force=true).",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "get", "set"] },
-                "idx": { "type": "integer", "minimum": 0 },
-                "id": { "type": "string" },
-                "tag": { "type": "string" },
-                "alias": { "type": "string" },
-                "text": { "type": "string" },
-                "force": { "type": "boolean" },
-                "output": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_bookmark",
-            "List, add, or delete Word bookmarks (<w:bookmarkStart>/<w:bookmarkEnd>) in word/document.xml.",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "add", "delete"] },
-                "all": { "type": "boolean" },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "name": { "type": "string" },
-                "id": { "type": "string" },
-                "text": { "type": "string" },
-                "output": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_meta",
-            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), or import styles/theme from a reference .docx.",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["get", "set", "style_import"] },
-                "title": { "type": "string" },
-                "creator": { "type": "string" },
-                "subject": { "type": "string" },
-                "description": { "type": "string" },
-                "keywords": { "type": "string" },
-                "category": { "type": "string" },
-                "last_modified_by": { "type": "string" },
-                "company": { "type": "string" },
-                "manager": { "type": "string" },
-                "custom": { "type": "object", "description": "Key-value map of non-Zotero custom properties" },
-                "from": { "type": "string", "description": "Reference .docx path for style_import" },
-                "styles": { "type": "array", "items": { "type": "string" } },
-                "include_theme": { "type": "boolean" },
-                "overwrite": { "type": "boolean" },
-                "output": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
-            &["file", "action"],
-        ),
-        tool_def(
-            "wordx_chart",
-            "List, inspect, or surgically update native DrawingML charts (chart*.xml cached series/categories/titles) and sync embedded .xlsx sheets.",
-            json!({
-                "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "inspect", "update_data"] },
-                "index": { "type": "integer", "minimum": 0 },
-                "title": { "type": "string" },
-                "series": { "type": "integer", "minimum": 0 },
-                "series_name": { "type": "string" },
-                "values": { "type": "string", "description": "Comma-separated finite numbers (or JSON number array)" },
-                "categories": { "type": "string", "description": "Comma-separated category labels (or JSON string array)" },
-                "output": { "type": "string" },
-                "dry_run": { "type": "boolean" },
-                "word_sync": { "type": "boolean" },
-                "if_match": { "type": "string" }
-            }),
-            &["file", "action"],
-        ),
-    ];
-    for def in &mut defs {
-        if let Some(props) = def
-            .get_mut("inputSchema")
-            .and_then(|s| s.get_mut("properties"))
-            .and_then(Value::as_object_mut)
-            && props.contains_key("output")
-            && !props.contains_key("overwrite")
-        {
-            props.insert(
-                "overwrite".to_string(),
-                json!({
-                    "type": "boolean",
-                    "description": "Allow overwriting an existing output path (default true; blocked under --no-overwrite)"
-                }),
-            );
-        }
-    }
-    defs
 }
 
 #[cfg(test)]
@@ -22091,7 +20778,7 @@ mod tests {
 
         let fmt_apply = find_tool("wordx_format_apply");
         let fmt_props = &fmt_apply["inputSchema"]["properties"];
-        let targets = fmt_props["target"]["enum"].as_array().unwrap();
+        let targets = fmt_props["action"]["enum"].as_array().unwrap();
         assert!(targets.iter().any(|v| v == "compat"));
         assert!(targets.iter().any(|v| v == "math"));
         assert_eq!(fmt_props["section"]["type"], json!(["string", "integer"]));
@@ -24702,5 +23389,448 @@ mod tests {
             !bbt_err_resp.to_string().contains(&outside_dir_s),
             "BBT fallback denial leaked host path: {bbt_err_resp}"
         );
+    }
+
+    fn assert_strict_schema_node(path: &str, schema: &Value) {
+        let obj = schema
+            .as_object()
+            .unwrap_or_else(|| panic!("{path}: schema node must be a JSON object"));
+        assert!(
+            !obj.contains_key("$ref")
+                && !obj.contains_key("$defs")
+                && !obj.contains_key("definitions"),
+            "{path}: schema must not contain unresolved $ref/$defs/definitions"
+        );
+
+        let valid_prim = |t: &str| {
+            matches!(
+                t,
+                "string" | "number" | "integer" | "boolean" | "array" | "object" | "null"
+            )
+        };
+        let has_type = match obj.get("type") {
+            Some(Value::String(s)) => valid_prim(s),
+            Some(Value::Array(arr)) => {
+                !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(valid_prim))
+            }
+            Some(_) => false,
+            None => false,
+        };
+        let has_combiner = ["oneOf", "anyOf", "allOf"].iter().any(|k| {
+            obj.get(*k)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        });
+        assert!(
+            has_type || has_combiner,
+            "{path}: schema missing valid type, oneOf, or anyOf: {schema}"
+        );
+
+        let is_array = match obj.get("type") {
+            Some(Value::String(s)) => s == "array",
+            Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("array")),
+            _ => false,
+        };
+        if is_array {
+            let items = obj
+                .get("items")
+                .unwrap_or_else(|| panic!("{path}: array schema missing 'items'"));
+            assert_strict_schema_node(&format!("{path}.items"), items);
+        }
+
+        if let Some(Value::Object(props)) = obj.get("properties") {
+            if let Some(Value::Array(req)) = obj.get("required") {
+                for r in req {
+                    let r_name = r
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{path}: required entry must be string: {r}"));
+                    assert!(
+                        props.contains_key(r_name),
+                        "{path}: required property '{r_name}' not found in properties"
+                    );
+                }
+            }
+            for (prop_name, prop_schema) in props {
+                let desc = prop_schema
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                assert!(
+                    !desc.trim().is_empty(),
+                    "{path}.{prop_name}: missing non-empty description"
+                );
+                assert_strict_schema_node(&format!("{path}.{prop_name}"), prop_schema);
+            }
+        }
+
+        for combiner in ["oneOf", "anyOf", "allOf"] {
+            if let Some(Value::Array(variants)) = obj.get(combiner) {
+                for (idx, variant) in variants.iter().enumerate() {
+                    assert_strict_schema_node(&format!("{path}.{combiner}[{idx}]"), variant);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_derived_schemas_have_descriptions_strict_types_and_no_refs() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50);
+
+        let mut total_props = 0usize;
+        for def in defs {
+            let name = def["name"].as_str().expect("tool name");
+            let desc = def["description"].as_str().unwrap_or("");
+            assert!(
+                !desc.trim().is_empty(),
+                "tool '{name}' missing top-level description"
+            );
+            let input_schema = &def["inputSchema"];
+            assert_eq!(
+                input_schema["type"], "object",
+                "tool '{name}' inputSchema.type must be 'object'"
+            );
+            assert!(
+                input_schema["required"].is_array(),
+                "tool '{name}' inputSchema.required must be an array"
+            );
+            let props = input_schema["properties"]
+                .as_object()
+                .expect("properties object");
+            total_props += props.len();
+            assert_strict_schema_node(name, input_schema);
+        }
+        assert!(
+            total_props >= 800,
+            "expected all tool properties to be preserved, got {total_props}"
+        );
+    }
+
+    #[test]
+    fn mcp_derived_schemas_cover_batch_ops_unions_charts_and_canonical_names() {
+        let defs = tool_definitions();
+        let find_tool = |name: &str| -> &Value {
+            defs.iter()
+                .find(|d| d["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+
+        // 1. wordx_batch exposes all 54 typed BatchOp variants and canonical `track`.
+        let batch = find_tool("wordx_batch");
+        let batch_props = &batch["inputSchema"]["properties"];
+        assert!(batch_props.get("track").is_some());
+        assert!(batch_props.get("track_changes").is_none());
+        let batch_variants = batch_props["ops"]["items"]["oneOf"]
+            .as_array()
+            .expect("wordx_batch.ops.items.oneOf");
+        assert_eq!(
+            batch_variants.len(),
+            54,
+            "expected all 54 BatchOp variants in wordx_batch.ops schema"
+        );
+        for (i, v) in batch_variants.iter().enumerate() {
+            assert!(
+                v["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "BatchOp variant {i} missing description: {v}"
+            );
+            assert!(
+                v["properties"]["op"]["const"].is_string(),
+                "BatchOp variant {i} missing string const discriminator 'op': {v}"
+            );
+        }
+
+        // 2. Five previously untyped string-or-array properties declare explicit schemas.
+        let stats = find_tool("wordx_stats");
+        assert_eq!(
+            stats["inputSchema"]["properties"]["exclude_sections"]["type"],
+            json!(["string", "array"])
+        );
+        assert_eq!(
+            stats["inputSchema"]["properties"]["exclude_sections"]["items"]["type"],
+            "string"
+        );
+        for tool_name in ["wordx_cite_list", "wordx_cite_search"] {
+            let props = &find_tool(tool_name)["inputSchema"]["properties"];
+            for field in ["tag", "type"] {
+                assert_eq!(
+                    props[field]["type"],
+                    json!(["string", "array"]),
+                    "{tool_name}.{field} must declare string-or-array type"
+                );
+                assert_eq!(
+                    props[field]["items"]["type"], "string",
+                    "{tool_name}.{field}.items must be string"
+                );
+            }
+        }
+
+        // 3. wordx_chart.values and categories match runtime string-or-array parsers.
+        let chart_props = &find_tool("wordx_chart")["inputSchema"]["properties"];
+        for field in ["values", "categories"] {
+            let any_of = chart_props[field]["anyOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("wordx_chart.{field} must expose anyOf"));
+            assert!(any_of.iter().any(|b| b["type"] == "string"));
+            assert!(any_of.iter().any(|b| b["type"] == "array"));
+        }
+
+        // 4. Canonical sibling parameter names & shared LengthMargin type.
+        let fmt = find_tool("wordx_format_apply");
+        assert!(fmt["inputSchema"]["properties"].get("action").is_some());
+        assert!(fmt["inputSchema"]["properties"].get("target").is_none());
+        assert_eq!(fmt["inputSchema"]["required"], json!(["file", "action"]));
+
+        let fig = find_tool("wordx_figure_edit");
+        assert!(fig["inputSchema"]["properties"].get("r_id").is_some());
+        assert!(fig["inputSchema"]["properties"].get("rid").is_none());
+
+        let link = find_tool("wordx_link");
+        assert!(link["inputSchema"]["properties"].get("r_id").is_some());
+
+        let meta_props = &find_tool("wordx_meta")["inputSchema"]["properties"];
+        assert_eq!(meta_props["overwrite"]["type"], "boolean");
+        assert_eq!(meta_props["overwrite_styles"]["type"], "boolean");
+
+        let tbl_props = &find_tool("wordx_table_edit")["inputSchema"]["properties"];
+        for m_field in [
+            "margin",
+            "margin_top",
+            "margin_bottom",
+            "margin_left",
+            "margin_right",
+        ] {
+            assert_eq!(
+                fmt["inputSchema"]["properties"][m_field]["type"],
+                json!(["integer", "string"]),
+                "wordx_format_apply.{m_field} should use shared LengthMargin"
+            );
+            assert_eq!(
+                tbl_props[m_field]["type"],
+                json!(["integer", "string"]),
+                "wordx_table_edit.{m_field} should use shared LengthMargin"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_canonical_aliases_and_meta_style_import_overwrite_policy() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_schema_contract_runtime");
+        let dir = _dir_guard.path().to_path_buf();
+
+        let src = dir.join("source.docx");
+        let ref_doc = dir.join("ref.docx");
+        let out_batch_canonical = dir.join("batch_canonical.docx");
+        let out_batch_legacy = dir.join("batch_legacy.docx");
+        let out_existing = dir.join("existing.docx");
+        let out_fresh = dir.join("fresh.docx");
+        let out_legacy_meta = dir.join("legacy_meta.docx");
+
+        apply_new(&src, "blank", "a4", Some("Source"), Some("Tester"), false).unwrap();
+        apply_new(&ref_doc, "blank", "a4", Some("Ref"), Some("Tester"), false).unwrap();
+        let sentinel = b"do-not-overwrite-me";
+        fs::write(&out_existing, sentinel).unwrap();
+
+        // Populate source with a paragraph and a style `SharedStyle` with color 111111,
+        // and ref_doc with `SharedStyle` having color FF0000.
+        let mut src_pkg = DocxPackage::open(&src).unwrap();
+        src_pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Alpha beta</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#,
+        );
+        src_pkg.set_part_string(
+            "word/styles.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="SharedStyle"><w:name w:val="SharedStyle"/><w:rPr><w:color w:val="111111"/></w:rPr></w:style></w:styles>"#,
+        );
+        commit_package(&mut src_pkg, &src, &src, false, CommitOptions::default()).unwrap();
+
+        let mut ref_pkg = DocxPackage::open(&ref_doc).unwrap();
+        ref_pkg.set_part_string(
+            "word/styles.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="SharedStyle"><w:name w:val="SharedStyle"/><w:rPr><w:color w:val="FF0000"/></w:rPr></w:style></w:styles>"#,
+        );
+        commit_package(
+            &mut ref_pkg,
+            &ref_doc,
+            &ref_doc,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let src_s = src.display().to_string();
+        let ref_s = ref_doc.display().to_string();
+        let batch_c_s = out_batch_canonical.display().to_string();
+        let batch_l_s = out_batch_legacy.display().to_string();
+        let existing_s = out_existing.display().to_string();
+        let fresh_s = out_fresh.display().to_string();
+        let legacy_meta_s = out_legacy_meta.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            // 1. wordx_batch with canonical `track: true`
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &src_s,
+                        "output": &batch_c_s,
+                        "track": true,
+                        "ops": [{ "op": "replace_text", "para": "p0", "old": "beta", "new": "gamma" }]
+                    }
+                }
+            }),
+            // 2. wordx_batch with legacy `track_changes: true`
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &src_s,
+                        "output": &batch_l_s,
+                        "track_changes": true,
+                        "ops": [{ "op": "replace_text", "para": "p0", "old": "beta", "new": "delta" }]
+                    }
+                }
+            }),
+            // 3. wordx_format_apply with canonical `action: "page"` and integer `margin`
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": &batch_c_s,
+                        "action": "page",
+                        "margin": 1200
+                    }
+                }
+            }),
+            // 4. wordx_format_apply with legacy `target: "page"` and length string `margin`
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": &batch_l_s,
+                        "target": "page",
+                        "margin": "1in"
+                    }
+                }
+            }),
+            // 5. wordx_meta style_import with `overwrite: false` on existing file MUST be blocked
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &src_s,
+                        "action": "style_import",
+                        "from": &ref_s,
+                        "styles": ["SharedStyle"],
+                        "overwrite": false,
+                        "overwrite_styles": true,
+                        "output": &existing_s
+                    }
+                }
+            }),
+            // 6. wordx_meta style_import with `overwrite: false` + `overwrite_styles: true` on fresh file succeeds
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &src_s,
+                        "action": "style_import",
+                        "from": &ref_s,
+                        "styles": ["SharedStyle"],
+                        "overwrite": false,
+                        "overwrite_styles": true,
+                        "output": &fresh_s
+                    }
+                }
+            }),
+            // 7. wordx_meta style_import legacy caller passing only `overwrite: true` replaces styles
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &src_s,
+                        "action": "style_import",
+                        "from": &ref_s,
+                        "styles": ["SharedStyle"],
+                        "overwrite": true,
+                        "output": &legacy_meta_s
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 7);
+
+        // 1 & 2: both `track` and `track_changes` produce Track Changes `<w:ins>`/`<w:del>`
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let xml_c = DocxPackage::open(&out_batch_canonical)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(xml_c.contains("<w:ins ") && xml_c.contains("gamma"));
+        assert!(xml_c.contains(r#"w:top="1200""#));
+        let xml_l = DocxPackage::open(&out_batch_legacy)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(xml_l.contains("<w:ins ") && xml_l.contains("delta"));
+        assert!(xml_l.contains(r#"w:top="1440""#));
+
+        // 3 & 4 succeeded
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+
+        // 5: overwrite=false blocked existing output file
+        assert_eq!(resps[4]["result"]["isError"], true, "{}", resps[4]);
+        assert_eq!(
+            resps[4]["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+        assert_eq!(fs::read(&out_existing).unwrap(), sentinel);
+
+        // 6: overwrite=false + overwrite_styles=true succeeded on fresh file and replaced style
+        assert_eq!(resps[5]["result"]["isError"], false, "{}", resps[5]);
+        let fresh_styles = DocxPackage::open(&out_fresh)
+            .unwrap()
+            .read_part_string("word/styles.xml")
+            .unwrap();
+        assert!(fresh_styles.contains(r#"w:val="FF0000""#));
+
+        // 7: legacy overwrite=true (without overwrite_styles) replaced style
+        assert_eq!(resps[6]["result"]["isError"], false, "{}", resps[6]);
+        let legacy_styles = DocxPackage::open(&out_legacy_meta)
+            .unwrap()
+            .read_part_string("word/styles.xml")
+            .unwrap();
+        assert!(legacy_styles.contains(r#"w:val="FF0000""#));
     }
 }

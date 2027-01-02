@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::edit::{
@@ -108,616 +109,950 @@ where
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Top-level batch transaction script containing global defaults and an ordered list of operations.
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchScript {
-    #[serde(default)]
+    /// Default Track Changes setting for operations that support tracked edits (can be overridden per op).
+    #[serde(default, alias = "track")]
     pub track_changes: Option<bool>,
+    /// Author name recorded on Track Changes revisions and comments.
     #[serde(default)]
     pub author: Option<String>,
+    /// Ordered sequence of surgical document operations executed atomically.
     pub ops: Vec<BatchOp>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Discriminated union of all 54 atomic operations supported by `wordx_batch`.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BatchOp {
+    /// Surgically replace text inside a target paragraph while preserving protected math and citation barriers.
     ReplaceText {
+        /// Optional OOXML part selector (`body`, `header1`, `footer1`, `footnotes`, `endnotes`, or `word/...`).
         #[serde(default)]
         part: Option<String>,
+        /// Target paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring used to locate the target paragraph when `para` is omitted.
         #[serde(default)]
         anchor: Option<String>,
+        /// Substring to replace within the resolved paragraph.
         old: String,
+        /// Replacement text (supports WordX rich inline markup unless `plain` is true).
         new: String,
+        /// Replace all occurrences in the paragraph instead of requiring a single match.
         #[serde(default)]
         all: bool,
+        /// Treat `new` as literal plain text rather than parsing inline markup.
         #[serde(default)]
         plain: bool,
+        /// Enable or disable Track Changes for this operation (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
+        /// Emit word-level Track Changes diffs instead of full-span replacement when tracking (default true).
         #[serde(default = "default_true")]
         word_diff: bool,
+        /// Preserve matching inline `<w:vertAlign>` superscript/subscript spans during replacement.
         #[serde(default)]
         preserve_vert_align: bool,
     },
+    /// Insert a new style-matched paragraph immediately after a target paragraph.
     InsertAfter {
+        /// Target anchor paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the reference paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Paragraph text to insert (supports inline markup unless `plain` is true).
         text: String,
+        /// Treat `text` as literal plain text without inline markup parsing.
         #[serde(default)]
         plain: bool,
+        /// Enable or disable Track Changes for this insertion (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
+        /// Preserve cloned `<w:keepNext/>` and `<w:outlineLvl>` properties when inserting after a heading (default false).
         #[serde(default)]
         preserve_heading_props: bool,
     },
+    /// Insert a new style-matched paragraph immediately before a target paragraph.
     InsertBefore {
+        /// Target anchor paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the reference paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Paragraph text to insert (supports inline markup unless `plain` is true).
         text: String,
+        /// Treat `text` as literal plain text without inline markup parsing.
         #[serde(default)]
         plain: bool,
+        /// Enable or disable Track Changes for this insertion (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
+        /// Preserve cloned `<w:keepNext/>` and `<w:outlineLvl>` properties when inserting before a heading (default false).
         #[serde(default)]
         preserve_heading_props: bool,
     },
+    /// Delete a target paragraph with optional Track Changes and citation protection guard.
     DeletePara {
+        /// Target paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the paragraph to delete.
         #[serde(default)]
         anchor: Option<String>,
+        /// Allow deleting a paragraph that contains live Zotero/EndNote citation fields.
         #[serde(default)]
         allow_citation_delete: bool,
+        /// Record deletion as Track Changes instead of removing XML directly (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Replace text inside a specific table cell identified by 0-based table, row, and column indices.
     TableSetCell {
+        /// 0-based table index in document order.
         table: usize,
+        /// 0-based row index within the table.
         row: usize,
+        /// 0-based column index within the row.
         col: usize,
+        /// New cell text content.
         text: String,
+        /// Parse WordX inline markup (`**bold**`, `*italic*`, `$math$`, etc.) in `text`.
         #[serde(default)]
         markup: bool,
+        /// Record cell edit as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Append a new row to the end of a table, cloning formatting from the previous row.
     TableAppendRow {
+        /// 0-based table index in document order.
         table: usize,
+        /// Cell text values for each column in the appended row.
         cells: Vec<String>,
+        /// Parse WordX inline markup in each cell string.
         #[serde(default)]
         markup: bool,
+        /// Record row insertion as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Toggle a checkbox matching a label string to checked or unchecked state.
     Checkbox {
+        /// Label text identifying the target checkbox.
         label: String,
+        /// Desired checked state (`true` for checked, `false` for unchecked).
         checked: bool,
+        /// Record checkbox change as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Accept all Track Changes revisions across reviewable parts or a single specified part.
     AcceptAll {
+        /// Also strip all reviewer comments when accepting revisions.
         #[serde(default)]
         strip_comments: bool,
+        /// Optional OOXML part to scope acceptance (`body`, `header1`, `footnotes`, etc.).
         #[serde(default)]
         part: Option<String>,
     },
+    /// Remove all reviewer comments and comment range markers from the package.
     StripComments,
+    /// Unlink dynamic citation fields into static plain text.
     UnlinkCitations {
+        /// Citation system scope to unlink (`all`, `zotero`, `endnote`, `mendeley`, `noteexpress`; default `all`).
         #[serde(default = "default_all_kinds")]
         kinds: String,
     },
+    /// Apply run-level typography formatting (font, size, color, bold, italic) to scoped paragraphs.
     FormatText {
+        /// Apply formatting to all body paragraphs.
         #[serde(default)]
         all: bool,
+        /// Include table paragraphs when `all` is true.
         #[serde(default)]
         include_tables: bool,
+        /// Paragraph index range (e.g. `p0..p10` or `p0-p10`).
         #[serde(default)]
         range: Option<String>,
+        /// Single paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring for selecting a paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Filter target paragraphs by style name.
         #[serde(default)]
         style: Option<String>,
+        /// Latin font family name (e.g. `Times New Roman`).
         #[serde(default)]
         font: Option<String>,
+        /// East Asian font family name (e.g. `SimSun`).
         #[serde(default)]
         east_asia: Option<String>,
+        /// Font size in points or Chinese size keyword (e.g. `12pt`, `10.5`, `小四`, `五号`).
         #[serde(default)]
         size: Option<String>,
+        /// Hex RGB text color (e.g. `000000` or `#1F4E79`).
         #[serde(default)]
         color: Option<String>,
+        /// Set or clear bold run formatting.
         #[serde(default)]
         bold: Option<bool>,
+        /// Set or clear italic run formatting.
         #[serde(default)]
         italic: Option<bool>,
+        /// Strip explicit character spacing (`<w:spacing>`) and horizontal scale (`<w:w>`) overrides.
         #[serde(default)]
         clear_char_spacing: bool,
     },
+    /// Apply paragraph-level formatting (alignment, spacing, indentation, style, line-number suppression).
     FormatPara {
+        /// Apply formatting to all body paragraphs.
         #[serde(default)]
         all: bool,
+        /// Include table paragraphs when `all` is true.
         #[serde(default)]
         include_tables: bool,
+        /// Paragraph index range (e.g. `p0..p10`).
         #[serde(default)]
         range: Option<String>,
+        /// Single paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring for selecting a paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Filter target paragraphs by existing style name.
         #[serde(default)]
         style: Option<String>,
+        /// Paragraph alignment (`left`, `center`, `right`, `both`, `justify`).
         #[serde(default)]
         align: Option<String>,
+        /// Line spacing specification (e.g. `1.5`, `2.0`, `1.15`, `20pt`, `exact:22pt`, `atleast:18pt`).
         #[serde(default)]
         line_spacing: Option<String>,
+        /// Space before paragraph in points as a number or pt string (e.g. `0`, `6pt`).
         #[serde(default, deserialize_with = "deserialize_opt_pt_value")]
+        #[schemars(with = "Option<crate::mcp_schema::NumberOrString>")]
         space_before: Option<f32>,
+        /// Space after paragraph in points as a number or pt string (e.g. `6`, `6pt`).
         #[serde(default, deserialize_with = "deserialize_opt_pt_value")]
+        #[schemars(with = "Option<crate::mcp_schema::NumberOrString>")]
         space_after: Option<f32>,
+        /// First-line indent length (e.g. `2ch`, `0.5in`, `21pt`, `0`).
         #[serde(default)]
         first_line: Option<String>,
+        /// Hanging indent length (e.g. `0.5in`, `2ch`, `21pt`).
         #[serde(default)]
         hanging: Option<String>,
+        /// Assign a new paragraph style ID (e.g. `Heading1`, `Normal`).
         #[serde(default)]
         set_style: Option<String>,
+        /// Enable or disable `<w:suppressLineNumbers/>` on targeted paragraphs.
         #[serde(default)]
         suppress_line_numbers: Option<bool>,
     },
+    /// Configure page paper size, orientation, margins, and line numbering.
     FormatPage {
+        /// Paper size preset (`a4`, `letter`).
         #[serde(default)]
         paper: Option<String>,
+        /// Page orientation (`portrait`, `landscape`).
         #[serde(default)]
         orientation: Option<String>,
+        /// Uniform page margin length string (e.g. `1in`, `2.54cm`, `72pt`).
         #[serde(default)]
         margin: Option<String>,
+        /// Line numbering mode (`continuous`, `page`, `section`, `off`).
         #[serde(default)]
         line_numbers: Option<String>,
     },
+    /// Apply a built-in typography and page-layout preset (e.g. `nature`, `academic-en`, `academic-zh`).
     FormatPreset {
+        /// Preset name to apply.
         preset: String,
     },
+    /// Inject a live Zotero CSL citation field, yellow placeholder, or EndNote temporary marker.
     CiteInject {
+        /// Target paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the target paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Substring within the paragraph immediately after which to insert the citation.
         #[serde(default)]
         after: Option<String>,
+        /// Zotero item keys, DOIs, or BibTeX citation keys to include in the citation cluster.
         #[serde(default)]
         keys: Vec<String>,
+        /// Display label text for placeholder or explicit citation rendering.
         #[serde(default)]
         label: Option<String>,
+        /// Override visible citation display text (e.g. `[1]`).
         #[serde(default)]
         display: Option<String>,
+        /// Page/section/figure locator value for single-item citations (e.g. `42-45`).
         #[serde(default)]
         locator: Option<String>,
+        /// CSL locator label type (e.g. `page`, `chapter`, `figure`, `section`).
         #[serde(default)]
         locator_label: Option<String>,
+        /// Text prefix placed before the citation item (e.g. `see `).
         #[serde(default)]
         prefix: Option<String>,
+        /// Text suffix placed after the citation item.
         #[serde(default)]
         suffix: Option<String>,
+        /// Suppress the author name in author-year citations.
         #[serde(default, alias = "suppress-author")]
         suppress_author: bool,
+        /// Per-item CSL specification objects (`key`, `locator`, `label`, `prefix`, `suffix`, `suppress_author`).
         #[serde(default)]
+        #[schemars(with = "Option<Vec<crate::mcp_schema::JsonObject>>")]
         item_specs: Option<serde_json::Value>,
+        /// Citation injection mode (`live`, `placeholder`, `endnote`).
         #[serde(default)]
         mode: Option<String>,
+        /// Path to local Zotero SQLite database (`zotero.sqlite`).
         #[serde(default)]
         db: Option<PathBuf>,
+        /// Path to external `.bib`, `.ris`, or CSL-JSON bibliography file.
         #[serde(default)]
         bib: Option<PathBuf>,
+        /// Citation style identifier or slug (e.g. `nature`, `apa`).
         #[serde(default)]
         style: Option<String>,
+        /// Format numeric citation display text as superscript (default true).
         #[serde(default = "default_true")]
         superscript: bool,
+        /// Record citation injection as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Replace an existing DrawingML figure's embedded image media and optional dimensions.
     FigureReplace {
+        /// 0-based figure index in document order.
         figure: usize,
+        /// Path to the replacement image file (PNG, JPEG, TIFF, etc.).
         image: PathBuf,
+        /// Optional target display width in centimeters.
         #[serde(default)]
         width_cm: Option<f64>,
+        /// Optional target display height in centimeters.
         #[serde(default)]
         height_cm: Option<f64>,
     },
+    /// Insert a new DrawingML figure paragraph after an anchor with optional caption and alt text.
     FigureInsert {
+        /// Path to the image file to embed.
         image: PathBuf,
+        /// Target anchor paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the reference paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Optional display width in centimeters.
         #[serde(default)]
         width_cm: Option<f64>,
+        /// Optional display height in centimeters.
         #[serde(default)]
         height_cm: Option<f64>,
+        /// Optional caption paragraph text inserted with the figure.
         #[serde(default)]
         caption: Option<String>,
+        /// Optional DrawingML alt-text description (`wp:docPr/@descr`).
         #[serde(default)]
         descr: Option<String>,
     },
+    /// Renumber figure captions and prose cross-references by offset or explicit mapping.
     FigureRenumber {
+        /// Starting figure number affected by `delta`.
         #[serde(default)]
         from: Option<usize>,
+        /// Signed integer offset added to figure numbers `>= from`.
         #[serde(default)]
         delta: Option<isize>,
+        /// Explicit old-to-new renumbering map string (e.g. `3->2,4->3`).
         #[serde(default)]
         map: Option<String>,
+        /// Record renumbering edits as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Auto-synchronize sequential figure numbers across captions and in-text references.
     FigureSync {
+        /// Figure numbering scope (`main`, `extended_data`, `supplementary`).
         #[serde(default)]
         scope: Option<String>,
+        /// Numbering style (`auto`, `flat`, `chapter`).
         #[serde(default)]
         numbering: Option<String>,
+        /// Optional chapter prefix override for chapter-based numbering.
         #[serde(default)]
         chapter: Option<String>,
+        /// Optional custom figure label prefix (e.g. `Extended Data Fig.`).
         #[serde(default)]
         label: Option<String>,
+        /// Record sync edits as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Physically reorder or delete figure blocks and update all cross-references.
     FigureReorder {
+        /// Figure numbering scope (`main`, `extended_data`, `supplementary`).
         #[serde(default)]
         scope: Option<String>,
+        /// New 1-based figure order specification (e.g. `2,1,3`).
         #[serde(default)]
         order: Option<String>,
+        /// Comma-separated 1-based figure numbers to delete.
         #[serde(default)]
         delete: Option<String>,
+        /// Numbering style (`auto`, `flat`, `chapter`).
         #[serde(default)]
         numbering: Option<String>,
+        /// Optional chapter prefix override for chapter-based numbering.
         #[serde(default)]
         chapter: Option<String>,
+        /// Optional custom figure label prefix.
         #[serde(default)]
         label: Option<String>,
+        /// Record reorder edits as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Add a reviewer comment or threaded reply anchored to a paragraph or substring.
     CommentsAdd {
+        /// Target paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the target paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Optional substring within the paragraph to highlight as the comment anchor range.
         #[serde(default)]
         target_text: Option<String>,
+        /// Body text of the reviewer comment.
         text: String,
+        /// Optional author initials shown on the comment.
         #[serde(default)]
         initials: Option<String>,
+        /// Optional parent comment ID to create a threaded reply.
         #[serde(default)]
         reply_to: Option<String>,
     },
+    /// Mark an existing reviewer comment as resolved or reopen it.
     CommentsResolve {
+        /// Comment ID to resolve or reopen.
         id: String,
+        /// Reopen a previously resolved comment when true.
         #[serde(default)]
         reopen: bool,
     },
+    /// Auto-synchronize sequential table numbers across captions and prose cross-references.
     TableSync {
+        /// Table numbering scope (`main`, `extended_data`, `supplementary`).
         #[serde(default)]
         scope: Option<String>,
+        /// Numbering style (`auto`, `flat`, `chapter`).
         #[serde(default)]
         numbering: Option<String>,
+        /// Optional chapter prefix override for chapter-based numbering.
         #[serde(default)]
         chapter: Option<String>,
+        /// Optional custom table label prefix.
         #[serde(default)]
         label: Option<String>,
+        /// Record sync edits as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Physically reorder or delete tables and update all table cross-references.
     TableReorder {
+        /// Table numbering scope (`main`, `extended_data`, `supplementary`).
         #[serde(default)]
         scope: Option<String>,
+        /// New 1-based table order specification (e.g. `2,1,3`).
         #[serde(default)]
         order: Option<String>,
+        /// Comma-separated 1-based table numbers to delete.
         #[serde(default)]
         delete: Option<String>,
+        /// Numbering style (`auto`, `flat`, `chapter`).
         #[serde(default)]
         numbering: Option<String>,
+        /// Optional chapter prefix override for chapter-based numbering.
         #[serde(default)]
         chapter: Option<String>,
+        /// Optional custom table label prefix.
         #[serde(default)]
         label: Option<String>,
+        /// Record reorder edits as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Convert plain table captions and mentions into native Word SEQ/REF cross-reference fields.
     TableLink {
+        /// Table numbering scope (`main`, `extended_data`, `supplementary`).
         #[serde(default)]
         scope: Option<String>,
+        /// Numbering style (`auto`, `flat`, `chapter`).
         #[serde(default)]
         numbering: Option<String>,
+        /// Optional custom table label prefix.
         #[serde(default)]
         label: Option<String>,
     },
+    /// Apply a table border/typography style preset (e.g. `three-line`, `apa`, `ieee`, `grid`).
     TableStyle {
+        /// 0-based table index (default 0).
         #[serde(default)]
         table: usize,
+        /// Table style preset name (default `three-line`).
         #[serde(default = "default_three_line")]
         preset: String,
     },
+    /// Insert a new row before a specified 0-based row index in a table.
     TableInsertRow {
+        /// 0-based table index (default 0).
         #[serde(default)]
         table: usize,
+        /// 0-based row index before which the new row is inserted.
         before_row: usize,
+        /// Cell text values for each column in the inserted row.
         cells: Vec<String>,
+        /// Parse WordX inline markup in cell text values.
         #[serde(default)]
         markup: bool,
+        /// Record row insertion as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Delete a specific 0-based row from a table with optional citation guard.
     TableDeleteRow {
+        /// 0-based table index (default 0).
         #[serde(default)]
         table: usize,
+        /// 0-based row index to delete.
         row: usize,
+        /// Allow deleting a row containing live citation fields.
         #[serde(default)]
         allow_citation_delete: bool,
+        /// Record row deletion as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Auto-synchronize sequential equation numbers across display equations and prose mentions.
     EqSync {
+        /// Numbering style (`auto`, `flat`, `chapter`).
         #[serde(default)]
         numbering: Option<String>,
+        /// Record sync edits as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Link display equation numbers and prose mentions into native bookmarks and SEQ/REF fields.
     EqLink {
+        /// Numbering style (`auto`, `flat`, `chapter`).
         #[serde(default)]
         numbering: Option<String>,
     },
+    /// Selectively accept Track Changes revisions matching revision IDs and/or author.
     ReviewAccept {
+        /// Revision `w:id` values to accept.
         #[serde(default)]
         ids: Vec<String>,
+        /// Accept only revisions authored by this reviewer name.
         #[serde(default)]
         author: Option<String>,
     },
+    /// Selectively reject Track Changes revisions matching revision IDs, author, or all revisions.
     ReviewReject {
+        /// Revision `w:id` values to reject.
         #[serde(default)]
         ids: Vec<String>,
+        /// Reject only revisions authored by this reviewer name.
         #[serde(default)]
         author: Option<String>,
+        /// Reject all Track Changes revisions in the document.
         #[serde(default)]
         all: bool,
     },
+    /// Insert a footnote or endnote anchored to a paragraph or substring.
     FootnoteAdd {
+        /// Target paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the target paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Optional substring within the paragraph after which to insert the note reference mark.
         #[serde(default)]
         after: Option<String>,
+        /// Body text of the footnote or endnote.
         text: String,
+        /// Insert an endnote instead of a footnote when true.
         #[serde(default)]
         endnote: bool,
     },
+    /// Delete a footnote or endnote by numeric ID.
     FootnoteDelete {
+        /// Numeric footnote/endnote ID to delete.
         id: u64,
+        /// Target endnotes (`word/endnotes.xml`) instead of footnotes when true.
         #[serde(default)]
         endnote: bool,
+        /// Allow deleting a note that contains live citation fields.
         #[serde(default)]
         allow_citation_delete: bool,
     },
+    /// Wrap target text in a paragraph with an external OOXML hyperlink.
     LinkAdd {
+        /// Target paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`).
         #[serde(default)]
         para: Option<String>,
+        /// Unique visible-text anchor substring identifying the target paragraph.
         #[serde(default)]
         anchor: Option<String>,
+        /// Visible substring in the paragraph to turn into a hyperlink.
         target_text: String,
+        /// Destination URL (`https://...`, `mailto:...`, etc.).
         url: String,
     },
+    /// Strip identifying metadata, optionally anonymize author names, and strip `rsid` attributes.
     Sanitize {
+        /// Replacement author name used to anonymize Track Changes and comments.
         #[serde(default)]
         anonymize_authors: Option<String>,
+        /// Strip OOXML revision-save ID (`w:rsid*`) attributes when true.
         #[serde(default)]
         strip_rsids: bool,
     },
+    /// Insert an auto-updating Zotero bibliography field and sync custom document preferences.
     CiteBibInit {
+        /// Optional paragraph selector or heading anchor after which to insert the bibliography.
         #[serde(default)]
         after: Option<String>,
+        /// Optional CSL style identifier or URL for `ZOTERO_PREF_*` sync.
         #[serde(default)]
         style: Option<String>,
     },
+    /// Edit an existing Zotero CSL citation field (append/remove items or update CSL attributes).
     CiteEdit {
+        /// Citation field identifier (`citationID` or field index).
         field: String,
+        /// Zotero item keys, DOIs, or BibTeX keys to append to the citation field.
         #[serde(default)]
         append_keys: Vec<String>,
+        /// Zotero item keys or IDs to remove from the citation field.
         #[serde(default)]
         remove_keys: Vec<String>,
+        /// Page/section locator value to apply.
         #[serde(default)]
         locator: Option<String>,
+        /// CSL locator label type (e.g. `page`, `figure`).
         #[serde(default)]
         label: Option<String>,
+        /// Text prefix to set on the citation item.
         #[serde(default)]
         prefix: Option<String>,
+        /// Text suffix to set on the citation item.
         #[serde(default)]
         suffix: Option<String>,
+        /// Suppress author display in author-year citation styles.
         #[serde(default, alias = "suppress-author")]
         suppress_author: bool,
+        /// Per-item CSL specification objects to append.
         #[serde(default)]
+        #[schemars(with = "Option<Vec<crate::mcp_schema::JsonObject>>")]
         item_specs: Option<serde_json::Value>,
+        /// Per-item CSL attribute patch objects to update existing items in place.
         #[serde(default)]
+        #[schemars(with = "Option<Vec<crate::mcp_schema::JsonObject>>")]
         update_attrs: Option<serde_json::Value>,
+        /// Path to local Zotero SQLite database (`zotero.sqlite`).
         #[serde(default)]
         db: Option<PathBuf>,
+        /// Path to external `.bib`, `.ris`, or CSL-JSON bibliography file.
         #[serde(default)]
         bib: Option<PathBuf>,
     },
+    /// Synchronize visible Zotero citation preview text and optional bibliography preview.
     CiteSyncPreview {
+        /// Built-in preview style mode (`nature`, `author-year`, `gbt7714-numeric`, `gbt7714-author-year`, `ieee`, `apa7`).
         #[serde(default)]
         style_mode: Option<String>,
+        /// Also regenerate the `ADDIN ZOTERO_BIBL` bibliography preview block.
         #[serde(default)]
         with_bib: bool,
     },
+    /// Insert a hard page break immediately after a target paragraph.
     FormatPageBreak {
+        /// Target paragraph selector (`p10`, `id:<paraId>`, or `bm:<bookmark>`) after which to break.
         after: String,
     },
+    /// Wrap a paragraph range in landscape page-orientation section breaks.
     FormatLandscape {
+        /// Paragraph range to place in landscape orientation (e.g. `p5..p12`).
         range: String,
     },
+    /// Configure section page numbering format, restart number, and different-first-page flag.
     FormatPageNum {
+        /// 0-based section index (default 0).
         #[serde(default)]
         section: usize,
+        /// Page number format (`decimal`, `lowerRoman`, `upperRoman`, `lowerLetter`, `upperLetter`).
         #[serde(default)]
         format: Option<String>,
+        /// Starting page number when restarting page numbering in this section.
         #[serde(default)]
         restart: Option<u32>,
+        /// Enable or disable different first-page header/footer (`<w:titlePg/>`).
         #[serde(default)]
         title_pg: Option<bool>,
     },
+    /// Update a style definition in `word/styles.xml` and optionally apply it to a paragraph range.
     FormatStyleSet {
+        /// Target OOXML style ID (e.g. `Normal`, `Heading1`).
         style_id: String,
+        /// Optional paragraph range to assign `style_id` to.
         #[serde(default)]
         range: Option<String>,
+        /// Latin font family name.
         #[serde(default)]
         font: Option<String>,
+        /// East Asian font family name.
         #[serde(default)]
         east_asia: Option<String>,
+        /// Font size in points or Chinese size keyword (e.g. `12pt`, `小四`).
         #[serde(default)]
         size: Option<String>,
+        /// Set or clear bold style formatting.
         #[serde(default)]
         bold: Option<bool>,
+        /// Set or clear italic style formatting.
         #[serde(default)]
         italic: Option<bool>,
+        /// Hex RGB text color.
         #[serde(default)]
         color: Option<String>,
+        /// Paragraph alignment (`left`, `center`, `right`, `both`).
         #[serde(default)]
         align: Option<String>,
     },
+    /// Clear direct run/paragraph formatting overrides across a paragraph range.
     FormatClear {
+        /// Paragraph range to clear direct formatting from (e.g. `p0..p20`).
         range: String,
     },
+    /// Insert a native Word Table of Contents (`toc`), Table of Figures (`tof`), or List of Tables (`lot`) field.
     FormatToc {
+        /// Field kind (`toc`, `tof`, `lot`; default `toc`).
         #[serde(default = "default_toc_kind")]
         kind: String,
+        /// Optional paragraph selector after which to insert the field.
         #[serde(default)]
         after: Option<String>,
+        /// Optional heading title placed above the TOC/TOF/LOT field.
         #[serde(default)]
         title: Option<String>,
     },
+    /// Merge a rectangular range of cells `(r1, c1)..=(r2, c2)` in a table.
     TableMerge {
+        /// 0-based table index (default 0).
         #[serde(default)]
         table: usize,
+        /// 0-based start row index.
         r1: usize,
+        /// 0-based start column index.
         c1: usize,
+        /// 0-based end row index (inclusive).
         r2: usize,
+        /// 0-based end column index (inclusive).
         c2: usize,
     },
+    /// Split a previously merged cell at `(row, col)` back into individual cells.
     TableSplit {
+        /// 0-based table index (default 0).
         #[serde(default)]
         table: usize,
+        /// 0-based row index of the merged cell.
         row: usize,
+        /// 0-based column index of the merged cell.
         col: usize,
     },
+    /// Set explicit column widths for a table in twips or percentages.
     TableWidths {
+        /// 0-based table index (default 0).
         #[serde(default)]
         table: usize,
+        /// Column widths in twips (or percentage values when `percent` is true).
         widths: Vec<u32>,
+        /// Interpret `widths` as percentages rather than twips when true.
         #[serde(default)]
         percent: bool,
     },
+    /// Configure row/cell/table properties such as header repeat, shading, alignment, and cell margins.
     TableProps {
+        /// 0-based table index (default 0).
         #[serde(default)]
         table: usize,
+        /// Target 0-based row indices as an integer array or range string (e.g. `"0-2"`, `"0,2-4"`).
         #[serde(default, deserialize_with = "deserialize_opt_usize_list")]
+        #[schemars(with = "Option<crate::mcp_schema::UsizeListOrRange>")]
         rows: Option<Vec<usize>>,
+        /// Target 0-based column indices as an integer array or range string (e.g. `"0-3"`).
         #[serde(default, deserialize_with = "deserialize_opt_usize_list")]
+        #[schemars(with = "Option<crate::mcp_schema::UsizeListOrRange>")]
         cols: Option<Vec<usize>>,
+        /// Mark targeted rows as repeating table header rows (`<w:tblHeader/>`).
         #[serde(default)]
         tbl_header: Option<bool>,
+        /// Prevent targeted rows from splitting across page boundaries (`<w:cantSplit/>`).
         #[serde(default)]
         cant_split: Option<bool>,
+        /// Hex RGB cell fill shading color (e.g. `F2F2F2`).
         #[serde(default)]
         shading: Option<String>,
+        /// Cell vertical alignment (`top`, `center`, `bottom`).
         #[serde(default)]
         v_align: Option<String>,
+        /// Cell horizontal alignment (`left`, `center`, `right`).
         #[serde(default)]
         h_align: Option<String>,
+        /// Optional table border/layout preset (`three-line`, `apa`, `ieee`, `grid`).
         #[serde(default)]
         preset: Option<String>,
+        /// Uniform cell padding margin in twips.
         #[serde(default)]
         margin: Option<u32>,
+        /// Top cell padding margin in twips.
         #[serde(default)]
         margin_top: Option<u32>,
+        /// Bottom cell padding margin in twips.
         #[serde(default)]
         margin_bottom: Option<u32>,
+        /// Left cell padding margin in twips.
         #[serde(default)]
         margin_left: Option<u32>,
+        /// Right cell padding margin in twips.
         #[serde(default)]
         margin_right: Option<u32>,
+        /// Enable or disable cell fit-text (`<w:tcFitText/>`).
         #[serde(default)]
         fit_text: Option<bool>,
     },
+    /// Insert a native Word bulleted, decimal, or outline list after an anchor paragraph.
     ListAdd {
+        /// List numbering kind (`bullet`, `decimal`, `outline`; default `bullet`).
         #[serde(default = "default_bullet_kind")]
         kind: String,
+        /// Optional paragraph selector after which to insert the list.
         #[serde(default)]
         after: Option<String>,
+        /// Ordered list item text entries (prefix with leading spaces/tabs for nested levels).
         items: Vec<String>,
     },
+    /// Split the document into standalone `.docx` files by heading level, section, or explicit ranges.
     Split {
+        /// Destination directory for generated `.docx` part files.
         out_dir: PathBuf,
+        /// Automatic split boundary mode (`heading1`, `heading2`, `section`).
         #[serde(default)]
         by: Option<String>,
+        /// Explicit comma-separated paragraph ranges to extract (e.g. `p0..p10,p11..p25`).
         #[serde(default)]
         ranges: Option<String>,
+        /// Filename prefix for output `.docx` files.
         #[serde(default)]
         prefix: Option<String>,
+        /// Overwrite existing files in `out_dir` when true.
         #[serde(default)]
         force: bool,
     },
+    /// Parse Markdown content or a Markdown file and insert native OOXML blocks via `PatchSet`.
     AppendMd {
+        /// Inline Markdown content to convert and insert.
         #[serde(default)]
         md: Option<String>,
+        /// Path to a Markdown file to convert and insert.
         #[serde(default)]
         md_file: Option<PathBuf>,
+        /// Optional paragraph selector after which to insert the Markdown blocks.
         #[serde(default)]
         after: Option<String>,
+        /// Record inserted blocks as Track Changes (overrides batch default).
         #[serde(default)]
         track: Option<bool>,
     },
+    /// Update `docProps/core.xml`, `docProps/app.xml`, and non-Zotero `docProps/custom.xml` metadata.
     MetaSet {
+        /// Document title (`dc:title`).
         #[serde(default)]
         title: Option<String>,
+        /// Document author/creator (`dc:creator`).
         #[serde(default)]
         creator: Option<String>,
+        /// Document subject (`dc:subject`).
         #[serde(default)]
         subject: Option<String>,
+        /// Document description/abstract (`dc:description`).
         #[serde(default)]
         description: Option<String>,
+        /// Document keywords (`cp:keywords`).
         #[serde(default)]
         keywords: Option<String>,
+        /// Document category (`cp:category`).
         #[serde(default)]
         category: Option<String>,
+        /// Last modified by author (`cp:lastModifiedBy`).
         #[serde(default)]
         last_modified_by: Option<String>,
+        /// Company name (`app:Company`).
         #[serde(default)]
         company: Option<String>,
+        /// Manager name (`app:Manager`).
         #[serde(default)]
         manager: Option<String>,
+        /// Key-value object of non-Zotero custom properties (`docProps/custom.xml`).
         #[serde(default)]
+        #[schemars(with = "Option<crate::mcp_schema::JsonObject>")]
         custom: Option<serde_json::Value>,
     },
+    /// Create or update a per-section header or footer with optional `PAGE`/`NUMPAGES`/`STYLEREF` fields.
     HeaderFooterSet {
+        /// 0-based section index (default 0).
         #[serde(default)]
         section: usize,
+        /// Target slot (`header` or `footer`).
         slot: String,
+        /// Header/footer variant (`default`, `first`, `even`; default `default`).
         #[serde(default = "default_hf_kind")]
         kind: String,
+        /// Text content (supports `{{PAGE}}`, `{{NUMPAGES}}`, and `{{STYLEREF:...}}` tokens).
         #[serde(default)]
         text: Option<String>,
+        /// Paragraph alignment (`left`, `center`, `right`, `both`).
         #[serde(default)]
         align: Option<String>,
+        /// Append a native Word `PAGE` field when true.
         #[serde(default)]
         page_num: bool,
+        /// Append a native Word `NUMPAGES` field when true.
         #[serde(default)]
         num_pages: bool,
+        /// Insert a native Word `STYLEREF` field referencing the given style name.
         #[serde(default)]
         style_ref: Option<String>,
+        /// Enable or disable different first-page header/footer (`<w:titlePg/>`) on this section.
         #[serde(default)]
         title_pg: Option<bool>,
     },

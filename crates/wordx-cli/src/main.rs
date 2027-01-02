@@ -7,6 +7,7 @@ mod edit_cmds;
 mod figure_cmds;
 mod format_cmds;
 mod mcp;
+mod mcp_schema;
 mod output;
 mod review_cmds;
 mod table_cmds;
