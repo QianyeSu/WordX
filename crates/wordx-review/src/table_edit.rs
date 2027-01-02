@@ -3889,37 +3889,25 @@ pub fn table_merge_cells(
                     } else {
                         preserved
                     }
-                } else if any_absorbed_nontext {
-                    let mut rebuilt_outer = String::new();
-                    if !lead.text.trim().is_empty()
-                        && let (Some(fp), Some(lp)) =
-                            (lead.paragraph_spans.first(), lead.paragraph_spans.last())
-                    {
-                        rebuilt_outer.push_str(&doc_xml[fp.start..lp.end]);
-                    }
-                    rebuilt_outer.push_str(&build_absorbed_cells_xml(
-                        doc_xml,
-                        lead,
-                        &absorbed_cells,
-                        &plain_opts,
-                    )?);
-                    if let Some(body) = raw_body {
-                        let mut body_patches = PatchSet::new();
-                        patch_cell_paragraphs_preserving_nested_tables(
-                            &mut body_patches,
+                } else {
+                    let rebuilt_outer = if any_absorbed_nontext {
+                        let mut xml = String::new();
+                        if !lead.text.trim().is_empty() {
+                            for p in &lead.paragraph_spans {
+                                xml.push_str(p.slice(doc_xml));
+                            }
+                        }
+                        xml.push_str(&build_absorbed_cells_xml(
                             doc_xml,
                             lead,
-                            body_start,
-                            rebuilt_outer,
-                        );
-                        body_patches.apply(body)?
+                            &absorbed_cells,
+                            &plain_opts,
+                        )?);
+                        xml
                     } else {
-                        rebuilt_outer
-                    }
-                } else {
-                    let joined = combined_texts.join("\n");
-                    let rebuilt_outer =
-                        build_cell_paragraphs_xml(doc_xml, lead, &joined, &plain_opts, "", None)?;
+                        let joined = combined_texts.join("\n");
+                        build_cell_paragraphs_xml(doc_xml, lead, &joined, &plain_opts, "", None)?
+                    };
                     if let Some(body) = raw_body {
                         let mut body_patches = PatchSet::new();
                         patch_cell_paragraphs_preserving_nested_tables(
@@ -6467,5 +6455,18 @@ mod tests {
         wordx_span::verify_well_formed_part_xml(&merged_drawing).unwrap();
         assert!(merged_drawing.contains("<w:drawing><wp:inline/></w:drawing>"));
         assert!(merged_drawing.contains("Caption"));
+
+        let doc_nested_lead_absorbed_math = wrap_tbl(
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc><w:tc><w:p><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        let merged_nested_math =
+            table_merge_cells(&doc_nested_lead_absorbed_math, 0, 0, 0, 0, 1).unwrap();
+        wordx_span::verify_well_formed_part_xml(&merged_nested_math).unwrap();
+        assert_eq!(merged_nested_math.matches("<w:tbl>").count(), 2);
+        assert_eq!(merged_nested_math.matches("Inner").count(), 1);
+        assert!(merged_nested_math.contains("Before"));
+        assert!(merged_nested_math.contains("After"));
+        assert!(merged_nested_math.contains("<m:oMath>"));
+        assert!(merged_nested_math.contains("</w:tbl><w:p/></w:tc>"));
     }
 }

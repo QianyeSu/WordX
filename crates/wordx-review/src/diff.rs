@@ -2002,8 +2002,6 @@ fn merge_adjacent(spans: Vec<DiffSpan>) -> Vec<DiffSpan> {
     out
 }
 
-/// Builds a `<w:p>` for an inserted paragraph from `new_doc_xml`, wrapping normal runs
-/// in `<w:ins>` and marking `<w:pPr><w:rPr><w:ins .../></w:rPr></w:pPr>`, while keeping
 struct BookmarkRemapper {
     used_ids: HashSet<String>,
     next_id: i64,
@@ -2060,7 +2058,7 @@ struct BookmarkSlot {
 
 fn splice_remapped_bookmarks(
     body: String,
-    slots: Vec<BookmarkSlot>,
+    slots: &[BookmarkSlot],
     bm_remapper: &mut BookmarkRemapper,
 ) -> String {
     let mut start_counts: HashMap<&str, usize> = HashMap::new();
@@ -2068,7 +2066,7 @@ fn splice_remapped_bookmarks(
     let mut open_starts: Vec<&str> = Vec::new();
     let mut matched: HashSet<&str> = HashSet::new();
 
-    for slot in &slots {
+    for slot in slots {
         let Some(ref id) = slot.id else {
             continue;
         };
@@ -2086,16 +2084,17 @@ fn splice_remapped_bookmarks(
     matched.retain(|id| start_counts.get(id) == Some(&1) && end_counts.get(id) == Some(&1));
 
     let mut para_bm_map: HashMap<String, String> = HashMap::with_capacity(matched.len());
-    for id in matched {
-        para_bm_map.insert(id.to_string(), bm_remapper.alloc_id());
-    }
-
     let mut out = String::with_capacity(body.len());
     let mut cursor = 0usize;
     for slot in slots {
         out.push_str(&body[cursor..slot.body_offset]);
         cursor = slot.body_offset;
-        if let Some(new_id) = slot.id.as_deref().and_then(|id| para_bm_map.get(id)) {
+        if let Some(orig_id) = slot.id.as_deref()
+            && matched.contains(orig_id)
+        {
+            let new_id = para_bm_map
+                .entry(orig_id.to_string())
+                .or_insert_with(|| bm_remapper.alloc_id());
             out.push_str(&rewrite_bookmark_id_attr(&slot.tag_xml, new_id));
             if let Some(close_tag) = slot.close_tag {
                 out.push_str(close_tag);
@@ -2106,6 +2105,8 @@ fn splice_remapped_bookmarks(
     out
 }
 
+/// Builds a `<w:p>` for an inserted paragraph from `new_doc_xml`, wrapping normal runs
+/// in `<w:ins>` and marking `<w:pPr><w:rPr><w:ins .../></w:rPr></w:pPr>`, while keeping
 /// `<m:oMath>`, `<w:drawing>`, `<w:sdt>`, and `<w:fldChar>` citation fields strictly outside `<w:ins>`.
 fn build_inserted_paragraph_xml(
     new_doc_xml: &str,
@@ -2426,7 +2427,7 @@ fn build_inserted_paragraph_xml(
     let final_body = if bm_slots.is_empty() {
         body
     } else {
-        splice_remapped_bookmarks(body, bm_slots, bm_remapper)
+        splice_remapped_bookmarks(body, &bm_slots, bm_remapper)
     };
     Ok(format!("<w:p>{new_ppr}{final_body}</w:p>"))
 }
@@ -3140,7 +3141,7 @@ mod tests {
         let new_doc = wrap_doc(concat!(
             r#"<w:p><w:bookmarkStart w:id="5" w:name="CrossPara"/><w:r><w:t>Keep</w:t></w:r></w:p>"#,
             r#"<w:p><w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/><w:r><w:t>Added self-closing</w:t></w:r></w:p>"#,
-            r#"<w:p><w:bookmarkStart w:id="9" w:name="Sec2"></w:bookmarkStart><w:r><w:t>Added paired tags</w:t></w:r><w:bookmarkEnd w:id="9"></w:bookmarkEnd><w:bookmarkEnd w:id="5"></w:bookmarkEnd></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="9" w:name="Sec2"></w:bookmarkStart><w:r><w:t>Added paired tags</w:t></w:r><w:bookmarkEnd w:id="9"></w:bookmarkEnd><w:bookmarkStart w:id="12" w:name="Sec3"/><w:r><w:t>More</w:t></w:r><w:bookmarkEnd w:id="12"/><w:bookmarkEnd w:id="5"></w:bookmarkEnd></w:p>"#,
         ));
 
         let (diffed, _) =
@@ -3151,11 +3152,20 @@ mod tests {
                 .bookmark_issues;
         assert!(bm_issues.is_empty(), "bookmark issues: {bm_issues:?}");
         let bms = crate::bookmarks::list_bookmarks(&diffed, true).unwrap();
-        assert!(bms.iter().any(|b| b.name == "Sec2" && b.paired));
-        assert!(bms.iter().any(|b| b.name == "_GoBack" && b.paired));
+        let sec2 = bms.iter().find(|b| b.name == "Sec2").unwrap();
+        let sec3 = bms.iter().find(|b| b.name == "Sec3").unwrap();
+        assert!(sec2.paired);
+        assert!(sec3.paired);
+        assert_eq!(sec2.id, "2");
+        assert_eq!(sec3.id, "3");
+        assert!(
+            bms.iter()
+                .any(|b| b.name == "_GoBack" && b.paired && b.id == "1")
+        );
         assert!(!bms.iter().any(|b| b.name == "CrossPara"));
         assert!(diffed.contains(r#"w:name="Sec2"></w:bookmarkStart>"#));
         assert!(diffed.contains("</w:bookmarkEnd>"));
-        assert!(!diffed.contains(r#"w:id="5""#));
+        assert!(!diffed.contains(r#"<w:bookmarkStart w:id="5""#));
+        assert!(!diffed.contains(r#"<w:bookmarkEnd w:id="5""#));
     }
 }
