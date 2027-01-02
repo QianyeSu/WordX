@@ -608,9 +608,80 @@ pre {
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: center;
   gap: 10px;
+  max-width: 100%;
   margin-bottom: 18px;
+}
+
+.hero-install {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-raised);
+}
+
+.hero-install__code {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 16px;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1;
+  color: var(--ink-strong);
+}
+
+.hero-install__prompt {
+  color: var(--faint);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.hero-install__cmd {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--ink-strong);
+}
+
+.hero-install__copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 0 16px;
+  border-left: 1px solid var(--line-strong);
+  background: var(--invert-bg);
+  color: var(--invert-fg);
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.hero-install__copy:hover {
+  background: var(--cta-hover-bg);
+  color: var(--cta-hover-fg);
+}
+
+.hero-install__copy:focus-visible,
+.invert-block:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.hero-install__icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
 }
 
 .invert-block {
@@ -1949,6 +2020,7 @@ html[data-ruler-scrub="on"] {
   .ruler-anchor,
   .ruler-anchor__label,
   .invert-block,
+  .hero-install__copy,
   .stage-status {
     transition: none;
   }
