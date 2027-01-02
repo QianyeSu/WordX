@@ -29,9 +29,9 @@ use cite_cmds::{
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use commands::{
-    CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadSliceOptions, ReadView,
-    classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink_with_opts,
-    cmd_comments_list, cmd_doctor, cmd_inspect, cmd_lint_with_scope,
+    CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR, FailOn, ReadFormat,
+    ReadSliceOptions, ReadView, classify_error_exit_code, cmd_check_dir, cmd_cite_list,
+    cmd_cite_unlink_with_opts, cmd_comments_list, cmd_doctor, cmd_inspect, cmd_lint_with_scope,
     cmd_locate_with_scope_and_bridge, cmd_math_render_with_mode, cmd_merge, cmd_new_full,
     cmd_outline, cmd_read_with_scope, cmd_stats_with_opts, cmd_template_fill, cmd_template_inspect,
     cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_undo, cmd_validate,
@@ -92,7 +92,8 @@ use crate::commands::ProfileArg;
 #[command(
     name = "wordx",
     version,
-    about = "Surgical, zero-dependency Rust CLI for Word (.docx) manuscripts, Zotero/EndNote citations, and OMML math"
+    about = "Surgical, zero-dependency Rust CLI for Word (.docx) manuscripts, Zotero/EndNote citations, and OMML math",
+    after_help = "Exit codes:\n  0  Success\n  1  Runtime, I/O, or config.toml error\n  2  Validation, lint threshold, or --check-only parity failure\n  3  --if-match SHA-256 conflict\n  4  CLI usage or argument parse error"
 )]
 struct Cli {
     /// Print unified paragraph/XML diff preview on stdout (or stderr with --json) before committing or during --dry-run
@@ -101,6 +102,9 @@ struct Cli {
     /// Disable creating/updating the single rolling *.backup_session.docx backup for this write
     #[arg(long, global = true)]
     no_backup: bool,
+    /// Ignore user config.toml and run with built-in default settings
+    #[arg(long, global = true)]
+    ignore_config: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -997,12 +1001,18 @@ enum Commands {
         /// Number of leading front-matter paragraphs to sync (auto-detected if omitted)
         #[arg(long)]
         paragraphs: Option<usize>,
-        /// Verify front-matter parity without writing changes (exit non-zero on mismatch)
+        /// Verify front-matter parity without writing changes (exit with code 2 on mismatch)
         #[arg(long)]
         check_only: bool,
+        /// Write synced target `.docx` files into this directory instead of modifying targets in place
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Coordinate save-close-reopen with a running Microsoft Word instance for in-place writes
+        #[arg(long)]
+        word_sync: bool,
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
@@ -1010,7 +1020,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
+    /// Diagnose local wordx environment (config.toml, Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
     Doctor {
         /// Emit machine-readable JSON output
         #[arg(long)]
@@ -5157,7 +5167,7 @@ fn run_main() -> u8 {
         Ok(cli) => cli,
         Err(err) => {
             let code = if err.use_stderr() {
-                EXIT_RUNTIME_ERROR
+                EXIT_USAGE_ERROR
             } else {
                 EXIT_OK
             };
@@ -5167,7 +5177,23 @@ fn run_main() -> u8 {
     };
     CLI_DIFF_PREVIEW.store(cli.diff, Ordering::Relaxed);
     CLI_NO_BACKUP.store(cli.no_backup, Ordering::Relaxed);
-    let cfg = WordxConfig::load();
+    let cfg = if cli.ignore_config || matches!(cli.command, Commands::Doctor { .. }) {
+        WordxConfig::default()
+    } else {
+        match WordxConfig::load() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                use std::io::Write;
+                let msg = err.to_string();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "error: {}",
+                    output::escape_terminal_multiline(&msg)
+                );
+                return EXIT_RUNTIME_ERROR;
+            }
+        }
+    };
 
     let result = match cli.command {
         Commands::New {
@@ -8189,18 +8215,26 @@ fn run_main() -> u8 {
             targets,
             paragraphs,
             check_only,
+            output_dir,
             dry_run,
+            word_sync,
             if_match,
             json,
-        } => cmd_sync_frontmatter(
-            &source,
-            &targets,
-            paragraphs,
-            check_only,
-            make_commit(dry_run, false, &cfg, if_match),
-            json,
-        ),
-        Commands::Doctor { json } => cmd_doctor(json),
+        } => {
+            return finish_cli_result(
+                cmd_sync_frontmatter(
+                    &source,
+                    &targets,
+                    paragraphs,
+                    check_only,
+                    output_dir.as_deref(),
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+                .map_err(|err| (err.exit_code(), err.to_string())),
+            );
+        }
+        Commands::Doctor { json } => cmd_doctor(json, cli.ignore_config),
         Commands::Undo {
             file,
             dry_run,
@@ -8236,6 +8270,10 @@ fn run_main() -> u8 {
         ),
     };
 
+    finish_cli_result(result.map_err(|err| (classify_error_exit_code(&err), err)))
+}
+
+fn finish_cli_result(result: Result<(), (u8, String)>) -> u8 {
     match result {
         Ok(()) => {
             if let Err(err) = output::flush_stdout_ignoring_broken_pipe() {
@@ -8245,9 +8283,8 @@ fn run_main() -> u8 {
             }
             EXIT_OK
         }
-        Err(err) => {
+        Err((code, err)) => {
             use std::io::Write;
-            let code = classify_error_exit_code(&err);
             let _ = writeln!(
                 std::io::stderr(),
                 "error: {}",
@@ -8333,6 +8370,56 @@ mod tests {
                 "missing 'wordx' in {shell:?} completion"
             );
         }
+    }
+
+    #[test]
+    fn parses_ignore_config_sync_frontmatter_flags_and_documents_exit_codes() {
+        let handle = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                let help = cmd.render_help().to_string();
+                for code in ["0", "1", "2", "3", "4"] {
+                    assert!(
+                        help.contains(&format!("  {code}  ")),
+                        "root --help missing exit code {code}: {help}"
+                    );
+                }
+
+                let cli = Cli::try_parse_from([
+                    "wordx",
+                    "--ignore-config",
+                    "sync-frontmatter",
+                    "master.docx",
+                    "ch1.docx",
+                    "ch2.docx",
+                    "--word-sync",
+                    "--output-dir",
+                    "synced_out",
+                ])
+                .unwrap();
+                assert!(cli.ignore_config);
+                match cli.command {
+                    Commands::SyncFrontmatter {
+                        source,
+                        targets,
+                        word_sync,
+                        output_dir,
+                        ..
+                    } => {
+                        assert_eq!(source, PathBuf::from("master.docx"));
+                        assert_eq!(
+                            targets,
+                            vec![PathBuf::from("ch1.docx"), PathBuf::from("ch2.docx")]
+                        );
+                        assert!(word_sync);
+                        assert_eq!(output_dir, Some(PathBuf::from("synced_out")));
+                    }
+                    _ => panic!("expected Commands::SyncFrontmatter"),
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]

@@ -5155,11 +5155,31 @@ pub struct SyncFrontMatterCliReport {
     pub targets: Vec<SyncFrontMatterTargetReport>,
 }
 
+struct StagedFrontMatterTarget {
+    tgt_path: PathBuf,
+    dest_path: PathBuf,
+    pre_sha: Option<String>,
+    pkg: DocxPackage,
+    report: FrontMatterSyncReport,
+    should_commit: bool,
+}
+
 pub fn apply_sync_frontmatter(
     source: &Path,
     targets: &[PathBuf],
     paragraphs: Option<usize>,
     check_only: bool,
+    commit: CommitOptions,
+) -> Result<SyncFrontMatterCliReport, String> {
+    apply_sync_frontmatter_with_output_dir(source, targets, paragraphs, check_only, None, commit)
+}
+
+pub fn apply_sync_frontmatter_with_output_dir(
+    source: &Path,
+    targets: &[PathBuf],
+    paragraphs: Option<usize>,
+    check_only: bool,
+    output_dir: Option<&Path>,
     commit: CommitOptions,
 ) -> Result<SyncFrontMatterCliReport, String> {
     if targets.is_empty() {
@@ -5168,6 +5188,16 @@ pub fn apply_sync_frontmatter(
     if targets.len() > 1 && commit.expected_sha256.is_some() {
         return Err("--if-match can only be used when syncing a single target file".to_string());
     }
+    if let Some(out_dir) = output_dir
+        && out_dir.exists()
+        && !out_dir.is_dir()
+    {
+        return Err(format!(
+            "--output-dir '{}' exists and is not a directory",
+            redact_home_path(&out_dir.display().to_string())
+        ));
+    }
+
     let src_pkg = DocxPackage::open(source).map_err(|e| e.to_string())?;
     let src_xml = src_pkg
         .read_part_string("word/document.xml")
@@ -5178,51 +5208,128 @@ pub fn apply_sync_frontmatter(
         check_only,
     };
 
-    let mut results = Vec::with_capacity(targets.len());
+    // Stage every target (open, compute, validate) before any write.
+    let mut staged = Vec::with_capacity(targets.len());
+    let mut seen_dest_names: HashSet<String> = HashSet::new();
     let mut all_in_sync = true;
     for tgt_path in targets {
+        let dest_path = if let Some(out_dir) = output_dir {
+            let file_name = tgt_path.file_name().ok_or_else(|| {
+                format!(
+                    "target '{}' has no filename for --output-dir",
+                    redact_home_path(&tgt_path.display().to_string())
+                )
+            })?;
+            let key = file_name.to_string_lossy().to_ascii_lowercase();
+            if !seen_dest_names.insert(key) {
+                return Err(format!(
+                    "duplicate target filename '{}' cannot be written into --output-dir",
+                    file_name.to_string_lossy()
+                ));
+            }
+            out_dir.join(file_name)
+        } else {
+            tgt_path.clone()
+        };
+
         let pre_sha = if tgt_path.exists() {
             sha256_file_hex(tgt_path).ok()
         } else {
             None
         };
-        let mut tgt_pkg = DocxPackage::open(tgt_path).map_err(|e| e.to_string())?;
+        let mut tgt_pkg = DocxPackage::open(tgt_path)
+            .map_err(|e| format!("{}: {e}", redact_home_path(&tgt_path.display().to_string())))?;
         let tgt_xml = tgt_pkg
             .read_part_string("word/document.xml")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{}: {e}", redact_home_path(&tgt_path.display().to_string())))?;
         let (updated_xml, rep) = sync_front_matter_paragraphs(&src_xml, &tgt_xml, &fm_opts)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{}: {e}", redact_home_path(&tgt_path.display().to_string())))?;
         if !rep.in_sync {
             all_in_sync = false;
         }
         let changed = !check_only
             && (rep.updated_count > 0 || rep.inserted_count > 0 || rep.removed_count > 0);
-        let save_rep = if changed || (!check_only && commit.expected_sha256.is_some()) {
-            if changed {
-                tgt_pkg.set_part_string("word/document.xml", &updated_xml);
+        if changed {
+            let idx = DocumentIndex::parse(&updated_xml).map_err(|e| {
+                format!(
+                    "pre-write gate blocked save for {}: word/document.xml: {e}",
+                    redact_home_path(&tgt_path.display().to_string())
+                )
+            })?;
+            if !idx.ignorable_ok {
+                return Err(format!(
+                    "pre-write gate blocked save for {}: missing mc:Ignorable namespaces {:?}",
+                    redact_home_path(&tgt_path.display().to_string()),
+                    idx.missing_ignorable_prefixes
+                ));
             }
-            commit_package(&mut tgt_pkg, tgt_path, tgt_path, false, commit.clone())?
+            let cite_rep = validate_citations(&updated_xml, &idx);
+            if !cite_rep.is_ok() {
+                return Err(format!(
+                    "pre-write gate blocked save for {}: {} corrupted citation field(s) (first: {})",
+                    redact_home_path(&tgt_path.display().to_string()),
+                    cite_rep.errors.len(),
+                    cite_rep.errors[0].message
+                ));
+            }
+            tgt_pkg.set_part_string("word/document.xml", &updated_xml);
+        }
+        let should_commit =
+            !check_only && (changed || output_dir.is_some() || commit.expected_sha256.is_some());
+        staged.push(StagedFrontMatterTarget {
+            tgt_path: tgt_path.clone(),
+            dest_path,
+            pre_sha,
+            pkg: tgt_pkg,
+            report: rep,
+            should_commit,
+        });
+    }
+
+    // Commit the validated targets.
+    if let Some(out_dir) = output_dir
+        && !check_only
+        && !commit.dry_run
+    {
+        fs::create_dir_all(out_dir).map_err(|e| {
+            format!(
+                "failed to create output directory '{}': {e}",
+                redact_home_path(&out_dir.display().to_string())
+            )
+        })?;
+    }
+
+    let mut results = Vec::with_capacity(staged.len());
+    for mut item in staged {
+        let save_rep = if item.should_commit {
+            commit_package(
+                &mut item.pkg,
+                &item.tgt_path,
+                &item.dest_path,
+                false,
+                commit.clone(),
+            )?
         } else {
             None
         };
         let sha256_before = save_rep
             .as_ref()
             .and_then(|r| r.sha256_before.clone())
-            .or_else(|| pre_sha.clone());
+            .or_else(|| item.pre_sha.clone());
         let sha256_after = if commit.dry_run || check_only {
             None
         } else if let Some(ref sr) = save_rep {
             Some(sr.sha256_after.clone())
         } else {
-            pre_sha
+            item.pre_sha
         };
         results.push(SyncFrontMatterTargetReport {
-            target: redact_home_path(&tgt_path.display().to_string()),
+            target: redact_home_path(&item.tgt_path.display().to_string()),
             dry_run: commit.dry_run || check_only,
             destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
             sha256_before,
             sha256_after,
-            report: rep,
+            report: item.report,
         });
     }
 
@@ -5236,15 +5343,55 @@ pub fn apply_sync_frontmatter(
     })
 }
 
+/// Typed error returned by [`cmd_sync_frontmatter`] so parity-check failures map directly to
+/// [`crate::commands::EXIT_VALIDATION_OR_LINT_FAIL`] without string-prefix matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncFrontmatterError {
+    ParityCheckFailed { diverged: usize, total: usize },
+    Runtime(String),
+}
+
+impl SyncFrontmatterError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::ParityCheckFailed { .. } => crate::commands::EXIT_VALIDATION_OR_LINT_FAIL,
+            Self::Runtime(msg) => crate::commands::classify_error_exit_code(msg),
+        }
+    }
+}
+
+impl std::fmt::Display for SyncFrontmatterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ParityCheckFailed { diverged, total } => write!(
+                f,
+                "front-matter parity check failed: {diverged} of {total} target(s) out of sync with source"
+            ),
+            Self::Runtime(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SyncFrontmatterError {}
+
+impl From<String> for SyncFrontmatterError {
+    fn from(msg: String) -> Self {
+        Self::Runtime(msg)
+    }
+}
+
 pub fn cmd_sync_frontmatter(
     source: &Path,
     targets: &[PathBuf],
     paragraphs: Option<usize>,
     check_only: bool,
+    output_dir: Option<&Path>,
     commit: CommitOptions,
     json_out: bool,
-) -> Result<(), String> {
-    let rep = apply_sync_frontmatter(source, targets, paragraphs, check_only, commit)?;
+) -> Result<(), SyncFrontmatterError> {
+    let rep = apply_sync_frontmatter_with_output_dir(
+        source, targets, paragraphs, check_only, output_dir, commit,
+    )?;
     if json_out {
         if rep.check_only {
             println!(
@@ -5301,6 +5448,13 @@ pub fn cmd_sync_frontmatter(
                 );
             }
         }
+    }
+    if rep.check_only && !rep.all_in_sync {
+        let diverged = rep.targets.iter().filter(|t| !t.report.in_sync).count();
+        return Err(SyncFrontmatterError::ParityCheckFailed {
+            diverged,
+            total: rep.targets.len(),
+        });
     }
     Ok(())
 }
@@ -6713,6 +6867,127 @@ mod tests {
         )
         .unwrap();
         assert!(recheck.all_in_sync);
+    }
+
+    #[test]
+    fn sync_frontmatter_stages_all_targets_before_writing_and_supports_output_dir_and_check_only_error()
+     {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_sync_fm_staged");
+        let dir = _dir_guard.path();
+        let src_path = dir.join("master.docx");
+        let ch1_path = dir.join("ch1.docx");
+        let corrupt_path = dir.join("ch2_corrupt.docx");
+
+        let make_doc = |path: &Path, doc_xml: &str| {
+            let empty_zip: Vec<u8> =
+                b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            );
+            pkg.set_part_string("word/document.xml", doc_xml);
+            pkg.save_atomic(path, SaveOptions::default()).unwrap();
+        };
+
+        make_doc(
+            &src_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Master Manuscript Title</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Alice Smith</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        make_doc(
+            &ch1_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Outdated Chapter Title</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Chapter 1 body.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        fs::write(&corrupt_path, b"not-a-valid-zip").unwrap();
+
+        let ch1_before = fs::read(&ch1_path).unwrap();
+
+        // 1. Valid target followed by corrupt target must fail and leave ch1 byte-identical
+        let err = apply_sync_frontmatter(
+            &src_path,
+            &[ch1_path.clone(), corrupt_path],
+            Some(8),
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("ch2_corrupt.docx"), "err: {err}");
+        assert_eq!(
+            fs::read(&ch1_path).unwrap(),
+            ch1_before,
+            "first target must remain untouched when a later target fails"
+        );
+
+        // 2. cmd_sync_frontmatter --check-only returns exit-code-2 validation error on divergence
+        let check_err = cmd_sync_frontmatter(
+            &src_path,
+            std::slice::from_ref(&ch1_path),
+            Some(8),
+            true,
+            None,
+            CommitOptions::default(),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            check_err,
+            SyncFrontmatterError::ParityCheckFailed {
+                diverged: 1,
+                total: 1,
+            }
+        );
+        assert_eq!(
+            check_err.exit_code(),
+            crate::commands::EXIT_VALIDATION_OR_LINT_FAIL,
+            "check_err: {check_err}"
+        );
+
+        // 3. --output-dir writes synced copy into output dir and leaves original ch1 untouched
+        let out_dir = dir.join("synced_out");
+        let rep = apply_sync_frontmatter_with_output_dir(
+            &src_path,
+            std::slice::from_ref(&ch1_path),
+            Some(8),
+            false,
+            Some(&out_dir),
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.targets.len(), 1);
+        assert_eq!(fs::read(&ch1_path).unwrap(), ch1_before);
+        let synced_ch1 = out_dir.join("ch1.docx");
+        assert!(synced_ch1.is_file());
+        let synced_xml = DocxPackage::open(&synced_ch1)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(synced_xml.contains("Master Manuscript Title"));
+
+        // 4. --check-only succeeds (Ok(())) on the synced copy
+        cmd_sync_frontmatter(
+            &src_path,
+            std::slice::from_ref(&synced_ch1),
+            Some(8),
+            true,
+            None,
+            CommitOptions::default(),
+            true,
+        )
+        .unwrap();
     }
 
     #[test]

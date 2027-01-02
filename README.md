@@ -190,7 +190,7 @@ cargo build --release -p wordx-cli
 ./tools/with_ramdisk.sh cargo build --release -p wordx-cli
 ```
 
-Optional user config at `~/.config/wordx/config.toml`:
+Optional user config at `~/.config/wordx/config.toml` (malformed config files fail fast with the file path and TOML parse location; pass `--ignore-config` to run with built-in defaults, or run `wordx doctor` to diagnose config and Zotero health):
 
 ```toml
 author = "Author Name"
@@ -199,6 +199,8 @@ citation_mode = "live"
 zotero_db_path = "/path/to/Zotero"
 session_backup = true
 ```
+
+Semantic CLI exit codes: `0` success, `1` runtime/I/O/`config.toml` error, `2` validation/lint threshold/`--check-only` parity failure, `3` `--if-match` SHA-256 conflict, `4` CLI usage/argument parse error.
 
 </details>
 
