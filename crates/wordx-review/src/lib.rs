@@ -120,11 +120,9 @@ pub use lint::{
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
-    ExportMarkdownExtOptions, ExportMarkdownOptions, ExportMarkdownResult, ExtractedMedia,
-    MarkdownDocxParts, MarkdownView, ParsedFrontmatter, append_markdown_to_doc,
-    append_markdown_to_doc_ext, append_markdown_to_pkg, append_markdown_to_pkg_ext,
-    export_markdown, export_markdown_ext, export_markdown_with_ext_opts,
-    export_markdown_with_media_sink, markdown_to_docx_parts, parse_yaml_frontmatter,
+    ExportMarkdownExtOptions, ExportMarkdownOptions, ExportMarkdownResult, MarkdownView,
+    ParsedFrontmatter, append_markdown_to_pkg_ext, export_markdown_with_ext_opts,
+    parse_yaml_frontmatter,
 };
 pub use merge::{
     MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite, MergeReport,

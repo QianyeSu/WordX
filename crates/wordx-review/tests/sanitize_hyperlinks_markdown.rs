@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
 use wordx_review::{
-    AppendMarkdownOptions, ExportMarkdownOptions, MarkdownView, MergePackageRead,
-    MergePackageWrite, ParaSelector, ReviewError, UpdateHyperlinkOptions, add_hyperlink,
-    anonymize_authors_in_xml, append_markdown_to_doc, append_markdown_to_pkg,
-    audit_media_references, audit_package_security, export_markdown, find_duplicate_docpr_ids,
-    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part, list_hyperlinks,
+    AppendMarkdownExtOptions, AppendMarkdownOptions, ExportMarkdownExtOptions,
+    ExportMarkdownOptions, MarkdownView, MergePackageRead, MergePackageWrite, ParaSelector,
+    ReviewError, UpdateHyperlinkOptions, add_hyperlink, anonymize_authors_in_xml,
+    append_markdown_to_pkg_ext, audit_media_references, audit_package_security,
+    export_markdown_with_ext_opts, find_duplicate_docpr_ids, fix_duplicate_docpr_ids_in_parts,
+    inspect_metadata, is_macro_or_activex_part, list_hyperlinks,
     normalize_macro_enabled_content_types, prune_unused_media_rels_in_xml,
     strip_hidden_text_in_xml, strip_security_refs_in_xml, strip_security_rels_in_xml,
     update_hyperlink, validate_hyperlinks,
@@ -508,16 +509,23 @@ fn markdown_rejects_dangerous_link_uris_and_preserves_nested_table_tc_trailing_p
         "[click](../relative/\x00path.html)",
         "[click](#book\x07mark)",
     ] {
+        let mut doc_only_pkg = MemPkg::new().with_str("word/document.xml", doc);
         assert!(
-            append_markdown_to_doc(doc, bad_md, &AppendMarkdownOptions::default()).is_err(),
-            "expected append_markdown_to_doc error for {bad_md}"
+            append_markdown_to_pkg_ext(
+                &mut doc_only_pkg,
+                bad_md,
+                &AppendMarkdownExtOptions::default()
+            )
+            .is_err(),
+            "expected append_markdown_to_pkg_ext (doc-only) error for {bad_md}"
         );
         let mut pkg = MemPkg::new()
             .with_str("word/document.xml", doc)
             .with_str("word/_rels/document.xml.rels", rels);
         assert!(
-            append_markdown_to_pkg(&mut pkg, bad_md, &AppendMarkdownOptions::default()).is_err(),
-            "expected append_markdown_to_pkg error for {bad_md}"
+            append_markdown_to_pkg_ext(&mut pkg, bad_md, &AppendMarkdownExtOptions::default())
+                .is_err(),
+            "expected append_markdown_to_pkg_ext error for {bad_md}"
         );
     }
 
@@ -534,18 +542,24 @@ fn markdown_rejects_dangerous_link_uris_and_preserves_nested_table_tc_trailing_p
         let mut pkg = MemPkg::new()
             .with_str("word/document.xml", doc)
             .with_str("word/_rels/document.xml.rels", rels);
-        append_markdown_to_pkg(&mut pkg, safe_md, &AppendMarkdownOptions::default()).unwrap();
+        append_markdown_to_pkg_ext(&mut pkg, safe_md, &AppendMarkdownExtOptions::default())
+            .unwrap();
     }
 
-    let (out_nested, _) = append_markdown_to_doc(
-        doc,
+    let mut nested_pkg = MemPkg::new().with_str("word/document.xml", doc);
+    append_markdown_to_pkg_ext(
+        &mut nested_pkg,
         "| Col |\n| --- |\n| Val |",
-        &AppendMarkdownOptions {
-            after: Some("p0".to_string()),
-            ..AppendMarkdownOptions::default()
+        &AppendMarkdownExtOptions {
+            base: AppendMarkdownOptions {
+                after: Some("p0".to_string()),
+                ..AppendMarkdownOptions::default()
+            },
+            ..AppendMarkdownExtOptions::default()
         },
     )
     .unwrap();
+    let out_nested = nested_pkg.read_part_string("word/document.xml").unwrap();
     verify_well_formed_xml(&out_nested).unwrap();
     assert!(
         out_nested.contains("</w:tbl><w:p/></w:tc>")
@@ -610,13 +624,18 @@ fn markdown_export_fixes_outline_lvl_9_heading_shift_and_view_filtering() {
         .with_bytes("word/media/del.png", vec![1])
         .with_bytes("word/media/ins.png", vec![2]);
 
-    let final_res = export_markdown(
+    let final_res = export_markdown_with_ext_opts(
         &pkg,
-        &ExportMarkdownOptions {
-            view: MarkdownView::Final,
-            frontmatter: false,
-            extract_media_prefix: None,
+        &ExportMarkdownExtOptions {
+            base: ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+            include_comments: false,
+            para_range: None,
         },
+        &mut |_rel, _bytes| Ok(()),
     )
     .unwrap();
     let fmd = &final_res.markdown;
@@ -640,13 +659,18 @@ fn markdown_export_fixes_outline_lvl_9_heading_shift_and_view_filtering() {
     assert!(fmd.contains("![InsImg](media/ins.png)"));
     assert!(!fmd.contains("DelImg"));
 
-    let orig_res = export_markdown(
+    let orig_res = export_markdown_with_ext_opts(
         &pkg,
-        &ExportMarkdownOptions {
-            view: MarkdownView::Original,
-            frontmatter: false,
-            extract_media_prefix: None,
+        &ExportMarkdownExtOptions {
+            base: ExportMarkdownOptions {
+                view: MarkdownView::Original,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+            include_comments: false,
+            para_range: None,
         },
+        &mut |_rel, _bytes| Ok(()),
     )
     .unwrap();
     let omd = &orig_res.markdown;
@@ -673,23 +697,33 @@ fn markdown_export_fixes_outline_lvl_9_heading_shift_and_view_filtering() {
         r#"</w:p><w:sectPr/></w:body></w:document>"#,
     );
     let tab_pkg = MemPkg::new().with_str("word/document.xml", tab_doc);
-    let tab_final = export_markdown(
+    let tab_final = export_markdown_with_ext_opts(
         &tab_pkg,
-        &ExportMarkdownOptions {
-            view: MarkdownView::Final,
-            frontmatter: false,
-            extract_media_prefix: None,
+        &ExportMarkdownExtOptions {
+            base: ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+            include_comments: false,
+            para_range: None,
         },
+        &mut |_rel, _bytes| Ok(()),
     )
     .unwrap();
     assert_eq!(tab_final.markdown.trim(), "A B");
-    let tab_orig = export_markdown(
+    let tab_orig = export_markdown_with_ext_opts(
         &tab_pkg,
-        &ExportMarkdownOptions {
-            view: MarkdownView::Original,
-            frontmatter: false,
-            extract_media_prefix: None,
+        &ExportMarkdownExtOptions {
+            base: ExportMarkdownOptions {
+                view: MarkdownView::Original,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+            include_comments: false,
+            para_range: None,
         },
+        &mut |_rel, _bytes| Ok(()),
     )
     .unwrap();
     assert_eq!(tab_orig.markdown.trim(), "A B");
@@ -743,13 +777,18 @@ fn edge_cases_percent23_inline_outline9_override_and_hyperlink_inlines() {
         .with_str("word/styles.xml", styles)
         .with_str("word/_rels/document.xml.rels", rels)
         .with_str("word/footnotes.xml", footnotes);
-    let res = export_markdown(
+    let res = export_markdown_with_ext_opts(
         &pkg,
-        &ExportMarkdownOptions {
-            view: MarkdownView::Final,
-            frontmatter: false,
-            extract_media_prefix: None,
+        &ExportMarkdownExtOptions {
+            base: ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+            include_comments: false,
+            para_range: None,
         },
+        &mut |_rel, _bytes| Ok(()),
     )
     .unwrap();
     assert!(
