@@ -38,13 +38,13 @@ pub use accept::{
     AcceptHazard, AcceptReport, AuthorRevisionSummary, ExportCleanOptions, ExportCleanReport,
     REVIEW_MARKUP_HEX_COLORS, RejectReport, RevisionEntry, RevisionFilter, RevisionHotspot,
     RevisionSummaryReport, accept_all_revisions, accept_revisions,
-    format_revision_summary_markdown, list_revisions, reject_all_revisions, reject_revisions,
+    format_revision_summary_markdown, list_revisions, reject_revisions,
     scan_and_clean_review_colors, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, summarize_revisions,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml,
 };
 pub use bookmarks::{
     AddBookmarkResult, BookmarkInfo, BookmarkIssue, DeleteBookmarkResult, add_bookmark,
-    delete_bookmark, list_bookmarks, validate_bookmarks,
+    delete_bookmark, list_bookmarks,
 };
 pub use chart::{
     ChartAxisInfo, ChartInfo, ChartSeriesInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec,
@@ -53,10 +53,9 @@ pub use chart::{
 };
 pub use comments::{
     AddCommentResult, CommentExportFormat, CommentExportOptions, CommentExportReport, CommentItem,
-    CommentReplyItem, CommentThread, DeleteCommentResult, add_comment, add_comment_with_range,
-    delete_comment, ensure_comments_in_content_types, ensure_comments_in_rels,
-    export_comments_threads, parse_comment_export_format, parse_comments, parse_comments_full,
-    parse_comments_with_anchors, resolve_comment,
+    CommentReplyItem, CommentThread, DeleteCommentResult, ensure_comments_in_content_types,
+    ensure_comments_in_rels, export_comments_threads, parse_comment_export_format, parse_comments,
+    parse_comments_full, resolve_comment,
 };
 pub use diff::{DiffReport, diff_documents};
 pub use edit::{
@@ -81,8 +80,8 @@ pub use figure::{
 };
 pub use footnotes::{
     AddNoteResult, ConvertNotesResult, ConvertedNoteMapping, NoteItem, NoteKind, add_note,
-    convert_note, delete_note, delete_note_with_opts, ensure_notes_in_content_types,
-    ensure_notes_in_rels, list_notes,
+    convert_note, delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
+    list_notes,
 };
 pub use format::{
     AlignKind, CleanOutlineReport, CleanUnusedFontsReport, CleanedOutlinePara, DocGridKind,
