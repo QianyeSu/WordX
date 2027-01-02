@@ -216,6 +216,7 @@ pub(super) fn check_academic_nomenclature_rules_with_scan(
         // ACR002: bureaucratic parenthetical plurals `(s)` / `(es)` in prose (math excluded via final_text).
         let raw_prose = p.final_text.trim();
         if !raw_prose.is_empty()
+            && raw_prose.contains('(')
             && let Some(re_bup) = bureaucratic_plural_regex()
         {
             for cap in re_bup.captures_iter(raw_prose) {
@@ -290,7 +291,8 @@ pub(super) fn check_academic_nomenclature_rules_with_scan(
         }
 
         // Record new acronym declarations in this body paragraph.
-        if let Some(re_acr) = paren_acronym_regex() {
+        let has_open_paren = text.contains('(');
+        if has_open_paren && let Some(re_acr) = paren_acronym_regex() {
             for cap in re_acr.captures_iter(text) {
                 let Some(full_m) = cap.get(0) else {
                     continue;
@@ -323,8 +325,8 @@ pub(super) fn check_academic_nomenclature_rules_with_scan(
         }
 
         // SYM001: detect duplicate parenthetical symbol re-definitions `<term> (<symbol>)`.
-        let mut flagged_sym_in_para: BTreeSet<(String, String)> = BTreeSet::new();
-        if let Some(re_sym) = paren_symbol_regex() {
+        if has_open_paren && let Some(re_sym) = paren_symbol_regex() {
+            let mut flagged_sym_in_para: BTreeSet<(String, String)> = BTreeSet::new();
             for cap in re_sym.captures_iter(text) {
                 let Some(full_m) = cap.get(0) else {
                     continue;
