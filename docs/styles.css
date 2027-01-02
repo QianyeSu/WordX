@@ -87,7 +87,7 @@
 
 html {
   scroll-behavior: smooth;
-  scroll-padding-top: calc(var(--topbar-h) + var(--eyebrow-h) + 8px);
+  scroll-padding-top: var(--topbar-h);
 }
 
 html[data-ruler="on"] {
@@ -214,7 +214,7 @@ pre {
   width: 11px;
   height: 11px;
   pointer-events: none;
-  z-index: 35;
+  z-index: 20;
 }
 
 .tick::before,
