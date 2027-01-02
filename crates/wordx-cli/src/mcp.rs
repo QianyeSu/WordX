@@ -44,7 +44,7 @@ use wordx_span::settings::{
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
-use crate::batch::{BatchOp, BatchScript, execute_batch_script};
+use crate::batch::{BatchOp, BatchScript, execute_batch_script_with_sandbox};
 use crate::cite_cmds::{
     CiteSwitchStyleOptions, ZOTERO_WAL_UNCHECKPOINTED_WARNING,
     apply_cite_audit_in_library_with_predecoded, apply_cite_bib_init,
@@ -66,15 +66,15 @@ use crate::commands::build_lint_issues;
 use crate::commands::{
     CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
     StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
-    apply_new_from_dotx_and_md, apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
-    apply_template_inspect_with_predecoded, apply_textbox_replace, apply_undo_with_bridge,
-    build_inspect_report_fast, build_inspect_report_from_cached, build_lint_issues_with_predecoded,
-    build_outline_report_with_predecoded, build_read_page_with_scope,
-    build_stats_report_with_filter, build_stats_report_with_filter_predecoded,
-    build_validate_report_from_cached, collect_searchable_parts, commit_package,
-    detect_package_citations_with_predecoded, is_non_lock_docx, open_docx_counted, paginate_items,
-    parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
-    resolve_part_path, search_docx_parts_with_scope,
+    apply_new_from_dotx_and_md_with_opts, apply_new_from_md_with_opts, apply_stats_sync_app_xml,
+    apply_template_fill, apply_template_inspect_with_predecoded, apply_textbox_replace,
+    apply_undo_with_bridge, build_inspect_report_fast, build_inspect_report_from_cached,
+    build_lint_issues_with_predecoded, build_outline_report_with_predecoded,
+    build_read_page_with_scope, build_stats_report_with_filter,
+    build_stats_report_with_filter_predecoded, build_validate_report_from_cached,
+    collect_searchable_parts, commit_package, detect_package_citations_with_predecoded,
+    is_non_lock_docx, open_docx_counted, paginate_items, parse_doc_index_counted, parse_range,
+    parse_unlink_scope, rels_part_for_source, resolve_part_path, search_docx_parts_with_scope,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -92,7 +92,7 @@ use crate::doc_cmds::{
 };
 use crate::edit_cmds::{
     AppendMdReportJson, apply_comments_add_with_range, apply_comments_delete,
-    apply_edit_append_md_ext,
+    apply_edit_append_md_ext_with_opts,
 };
 use crate::figure_cmds::{
     FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, XrefReorderOptions,
@@ -3878,6 +3878,9 @@ fn dispatch_tool_with_opts(
                 if let Some(md_raw) = from_md {
                     let _ = sandbox.check_read_path(Path::new(md_raw))?;
                 }
+                if let Some(rd_raw) = opt_str(args, "resource_dir") {
+                    let _ = sandbox.check_read_path(Path::new(rd_raw))?;
+                }
                 let preset_str = if from_dotx.is_some() {
                     "dotx".to_string()
                 } else {
@@ -3916,15 +3919,21 @@ fn dispatch_tool_with_opts(
                         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                         None => None,
                     };
-                    apply_new_from_dotx_and_md(
+                    let resource_dir = match opt_str(args, "resource_dir") {
+                        Some(rd) => Some(sandbox.check_read_path(Path::new(rd))?),
+                        None => None,
+                    };
+                    apply_new_from_dotx_and_md_with_opts(
                         &dest,
                         &dotx_path,
                         md_path.as_deref(),
                         inline_md,
+                        resource_dir.as_deref(),
                         opt_bool(args, "clear_body", false),
                         opt_str(args, "title"),
                         creator,
                         force,
+                        Some(sandbox),
                     )?
                 } else {
                     apply_new_from_dotx(
@@ -3941,17 +3950,23 @@ fn dispatch_tool_with_opts(
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                     None => None,
                 };
+                let resource_dir = match opt_str(args, "resource_dir") {
+                    Some(rd) => Some(sandbox.check_read_path(Path::new(rd))?),
+                    None => None,
+                };
                 let preset = opt_str(args, "preset").unwrap_or("blank");
                 let paper = opt_str(args, "paper").unwrap_or("a4");
-                apply_new_from_md(
+                apply_new_from_md_with_opts(
                     &dest,
                     md_path.as_deref(),
                     inline_md,
+                    resource_dir.as_deref(),
                     preset,
                     paper,
                     opt_str(args, "title"),
                     creator,
                     force,
+                    Some(sandbox),
                 )?
             } else {
                 let preset = opt_str(args, "preset").unwrap_or("blank");
@@ -5230,16 +5245,22 @@ fn dispatch_tool_with_opts(
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                     None => None,
                 };
+                let resource_dir = match opt_str(args, "resource_dir") {
+                    Some(rd) => Some(sandbox.check_read_path(Path::new(rd))?),
+                    None => None,
+                };
                 let after = opt_str(args, "after")
                     .or_else(|| opt_str(args, "para"))
                     .or_else(|| opt_str(args, "anchor"));
-                let rep = apply_edit_append_md_ext(
+                let rep = apply_edit_append_md_ext_with_opts(
                     &mut ctx.pkg,
                     opt_str(args, "md"),
                     md_file.as_deref(),
+                    resource_dir.as_deref(),
                     after,
                     track,
                     author,
+                    Some(sandbox),
                 )?;
                 return ctx.commit_report(AppendMdReportJson::from(rep), track, write_hashes);
             }
@@ -7118,9 +7139,16 @@ fn dispatch_tool_with_opts(
                         *out_dir = sandbox.check_write_path(out_dir)?;
                     }
                     BatchOp::AppendMd {
-                        md_file: Some(p), ..
+                        md_file,
+                        resource_dir,
+                        ..
                     } => {
-                        *p = sandbox.check_read_path(p)?;
+                        if let Some(p) = md_file {
+                            *p = sandbox.check_read_path(p)?;
+                        }
+                        if let Some(rd) = resource_dir {
+                            *rd = sandbox.check_read_path(rd)?;
+                        }
                     }
                     _ => {}
                 }
@@ -7131,7 +7159,7 @@ fn dispatch_tool_with_opts(
                 author: opt_str(args, "author").map(str::to_string),
                 ops,
             };
-            let summary = execute_batch_script(
+            let summary = execute_batch_script_with_sandbox(
                 &input,
                 Some(&dest),
                 script,
@@ -7139,6 +7167,7 @@ fn dispatch_tool_with_opts(
                 &cfg.author,
                 None,
                 mcp_commit_opts(args, cfg, dry_run),
+                Some(sandbox),
             )?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
@@ -9605,6 +9634,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "from_dotx": { "type": "string", "description": "Path to a macro-free .dotx Word template (can be combined with from_md or md)" },
                 "from_md": { "type": "string", "description": "Path to a Markdown file (with optional YAML frontmatter) to populate into the new .docx (can be combined with from_dotx)" },
                 "md": { "type": "string", "description": "Inline Markdown content (with optional YAML frontmatter) to populate into the new .docx (can be combined with from_dotx)" },
+                "resource_dir": { "type": "string", "description": "Optional base directory for resolving relative local Markdown image paths (checked against MCP sandbox)" },
                 "clear_body": { "type": "boolean", "description": "Strip template sample body paragraphs while preserving sectPr/styles/headers (when combined with from_md/md, replaces the template body cleanly without a trailing blank paragraph)" },
                 "title": { "type": "string" },
                 "author": { "type": "string" },
@@ -9959,6 +9989,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "text": { "type": "string" },
                 "md": { "type": "string" },
                 "md_file": { "type": "string" },
+                "resource_dir": { "type": "string", "description": "Optional base directory for resolving relative local Markdown image paths (checked against MCP sandbox)" },
                 "position": { "type": "string", "enum": ["after", "before"] },
                 "plain": { "type": "boolean" },
                 "track": { "type": "boolean" },
@@ -25591,6 +25622,290 @@ mod tests {
             !bbt_err_resp.to_string().contains(&outside_dir_s),
             "BBT fallback denial leaked host path: {bbt_err_resp}"
         );
+    }
+
+    #[test]
+    fn mcp_markdown_import_embeds_allowed_images_and_blocks_sandbox_escapes() {
+        let _allowed_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_md_img_allowed");
+        let _outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_md_img_outside");
+        let allowed_dir = _allowed_guard.path();
+        let outside_dir = _outside_guard.path();
+        let assets_dir = allowed_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let mut ok_png = Vec::with_capacity(33);
+        ok_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        ok_png.extend_from_slice(&13u32.to_be_bytes());
+        ok_png.extend_from_slice(b"IHDR");
+        ok_png.extend_from_slice(&320u32.to_be_bytes());
+        ok_png.extend_from_slice(&160u32.to_be_bytes());
+        ok_png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mut secret_png = ok_png.clone();
+        secret_png.extend_from_slice(b"SECRET_PAYLOAD_OUTSIDE_SANDBOX");
+
+        let ok_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#;
+
+        fs::write(assets_dir.join("ok.png"), &ok_png).unwrap();
+        fs::write(assets_dir.join("ok.svg"), ok_svg).unwrap();
+        let outside_secret = outside_dir.join("secret.png");
+        fs::write(&outside_secret, &secret_png).unwrap();
+
+        let outside_rel = format!(
+            "../{}/secret.png",
+            outside_dir.file_name().unwrap().to_string_lossy()
+        );
+
+        #[cfg(unix)]
+        let symlink_md = {
+            let link_path = assets_dir.join("escape_link.png");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).unwrap();
+            "\n\n![SymlinkEscape](assets/escape_link.png)\n"
+        };
+        #[cfg(not(unix))]
+        let symlink_md = "";
+
+        let md_path = allowed_dir.join("draft.md");
+        fs::write(
+            &md_path,
+            format!(
+                "# Sandboxed Draft\n\n![Allowed](assets/ok.png)\n\n![Traversal]({outside_rel})\n\n![AbsOutside]({}){symlink_md}",
+                outside_secret.display()
+            ),
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[allowed_dir.to_path_buf()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. MCP `wordx_new` with `from_md`: embeds allowed image, blocks traversal, absolute outside, and symlink escape.
+        let doc_path = allowed_dir.join("from_md.docx");
+        let req_new = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": doc_path.display().to_string(),
+                        "from_md": md_path.display().to_string(),
+                        "force": true
+                    }
+                }
+            })
+        );
+        let mut out_new = Vec::new();
+        run_mcp_server(
+            Cursor::new(req_new.as_bytes()),
+            &mut out_new,
+            &sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let resp_new: Value =
+            serde_json::from_str(String::from_utf8(out_new).unwrap().trim()).unwrap();
+        assert_eq!(resp_new["result"]["isError"], false, "{resp_new}");
+        let new_payload: Value =
+            serde_json::from_str(resp_new["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let md_rep = &new_payload["markdown"];
+        assert_eq!(md_rep["images_embedded"], 1, "{md_rep}");
+        let expected_skipped = if cfg!(unix) { 3 } else { 2 };
+        assert_eq!(md_rep["images_skipped"], expected_skipped, "{md_rep}");
+        let warnings = md_rep["image_warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), expected_skipped);
+        for w in warnings {
+            assert!(
+                w.as_str().unwrap_or("").contains("access denied"),
+                "expected sandbox denial warning, got: {w}"
+            );
+        }
+
+        let pkg = DocxPackage::open(&doc_path).unwrap();
+        assert!(pkg.has_part("word/media/image1.png"));
+        assert!(!pkg.has_part("word/media/image2.png"));
+        assert_eq!(
+            pkg.read_part_bytes("word/media/image1.png").unwrap(),
+            ok_png
+        );
+
+        // 2. MCP `wordx_edit_insert_paragraph` with inline `md`, `resource_dir`, and `track: true`.
+        let outside_from_assets = format!(
+            "../../{}/secret.png",
+            outside_dir.file_name().unwrap().to_string_lossy()
+        );
+        let req_edit = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_insert_paragraph",
+                    "arguments": {
+                        "file": doc_path.display().to_string(),
+                        "md": format!("Tracked ![SVG](ok.svg) and blocked ![Esc]({outside_from_assets})."),
+                        "resource_dir": assets_dir.display().to_string(),
+                        "track": true
+                    }
+                }
+            })
+        );
+        let mut out_edit = Vec::new();
+        run_mcp_server(
+            Cursor::new(req_edit.as_bytes()),
+            &mut out_edit,
+            &sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let resp_edit: Value =
+            serde_json::from_str(String::from_utf8(out_edit).unwrap().trim()).unwrap();
+        assert_eq!(resp_edit["result"]["isError"], false, "{resp_edit}");
+        let sc: Value =
+            serde_json::from_str(resp_edit["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let edit_rep = &sc["report"];
+        assert_eq!(edit_rep["images_embedded"], 1, "{edit_rep}");
+        assert_eq!(edit_rep["images_skipped"], 1, "{edit_rep}");
+        assert!(
+            edit_rep["image_warnings"][0]
+                .as_str()
+                .unwrap_or("")
+                .contains("access denied"),
+            "{edit_rep}"
+        );
+
+        let pkg2 = DocxPackage::open(&doc_path).unwrap();
+        assert!(pkg2.has_part("word/media/image2.svg"));
+        let doc_xml2 = pkg2.read_part_string("word/document.xml").unwrap();
+        wordx_span::verify_well_formed_xml(&doc_xml2).unwrap();
+        assert!(doc_xml2.contains("<w:ins "));
+
+        // 3. MCP `wordx_batch` with `append_md` enforces McpSandbox on images too.
+        let req_batch = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": doc_path.display().to_string(),
+                        "ops": [
+                            {
+                                "op": "append_md",
+                                "md": format!("![BlockedBatch]({})", outside_secret.display()),
+                                "resource_dir": assets_dir.display().to_string()
+                            }
+                        ]
+                    }
+                }
+            })
+        );
+        let mut out_batch = Vec::new();
+        run_mcp_server(
+            Cursor::new(req_batch.as_bytes()),
+            &mut out_batch,
+            &sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let resp_batch: Value =
+            serde_json::from_str(String::from_utf8(out_batch).unwrap().trim()).unwrap();
+        assert_eq!(resp_batch["result"]["isError"], false, "{resp_batch}");
+        let pkg3 = DocxPackage::open(&doc_path).unwrap();
+        assert!(!pkg3.has_part("word/media/image3.png"));
+    }
+
+    #[test]
+    fn mcp_markdown_image_warnings_redact_canonical_host_paths() {
+        let _allowed_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_md_warn_allowed");
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_md_warn_outside");
+        let allowed_dir = _allowed_guard.path();
+        let outside_dir = _outside_guard.path();
+        let assets_dir = allowed_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let outside_secret = outside_dir.join("secret.png");
+        fs::write(&outside_secret, b"not_even_read").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = assets_dir.join("escape_link.png");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).unwrap();
+        }
+
+        let sandbox = McpSandbox::new(&[allowed_dir.to_path_buf()], false).unwrap();
+        let canon_allowed = fs::canonicalize(allowed_dir).unwrap();
+        let canon_outside = fs::canonicalize(outside_dir).unwrap();
+        let allowed_str = allowed_dir.to_string_lossy().to_string();
+        let canon_allowed_str = canon_allowed.to_string_lossy().to_string();
+        let outside_str = outside_dir.to_string_lossy().to_string();
+        let canon_outside_str = canon_outside.to_string_lossy().to_string();
+
+        let outside_rel = format!(
+            "../{}/secret.png",
+            outside_dir.file_name().unwrap().to_string_lossy()
+        );
+        let cases: Vec<(&str, &str)> = vec![
+            (&outside_rel, "access denied"),
+            ("missing.png", "file not found or inaccessible"),
+            ("assets", "not a regular file"),
+            #[cfg(unix)]
+            ("assets/escape_link.png", "access denied"),
+        ];
+
+        for (url, expected_reason) in cases {
+            let res = crate::edit_cmds::resolve_local_markdown_image(
+                url,
+                allowed_dir,
+                wordx_review::DEFAULT_MAX_MD_IMAGE_BYTES,
+                Some(&sandbox),
+            )
+            .unwrap();
+            let wordx_review::MarkdownImageResolution::Skipped { reason } = res else {
+                panic!("expected Skipped for '{url}'");
+            };
+            assert!(
+                reason.contains(expected_reason),
+                "expected '{expected_reason}' in warning for '{url}', got: {reason}"
+            );
+            assert!(
+                !reason.contains(&allowed_str) && !reason.contains(&canon_allowed_str),
+                "sandboxed warning leaked allowed host path for '{url}': {reason}"
+            );
+            assert!(
+                !reason.contains(&outside_str) && !reason.contains(&canon_outside_str),
+                "sandboxed warning leaked outside host path for '{url}': {reason}"
+            );
+        }
+
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+            && !allowed_str.starts_with(&home)
+        {
+            let home_url = format!("{}/private_img.png", home.trim_end_matches('/'));
+            let res = crate::edit_cmds::resolve_local_markdown_image(
+                &home_url,
+                allowed_dir,
+                wordx_review::DEFAULT_MAX_MD_IMAGE_BYTES,
+                Some(&sandbox),
+            )
+            .unwrap();
+            let wordx_review::MarkdownImageResolution::Skipped { reason } = res else {
+                panic!("expected Skipped for home path");
+            };
+            assert!(
+                reason.contains("~/private_img.png") && !reason.contains(&home),
+                "expected redacted home path in warning, got: {reason}"
+            );
+        }
     }
 
     #[test]

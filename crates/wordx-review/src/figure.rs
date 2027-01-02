@@ -21,7 +21,7 @@ const DEFAULT_DPI: f64 = 96.0;
 /// ~6.5 inches (standard printable text width on Letter/A4 with 1-inch margins).
 #[cfg(test)]
 const MAX_TEXTWIDTH_EMU: u64 = 5_943_600;
-const IMAGE_REL_TYPE: &str =
+pub(crate) const IMAGE_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,21 +142,68 @@ fn parse_svg_info(bytes: &[u8]) -> Result<Option<ImageInfo>, ReviewError> {
     }
 
     let mut reader = Reader::from_str(text);
+    let mut svg_info: Option<ImageInfo> = None;
+    let mut saw_root = false;
+    let mut depth: usize = 0;
+    let mut root_closed = false;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "svg" {
-                    let mut width_px = None;
-                    let mut height_px = None;
-                    let mut viewbox = None;
-                    for attr in e.attributes().flatten() {
-                        match attr.key.local_name().as_ref() {
+            Ok(Event::DocType(_)) => {
+                return Err(ReviewError::Edit(
+                    "SVG DOCTYPE/DTD declarations are not allowed".into(),
+                ));
+            }
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let (e, is_empty) = match &ev {
+                    Event::Start(e) => (e, false),
+                    Event::Empty(e) => (e, true),
+                    _ => unreachable!(),
+                };
+                if root_closed {
+                    return Err(ReviewError::Xml(
+                        "invalid SVG XML: unexpected trailing element after root <svg>".into(),
+                    ));
+                }
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if local.eq_ignore_ascii_case("script") {
+                    return Err(ReviewError::Edit(
+                        "SVG <script> elements are not allowed".into(),
+                    ));
+                }
+                if local.eq_ignore_ascii_case("foreignObject") {
+                    return Err(ReviewError::Edit(
+                        "SVG <foreignObject> elements are not allowed".into(),
+                    ));
+                }
+                let is_root = !saw_root;
+                saw_root = true;
+                if is_root && local != "svg" {
+                    return Ok(None);
+                }
+                let mut width_px = None;
+                let mut height_px = None;
+                let mut viewbox = None;
+                for attr_res in e.attributes() {
+                    let attr = attr_res
+                        .map_err(|err| ReviewError::Xml(format!("invalid SVG attribute: {err}")))?;
+                    let attr_local = attr.key.local_name();
+                    let attr_name = attr_local.as_ref();
+                    if attr_name.len() > 2 && attr_name[..2].eq_ignore_ascii_case("on") {
+                        return Err(ReviewError::Edit(format!(
+                            "SVG event-handler attribute '{attr_name}' is not allowed"
+                        )));
+                    }
+                    if is_root {
+                        match attr_name {
                             "width" => width_px = parse_svg_length_px(&attr.value),
                             "height" => height_px = parse_svg_length_px(&attr.value),
                             "viewBox" | "viewbox" => viewbox = parse_svg_viewbox(&attr.value),
                             _ => {}
                         }
                     }
+                }
+                if is_root {
                     let (w, h) = match (width_px, height_px, viewbox) {
                         (Some(w), Some(h), _) => (w, h),
                         (Some(w), None, Some((vw, vh))) if vw > 0.0 => (w, w * vh / vw),
@@ -170,12 +217,42 @@ fn parse_svg_info(bytes: &[u8]) -> Result<Option<ImageInfo>, ReviewError> {
                     if w <= 0.0 || h <= 0.0 {
                         return Err(ReviewError::Edit("SVG image has zero dimension".into()));
                     }
-                    return Ok(Some(ImageInfo {
+                    svg_info = Some(ImageInfo {
                         format: ImageFormat::Svg,
                         width_px: w.round().max(1.0) as u32,
                         height_px: h.round().max(1.0) as u32,
-                    }));
+                    });
                 }
+                if is_empty {
+                    if depth == 0 {
+                        root_closed = true;
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return Err(ReviewError::Xml(
+                        "invalid SVG XML: unexpected closing tag".into(),
+                    ));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    root_closed = true;
+                }
+            }
+            Ok(Event::Text(ref t)) if root_closed => {
+                if !t.as_ref().trim().is_empty() {
+                    return Err(ReviewError::Xml(
+                        "invalid SVG XML: unexpected trailing text after root <svg>".into(),
+                    ));
+                }
+            }
+            Ok(Event::CData(_)) if root_closed => {
+                return Err(ReviewError::Xml(
+                    "invalid SVG XML: unexpected trailing CDATA after root <svg>".into(),
+                ));
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -184,7 +261,16 @@ fn parse_svg_info(bytes: &[u8]) -> Result<Option<ImageInfo>, ReviewError> {
             _ => {}
         }
     }
-    Ok(None)
+    if svg_info.is_some() {
+        if depth != 0 || !root_closed {
+            return Err(ReviewError::Xml(
+                "invalid SVG XML: unclosed XML element".into(),
+            ));
+        }
+        verify_well_formed_xml(text)
+            .map_err(|e| ReviewError::Xml(format!("invalid SVG XML: {e}")))?;
+    }
+    Ok(svg_info)
 }
 
 /// Parses PNG, JPEG, or SVG dimensions in pure Rust without external image crates.
@@ -1645,16 +1731,8 @@ pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
     next_doc_pr_id_across_parts(&[doc_xml])
 }
 
-/// Returns a unique drawing name across all existing `<wp:docPr>` and `<pic:cNvPr>`
-/// elements in `xml_parts`, appending `_2`, `_3`, ... on collision (e.g., `plot` -> `plot_2`).
-pub fn deduplicate_drawing_name(xml_parts: &[&str], requested_name: &str) -> String {
-    let trimmed = requested_name.trim();
-    let base = if trimmed.is_empty() {
-        "Figure"
-    } else {
-        trimmed
-    };
-
+/// Collects all existing `<wp:docPr>` and `<pic:cNvPr>` `name` attributes across `xml_parts`.
+pub(crate) fn collect_drawing_names(xml_parts: &[&str]) -> HashSet<String> {
     let mut existing: HashSet<String> = HashSet::new();
     for part_xml in xml_parts {
         let mut reader = Reader::from_str(part_xml);
@@ -1680,7 +1758,20 @@ pub fn deduplicate_drawing_name(xml_parts: &[&str], requested_name: &str) -> Str
             }
         }
     }
+    existing
+}
 
+/// Returns a unique drawing name across all existing `<wp:docPr>` and `<pic:cNvPr>`
+/// elements in `xml_parts`, appending `_2`, `_3`, ... on collision (e.g., `plot` -> `plot_2`).
+pub fn deduplicate_drawing_name(xml_parts: &[&str], requested_name: &str) -> String {
+    let trimmed = requested_name.trim();
+    let base = if trimmed.is_empty() {
+        "Figure"
+    } else {
+        trimmed
+    };
+
+    let existing = collect_drawing_names(xml_parts);
     if !existing.contains(base) {
         return base.to_string();
     }
@@ -5071,5 +5162,66 @@ mod tests {
         assert_eq!(rid, "rId1");
         verify_well_formed_xml(&rels_expanded).unwrap();
         assert!(rels_expanded.contains(r#"Target="media/image1.png""#));
+    }
+
+    #[test]
+    fn svg_validation_rejects_malformed_trailing_xml_dtd_and_active_content() {
+        // Clean SVG with nested elements parses cleanly.
+        let clean = br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><g><rect width="120" height="60" opacity="0.5"/><text x="5" y="15">OK</text></g></svg>"#;
+        let info = read_image_info(clean).unwrap();
+        assert_eq!(info.format, ImageFormat::Svg);
+        assert_eq!(info.width_px, 120);
+        assert_eq!(info.height_px, 60);
+
+        // Malformed trailing XML (unclosed tag, mismatched end tag, extra trailing root).
+        let unclosed =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="10" height="10"/>"#;
+        assert!(
+            matches!(read_image_info(unclosed), Err(ReviewError::Xml(_))),
+            "unclosed SVG must be rejected"
+        );
+        let mismatched =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect/></g></svg>"#;
+        assert!(
+            matches!(read_image_info(mismatched), Err(ReviewError::Xml(_))),
+            "mismatched closing tag must be rejected"
+        );
+        let trailing_root =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/><extra/>"#;
+        assert!(
+            matches!(read_image_info(trailing_root), Err(ReviewError::Xml(_))),
+            "trailing second root element must be rejected"
+        );
+
+        // DOCTYPE / DTD / entity declarations.
+        let doctype = br#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"/>"#;
+        let err_dtd = read_image_info(doctype).unwrap_err().to_string();
+        assert!(err_dtd.contains("DOCTYPE"), "got: {err_dtd}");
+
+        let entity_dtd = br#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><text>&xxe;</text></svg>"#;
+        let err_entity = read_image_info(entity_dtd).unwrap_err().to_string();
+        assert!(err_entity.contains("DOCTYPE"), "got: {err_entity}");
+
+        // Active elements: <script> and <foreignObject> (case-insensitive / namespaced).
+        let with_script = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><script>alert(1)</script></svg>"#;
+        let err_script = read_image_info(with_script).unwrap_err().to_string();
+        assert!(err_script.contains("<script>"), "got: {err_script}");
+
+        let with_foreign = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><foreignObject width="10" height="10"/></svg>"#;
+        let err_foreign = read_image_info(with_foreign).unwrap_err().to_string();
+        assert!(
+            err_foreign.contains("<foreignObject>"),
+            "got: {err_foreign}"
+        );
+
+        // Event-handler on* attributes on root or descendant elements.
+        let root_onload =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" onload="alert(1)"/>"#;
+        let err_onload = read_image_info(root_onload).unwrap_err().to_string();
+        assert!(err_onload.contains("onload"), "got: {err_onload}");
+
+        let child_onclick = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="10" height="10" onclick="alert(1)"/></svg>"#;
+        let err_onclick = read_image_info(child_onclick).unwrap_err().to_string();
+        assert!(err_onclick.contains("onclick"), "got: {err_onclick}");
     }
 }
