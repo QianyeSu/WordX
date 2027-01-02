@@ -1191,15 +1191,11 @@ fn parse_doc_protect_attrs(
             "cryptSpinCount" => {
                 crypt_spin_count = trimmed.parse::<u32>().ok();
             }
-            "hash" => {
-                if !trimmed.is_empty() {
-                    hash_b64 = Some(trimmed.to_string());
-                }
+            "hash" if !trimmed.is_empty() => {
+                hash_b64 = Some(trimmed.to_string());
             }
-            "salt" => {
-                if !trimmed.is_empty() {
-                    salt_b64 = Some(trimmed.to_string());
-                }
+            "salt" if !trimmed.is_empty() => {
+                salt_b64 = Some(trimmed.to_string());
             }
             _ => {}
         }
