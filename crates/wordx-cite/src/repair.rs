@@ -1874,6 +1874,91 @@ fn zotero_field_payload_info(
     }
 }
 
+fn reopen_revision_tag_with_id(open_tag: &str, new_id: u64) -> String {
+    let bytes = open_tag.as_bytes();
+    let end_limit = if open_tag.ends_with("/>") {
+        bytes.len().saturating_sub(2)
+    } else if open_tag.ends_with('>') {
+        bytes.len().saturating_sub(1)
+    } else {
+        return open_tag.to_string();
+    };
+    let mut i = open_tag
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(end_limit);
+    while i < end_limit {
+        while i < end_limit && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end_limit {
+            break;
+        }
+        let name_start = i;
+        while i < end_limit && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &open_tag[name_start..i];
+        while i < end_limit && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < end_limit && bytes[i] == b'=' {
+            i += 1;
+            while i < end_limit && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < end_limit && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < end_limit && bytes[i] != quote {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < end_limit {
+                    i += 1;
+                }
+                if matches!(name, "w:id" | "id") {
+                    return format!(
+                        "{}{}{}",
+                        &open_tag[..val_start],
+                        new_id,
+                        &open_tag[val_end..]
+                    );
+                }
+            }
+        }
+    }
+    format!(
+        "{} w:id=\"{}\"{}",
+        &open_tag[..end_limit],
+        new_id,
+        &open_tag[end_limit..]
+    )
+}
+
+fn extract_revision_id_num(open_tag: &str) -> Option<u64> {
+    let wrapped = if open_tag.trim_end().ends_with("/>") {
+        open_tag.to_string()
+    } else if let Some(space_or_gt) = open_tag.find(|c: char| c.is_ascii_whitespace() || c == '>') {
+        let tag_name = open_tag[1..space_or_gt].trim_end_matches('/');
+        format!("{open_tag}</{tag_name}>")
+    } else {
+        return None;
+    };
+    let mut reader = Reader::from_str(&wrapped);
+    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
+        for attr in e.attributes().flatten() {
+            if matches!(attr.key.as_ref(), "w:id" | "id")
+                && let Ok(val) = wordx_span::decode_attr_value(&attr)
+                && let Ok(num) = val.trim().parse::<u64>()
+            {
+                return Some(num);
+            }
+        }
+    }
+    None
+}
+
 fn unwrap_zotero_track_hazards_in_part(
     part_name: &str,
     xml: &str,
@@ -1904,6 +1989,13 @@ fn unwrap_zotero_track_hazards_in_part(
     }
 
     let rev_elems = collect_revision_elements(xml)?;
+    let max_seen_rev_id = rev_elems
+        .iter()
+        .filter_map(|r| extract_revision_id_num(&r.open_tag))
+        .max()
+        .unwrap_or(0)
+        .max(index.revision_stats.max_id);
+    let mut next_rev_id = max_seen_rev_id.saturating_add(1);
     let del_elems: Vec<&RevisionElemSpan> = rev_elems.iter().filter(|r| r.is_del).collect();
     let ins_elems: Vec<&RevisionElemSpan> = rev_elems.iter().filter(|r| !r.is_del).collect();
 
@@ -2150,7 +2242,9 @@ fn unwrap_zotero_track_hazards_in_part(
                             patches.insert_at(f.full_span.start, &ins.close_tag);
                         }
                     } else if !before.trim().is_empty() {
-                        patches.insert_at(cursor, &ins.open_tag);
+                        let reopened = reopen_revision_tag_with_id(&ins.open_tag, next_rev_id);
+                        next_rev_id = next_rev_id.saturating_add(1);
+                        patches.insert_at(cursor, reopened);
                         patches.insert_at(f.full_span.start, &ins.close_tag);
                     }
                     cursor = f.full_span.end;
@@ -2160,7 +2254,9 @@ fn unwrap_zotero_track_hazards_in_part(
                 if after.trim().is_empty() {
                     patches.delete(ins.close_span);
                 } else {
-                    patches.insert_at(cursor, &ins.open_tag);
+                    let reopened = reopen_revision_tag_with_id(&ins.open_tag, next_rev_id);
+                    next_rev_id = next_rev_id.saturating_add(1);
+                    patches.insert_at(cursor, reopened);
                 }
                 unwrapped_ins[ins_idx] = true;
                 continue;
@@ -2204,7 +2300,9 @@ fn unwrap_zotero_track_hazards_in_part(
                         if after.trim().is_empty() {
                             patches.delete(ins.close_span);
                         } else {
-                            patches.insert_at(f.full_span.end, &ins.open_tag);
+                            let reopened = reopen_revision_tag_with_id(&ins.open_tag, next_rev_id);
+                            next_rev_id = next_rev_id.saturating_add(1);
+                            patches.insert_at(f.full_span.end, reopened);
                         }
                         unwrapped_field_indices.insert(f.field_index);
                         unwrapped_ins[ins_idx] = true;
@@ -3084,5 +3182,67 @@ mod tests {
             Some((false, true))
         );
         assert!(!new_custom.contains("hasBibliography='0'"));
+    }
+
+    #[test]
+    fn unwrap_track_hazards_allocates_unique_revision_ids_on_single_and_multi_field_splits() {
+        let e1 = sample_entry("K1", "Smith", "2020");
+        let e2 = sample_entry("K2", "Lee", "2021");
+        let f1 = ZoteroLiveBuilder::build_field_xml("citSplit1", &[e1], "[1]", false).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("citSplit2", &[e2], "[2]", false).unwrap();
+
+        let doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:ins w:id="5" w:author="Alice" w:date="2026-01-01T00:00:00Z">"#,
+                r#"<w:r><w:t xml:space="preserve">Before </w:t></w:r>{f1}<w:r><w:t xml:space="preserve"> mid </w:t></w:r>{f2}<w:r><w:t xml:space="preserve"> after</w:t></w:r>"#,
+                r#"</w:ins></w:p>"#,
+                r#"<w:p><w:moveTo w:id="8" w:author="Alice" w:date="2026-01-01T00:00:00Z">"#,
+                r#"<w:r><w:t xml:space="preserve">Lead </w:t></w:r>{f1}<w:r><w:t xml:space="preserve"> tail</w:t></w:r>"#,
+                r#"</w:moveTo></w:p>"#,
+            ),
+            f1 = f1,
+            f2 = f2,
+        ));
+
+        let res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            None,
+            RepairOptions {
+                unwrap_track_hazards: true,
+            },
+        )
+        .unwrap();
+        let updated = &res.updated_parts[0].1;
+        verify_well_formed_xml(updated).unwrap();
+        assert_eq!(updated.matches(r#"<w:ins w:id="5""#).count(), 1);
+        assert_eq!(updated.matches(r#"<w:ins w:id="9""#).count(), 1);
+        assert_eq!(updated.matches(r#"<w:ins w:id="10""#).count(), 1);
+        assert_eq!(updated.matches(r#"<w:moveTo w:id="8""#).count(), 1);
+        assert_eq!(updated.matches(r#"<w:moveTo w:id="11""#).count(), 1);
+
+        let idx = DocumentIndex::parse(updated).unwrap();
+        assert!(
+            idx.revision_stats.duplicate_rev_ids.is_empty(),
+            "unexpected duplicate revision IDs: {:?}",
+            idx.revision_stats.duplicate_rev_ids
+        );
+        assert!(idx.fields.iter().all(|f| !f.in_revision));
+        assert!(validate_citations(updated, &idx).is_ok());
+
+        // Case 3 tail-straddle split also produces unique revision IDs.
+        let tail_straddle = wrap_doc(concat!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"citTail","citationItems":[]} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:ins w:id="4" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> tail</w:t></w:r></w:ins></w:p>"#,
+        ));
+        let (tail_opt, tail_rep) =
+            unwrap_zotero_track_hazards_in_part("word/document.xml", &tail_straddle).unwrap();
+        assert!(tail_rep.modified);
+        let tail_updated = tail_opt.unwrap();
+        verify_well_formed_xml(&tail_updated).unwrap();
+        let tail_idx = DocumentIndex::parse(&tail_updated).unwrap();
+        assert!(tail_idx.revision_stats.duplicate_rev_ids.is_empty());
+        assert!(tail_idx.fields.iter().all(|f| !f.in_revision));
     }
 }
