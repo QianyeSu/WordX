@@ -23,6 +23,8 @@
   --teal: #0c726a;
   --invert-bg: #101014;
   --invert-fg: #f2f1ee;
+  --cta-hover-bg: var(--app);
+  --cta-hover-fg: #ffffff;
   --specular: rgba(255, 255, 255, 0.65);
   --syn-kw: #1E4E8C;
   --syn-fn: #2B579A;
@@ -53,6 +55,8 @@
   --teal: #2dd4bf;
   --invert-bg: #ffffff;
   --invert-fg: #0b0b0c;
+  --cta-hover-bg: #2563EB;
+  --cta-hover-fg: #ffffff;
   --specular: rgba(255, 255, 255, 0.08);
   --syn-kw: #60A5FA;
   --syn-fn: #93C5FD;
@@ -457,8 +461,8 @@ pre {
 }
 
 .github-cta:hover {
-  background: var(--app);
-  color: #ffffff;
+  background: var(--cta-hover-bg);
+  color: var(--cta-hover-fg);
 }
 
 /* ==========================================================================
@@ -629,9 +633,9 @@ pre {
 }
 
 .invert-block--primary:hover {
-  background: var(--app);
-  color: #ffffff;
-  border-color: var(--app);
+  background: var(--cta-hover-bg);
+  color: var(--cta-hover-fg);
+  border-color: var(--cta-hover-bg);
 }
 
 .hero-meta {
