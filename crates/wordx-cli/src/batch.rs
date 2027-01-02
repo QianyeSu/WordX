@@ -2230,6 +2230,7 @@ impl BatchDocSession {
             .map_err(|e| e.to_string())?;
             self.needs_math_ns |= needs_math_ns;
             if rep.replacements > 0 {
+                self.has_dirty_text_edits = true;
                 Self::mark_para_dirty_in_sets(
                     &mut self.dirty_paras,
                     &mut self.tables_with_dirty_paras,
@@ -2243,6 +2244,7 @@ impl BatchDocSession {
         self.next_rev_id = next_id;
         self.needs_math_ns |= needs_math_ns;
         if rep.replacements > 0 {
+            self.has_dirty_text_edits = true;
             let idx = self
                 .index
                 .as_ref()
@@ -5328,5 +5330,72 @@ mod tests {
                 || err.to_ascii_lowercase().contains("last"),
             "expected sole-cell-paragraph rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn batch_consecutive_checkbox_ops_flush_updated_text_and_match_stepwise() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_checkbox_dirty");
+        let dir = _dir_guard.path();
+        let src = dir.join("source.docx");
+        let out_coalesced = dir.join("coalesced.docx");
+        let out_stepwise = dir.join("stepwise.docx");
+
+        let body = concat!(
+            r#"<w:p><w:r><w:t>□ Task 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>□ Task 2</w:t></w:r></w:p>"#,
+        );
+        save_test_docx_with_rels(&src, body);
+
+        // Non-conflict path:
+        // - op[0] toggles Task 1 (□ -> ☑) and sets has_dirty_text_edits
+        // - op[1] anchor-matches the newly produced "☑ Task 1" text
+        // - op[2] toggles Done 1 back (☑ -> □)
+        // - op[3] toggles Task 2 (□ -> ☑)
+        // - op[4] toggles Task 2 back (☑ -> □), proving op[3] flushed updated text
+        // Conflict-refetch path:
+        // - op[5] format_text marks p1 dirty without setting has_dirty_text_edits
+        // - op[6] toggles Task 2 (□ -> ☑) via the para_conflicts refetch branch
+        // - op[7] toggles Task 2 back (☑ -> □), proving conflict branch set has_dirty_text_edits
+        let ops_json = serde_json::json!([
+            { "op": "checkbox", "label": "Task 1", "checked": true },
+            { "op": "replace_text", "anchor": "☑ Task 1", "old": "Task 1", "new": "Done 1" },
+            { "op": "checkbox", "label": "Done 1", "checked": false },
+            { "op": "checkbox", "label": "Task 2", "checked": true },
+            { "op": "checkbox", "label": "Task 2", "checked": false },
+            { "op": "format_text", "para": "p1", "bold": true },
+            { "op": "checkbox", "label": "Task 2", "checked": true },
+            { "op": "checkbox", "label": "Task 2", "checked": false }
+        ]);
+        let ops_arr = ops_json.as_array().unwrap();
+        let script: BatchScript = serde_json::from_value(serde_json::json!({
+            "track_changes": false,
+            "ops": ops_json
+        }))
+        .unwrap();
+
+        let (summary, _stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_coalesced),
+            script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(summary.ops_executed, ops_arr.len());
+
+        run_ops_stepwise(&src, &out_stepwise, ops_arr);
+
+        let pkg_c = DocxPackage::open(&out_coalesced).unwrap();
+        let pkg_s = DocxPackage::open(&out_stepwise).unwrap();
+        let xml_c = pkg_c.read_part_string("word/document.xml").unwrap();
+        let xml_s = pkg_s.read_part_string("word/document.xml").unwrap();
+        assert_eq!(
+            normalize_xml_timestamps(&xml_c),
+            normalize_xml_timestamps(&xml_s)
+        );
+        assert!(xml_c.contains("□ Done 1"));
+        assert!(xml_c.contains("□ Task 2"));
     }
 }
