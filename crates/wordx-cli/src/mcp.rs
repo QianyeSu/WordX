@@ -109,6 +109,7 @@ use crate::format_cmds::{
     parse_replace_font_spec, parse_tri_bool, parse_twips_or_length,
 };
 use crate::output::WriteHashes;
+use crate::protect_cmds::{apply_protect_clear_pkg, apply_protect_get, apply_protect_set_pkg};
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
     apply_review_accept_with_part, apply_review_export_clean,
@@ -776,6 +777,7 @@ fn tool_group(name: &str) -> &'static str {
         | "wordx_review_accept_all"
         | "wordx_diff"
         | "wordx_footnote"
+        | "wordx_protect"
         | "wordx_sanitize" => "review",
         "wordx_format_inspect" | "wordx_format_apply" | "wordx_header_footer" => "layout",
         _ => "core",
@@ -1120,6 +1122,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
         "wordx_meta" => opt_str(args, "action") == Some("get"),
+        "wordx_protect" => opt_str(args, "action") == Some("get"),
         "wordx_chart" => matches!(opt_str(args, "action"), Some("list" | "inspect")),
         "wordx_eq_xref" => {
             (opt_str(args, "action") == Some("sync_frontmatter")
@@ -1728,6 +1731,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => opt_str(args, "action") != Some("get"),
+        "wordx_protect" => opt_str(args, "action") != Some("get"),
         "wordx_chart" => !matches!(opt_str(args, "action"), Some("list" | "inspect")),
         "wordx_eq_xref" => {
             !((opt_str(args, "action") == Some("sync_frontmatter")
@@ -8908,6 +8912,69 @@ fn dispatch_tool_with_opts(
                 )),
             }
         }
+        "wordx_protect" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            match action {
+                "get" => {
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let info = apply_protect_get(&cached.pkg);
+                    serde_json::to_value(info).map_err(|e| e.to_string())
+                }
+                "set" => {
+                    let mode = req_str(args, "mode")?;
+                    let password = opt_str(args, "password");
+                    let formatting = opt_bool(args, "formatting", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
+                    let res = apply_protect_set_pkg(&mut ctx.pkg, mode, password, formatting)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "protected": res.protected,
+                            "mode": res.mode,
+                            "enforced": res.enforced,
+                            "formatting": res.formatting,
+                            "password_protected": res.password_protected,
+                            "track_revisions_enabled": res.track_revisions_enabled,
+                            "settings_part_created": res.settings_part_created
+                        }),
+                        false,
+                        write_hashes,
+                    )
+                }
+                "clear" => {
+                    let password = opt_str(args, "password");
+                    let force = opt_bool(args, "force", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
+                    let res = apply_protect_clear_pkg(&mut ctx.pkg, password, force)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "cleared": res.cleared,
+                            "was_protected": res.was_protected,
+                            "previous_mode": res.previous_mode,
+                            "password_verified": res.password_verified,
+                            "force_bypassed": res.force_bypassed
+                        }),
+                        false,
+                        write_hashes,
+                    )
+                }
+                other => Err(format!(
+                    "unknown wordx_protect action '{other}' (expected get|set|clear)"
+                )),
+            }
+        }
         "wordx_chart" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let action = req_str(args, "action")?;
@@ -10343,6 +10410,23 @@ fn build_tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
+        tool_def(
+            "wordx_protect",
+            "Inspect, set, or clear Word document editing protection (<w:documentProtection>) with optional OOXML SHA-512 Agile password hashing.",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["get", "set", "clear"] },
+                "mode": { "type": "string", "enum": ["read-only", "comments", "tracked-changes", "forms"], "description": "Protection mode for action='set'" },
+                "password": { "type": "string", "description": "Optional password for action='set' or verification password for action='clear' (never echoed)" },
+                "formatting": { "type": "boolean", "description": "Enforce formatting restrictions (w:formatting='1') for action='set'" },
+                "force": { "type": "boolean", "description": "Bypass password verification when clearing a password-protected document (action='clear')" },
+                "output": { "type": "string" },
+                "word_sync": { "type": "boolean" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
     ];
     for def in &mut defs {
         if let Some(props) = def
@@ -10514,8 +10598,8 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 50);
-        assert!(tools.len() <= 50);
+        assert_eq!(tools.len(), 51);
+        assert!(tools.len() <= 51);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(name.len() <= 48, "MCP tool name '{name}' exceeds 48 chars");
@@ -14172,7 +14256,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_sync_preview_styles_and_bib_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_sync_styles");
         let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
@@ -14458,7 +14542,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_list_export_bib_ris_json_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_export");
         let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("traveling.docx");
@@ -14802,7 +14886,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
 
@@ -14905,7 +14989,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
         let conv_rep: Value =
@@ -14973,7 +15057,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_bbt");
         let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
@@ -15211,7 +15295,7 @@ mod tests {
 
     #[test]
     fn mcp_xref_sync_pageref_and_lint_xref001_xref002() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_xref_lint");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("xref.docx");
@@ -15333,7 +15417,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -15367,7 +15451,7 @@ mod tests {
 
     #[test]
     fn mcp_meta_get_set_and_style_import_with_if_match_and_fence() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_meta");
         let dir = _dir_guard.path().to_path_buf();
         let target = dir.join("target.docx");
@@ -15513,7 +15597,7 @@ mod tests {
 
     #[test]
     fn mcp_fldsimple_endnote_unformat_and_upgrade_temp_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_fldsimple_endnote");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("manuscript.docx");
@@ -15661,7 +15745,7 @@ mod tests {
 
     #[test]
     fn mcp_format_watermark_and_page_border_roundtrip_with_if_match() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wm_pb");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("wm_pb.docx");
@@ -15735,7 +15819,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_styles_list_search_info_install_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_styles");
         let dir = _dir_guard.path().to_path_buf();
         let src_dir = dir.join("src");
@@ -15825,7 +15909,7 @@ mod tests {
     fn mcp_cite_styles_fetch_remote_search_remove_and_readonly_block() {
         use std::net::TcpListener;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_remote");
         let dir = _dir_guard.path().to_path_buf();
@@ -16140,7 +16224,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_import");
         let dir = _dir_guard.path().to_path_buf();
@@ -16450,7 +16534,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -16475,7 +16559,7 @@ mod tests {
 
     #[test]
     fn mcp_comments_export_and_review_summary_fenced_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_comments_summary");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("review.docx");
@@ -16781,7 +16865,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 4);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -16908,7 +16992,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 6);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -17066,8 +17150,8 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
-        assert!(resps[0]["result"]["tools"].as_array().unwrap().len() <= 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
+        assert!(resps[0]["result"]["tools"].as_array().unwrap().len() <= 51);
         assert_eq!(resps[1]["result"]["isError"], false);
         assert!(
             resps[1]["result"]["content"][0]["text"]
@@ -17125,7 +17209,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_sync_fields");
         let dir = _dir_guard.path().to_path_buf();
@@ -17425,7 +17509,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let fonts_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
@@ -17555,7 +17639,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("<untrusted_docx_content>"));
@@ -17674,7 +17758,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 4);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let val: Value =
@@ -17696,7 +17780,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_audit_and_lint_naked_superscript_fenced_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_naked_sup");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("naked.docx");
@@ -17905,7 +17989,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 6);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let audit_val: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -17994,7 +18078,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 2);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let raw = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
@@ -18190,7 +18274,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -18360,7 +18444,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 6);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let fig_res: Value =
@@ -18554,7 +18638,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[2]["result"]["isError"], true);
         assert_eq!(
@@ -18581,7 +18665,7 @@ mod tests {
     #[test]
     fn mcp_word_sync_schemas_and_commit_opts_plumbing() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
 
         let mut mutating_count = 0usize;
         for def in defs {
@@ -18752,7 +18836,7 @@ mod tests {
 
     #[test]
     fn mcp_sanitize_and_xref_sync_readonly_guard_and_cache_invalidation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         assert!(!tool_is_mutating(
             "wordx_sanitize",
@@ -18991,7 +19075,7 @@ mod tests {
 
     #[test]
     fn mcp_wordx_diff_readonly_guard_and_output_cache_invalidation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         assert!(tool_is_mutating("wordx_diff", &json!({})));
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_diff_guard");
@@ -19206,7 +19290,7 @@ mod tests {
 
     #[test]
     fn mcp_overwrite_false_and_no_overwrite_policy_guard() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_no_overwrite");
         let dir = _dir_guard.path().to_path_buf();
@@ -19382,7 +19466,7 @@ mod tests {
     #[test]
     fn mcp_wordx_link_update_atomic_multipart_cache_invalidation_and_readonly_guard() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
         let link_def = defs.iter().find(|d| d["name"] == "wordx_link").unwrap();
         let actions = link_def["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
@@ -19934,7 +20018,7 @@ mod tests {
 
     #[test]
     fn mcp_toc_toc_styles_clean_outline_and_sanitize_clear_update_fields_preserve_50_tools() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_mcp_toc_outline_sanitize");
         let dir = _dir_guard.path().to_path_buf();
@@ -20030,7 +20114,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let clean_val: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -20068,7 +20152,7 @@ mod tests {
 
     #[test]
     fn mcp_citation_and_bib_style_suite_preserves_50_tools() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_bib_suite");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("manuscript.docx");
@@ -20229,7 +20313,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 11);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let parse_text = |idx: usize| -> Value {
             serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
@@ -20406,7 +20490,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 12);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let parse_ok = |i: usize| -> Value {
             assert_eq!(
@@ -20565,7 +20649,7 @@ mod tests {
     #[test]
     fn mcp_keeps_exact_50_tools_and_wires_fit_text_clear_char_spacing_and_pt_strings() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
 
         let table_edit_schema = defs
             .iter()
@@ -20659,7 +20743,7 @@ mod tests {
     #[test]
     fn mcp_indent_heading_scope_font_and_cite_e2e_and_tool_count_50() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
         let fmt_schema = defs
             .iter()
             .find(|d| d["name"] == "wordx_format_apply")
@@ -21012,7 +21096,7 @@ mod tests {
 
     #[test]
     fn mcp_bbt_url_ssrf_and_crlf_validation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         for ok in [
             "127.0.0.1:23119",
@@ -21551,7 +21635,7 @@ mod tests {
 
     #[test]
     fn mcp_style_ref_symlinks_and_cache_invalidation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_mcp_style_symlink_sandbox");
@@ -21810,7 +21894,7 @@ mod tests {
 
     #[test]
     fn mcp_no_overwrite_secondary_destinations() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_mcp_no_overwrite_secondary");
@@ -22081,7 +22165,7 @@ mod tests {
     #[test]
     fn mcp_tool_count_and_extended_schemas() {
         let defs = build_tool_definitions();
-        assert_eq!(defs.len(), 50, "MCP tool ceiling must stay exactly 50");
+        assert_eq!(defs.len(), 51, "MCP tool ceiling must stay exactly 51");
 
         let find_tool = |name: &str| -> &Value {
             defs.iter()
@@ -22533,7 +22617,7 @@ mod tests {
     #[test]
     fn mcp_cite_sync_preview_supports_csl_and_styles_dir_keeping_50_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50, "MCP tool ceiling must stay exactly 50");
+        assert_eq!(defs.len(), 51, "MCP tool ceiling must stay exactly 51");
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("mcp_csl_102");
         let dir = _dir_guard.path().to_path_buf();
@@ -22645,7 +22729,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let body: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -22760,7 +22844,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 4);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
@@ -22991,7 +23075,7 @@ mod tests {
         for (idx, resp) in ok_resps.iter().enumerate() {
             assert_eq!(resp["result"]["isError"], false, "allowed {idx}: {resp}");
         }
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _ = fs::remove_file(&outside_existing);
     }
@@ -23024,7 +23108,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let tools_def = tool_definitions();
         let rep_tool = tools_def
             .iter()
@@ -24702,5 +24786,207 @@ mod tests {
             !bbt_err_resp.to_string().contains(&outside_dir_s),
             "BBT fallback denial leaked host path: {bbt_err_resp}"
         );
+    }
+
+    #[test]
+    fn mcp_wordx_protect_supports_modes_passwords_force_read_only_and_guards() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_protect");
+        let dir = _dir_guard.path().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("manuscript.docx");
+        wordx_pkg::create_new_docx(&doc_path, &wordx_pkg::NewDocOptions::default()).unwrap();
+        let doc_s = doc_path.display().to_string();
+        let secret = "TopSecret-Review-99!";
+        let wrong_secret = "WrongSecret-00!";
+
+        // 1. Assigned to the `review` toolset
+        assert_eq!(tool_group("wordx_protect"), "review");
+
+        let cfg = WordxConfig::default();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+
+        // 2. Initial get -> unprotected; set tracked-changes with password & formatting; get -> protected;
+        //    clear without password -> error; clear with wrong password -> error (secret never echoed);
+        //    clear with matching password -> ok; set read-only with password -> clear with force=true -> ok.
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_protect",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "set",
+                        "mode": "tracked-changes",
+                        "password": secret,
+                        "formatting": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "clear" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "clear", "password": wrong_secret } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "clear", "password": secret } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "wordx_protect",
+                    "arguments": { "file": &doc_s, "action": "set", "mode": "read-only", "password": secret }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "clear", "force": true } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains(secret),
+            "raw password leaked in MCP output"
+        );
+        assert!(
+            !out_str.contains(wrong_secret),
+            "wrong password leaked in MCP output"
+        );
+        let resps: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 8);
+
+        let payload = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let r1 = payload(&resps[0]);
+        assert_eq!(r1["protected"], false);
+        assert_eq!(r1["mode"], "none");
+
+        let r2 = payload(&resps[1]);
+        assert_eq!(resps[1]["result"]["isError"], false);
+        assert_eq!(r2["protected"], true);
+        assert_eq!(r2["mode"], "trackedChanges");
+        assert_eq!(r2["formatting"], true);
+        assert_eq!(r2["password_protected"], true);
+        assert_eq!(r2["track_revisions_enabled"], true);
+
+        let r3 = payload(&resps[2]);
+        assert_eq!(r3["protected"], true);
+        assert_eq!(r3["mode"], "trackedChanges");
+        assert_eq!(r3["enforced"], true);
+        assert_eq!(r3["formatting"], true);
+        assert_eq!(r3["password_protected"], true);
+
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[4]["result"]["isError"], true);
+
+        let r6 = payload(&resps[5]);
+        assert_eq!(resps[5]["result"]["isError"], false);
+        assert_eq!(r6["cleared"], true);
+        assert_eq!(r6["password_verified"], true);
+        assert_eq!(r6["force_bypassed"], false);
+
+        assert_eq!(resps[6]["result"]["isError"], false);
+        let r8 = payload(&resps[7]);
+        assert_eq!(resps[7]["result"]["isError"], false);
+        assert_eq!(r8["cleared"], true);
+        assert_eq!(r8["password_verified"], false);
+        assert_eq!(r8["force_bypassed"], true);
+
+        // 3. --read-only allows action="get" and blocks action="set" and action="clear"
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let ro_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "set", "mode": "read-only" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "clear" } }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps[0]["result"]["isError"], false);
+        assert_eq!(ro_resps[1]["result"]["isError"], true);
+        assert_eq!(ro_resps[2]["result"]["isError"], true);
+
+        // 4. --no-overwrite blocks in-place set, while dry_run and if_match behave consistently
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let guard_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": { "name": "wordx_protect", "arguments": { "file": &doc_s, "action": "set", "mode": "comments" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": {
+                    "name": "wordx_protect",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "set",
+                        "mode": "forms",
+                        "output": dir.join("protected.docx").display().to_string(),
+                        "dry_run": true
+                    }
+                }
+            }),
+        );
+        let mut guard_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(guard_reqs.as_bytes()),
+            &mut guard_out,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let guard_resps: Vec<Value> = String::from_utf8(guard_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(guard_resps[0]["result"]["isError"], true);
+        assert_eq!(guard_resps[1]["result"]["isError"], false);
+        assert_eq!(payload(&guard_resps[1])["dry_run"], true);
+        assert!(!dir.join("protected.docx").exists());
     }
 }

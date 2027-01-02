@@ -214,5 +214,5 @@ fn piped_cli_commands_exit_zero_without_panic_on_stdout_broken_pipe() {
     let tools = responses[1]["result"]["tools"]
         .as_array()
         .expect("tools/list array");
-    assert_eq!(tools.len(), 50, "expected exact 50 MCP tools");
+    assert_eq!(tools.len(), 51, "expected exact 51 MCP tools");
 }

@@ -1,6 +1,8 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
 
+use crate::protect::{AgilePasswordHash, DocumentProtectionHash};
 use crate::{ByteSpan, PatchSet, SpanError};
 
 const CT_SETTINGS_ORDER: &[&str] = &[
@@ -1070,6 +1072,331 @@ fn ensure_setting_element(
     Ok(Some(updated))
 }
 
+/// OOXML `<w:documentProtection w:edit="..."/>` editing restriction mode (`ST_DocProtect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProtectionMode {
+    /// No editing restriction (`w:edit="none"`).
+    #[serde(rename = "none")]
+    None,
+    /// Read-only protection (`w:edit="readOnly"`).
+    #[serde(rename = "readOnly")]
+    ReadOnly,
+    /// Comments-only protection (`w:edit="comments"`).
+    #[serde(rename = "comments")]
+    Comments,
+    /// Tracked-changes-only protection (`w:edit="trackedChanges"`).
+    #[serde(rename = "trackedChanges")]
+    TrackedChanges,
+    /// Form-fields-only protection (`w:edit="forms"`).
+    #[serde(rename = "forms")]
+    Forms,
+}
+
+impl ProtectionMode {
+    /// Returns the exact OOXML `ST_DocProtect` attribute value.
+    pub fn as_ooxml_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ReadOnly => "readOnly",
+            Self::Comments => "comments",
+            Self::TrackedChanges => "trackedChanges",
+            Self::Forms => "forms",
+        }
+    }
+
+    /// Parses a protection mode from CLI kebab-case, snake_case, or OOXML camelCase strings.
+    pub fn parse_flexible(raw: &str) -> Result<Self, String> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "none" => Ok(Self::None),
+            "read-only" | "readonly" | "read_only" => Ok(Self::ReadOnly),
+            "comments" => Ok(Self::Comments),
+            "tracked-changes" | "trackedchanges" | "tracked_changes" => Ok(Self::TrackedChanges),
+            "forms" => Ok(Self::Forms),
+            _ => Err(format!(
+                "invalid protection mode '{raw}' (expected read-only|comments|tracked-changes|forms)"
+            )),
+        }
+    }
+}
+
+/// Parsed `<w:documentProtection>` status from `word/settings.xml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DocumentProtectionInfo {
+    /// Whether document protection is actively enforced (`enforced && (mode != none || formatting)`).
+    pub protected: bool,
+    /// Editing restriction mode (`none`, `readOnly`, `comments`, `trackedChanges`, `forms`).
+    pub mode: ProtectionMode,
+    /// Whether `w:enforcement` is enabled (`true`/`1`/`on`).
+    pub enforced: bool,
+    /// Whether `w:formatting` restriction is enabled (`true`/`1`/`on`).
+    pub formatting: bool,
+    /// Whether a password hash (`w:hash`) is configured on `<w:documentProtection>`.
+    pub password_protected: bool,
+}
+
+impl Default for DocumentProtectionInfo {
+    fn default() -> Self {
+        Self {
+            protected: false,
+            mode: ProtectionMode::None,
+            enforced: false,
+            formatting: false,
+            password_protected: false,
+        }
+    }
+}
+
+/// Specification for writing `<w:documentProtection>` into `word/settings.xml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentProtectionSpec {
+    /// Editing restriction mode (`readOnly`, `comments`, `trackedChanges`, `forms`, or `none`).
+    pub mode: ProtectionMode,
+    /// Whether to enforce formatting restrictions (`w:formatting="1"`).
+    pub formatting: bool,
+    /// Optional OOXML Agile password hash parameters.
+    pub password_hash: Option<AgilePasswordHash>,
+}
+
+fn parse_doc_protect_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> (DocumentProtectionInfo, DocumentProtectionHash) {
+    let mut mode = ProtectionMode::None;
+    let mut enforced = false;
+    let mut formatting = false;
+    let mut crypt_algorithm_sid: Option<u32> = None;
+    let mut crypt_spin_count: Option<u32> = None;
+    let mut hash_b64: Option<String> = None;
+    let mut salt_b64: Option<String> = None;
+
+    for attr in e.attributes().flatten() {
+        let local = attr.key.local_name();
+        let val = crate::decode_attr_lossy(&attr);
+        let trimmed = val.trim();
+        match local.as_ref() {
+            "edit" => {
+                if let Ok(parsed) = ProtectionMode::parse_flexible(trimmed) {
+                    mode = parsed;
+                }
+            }
+            "enforcement" => {
+                enforced = is_truthy_on_off_str(trimmed);
+            }
+            "formatting" => {
+                formatting = is_truthy_on_off_str(trimmed);
+            }
+            "cryptAlgorithmSid" => {
+                crypt_algorithm_sid = trimmed.parse::<u32>().ok();
+            }
+            "cryptSpinCount" => {
+                crypt_spin_count = trimmed.parse::<u32>().ok();
+            }
+            "hash" => {
+                if !trimmed.is_empty() {
+                    hash_b64 = Some(trimmed.to_string());
+                }
+            }
+            "salt" => {
+                if !trimmed.is_empty() {
+                    salt_b64 = Some(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let password_protected = hash_b64.is_some();
+    let protected = enforced && (mode != ProtectionMode::None || formatting);
+    let info = DocumentProtectionInfo {
+        protected,
+        mode,
+        enforced,
+        formatting,
+        password_protected,
+    };
+    let hash = DocumentProtectionHash {
+        crypt_algorithm_sid,
+        crypt_spin_count,
+        hash_b64,
+        salt_b64,
+    };
+    (info, hash)
+}
+
+/// Parses `<w:documentProtection>` from `word/settings.xml`, ignoring XML comments and
+/// `<mc:Fallback>` blocks.
+pub fn parse_document_protection(settings_xml: Option<&str>) -> DocumentProtectionInfo {
+    parse_document_protection_with_hash(settings_xml).0
+}
+
+/// Parses `<w:documentProtection>` from `word/settings.xml` along with any stored Agile
+/// password hash attributes (for verification on `clear`), ignoring XML comments and
+/// `<mc:Fallback>` blocks.
+pub fn parse_document_protection_with_hash(
+    settings_xml: Option<&str>,
+) -> (DocumentProtectionInfo, Option<DocumentProtectionHash>) {
+    let Some(xml) = settings_xml else {
+        return (DocumentProtectionInfo::default(), None);
+    };
+    if !xml.contains("documentProtection") {
+        return (DocumentProtectionInfo::default(), None);
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut in_settings = false;
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    in_settings = true;
+                    depth = 0;
+                } else if in_settings && !is_mc_transparent(qname) {
+                    if depth == 0 && e.local_name().as_ref() == "documentProtection" {
+                        let (info, hash) = parse_doc_protect_attrs(e);
+                        return (info, Some(hash));
+                    }
+                    depth += 1;
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if fallback_depth > 0 || is_mc_transparent(qname) {
+                    continue;
+                }
+                if in_settings && depth == 0 && e.local_name().as_ref() == "documentProtection" {
+                    let (info, hash) = parse_doc_protect_attrs(e);
+                    return (info, Some(hash));
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 || !in_settings || is_mc_transparent(qname) {
+                    continue;
+                }
+                if depth == 0 && e.local_name().as_ref() == "settings" {
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    (DocumentProtectionInfo::default(), None)
+}
+
+fn format_document_protection_elem(ns: &SettingsNs, spec: &DocumentProtectionSpec) -> String {
+    let ep = &ns.elem_prefix;
+    let ap = &ns.attr_prefix;
+    let edit_val = spec.mode.as_ooxml_str();
+    let mut out = format!(r#"<{ep}documentProtection {ap}edit="{edit_val}""#);
+    if spec.formatting {
+        out.push_str(&format!(r#" {ap}formatting="1""#));
+    }
+    out.push_str(&format!(r#" {ap}enforcement="1""#));
+    if let Some(ref pw) = spec.password_hash {
+        out.push_str(&format!(
+            r#" {ap}cryptProviderType="rsaAES" {ap}cryptAlgorithmClass="hash" {ap}cryptAlgorithmType="typeAny" {ap}cryptAlgorithmSid="{}" {ap}cryptSpinCount="{}" {ap}hash="{}" {ap}salt="{}""#,
+            pw.crypt_algorithm_sid, pw.crypt_spin_count, pw.hash_b64, pw.salt_b64
+        ));
+    }
+    out.push_str("/>");
+    out
+}
+
+/// Surgically inserts or replaces `<w:documentProtection>` in `word/settings.xml` at the
+/// ECMA-376 `CT_Settings` sequence position.
+///
+/// - When `settings_xml` is `None`, creates a minimal valid `word/settings.xml`.
+/// - When `spec.mode == ProtectionMode::TrackedChanges`, also ensures `<w:trackRevisions/>`
+///   is active in `CT_Settings` order so Microsoft Word records edits immediately on open.
+pub fn set_document_protection(
+    settings_xml: Option<&str>,
+    spec: &DocumentProtectionSpec,
+) -> Result<String, SpanError> {
+    let updated = match settings_xml {
+        None => {
+            let ns = SettingsNs {
+                root_qname: "w:settings".to_string(),
+                elem_prefix: "w:".to_string(),
+                attr_prefix: "w:".to_string(),
+            };
+            let track_xml = if spec.mode == ProtectionMode::TrackedChanges {
+                "<w:trackRevisions/>"
+            } else {
+                ""
+            };
+            let prot_xml = format_document_protection_elem(&ns, spec);
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="{WML_NS_URI}">{track_xml}{prot_xml}</w:settings>"#
+            )
+        }
+        Some(xml) => {
+            let scan = scan_settings_top_level(xml, "documentProtection")?;
+            let Some(ns) = scan.ns.as_ref() else {
+                return Err(SpanError::XmlParse {
+                    offset: 0,
+                    detail: "missing <w:settings> root element in word/settings.xml".to_string(),
+                });
+            };
+            let prot_xml = format_document_protection_elem(ns, spec);
+            let mut patches = PatchSet::new();
+            if let Some(span) = scan.settings_empty_span {
+                let expanded = expand_self_closing_settings_root(xml, span, ns, &prot_xml)?;
+                patches.replace(span, expanded);
+            } else if let Some((first, rest)) = scan.matches.split_first() {
+                patches.replace(first.span, prot_xml);
+                for dup in rest {
+                    patches.delete(dup.span);
+                }
+            } else {
+                let pos = scan.insert_offset().ok_or_else(|| SpanError::XmlParse {
+                    offset: 0,
+                    detail: "missing </w:settings> closing tag in word/settings.xml".to_string(),
+                })?;
+                patches.insert_at(pos, prot_xml);
+            }
+            let patched = patches.apply(xml)?;
+            if spec.mode == ProtectionMode::TrackedChanges {
+                ensure_track_revisions(&patched)?.unwrap_or(patched)
+            } else {
+                patched
+            }
+        }
+    };
+    Ok(updated)
+}
+
+/// Surgically removes `<w:documentProtection>` (self-closing or paired) from `word/settings.xml`,
+/// ignoring XML comments and `<mc:Fallback>` blocks. Returns `Ok(None)` if no
+/// `<w:documentProtection>` element is present.
+pub fn clear_document_protection(settings_xml: Option<&str>) -> Result<Option<String>, SpanError> {
+    match settings_xml {
+        Some(xml) => remove_setting_element(xml, "documentProtection"),
+        None => Ok(None),
+    }
+}
+
 /// Surgically removes `<w:updateFields .../>` (self-closing) and
 /// `<w:updateFields ...>...</w:updateFields>` (paired) elements from `word/settings.xml`,
 /// ignoring XML comments and `<mc:Fallback>`. Returns `Ok(None)` when no `<w:updateFields>` element exists.
@@ -1681,5 +2008,105 @@ mod tests {
                 "{elem}: {with_compat}"
             );
         }
+    }
+
+    #[test]
+    fn document_protection_handles_missing_self_closing_ordering_replacement_and_clear() {
+        // 1. Missing settings.xml creates minimal valid XML with CT_Settings order
+        let tracked_spec = DocumentProtectionSpec {
+            mode: ProtectionMode::TrackedChanges,
+            formatting: true,
+            password_hash: None,
+        };
+        let created = set_document_protection(None, &tracked_spec).unwrap();
+        verify_well_formed_xml(&created).unwrap();
+        assert!(
+            created.find("<w:trackRevisions/>").unwrap()
+                < created.find("<w:documentProtection ").unwrap()
+        );
+        let parsed = parse_document_protection(Some(&created));
+        assert_eq!(
+            parsed,
+            DocumentProtectionInfo {
+                protected: true,
+                mode: ProtectionMode::TrackedChanges,
+                enforced: true,
+                formatting: true,
+                password_protected: false,
+            }
+        );
+
+        // 2. Self-closing <w:settings .../> expands cleanly
+        let self_closing = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let ro_spec = DocumentProtectionSpec {
+            mode: ProtectionMode::ReadOnly,
+            formatting: false,
+            password_hash: None,
+        };
+        let expanded = set_document_protection(Some(self_closing), &ro_spec).unwrap();
+        verify_well_formed_xml(&expanded).unwrap();
+        assert!(
+            expanded.contains(r#"<w:documentProtection w:edit="readOnly" w:enforcement="1"/>"#)
+        );
+        assert!(!expanded.contains("trackRevisions"));
+
+        // 3. CT_SETTINGS_ORDER placement: after trackRevisions, before autoFormatOverride / defaultTabStop
+        let ordered_in = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:AlternateContent><mc:Choice Requires="w14"><w:autoFormatOverride/></mc:Choice><mc:Fallback><w:documentProtection w:edit="forms" w:enforcement="1"/></mc:Fallback></mc:AlternateContent><w:defaultTabStop w:val="720"/></w:settings>"#;
+        // Fallback block is ignored by parse_document_protection
+        assert!(!parse_document_protection(Some(ordered_in)).protected);
+        let comments_spec = DocumentProtectionSpec {
+            mode: ProtectionMode::Comments,
+            formatting: false,
+            password_hash: Some(AgilePasswordHash {
+                crypt_algorithm_sid: 14,
+                crypt_spin_count: 100_000,
+                hash_b64: "AAAA".to_string(),
+                salt_b64: "BBBB".to_string(),
+            }),
+        };
+        let with_comments = set_document_protection(Some(ordered_in), &comments_spec).unwrap();
+        verify_well_formed_xml(&with_comments).unwrap();
+        assert!(
+            with_comments
+                .find(r#"<w:documentProtection w:edit="comments""#)
+                .unwrap()
+                < with_comments.find("<mc:AlternateContent>").unwrap()
+        );
+        // Preserves <mc:Fallback> untouched
+        assert!(with_comments.contains(
+            r#"<mc:Fallback><w:documentProtection w:edit="forms" w:enforcement="1"/></mc:Fallback>"#
+        ));
+        let (info, hash) = parse_document_protection_with_hash(Some(&with_comments));
+        assert!(info.protected);
+        assert_eq!(info.mode, ProtectionMode::Comments);
+        assert!(info.password_protected);
+        let hash = hash.unwrap();
+        assert_eq!(hash.crypt_algorithm_sid, Some(14));
+        assert_eq!(hash.crypt_spin_count, Some(100_000));
+        assert_eq!(hash.hash_b64.as_deref(), Some("AAAA"));
+        assert_eq!(hash.salt_b64.as_deref(), Some("BBBB"));
+
+        // 4. Replacing existing <w:documentProtection> and enabling trackRevisions
+        let replaced = set_document_protection(Some(&with_comments), &tracked_spec).unwrap();
+        verify_well_formed_xml(&replaced).unwrap();
+        assert!(
+            replaced.find("<w:trackRevisions/>").unwrap()
+                < replaced
+                    .find(r#"<w:documentProtection w:edit="trackedChanges""#)
+                    .unwrap()
+        );
+        assert!(!replaced.contains(r#"w:edit="comments""#));
+        assert!(!parse_document_protection(Some(&replaced)).password_protected);
+
+        // 5. Clearing removes top-level <w:documentProtection> while preserving unrelated elements & <mc:Fallback>
+        let cleared = clear_document_protection(Some(&replaced)).unwrap().unwrap();
+        verify_well_formed_xml(&cleared).unwrap();
+        assert!(!parse_document_protection(Some(&cleared)).protected);
+        assert!(cleared.contains("<w:trackRevisions/>"));
+        assert!(cleared.contains(r#"<w:defaultTabStop w:val="720"/>"#));
+        assert!(cleared.contains(
+            r#"<mc:Fallback><w:documentProtection w:edit="forms" w:enforcement="1"/></mc:Fallback>"#
+        ));
+        assert!(clear_document_protection(Some(&cleared)).unwrap().is_none());
     }
 }
