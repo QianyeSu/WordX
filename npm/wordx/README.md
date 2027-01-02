@@ -31,9 +31,10 @@ wordx read paper.docx --limit 40 --offset 0
 wordx edit replace-text paper.docx --para id:1A2B3C4D \
   --old "weak trend" --new 'rate $\alpha_k$ (*p* < 0.01)' --track
 
-# Offline Zotero citation injection & academic pre-write validation
+# Offline Zotero citation injection, OOXML validation & Nature rule linting
 wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature --track
-wordx validate paper.docx --profile nature --json
+wordx validate paper.docx --json
+wordx lint paper.docx --profile nature --json
 ```
 
 ## Sandboxed MCP Server

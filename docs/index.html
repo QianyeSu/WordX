@@ -91,9 +91,20 @@
           </p>
 
           <div class="hero-actions">
-            <a href="#quickstart" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">NPM INSTALL -G WORDX</a>
-            <a href="https://wordx.readthedocs.io/en/latest/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaDocs">DOCUMENTATION ↗</a>
-            <a href="https://github.com/QianyeSu/WordX" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
+            <div class="hero-install">
+              <div class="hero-install__code">
+                <span class="hero-install__prompt" aria-hidden="true">$</span>
+                <code id="hero-install-cmd" class="hero-install__cmd" data-i18n="hero.ctaInstall">npm install -g wordx</code>
+              </div>
+              <button type="button" id="hero-copy-install-btn" class="hero-install__copy hud-label" aria-label="Copy npm install command" data-i18n-aria-label="a11y.copyInstall">
+                <svg class="hero-install__icon" aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="5" y="4" width="8" height="10" rx="1"></rect>
+                  <path d="M3 11V2.5A.5.5 0 0 1 3.5 2H10"></path>
+                </svg>
+                <span data-copy-label data-i18n="btn.copy">COPY</span>
+              </button>
+            </div>
+            <a href="#reference" class="invert-block hud-label" data-i18n="hero.ctaDocs">CLI &amp; MCP REFERENCE ↘</a>
           </div>
 
           <p class="hero-meta hud-label" data-i18n="hero.meta">MIT OR APACHE-2.0 · MACOS · LINUX · WINDOWS · 50 MCP TOOLS</p>
@@ -468,7 +479,7 @@
               </div>
 
               <div class="get-links">
-                <a href="https://wordx.readthedocs.io/en/latest/" class="invert-block invert-block--primary hud-label" target="_blank" rel="noopener noreferrer" data-i18n="qs.docsBtn">READ THE DOCS ↗</a>
+                <a href="https://github.com/QianyeSu/WordX/blob/main/README.md" class="invert-block invert-block--primary hud-label" target="_blank" rel="noopener noreferrer" data-i18n="qs.docsBtn">FULL README ↗</a>
                 <a href="https://github.com/QianyeSu/WordX" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="qs.repoBtn">GITHUB REPO ↗</a>
                 <a href="https://github.com/QianyeSu/WordX/blob/main/ARCHITECTURE.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="qs.archBtn">ARCHITECTURE ↗</a>
                 <a href="https://github.com/QianyeSu/WordX/blob/main/skills/wordx/SKILL.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="qs.skillBtn">AGENT SKILL ↗</a>
@@ -493,7 +504,7 @@
           <span class="hud-label" data-i18n="foot.copy">WORDX V0.2.0 · MIT OR APACHE-2.0 · PURE-RUST OOXML</span>
         </div>
         <div class="footer-links hud-label">
-          <a href="https://wordx.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
+          <a href="#reference" data-i18n="foot.docs">REFERENCE</a>
           <a href="https://github.com/QianyeSu/WordX" target="_blank" rel="noopener noreferrer">GITHUB</a>
           <a href="https://github.com/QianyeSu/WordX/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.arch">ARCHITECTURE</a>
           <a href="https://github.com/QianyeSu/WordX/blob/main/skills/wordx/SKILL.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.skill">SKILL</a>
