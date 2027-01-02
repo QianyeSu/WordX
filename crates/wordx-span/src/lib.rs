@@ -22,7 +22,7 @@ pub use segments::{
     BarrierKind, EditableCluster, EditableRun, InsWrapperInfo, ProtectedBarrier,
     extract_editable_clusters, extract_editable_clusters_with_context,
     extract_editable_clusters_with_opts, extract_protected_barriers_with_context,
-    extract_protected_barriers_with_opts,
+    extract_protected_barriers_with_opts, scan_container_incoming_complex_fields,
 };
 pub use settings::{
     ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields,
@@ -158,15 +158,14 @@ pub fn decode_text_bytes_to_string(bytes: &[u8]) -> Result<String, String> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let is_le = bytes[0] == 0xFF;
         let payload = &bytes[2..];
-        if payload.len() % 2 != 0 {
+        if !payload.len().is_multiple_of(2) {
             return Err(format!(
                 "truncated UTF-16{} payload ({} odd byte(s) after BOM)",
                 if is_le { "LE" } else { "BE" },
                 payload.len()
             ));
         }
-        let units = payload.chunks_exact(2).map(|chunk| {
-            let pair = [chunk[0], chunk[1]];
+        let units = payload.as_chunks::<2>().0.iter().map(|&pair| {
             if is_le {
                 u16::from_le_bytes(pair)
             } else {

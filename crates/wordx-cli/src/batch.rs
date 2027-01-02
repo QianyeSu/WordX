@@ -41,8 +41,8 @@ use crate::doc_cmds::{
 };
 use crate::edit_cmds::apply_edit_append_md;
 use crate::figure_cmds::{
-    apply_figure_insert, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
-    apply_figure_sync, parse_renumber_rule,
+    XrefReorderOptions, apply_figure_insert, apply_figure_renumber, apply_figure_reorder,
+    apply_figure_replace, apply_figure_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
     apply_format_landscape, apply_format_page_break, apply_format_page_num, apply_format_style_set,
@@ -1441,6 +1441,35 @@ impl BatchDocSession {
         }
     }
 
+    fn with_synced_package<T, F>(
+        &mut self,
+        pkg: &mut DocxPackage,
+        step_idx: usize,
+        op_name: &str,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut DocxPackage) -> Result<T, String>,
+    {
+        self.sync_to_package(pkg)
+            .map_err(|e| format!("op[{step_idx}] {op_name}: {e}"))?;
+        let res = f(pkg)?;
+        self.invalidate_after_pkg_mutation();
+        Ok(res)
+    }
+
+    fn with_doc_xml_mutation<T, E, F>(&mut self, pkg: &DocxPackage, mutate: F) -> Result<T, String>
+    where
+        E: std::fmt::Display,
+        F: FnOnce(&str) -> Result<(String, T), E>,
+    {
+        self.flush_patches()?;
+        let doc_xml = self.ensure_doc_xml(pkg)?;
+        let (updated, rep) = mutate(doc_xml).map_err(|e| e.to_string())?;
+        self.replace_doc_xml(updated);
+        Ok(rep)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_replace_text(
         &mut self,
@@ -2227,6 +2256,53 @@ impl BatchDocSession {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn apply_format_scoped<F>(
+        &mut self,
+        pkg: &DocxPackage,
+        all: bool,
+        include_tables: bool,
+        range: Option<&str>,
+        para: Option<&str>,
+        anchor: Option<&str>,
+        style: Option<&str>,
+        marks_style_dirty: bool,
+        apply_fn: F,
+    ) -> Result<FormatReport, String>
+    where
+        F: FnOnce(
+            &str,
+            &DocumentIndex,
+            &[usize],
+            &mut PatchSet,
+        ) -> Result<(FormatReport, Vec<usize>), String>,
+    {
+        let target_indices =
+            self.resolve_scope_base_indices(pkg, all, include_tables, range, para, anchor, style)?;
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let (rep, modified_paras) =
+            apply_fn(doc_xml, idx, &target_indices, &mut self.pending_patches)?;
+        if marks_style_dirty && !modified_paras.is_empty() {
+            self.has_dirty_style_edits = true;
+        }
+        for p_idx in modified_paras {
+            Self::mark_para_dirty_in_sets(
+                &mut self.dirty_paras,
+                &mut self.tables_with_dirty_paras,
+                idx,
+                p_idx,
+            );
+        }
+        Ok(rep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_format_text(
         &mut self,
         pkg: &DocxPackage,
@@ -2238,33 +2314,20 @@ impl BatchDocSession {
         style: Option<&str>,
         spec: &TextFormatSpec,
     ) -> Result<FormatReport, String> {
-        let target_indices =
-            self.resolve_scope_base_indices(pkg, all, include_tables, range, para, anchor, style)?;
-        let doc_xml = self
-            .doc_xml
-            .as_deref()
-            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
-        let idx = self
-            .index
-            .as_ref()
-            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-        let (rep, modified_paras) = format_text_into_patches(
-            doc_xml,
-            idx,
-            &target_indices,
-            spec,
-            &mut self.pending_patches,
+        self.apply_format_scoped(
+            pkg,
+            all,
+            include_tables,
+            range,
+            para,
+            anchor,
+            style,
+            false,
+            |doc_xml, idx, target_indices, patches| {
+                format_text_into_patches(doc_xml, idx, target_indices, spec, patches)
+                    .map_err(|e| e.to_string())
+            },
         )
-        .map_err(|e| e.to_string())?;
-        for p_idx in modified_paras {
-            Self::mark_para_dirty_in_sets(
-                &mut self.dirty_paras,
-                &mut self.tables_with_dirty_paras,
-                idx,
-                p_idx,
-            );
-        }
-        Ok(rep)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2279,37 +2342,73 @@ impl BatchDocSession {
         style: Option<&str>,
         spec: &ParaFormatSpec,
     ) -> Result<FormatReport, String> {
-        let target_indices =
-            self.resolve_scope_base_indices(pkg, all, include_tables, range, para, anchor, style)?;
-        let doc_xml = self
-            .doc_xml
-            .as_deref()
-            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
-        let idx = self
-            .index
-            .as_ref()
-            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-        let (rep, modified_paras) = format_para_into_patches(
-            doc_xml,
-            idx,
-            &target_indices,
-            spec,
-            &mut self.pending_patches,
+        self.apply_format_scoped(
+            pkg,
+            all,
+            include_tables,
+            range,
+            para,
+            anchor,
+            style,
+            spec.set_style.is_some(),
+            |doc_xml, idx, target_indices, patches| {
+                format_para_into_patches(doc_xml, idx, target_indices, spec, patches)
+                    .map_err(|e| e.to_string())
+            },
         )
-        .map_err(|e| e.to_string())?;
-        if spec.set_style.is_some() && !modified_paras.is_empty() {
-            self.has_dirty_style_edits = true;
-        }
-        for p_idx in modified_paras {
-            Self::mark_para_dirty_in_sets(
-                &mut self.dirty_paras,
-                &mut self.tables_with_dirty_paras,
-                idx,
-                p_idx,
-            );
-        }
-        Ok(rep)
     }
+}
+
+fn build_edit_options(
+    track_changes: bool,
+    author: &str,
+    mode: RichMode,
+    allow_citation_delete: bool,
+    word_diff: bool,
+    preserve_heading_props: bool,
+) -> EditOptions {
+    EditOptions {
+        track_changes,
+        author: author.to_string(),
+        date_iso: None,
+        mode,
+        allow_citation_delete,
+        word_diff,
+        preserve_heading_props,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_insert_paragraph_op(
+    session: &mut BatchDocSession,
+    pkg: &DocxPackage,
+    step_idx: usize,
+    op_name: &str,
+    before: bool,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    text: &str,
+    plain: bool,
+    track: Option<bool>,
+    preserve_heading_props: bool,
+    default_track: bool,
+    track_used: &mut bool,
+    author: &str,
+) -> Result<String, String> {
+    let use_track = track.unwrap_or(default_track);
+    *track_used |= use_track;
+    let selector = ParaSelector::from_args(para, anchor)
+        .map_err(|e| format!("op[{step_idx}] {op_name}: {e}"))?;
+    let mode = if plain {
+        RichMode::Plain
+    } else {
+        RichMode::Markup
+    };
+    let opts = build_edit_options(use_track, author, mode, false, true, preserve_heading_props);
+    let rep = session
+        .apply_insert_paragraph(pkg, &selector, before, text, &opts)
+        .map_err(|e| format!("op[{step_idx}] {op_name}: {e}"))?;
+    Ok(format!("{op_name} p{}", rep.para_idx))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2392,19 +2491,18 @@ fn execute_batch_script_with_stats(
                 let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
                     .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                 let opts = ReplaceTextOptions {
-                    base: EditOptions {
-                        track_changes: use_track,
-                        author: author.clone(),
-                        date_iso: None,
-                        mode: if plain {
+                    base: build_edit_options(
+                        use_track,
+                        &author,
+                        if plain {
                             RichMode::Plain
                         } else {
                             RichMode::Markup
                         },
-                        allow_citation_delete: false,
+                        false,
                         word_diff,
-                        preserve_heading_props: false,
-                    },
+                        false,
+                    ),
                     include_sdt: false,
                     preserve_vert_align,
                 };
@@ -2439,27 +2537,22 @@ fn execute_batch_script_with_stats(
                 track,
                 preserve_heading_props,
             } => {
-                let use_track = track.unwrap_or(default_track);
-                track_used |= use_track;
-                let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
-                    .map_err(|e| format!("op[{step_idx}] insert_after: {e}"))?;
-                let opts = EditOptions {
-                    track_changes: use_track,
-                    author: author.clone(),
-                    date_iso: None,
-                    mode: if plain {
-                        RichMode::Plain
-                    } else {
-                        RichMode::Markup
-                    },
-                    allow_citation_delete: false,
-                    word_diff: true,
+                details.push(apply_insert_paragraph_op(
+                    &mut session,
+                    &pkg,
+                    step_idx,
+                    "insert_after",
+                    false,
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    &text,
+                    plain,
+                    track,
                     preserve_heading_props,
-                };
-                let rep = session
-                    .apply_insert_paragraph(&pkg, &selector, false, &text, &opts)
-                    .map_err(|e| format!("op[{step_idx}] insert_after: {e}"))?;
-                details.push(format!("insert_after p{}", rep.para_idx));
+                    default_track,
+                    &mut track_used,
+                    &author,
+                )?);
             }
             BatchOp::InsertBefore {
                 para,
@@ -2469,27 +2562,22 @@ fn execute_batch_script_with_stats(
                 track,
                 preserve_heading_props,
             } => {
-                let use_track = track.unwrap_or(default_track);
-                track_used |= use_track;
-                let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
-                    .map_err(|e| format!("op[{step_idx}] insert_before: {e}"))?;
-                let opts = EditOptions {
-                    track_changes: use_track,
-                    author: author.clone(),
-                    date_iso: None,
-                    mode: if plain {
-                        RichMode::Plain
-                    } else {
-                        RichMode::Markup
-                    },
-                    allow_citation_delete: false,
-                    word_diff: true,
+                details.push(apply_insert_paragraph_op(
+                    &mut session,
+                    &pkg,
+                    step_idx,
+                    "insert_before",
+                    true,
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    &text,
+                    plain,
+                    track,
                     preserve_heading_props,
-                };
-                let rep = session
-                    .apply_insert_paragraph(&pkg, &selector, true, &text, &opts)
-                    .map_err(|e| format!("op[{step_idx}] insert_before: {e}"))?;
-                details.push(format!("insert_before p{}", rep.para_idx));
+                    default_track,
+                    &mut track_used,
+                    &author,
+                )?);
             }
             BatchOp::DeletePara {
                 para,
@@ -2501,15 +2589,14 @@ fn execute_batch_script_with_stats(
                 track_used |= use_track;
                 let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
                     .map_err(|e| format!("op[{step_idx}] delete_para: {e}"))?;
-                let opts = EditOptions {
-                    track_changes: use_track,
-                    author: author.clone(),
-                    date_iso: None,
-                    mode: RichMode::Plain,
+                let opts = build_edit_options(
+                    use_track,
+                    &author,
+                    RichMode::Plain,
                     allow_citation_delete,
-                    word_diff: true,
-                    preserve_heading_props: false,
-                };
+                    true,
+                    false,
+                );
                 let rep = session
                     .apply_delete_paragraph(&pkg, &selector, &opts)
                     .map_err(|e| format!("op[{step_idx}] delete_para: {e}"))?;
@@ -2525,19 +2612,18 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                let opts = EditOptions {
-                    track_changes: use_track,
-                    author: author.clone(),
-                    date_iso: None,
-                    mode: if markup {
+                let opts = build_edit_options(
+                    use_track,
+                    &author,
+                    if markup {
                         RichMode::Markup
                     } else {
                         RichMode::Plain
                     },
-                    allow_citation_delete: false,
-                    word_diff: true,
-                    preserve_heading_props: false,
-                };
+                    false,
+                    true,
+                    false,
+                );
                 session
                     .apply_table_set_cell(&pkg, table, row, col, &text, &opts)
                     .map_err(|e| format!("op[{step_idx}] table_set_cell: {e}"))?;
@@ -2551,19 +2637,18 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                let opts = EditOptions {
-                    track_changes: use_track,
-                    author: author.clone(),
-                    date_iso: None,
-                    mode: if markup {
+                let opts = build_edit_options(
+                    use_track,
+                    &author,
+                    if markup {
                         RichMode::Markup
                     } else {
                         RichMode::Plain
                     },
-                    allow_citation_delete: false,
-                    word_diff: true,
-                    preserve_heading_props: false,
-                };
+                    false,
+                    true,
+                    false,
+                );
                 session
                     .apply_table_append_row(&pkg, table, &cells, &opts)
                     .map_err(|e| format!("op[{step_idx}] table_append_row: {e}"))?;
@@ -2576,15 +2661,8 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                let opts = EditOptions {
-                    track_changes: use_track,
-                    author: author.clone(),
-                    date_iso: None,
-                    mode: RichMode::Plain,
-                    allow_citation_delete: false,
-                    word_diff: true,
-                    preserve_heading_props: false,
-                };
+                let opts =
+                    build_edit_options(use_track, &author, RichMode::Plain, false, true, false);
                 let rep = session
                     .apply_checkbox(&pkg, &label, checked, &opts)
                     .map_err(|e| format!("op[{step_idx}] checkbox: {e}"))?;
@@ -2594,37 +2672,35 @@ fn execute_batch_script_with_stats(
                 strip_comments,
                 part,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] accept_all: {e}"))?;
-                let rep = crate::review_cmds::apply_review_accept_all_with_part(
-                    &mut pkg,
-                    strip_comments,
-                    part.as_deref(),
-                )
-                .map_err(|e| format!("op[{step_idx}] accept_all: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "accept_all", |pkg| {
+                    crate::review_cmds::apply_review_accept_all_with_part(
+                        pkg,
+                        strip_comments,
+                        part.as_deref(),
+                    )
+                    .map_err(|e| format!("op[{step_idx}] accept_all: {e}"))
+                })?;
                 details.push(format!(
                     "accept_all (ins={}, del={}, comments={})",
                     rep.ins_unwrapped, rep.del_removed, rep.comments_stripped
                 ));
             }
             BatchOp::StripComments => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] strip_comments: {e}"))?;
-                let c_cnt = strip_comments_from_package(&mut pkg)?;
-                session.invalidate_after_pkg_mutation();
+                let c_cnt = session.with_synced_package(
+                    &mut pkg,
+                    step_idx,
+                    "strip_comments",
+                    strip_comments_from_package,
+                )?;
                 details.push(format!("strip_comments ({c_cnt} markers)"));
             }
             BatchOp::UnlinkCitations { kinds } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] unlink_citations: {e}"))?;
-                let scope = parse_unlink_scope(&kinds)?;
-                let rep = apply_cite_unlink(&mut pkg, scope)
-                    .map_err(|e| format!("op[{step_idx}] unlink_citations: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "unlink_citations", |pkg| {
+                        let scope = parse_unlink_scope(&kinds)?;
+                        apply_cite_unlink(pkg, scope)
+                            .map_err(|e| format!("op[{step_idx}] unlink_citations: {e}"))
+                    })?;
                 details.push(format!(
                     "unlink_citations (fields={}, sdt={}, bookmarks={}, prefs={})",
                     rep.fields_unlinked,
@@ -2770,29 +2846,17 @@ fn execute_batch_script_with_stats(
                         .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?,
                     ..Default::default()
                 };
-                session
-                    .flush_patches()
+                let rep = session
+                    .with_doc_xml_mutation(&pkg, |doc_xml| format_page(doc_xml, &spec))
                     .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?;
-                let doc_xml = session
-                    .ensure_doc_xml(&pkg)
-                    .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?;
-                let (updated, rep) = format_page(doc_xml, &spec)
-                    .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?;
-                session.replace_doc_xml(updated);
                 details.push(format!("format_page ({} sections)", rep.items_updated));
             }
             BatchOp::FormatPreset { preset } => {
                 let p = FormatPreset::parse(&preset)
                     .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
-                session
-                    .flush_patches()
+                let rep = session
+                    .with_doc_xml_mutation(&pkg, |doc_xml| format_preset(doc_xml, p))
                     .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
-                let doc_xml = session
-                    .ensure_doc_xml(&pkg)
-                    .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
-                let (updated, rep) = format_preset(doc_xml, p)
-                    .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
-                session.replace_doc_xml(updated);
                 details.push(format!(
                     "format_preset {preset} ({} updates)",
                     rep.items_updated
@@ -2845,28 +2909,27 @@ fn execute_batch_script_with_stats(
                     item_specs_str.as_deref(),
                 )
                 .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?;
-                let rep = apply_cite_inject_with_specs(
-                    &mut pkg,
-                    para.as_deref(),
-                    anchor.as_deref(),
-                    after.as_deref(),
-                    &eff_keys,
-                    display_override.as_deref(),
-                    &specs,
-                    parsed_mode,
-                    db.as_deref(),
-                    config_zotero_db,
-                    bib.as_deref(),
-                    style.as_deref(),
-                    superscript,
-                    use_track,
-                    &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "cite_inject", |pkg| {
+                        apply_cite_inject_with_specs(
+                            pkg,
+                            para.as_deref(),
+                            anchor.as_deref(),
+                            after.as_deref(),
+                            &eff_keys,
+                            display_override.as_deref(),
+                            &specs,
+                            parsed_mode,
+                            db.as_deref(),
+                            config_zotero_db,
+                            bib.as_deref(),
+                            style.as_deref(),
+                            superscript,
+                            use_track,
+                            &author,
+                        )
+                        .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))
+                    })?;
                 details.push(format!(
                     "cite_inject p{}: [{}]",
                     rep.para_index,
@@ -2879,12 +2942,11 @@ fn execute_batch_script_with_stats(
                 width_cm,
                 height_cm,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] figure_replace: {e}"))?;
-                let rep = apply_figure_replace(&mut pkg, figure, &image, width_cm, height_cm)
-                    .map_err(|e| format!("op[{step_idx}] figure_replace: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "figure_replace", |pkg| {
+                        apply_figure_replace(pkg, figure, &image, width_cm, height_cm)
+                            .map_err(|e| format!("op[{step_idx}] figure_replace: {e}"))
+                    })?;
                 details.push(format!(
                     "figure_replace fig{} -> {}",
                     rep.figure_index, rep.media_path
@@ -2899,21 +2961,20 @@ fn execute_batch_script_with_stats(
                 caption,
                 descr,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] figure_insert: {e}"))?;
-                let rep = apply_figure_insert(
-                    &mut pkg,
-                    &image,
-                    para.as_deref(),
-                    anchor.as_deref(),
-                    width_cm,
-                    height_cm,
-                    caption.as_deref(),
-                    descr.as_deref(),
-                )
-                .map_err(|e| format!("op[{step_idx}] figure_insert: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "figure_insert", |pkg| {
+                        apply_figure_insert(
+                            pkg,
+                            &image,
+                            para.as_deref(),
+                            anchor.as_deref(),
+                            width_cm,
+                            height_cm,
+                            caption.as_deref(),
+                            descr.as_deref(),
+                        )
+                        .map_err(|e| format!("op[{step_idx}] figure_insert: {e}"))
+                    })?;
                 details.push(format!(
                     "figure_insert p{} -> {}",
                     rep.para_index, rep.media_path
@@ -2929,12 +2990,11 @@ fn execute_batch_script_with_stats(
                 track_used |= use_track;
                 let rule = parse_renumber_rule(from, delta, map.as_deref())
                     .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))?;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))?;
-                let rep = apply_figure_renumber(&mut pkg, &rule, use_track, &author)
-                    .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "figure_renumber", |pkg| {
+                        apply_figure_renumber(pkg, &rule, use_track, &author)
+                            .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))
+                    })?;
                 details.push(format!(
                     "figure_renumber ({} replacements)",
                     rep.replacements
@@ -2949,20 +3009,19 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] figure_sync: {e}"))?;
-                let rep = apply_figure_sync(
-                    &mut pkg,
-                    scope.as_deref().unwrap_or("main"),
-                    numbering.as_deref(),
-                    chapter.as_deref(),
-                    label.as_deref(),
-                    use_track,
-                    &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] figure_sync: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "figure_sync", |pkg| {
+                        apply_figure_sync(
+                            pkg,
+                            scope.as_deref().unwrap_or("main"),
+                            numbering.as_deref(),
+                            chapter.as_deref(),
+                            label.as_deref(),
+                            use_track,
+                            &author,
+                        )
+                        .map_err(|e| format!("op[{step_idx}] figure_sync: {e}"))
+                    })?;
                 details.push(format!(
                     "figure_sync ({} figures, {} replacements, {} dangling)",
                     rep.figures_detected,
@@ -2981,22 +3040,23 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] figure_reorder: {e}"))?;
-                let rep = apply_figure_reorder(
-                    &mut pkg,
-                    scope.as_deref().unwrap_or("main"),
-                    order.as_deref(),
-                    delete.as_deref(),
-                    numbering.as_deref(),
-                    chapter.as_deref(),
-                    label.as_deref(),
-                    use_track,
-                    &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] figure_reorder: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "figure_reorder", |pkg| {
+                        apply_figure_reorder(
+                            pkg,
+                            &XrefReorderOptions {
+                                scope: scope.as_deref().unwrap_or("main"),
+                                order_spec: order.as_deref(),
+                                delete_spec: delete.as_deref(),
+                                numbering: numbering.as_deref(),
+                                chapter: chapter.as_deref(),
+                                custom_label: label.as_deref(),
+                                track: use_track,
+                                author: &author,
+                            },
+                        )
+                        .map_err(|e| format!("op[{step_idx}] figure_reorder: {e}"))
+                    })?;
                 details.push(format!(
                     "figure_reorder (deleted={:?}, remaining={}, sync={})",
                     rep.deleted_labels, rep.sync.figures_detected, rep.sync.replacements
@@ -3047,20 +3107,18 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] table_sync: {e}"))?;
-                let rep = apply_table_sync(
-                    &mut pkg,
-                    scope.as_deref().unwrap_or("main"),
-                    numbering.as_deref(),
-                    chapter.as_deref(),
-                    label.as_deref(),
-                    use_track,
-                    &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] table_sync: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "table_sync", |pkg| {
+                    apply_table_sync(
+                        pkg,
+                        scope.as_deref().unwrap_or("main"),
+                        numbering.as_deref(),
+                        chapter.as_deref(),
+                        label.as_deref(),
+                        use_track,
+                        &author,
+                    )
+                    .map_err(|e| format!("op[{step_idx}] table_sync: {e}"))
+                })?;
                 details.push(format!(
                     "table_sync ({} tables, {} replacements)",
                     rep.tables_detected, rep.replacements
@@ -3077,22 +3135,23 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] table_reorder: {e}"))?;
-                let rep = apply_table_reorder(
-                    &mut pkg,
-                    scope.as_deref().unwrap_or("main"),
-                    order.as_deref(),
-                    delete.as_deref(),
-                    numbering.as_deref(),
-                    chapter.as_deref(),
-                    label.as_deref(),
-                    use_track,
-                    &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] table_reorder: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "table_reorder", |pkg| {
+                        apply_table_reorder(
+                            pkg,
+                            &XrefReorderOptions {
+                                scope: scope.as_deref().unwrap_or("main"),
+                                order_spec: order.as_deref(),
+                                delete_spec: delete.as_deref(),
+                                numbering: numbering.as_deref(),
+                                chapter: chapter.as_deref(),
+                                custom_label: label.as_deref(),
+                                track: use_track,
+                                author: &author,
+                            },
+                        )
+                        .map_err(|e| format!("op[{step_idx}] table_reorder: {e}"))
+                    })?;
                 details.push(format!(
                     "table_reorder (deleted={:?}, remaining={}, sync={})",
                     rep.deleted_labels, rep.sync.tables_detected, rep.sync.replacements
@@ -3103,17 +3162,15 @@ fn execute_batch_script_with_stats(
                 numbering,
                 label,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] table_link: {e}"))?;
-                let rep = apply_table_link(
-                    &mut pkg,
-                    scope.as_deref().unwrap_or("main"),
-                    numbering.as_deref(),
-                    label.as_deref(),
-                )
-                .map_err(|e| format!("op[{step_idx}] table_link: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "table_link", |pkg| {
+                    apply_table_link(
+                        pkg,
+                        scope.as_deref().unwrap_or("main"),
+                        numbering.as_deref(),
+                        label.as_deref(),
+                    )
+                    .map_err(|e| format!("op[{step_idx}] table_link: {e}"))
+                })?;
                 details.push(format!(
                     "table_link (captions={}, refs={})",
                     rep.captions_linked, rep.prose_refs_linked
@@ -3137,14 +3194,13 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] table_insert_row: {e}"))?;
-                let rep = apply_table_insert_row(
-                    &mut pkg, table, before_row, &cells, markup, use_track, &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] table_insert_row: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "table_insert_row", |pkg| {
+                        apply_table_insert_row(
+                            pkg, table, before_row, &cells, markup, use_track, &author,
+                        )
+                        .map_err(|e| format!("op[{step_idx}] table_insert_row: {e}"))
+                    })?;
                 details.push(format!(
                     "table_insert_row t{table} before={before_row} ({} cells)",
                     rep.replacements
@@ -3158,66 +3214,58 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
-                crate::table_cmds::apply_table_delete_row_tracked(
-                    &mut pkg,
-                    table,
-                    row,
-                    allow_citation_delete,
-                    use_track,
-                    &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                session.with_synced_package(&mut pkg, step_idx, "table_delete_row", |pkg| {
+                    crate::table_cmds::apply_table_delete_row_tracked(
+                        pkg,
+                        table,
+                        row,
+                        allow_citation_delete,
+                        use_track,
+                        &author,
+                    )
+                    .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))
+                })?;
                 details.push(format!("table_delete_row t{table} row={row}"));
             }
             BatchOp::EqSync { numbering, track } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] eq_sync: {e}"))?;
-                let rep = apply_eq_sync(&mut pkg, numbering.as_deref(), use_track, &author)
-                    .map_err(|e| format!("op[{step_idx}] eq_sync: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "eq_sync", |pkg| {
+                    apply_eq_sync(pkg, numbering.as_deref(), use_track, &author)
+                        .map_err(|e| format!("op[{step_idx}] eq_sync: {e}"))
+                })?;
                 details.push(format!(
                     "eq_sync ({} eqs, {} replacements)",
                     rep.equations_detected, rep.replacements
                 ));
             }
             BatchOp::EqLink { numbering } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] eq_link: {e}"))?;
-                let rep = apply_eq_link(&mut pkg, numbering.as_deref())
-                    .map_err(|e| format!("op[{step_idx}] eq_link: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "eq_link", |pkg| {
+                    apply_eq_link(pkg, numbering.as_deref())
+                        .map_err(|e| format!("op[{step_idx}] eq_link: {e}"))
+                })?;
                 details.push(format!(
                     "eq_link (eqs={}, refs={})",
                     rep.equations_linked, rep.prose_refs_linked
                 ));
             }
             BatchOp::ReviewAccept { ids, author } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] review_accept: {e}"))?;
-                let rep = apply_review_accept(&mut pkg, ids, author)
-                    .map_err(|e| format!("op[{step_idx}] review_accept: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "review_accept", |pkg| {
+                        apply_review_accept(pkg, ids, author)
+                            .map_err(|e| format!("op[{step_idx}] review_accept: {e}"))
+                    })?;
                 details.push(format!(
                     "review_accept (ins={}, del={})",
                     rep.ins_unwrapped, rep.del_removed
                 ));
             }
             BatchOp::ReviewReject { ids, author, all } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] review_reject: {e}"))?;
-                let rep = apply_review_reject(&mut pkg, ids, author, all)
-                    .map_err(|e| format!("op[{step_idx}] review_reject: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "review_reject", |pkg| {
+                        apply_review_reject(pkg, ids, author, all)
+                            .map_err(|e| format!("op[{step_idx}] review_reject: {e}"))
+                    })?;
                 details.push(format!(
                     "review_reject (ins_removed={}, del_restored={})",
                     rep.ins_removed, rep.del_restored
@@ -3250,12 +3298,10 @@ fn execute_batch_script_with_stats(
                 endnote,
                 allow_citation_delete,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] footnote_delete: {e}"))?;
-                apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)
-                    .map_err(|e| format!("op[{step_idx}] footnote_delete: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                session.with_synced_package(&mut pkg, step_idx, "footnote_delete", |pkg| {
+                    apply_footnote_delete_with_opts(pkg, id, endnote, allow_citation_delete)
+                        .map_err(|e| format!("op[{step_idx}] footnote_delete: {e}"))
+                })?;
                 details.push(format!("footnote_delete #{id} (endnote={endnote})"));
             }
             BatchOp::LinkAdd {
@@ -3273,24 +3319,21 @@ fn execute_batch_script_with_stats(
                 anonymize_authors,
                 strip_rsids,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] sanitize: {e}"))?;
-                let rep = apply_sanitize(&mut pkg, anonymize_authors.as_deref(), strip_rsids)
-                    .map_err(|e| format!("op[{step_idx}] sanitize: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "sanitize", |pkg| {
+                    apply_sanitize(pkg, anonymize_authors.as_deref(), strip_rsids)
+                        .map_err(|e| format!("op[{step_idx}] sanitize: {e}"))
+                })?;
                 details.push(format!(
                     "sanitize (authors={}, rsids={})",
                     rep.authors_anonymized, rep.rsids_removed
                 ));
             }
             BatchOp::CiteBibInit { after, style } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] cite_bib_init: {e}"))?;
-                let rep = apply_cite_bib_init(&mut pkg, after.as_deref(), style.as_deref())
-                    .map_err(|e| format!("op[{step_idx}] cite_bib_init: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "cite_bib_init", |pkg| {
+                        apply_cite_bib_init(pkg, after.as_deref(), style.as_deref())
+                            .map_err(|e| format!("op[{step_idx}] cite_bib_init: {e}"))
+                    })?;
                 details.push(format!("cite_bib_init p{}", rep.para_index));
             }
             BatchOp::CiteEdit {
@@ -3315,27 +3358,25 @@ fn execute_batch_script_with_stats(
                     serde_json::Value::String(s) => Some(s.clone()),
                     other => serde_json::to_string(other).ok(),
                 });
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] cite_edit: {e}"))?;
-                let rep = apply_cite_edit_with_specs(
-                    &mut pkg,
-                    &field,
-                    &append_keys,
-                    &remove_keys,
-                    locator.as_deref(),
-                    label.as_deref(),
-                    prefix.as_deref(),
-                    suffix.as_deref(),
-                    suppress_author,
-                    item_specs_str.as_deref(),
-                    update_attrs_str.as_deref(),
-                    db.as_deref(),
-                    config_zotero_db,
-                    bib.as_deref(),
-                )
-                .map_err(|e| format!("op[{step_idx}] cite_edit: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "cite_edit", |pkg| {
+                    apply_cite_edit_with_specs(
+                        pkg,
+                        &field,
+                        &append_keys,
+                        &remove_keys,
+                        locator.as_deref(),
+                        label.as_deref(),
+                        prefix.as_deref(),
+                        suffix.as_deref(),
+                        suppress_author,
+                        item_specs_str.as_deref(),
+                        update_attrs_str.as_deref(),
+                        db.as_deref(),
+                        config_zotero_db,
+                        bib.as_deref(),
+                    )
+                    .map_err(|e| format!("op[{step_idx}] cite_edit: {e}"))
+                })?;
                 details.push(format!(
                     "cite_edit #{} ({:?})",
                     rep.field_index, rep.item_keys
@@ -3347,33 +3388,33 @@ fn execute_batch_script_with_stats(
             } => {
                 let mode = parse_preview_cite_style(style_mode.as_deref().unwrap_or("nature"))
                     .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
-                let rep = apply_cite_sync_preview_with_opts(&mut pkg, mode, with_bib)
-                    .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(
+                    &mut pkg,
+                    step_idx,
+                    "cite_sync_preview",
+                    |pkg| {
+                        apply_cite_sync_preview_with_opts(pkg, mode, with_bib)
+                            .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))
+                    },
+                )?;
                 details.push(format!(
                     "cite_sync_preview ({} updated)",
                     rep.fields_updated
                 ));
             }
             BatchOp::FormatPageBreak { after } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] format_page_break: {e}"))?;
-                apply_format_page_break(&mut pkg, &after)
-                    .map_err(|e| format!("op[{step_idx}] format_page_break: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                session.with_synced_package(&mut pkg, step_idx, "format_page_break", |pkg| {
+                    apply_format_page_break(pkg, &after)
+                        .map_err(|e| format!("op[{step_idx}] format_page_break: {e}"))
+                })?;
                 details.push(format!("format_page_break after '{after}'"));
             }
             BatchOp::FormatLandscape { range } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] format_landscape: {e}"))?;
-                let (s, e) = apply_format_landscape(&mut pkg, &range)
-                    .map_err(|err| format!("op[{step_idx}] format_landscape: {err}"))?;
-                session.invalidate_after_pkg_mutation();
+                let (s, e) =
+                    session.with_synced_package(&mut pkg, step_idx, "format_landscape", |pkg| {
+                        apply_format_landscape(pkg, &range)
+                            .map_err(|err| format!("op[{step_idx}] format_landscape: {err}"))
+                    })?;
                 details.push(format!("format_landscape p{s}..p{e}"));
             }
             BatchOp::FormatPageNum {
@@ -3382,12 +3423,10 @@ fn execute_batch_script_with_stats(
                 restart,
                 title_pg,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] format_page_num: {e}"))?;
-                apply_format_page_num(&mut pkg, section, format.as_deref(), restart, title_pg)
-                    .map_err(|e| format!("op[{step_idx}] format_page_num: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                session.with_synced_package(&mut pkg, step_idx, "format_page_num", |pkg| {
+                    apply_format_page_num(pkg, section, format.as_deref(), restart, title_pg)
+                        .map_err(|e| format!("op[{step_idx}] format_page_num: {e}"))
+                })?;
                 details.push(format!("format_page_num s{section}"));
             }
             BatchOp::FormatStyleSet {
@@ -3401,23 +3440,22 @@ fn execute_batch_script_with_stats(
                 color,
                 align,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] format_style_set: {e}"))?;
-                let rep = apply_format_style_set(
-                    &mut pkg,
-                    &style_id,
-                    range.as_deref(),
-                    font.as_deref(),
-                    east_asia.as_deref(),
-                    size.as_deref(),
-                    bold,
-                    italic,
-                    color.as_deref(),
-                    align.as_deref(),
-                )
-                .map_err(|e| format!("op[{step_idx}] format_style_set: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep =
+                    session.with_synced_package(&mut pkg, step_idx, "format_style_set", |pkg| {
+                        apply_format_style_set(
+                            pkg,
+                            &style_id,
+                            range.as_deref(),
+                            font.as_deref(),
+                            east_asia.as_deref(),
+                            size.as_deref(),
+                            bold,
+                            italic,
+                            color.as_deref(),
+                            align.as_deref(),
+                        )
+                        .map_err(|e| format!("op[{step_idx}] format_style_set: {e}"))
+                    })?;
                 details.push(format!(
                     "format_style_set '{}' ({} paras)",
                     rep.resolved_style_id, rep.paragraphs_updated
@@ -3430,12 +3468,10 @@ fn execute_batch_script_with_stats(
                 details.push(format!("format_clear ({cnt} paras)"));
             }
             BatchOp::FormatToc { kind, after, title } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] format_toc: {e}"))?;
-                let k = apply_format_toc(&mut pkg, &kind, after.as_deref(), title.as_deref())
-                    .map_err(|e| format!("op[{step_idx}] format_toc: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let k = session.with_synced_package(&mut pkg, step_idx, "format_toc", |pkg| {
+                    apply_format_toc(pkg, &kind, after.as_deref(), title.as_deref())
+                        .map_err(|e| format!("op[{step_idx}] format_toc: {e}"))
+                })?;
                 details.push(format!("format_toc {k:?}"));
             }
             BatchOp::TableMerge {
@@ -3445,21 +3481,17 @@ fn execute_batch_script_with_stats(
                 r2,
                 c2,
             } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] table_merge: {e}"))?;
-                apply_table_merge(&mut pkg, table, r1, c1, r2, c2)
-                    .map_err(|e| format!("op[{step_idx}] table_merge: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                session.with_synced_package(&mut pkg, step_idx, "table_merge", |pkg| {
+                    apply_table_merge(pkg, table, r1, c1, r2, c2)
+                        .map_err(|e| format!("op[{step_idx}] table_merge: {e}"))
+                })?;
                 details.push(format!("table_merge t{table} ({r1},{c1})..({r2},{c2})"));
             }
             BatchOp::TableSplit { table, row, col } => {
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] table_split: {e}"))?;
-                apply_table_split(&mut pkg, table, row, col)
-                    .map_err(|e| format!("op[{step_idx}] table_split: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                session.with_synced_package(&mut pkg, step_idx, "table_split", |pkg| {
+                    apply_table_split(pkg, table, row, col)
+                        .map_err(|e| format!("op[{step_idx}] table_split: {e}"))
+                })?;
                 details.push(format!("table_split t{table} ({row},{col})"));
             }
             BatchOp::TableWidths {
@@ -3517,12 +3549,11 @@ fn execute_batch_script_with_stats(
             BatchOp::ListAdd { kind, after, items } => {
                 let parsed = crate::doc_cmds::parse_list_items_vec(&items)
                     .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
-                let (rep, _) = apply_list_add(&mut pkg, &kind, after.as_deref(), &parsed)
-                    .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let (rep, _) =
+                    session.with_synced_package(&mut pkg, step_idx, "list_add", |pkg| {
+                        apply_list_add(pkg, &kind, after.as_deref(), &parsed)
+                            .map_err(|e| format!("op[{step_idx}] list_add: {e}"))
+                    })?;
                 details.push(format!(
                     "list_add numId={} ({} items)",
                     rep.num_id, rep.items_inserted
@@ -3577,19 +3608,17 @@ fn execute_batch_script_with_stats(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] append_md: {e}"))?;
-                let rep = apply_edit_append_md(
-                    &mut pkg,
-                    md.as_deref(),
-                    md_file.as_deref(),
-                    after.as_deref(),
-                    use_track,
-                    &author,
-                )
-                .map_err(|e| format!("op[{step_idx}] append_md: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                let rep = session.with_synced_package(&mut pkg, step_idx, "append_md", |pkg| {
+                    apply_edit_append_md(
+                        pkg,
+                        md.as_deref(),
+                        md_file.as_deref(),
+                        after.as_deref(),
+                        use_track,
+                        &author,
+                    )
+                    .map_err(|e| format!("op[{step_idx}] append_md: {e}"))
+                })?;
                 details.push(format!(
                     "append_md ({} paras, {} tables)",
                     rep.paragraphs_inserted, rep.tables_inserted
@@ -3646,23 +3675,26 @@ fn execute_batch_script_with_stats(
             } => {
                 let parsed_slot = HeaderFooterSlot::parse(&slot)
                     .map_err(|e| format!("op[{step_idx}] header_footer_set: {e}"))?;
-                session
-                    .sync_to_package(&mut pkg)
-                    .map_err(|e| format!("op[{step_idx}] header_footer_set: {e}"))?;
-                let rep = apply_header_footer_set(
+                let rep = session.with_synced_package(
                     &mut pkg,
-                    section,
-                    parsed_slot,
-                    &kind,
-                    text.as_deref(),
-                    align.as_deref(),
-                    page_num,
-                    num_pages,
-                    style_ref.as_deref(),
-                    title_pg,
-                )
-                .map_err(|e| format!("op[{step_idx}] header_footer_set: {e}"))?;
-                session.invalidate_after_pkg_mutation();
+                    step_idx,
+                    "header_footer_set",
+                    |pkg| {
+                        apply_header_footer_set(
+                            pkg,
+                            section,
+                            parsed_slot,
+                            &kind,
+                            text.as_deref(),
+                            align.as_deref(),
+                            page_num,
+                            num_pages,
+                            style_ref.as_deref(),
+                            title_pg,
+                        )
+                        .map_err(|e| format!("op[{step_idx}] header_footer_set: {e}"))
+                    },
+                )?;
                 details.push(format!(
                     "header_footer_set s{} {} ({}) -> {}",
                     rep.section_idx, slot, kind, rep.part_path

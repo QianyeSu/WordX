@@ -5543,7 +5543,13 @@ mod tests {
             revs.iter()
                 .any(|r| r.kind == "ins" && r.author == "Reviewer")
         );
-        let (rejected_ins, _) = crate::accept::reject_all_revisions(&inserted, &idx_ins).unwrap();
+        let (rejected_ins, _) = crate::accept::reject_revisions(
+            &inserted,
+            &idx_ins,
+            &crate::accept::RevisionFilter::default(),
+            true,
+        )
+        .unwrap();
         let rows_after_reject = parse_table_structure(
             &rejected_ins,
             DocumentIndex::parse(&rejected_ins).unwrap().tables[0].span,
@@ -5578,7 +5584,13 @@ mod tests {
 
         let idx_del = DocumentIndex::parse(&deleted_tr).unwrap();
         // Rejecting restores the row and unwraps <w:delText> back to <w:t>!
-        let (restored, _) = crate::accept::reject_all_revisions(&deleted_tr, &idx_del).unwrap();
+        let (restored, _) = crate::accept::reject_revisions(
+            &deleted_tr,
+            &idx_del,
+            &crate::accept::RevisionFilter::default(),
+            true,
+        )
+        .unwrap();
         assert!(!restored.contains("<w:del"));
         assert!(!restored.contains("<w:delText"));
         let rows_restored = parse_table_structure(

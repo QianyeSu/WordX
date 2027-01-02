@@ -2221,3 +2221,110 @@ fn consolidated_lint_scan_and_styles_cache_match_standalone_parsers_across_all_p
         );
     }
 }
+
+#[test]
+fn academic_lint_mixed_case_styles_based_on_and_none_fallback() {
+    let styles = concat!(
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="TITLE"/></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="CAPTION"><w:name w:val="My CAPTION Style"/></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="BodyCopy"><w:name w:val="Body Text"/></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/><w:keepNext/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="CustomSectionHead"><w:name w:val="Custom Section Head"/><w:basedOn w:val="Heading1"/></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="BibRef"><w:name w:val="Bibliography"/></w:style>"#,
+        r#"</w:styles>"#,
+    );
+    let doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        // p0: Title style with caps on unit text -> exempt from FMT_HIDDEN_ALL_CAPS
+        r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:rPr><w:caps/></w:rPr><w:t>Wind speed 10 m/s in panel (a)</w:t></w:r></w:p>"#,
+        // p1: CAPTION style with inline outlineLvl -> FMT_STRAY_OUTLINE_LVL
+        r#"<w:p><w:pPr><w:pStyle w:val="CAPTION"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>1.2 Overview of sensor layout</w:t></w:r></w:p>"#,
+        // p2: Body Text (via style name) bold numbered pseudo-heading -> FMT_TOC_PSEUDO_HEADING
+        r#"<w:p><w:pPr><w:pStyle w:val="BodyCopy"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>2.1 Experimental Setup</w:t></w:r></w:p>"#,
+        // p3: Heading1 -> exempt from FMT_STRAY_OUTLINE_LVL and FMT_HIDDEN_ALL_CAPS
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:rPr><w:caps/></w:rPr><w:t>1. Methods in kg</w:t></w:r></w:p>"#,
+        // p4: CustomSectionHead basedOn Heading1 -> inherits heading classification
+        r#"<w:p><w:pPr><w:pStyle w:val="CustomSectionHead"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:rPr><w:caps/></w:rPr><w:t>2. Results in m/s</w:t></w:r></w:p>"#,
+        // p5: Bibliography style under active docGrid linePitch without snapToGrid=0 -> CJK_LAYOUT_DRIFT
+        r#"<w:p><w:pPr><w:pStyle w:val="BibRef"/></w:pPr><w:r><w:t>Smith, R. (2022). Thermal solver convergence. J. Numer. Methods, 12, 10-20.</w:t></w:r></w:p>"#,
+        // p6: No styleId and no default paragraph style in styles.xml -> None fallback (is_normal_like = true, is_heading = false)
+        r#"<w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Unstyled paragraph with stray outline level.</w:t></w:r></w:p>"#,
+        // p7: No styleId and no default paragraph style -> bold numbered pseudo-heading -> FMT_TOC_PSEUDO_HEADING
+        r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>3.1 Unstyled Pseudo Heading</w:t></w:r></w:p>"#,
+        r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    let idx = DocumentIndex::parse(doc).unwrap();
+    let issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::Academic);
+
+    assert!(
+        issues.iter().all(|i| i.code != "FMT_HIDDEN_ALL_CAPS"),
+        "Title, Heading1, and basedOn Heading1 should be exempt from FMT_HIDDEN_ALL_CAPS: {issues:?}"
+    );
+    let stray: Vec<Option<usize>> = issues
+        .iter()
+        .filter(|i| i.code == "FMT_STRAY_OUTLINE_LVL")
+        .map(|i| i.para_idx)
+        .collect();
+    assert_eq!(
+        stray,
+        vec![Some(1), Some(6)],
+        "stray outlineLvl: {issues:?}"
+    );
+
+    let pseudo: Vec<Option<usize>> = issues
+        .iter()
+        .filter(|i| i.code == "FMT_TOC_PSEUDO_HEADING")
+        .map(|i| i.para_idx)
+        .collect();
+    assert_eq!(
+        pseudo,
+        vec![Some(2), Some(7)],
+        "pseudo-heading detection: {issues:?}"
+    );
+
+    let drift: Vec<Option<usize>> = issues
+        .iter()
+        .filter(|i| i.code == "CJK_LAYOUT_DRIFT")
+        .map(|i| i.para_idx)
+        .collect();
+    assert_eq!(drift, vec![Some(5)], "bibliography drift: {issues:?}");
+}
+
+#[test]
+fn academic_nomenclature_parenthetical_guards_and_unparenthesized_bounceback() {
+    let doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        // p0: declares acronym (ANS), symbol (ψ), and triggers ACR002 with '('
+        r#"<w:p><w:r><w:t>Adaptive Numerical Solver (ANS) stabilizes damping ratio (ψ) across sample(s).</w:t></w:r></w:p>"#,
+        // p1: no ASCII '(' at all (only full-width '（'), but repeats declared phrase -> ACR001 must still fire; no ACR002/SYM001
+        r#"<w:p><w:r><w:t>Later sections evaluate adaptive numerical solver under damping ratio （ψ） for sample（s）.</w:t></w:r></w:p>"#,
+        // p2: repeats parenthetical symbol with '(' -> SYM001 must fire
+        r#"<w:p><w:r><w:t>We recompute damping ratio (ψ) with ANS in the final stage.</w:t></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let idx = DocumentIndex::parse(doc).unwrap();
+    let issues = lint_document(doc, &idx, LintProfile::Academic);
+
+    let acr001: Vec<Option<usize>> = issues
+        .iter()
+        .filter(|i| i.code == "ACR001")
+        .map(|i| i.para_idx)
+        .collect();
+    let acr002: Vec<Option<usize>> = issues
+        .iter()
+        .filter(|i| i.code == "ACR002")
+        .map(|i| i.para_idx)
+        .collect();
+    let sym001: Vec<Option<usize>> = issues
+        .iter()
+        .filter(|i| i.code == "SYM001")
+        .map(|i| i.para_idx)
+        .collect();
+
+    assert_eq!(acr001, vec![Some(1)], "ACR001 issues: {issues:?}");
+    assert_eq!(acr002, vec![Some(0)], "ACR002 issues: {issues:?}");
+    assert_eq!(sym001, vec![Some(2)], "SYM001 issues: {issues:?}");
+}

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use quick_xml::Reader;
@@ -1048,48 +1049,125 @@ pub fn apply_paragraph_style(
     Ok(patches.apply(doc_xml)?)
 }
 
+/// Pre-filtered multi-paragraph or unclosed complex field span used by
+/// [`clear_direct_formatting_paras_into_patches`] to avoid scanning single-paragraph fields per run.
+struct MultiParaField {
+    start_para: usize,
+    end_para: usize,
+    in_textbox: bool,
+    begin_start: usize,
+    full_end: usize,
+}
+
+/// Strips direct run formatting overrides (`w:b`, `w:i`, `w:color`, `w:sz`, `w:rFonts`,
+/// `w:highlight`, etc.) from the given paragraph `indices` using a pre-parsed [`DocumentIndex`],
+/// while preserving `<m:oMath>`, `<w:fldChar>` complex fields, footnote/endnote/comment
+/// references, drawings, and `<w:vertAlign>` (superscript/subscript).
+///
+/// Accumulates all `<w:rPr>` patches across `indices` into a single [`PatchSet`] and applies
+/// them in one pass. Duplicate or unsorted indices are normalized before patching.
+pub fn clear_direct_formatting_for_indices(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    indices: &[usize],
+) -> Result<String, ReviewError> {
+    if indices.is_empty() {
+        return Ok(doc_xml.to_string());
+    }
+    let mut patches = PatchSet::new();
+    clear_direct_formatting_paras_into_patches(doc_xml, index, indices, &mut patches)?;
+    if patches.is_empty() {
+        return Ok(doc_xml.to_string());
+    }
+    Ok(patches.apply(doc_xml)?)
+}
+
 /// Strips direct run formatting overrides from the specified paragraph indices,
 /// appending patches into `patches` without reparsing `doc_xml`. Returns the base
 /// paragraph indices that had at least one patch emitted.
 pub fn clear_direct_formatting_paras_into_patches(
     doc_xml: &str,
     index: &DocumentIndex,
-    target_indices: &[usize],
+    indices: &[usize],
     patches: &mut PatchSet,
 ) -> Result<Vec<usize>, ReviewError> {
-    if target_indices.is_empty() {
+    if indices.is_empty() {
         return Ok(Vec::new());
     }
 
-    let is_in_multipar_field = |abs_run_start: usize, para_idx: usize, para_in_txbx: bool| {
-        index.fields.iter().any(|f| {
-            let Some(f_start_p) = f.para_idx else {
-                return false;
-            };
-            if index
-                .paragraphs
-                .get(f_start_p)
-                .is_some_and(|fp| fp.in_textbox != para_in_txbx)
-            {
-                return false;
+    let para_count = index.paragraphs.len();
+    let mut is_strictly_sorted = true;
+    let mut prev: Option<usize> = None;
+    for &idx in indices {
+        if idx >= para_count {
+            return Err(ReviewError::Edit(format!(
+                "paragraph index p{idx} out of range (0..{para_count})"
+            )));
+        }
+        if let Some(p) = prev
+            && idx <= p
+        {
+            is_strictly_sorted = false;
+        }
+        prev = Some(idx);
+    }
+
+    let target_indices: Cow<'_, [usize]> = if is_strictly_sorted {
+        Cow::Borrowed(indices)
+    } else {
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        Cow::Owned(sorted)
+    };
+
+    let multipar_fields: Vec<MultiParaField> = index
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let start_para = f.para_idx?;
+            let end_para = f.end_para_idx.unwrap_or(usize::MAX);
+            if start_para < end_para {
+                let in_textbox = index
+                    .paragraphs
+                    .get(start_para)
+                    .is_some_and(|fp| fp.in_textbox);
+                Some(MultiParaField {
+                    start_para,
+                    end_para,
+                    in_textbox,
+                    begin_start: f.begin_run_span.start,
+                    full_end: f.full_span.end,
+                })
+            } else {
+                None
             }
-            let f_end_p = f.end_para_idx.unwrap_or(usize::MAX);
-            f_start_p < para_idx
-                && para_idx <= f_end_p
-                && abs_run_start >= f.begin_run_span.start
-                && abs_run_start < f.full_span.end
+        })
+        .collect();
+
+    let is_in_multipar_field = |abs_run_start: usize, para_idx: usize, para_in_txbx: bool| {
+        if multipar_fields.is_empty() {
+            return false;
+        }
+        multipar_fields.iter().any(|f| {
+            f.in_textbox == para_in_txbx
+                && f.start_para < para_idx
+                && para_idx <= f.end_para
+                && abs_run_start >= f.begin_start
+                && abs_run_start < f.full_end
         })
     };
 
     let mut modified_paras = Vec::new();
-    for &p_idx in target_indices {
-        let Some(para) = index.paragraphs.get(p_idx) else {
-            return Err(ReviewError::Edit(format!(
-                "paragraph index p{p_idx} out of range (0..{})",
-                index.paragraphs.len()
-            )));
-        };
+    for &p_idx in target_indices.as_ref() {
+        let para = &index.paragraphs[p_idx];
         let before_len = patches.len();
+        let para_has_multipar_field = !multipar_fields.is_empty()
+            && multipar_fields.iter().any(|f| {
+                f.in_textbox == para.in_textbox
+                    && f.start_para < para.index
+                    && para.index <= f.end_para
+            });
         let p_xml = para.span.slice(doc_xml);
         let p_base = para.span.start;
         let mut reader = Reader::from_str(p_xml);
@@ -1176,11 +1254,12 @@ pub fn clear_direct_formatting_paras_into_patches(
                                 let abs_run_start = p_base + ev_start;
                                 run_protected = fld_depth > 0
                                     || fld_simple_depth > 0
-                                    || is_in_multipar_field(
-                                        abs_run_start,
-                                        para.index,
-                                        para.in_textbox,
-                                    );
+                                    || (para_has_multipar_field
+                                        && is_in_multipar_field(
+                                            abs_run_start,
+                                            para.index,
+                                            para.in_textbox,
+                                        ));
                                 run_rpr_target = None;
                                 vert_align_start = None;
                                 vert_align_xml = None;
@@ -4993,6 +5072,98 @@ mod tests {
         assert!(d5.contains(r#"TOC \h \z \c "Figure""#));
         assert!(d5.contains(r#"TOC \h \z \c "Table""#));
         assert!(d5.contains(r#"w:dirty="true""#));
+    }
+
+    #[test]
+    fn clear_direct_formatting_for_indices_matches_segmented_clear_across_tables() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>Body 0</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:i/><w:color w:val="00FF00"/></w:rPr><w:t>Table 1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:rPr><w:b/><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>Body 2</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>Table 3</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Body 4</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let body_indices = [0usize, 2, 4];
+
+        let scoped = clear_direct_formatting_for_indices(doc, &idx, &body_indices).unwrap();
+
+        let mut segmented = doc.to_string();
+        for &p in &body_indices {
+            segmented = clear_direct_formatting(&segmented, p, p + 1).unwrap();
+        }
+
+        assert_eq!(scoped, segmented);
+        // Body paragraphs cleared while preserving vertAlign; table paragraphs untouched.
+        assert!(!scoped.contains("FF0000"));
+        assert!(!scoped.contains(r#"<w:sz w:val="28"/>"#));
+        assert!(scoped.contains(r#"<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>"#));
+        assert!(scoped.contains(r#"<w:rPr><w:i/><w:color w:val="00FF00"/></w:rPr>"#));
+        assert!(scoped.contains(r#"<w:rPr><w:u w:val="single"/></w:rPr>"#));
+    }
+
+    #[test]
+    fn clear_direct_formatting_for_indices_protects_multipar_fields_and_isolates_textboxes() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>"#,
+            // p0: opens multi-paragraph complex TOC field in body
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
+            // p1: body paragraph inside multi-paragraph TOC field, plus an embedded textbox paragraph (p2)
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>TOC entry</w:t></w:r><w:r><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:rPr><w:color w:val="AA0000"/></w:rPr><w:t>Textbox body</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></w:r></w:p>"#,
+            // p3: closes multi-paragraph TOC field, followed by an unprotected trailing run
+            r#"<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>TOC tail</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:rPr><w:color w:val="0000FF"/></w:rPr><w:t>After TOC</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 4);
+        assert!(idx.paragraphs[2].in_textbox);
+
+        // Target body TOC entry (p1), textbox paragraph (p2), and closing paragraph (p3).
+        let cleared = clear_direct_formatting_for_indices(doc, &idx, &[1, 2, 3]).unwrap();
+        verify_well_formed_xml(&cleared).unwrap();
+
+        // Multi-paragraph field runs in body stay protected.
+        assert!(cleared.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t>TOC entry</w:t></w:r>"#));
+        assert!(cleared.contains(r#"<w:r><w:rPr><w:i/></w:rPr><w:t>TOC tail</w:t></w:r>"#));
+        // Textbox paragraph is isolated from the body multi-paragraph field, so its direct color is cleared.
+        assert!(!cleared.contains("AA0000"));
+        assert!(cleared.contains(r#"<w:r><w:t>Textbox body</w:t></w:r>"#));
+        // Trailing run after fldChar end is outside full_span and gets cleared.
+        assert!(!cleared.contains("0000FF"));
+        assert!(cleared.contains(r#"<w:r><w:t>After TOC</w:t></w:r>"#));
+    }
+
+    #[test]
+    fn clear_direct_formatting_for_indices_handles_empty_duplicates_unsorted_and_out_of_range() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>P0</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>P1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:color w:val="123456"/></w:rPr><w:t>P2</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        // Empty indices returns input unchanged.
+        let unchanged = clear_direct_formatting_for_indices(doc, &idx, &[]).unwrap();
+        assert_eq!(unchanged, doc);
+
+        // Unsorted + duplicate indices succeed without overlapping-span errors and match sorted unique.
+        let deduped = clear_direct_formatting_for_indices(doc, &idx, &[2, 0, 2, 0]).unwrap();
+        let canonical = clear_direct_formatting_for_indices(doc, &idx, &[0, 2]).unwrap();
+        assert_eq!(deduped, canonical);
+        assert!(!deduped.contains("<w:b/>"));
+        assert!(deduped.contains("<w:i/>"));
+        assert!(!deduped.contains("123456"));
+
+        // Out-of-range index returns ReviewError::Edit.
+        let err = clear_direct_formatting_for_indices(doc, &idx, &[0, 3]).unwrap_err();
+        assert!(err.to_string().contains("out of range"));
     }
 
     #[test]

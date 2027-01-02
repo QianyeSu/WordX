@@ -38,13 +38,13 @@ pub use accept::{
     AcceptHazard, AcceptReport, AuthorRevisionSummary, ExportCleanOptions, ExportCleanReport,
     REVIEW_MARKUP_HEX_COLORS, RejectReport, RevisionEntry, RevisionFilter, RevisionHotspot,
     RevisionSummaryReport, accept_all_revisions, accept_revisions,
-    format_revision_summary_markdown, list_revisions, reject_all_revisions, reject_revisions,
+    format_revision_summary_markdown, list_revisions, reject_revisions,
     scan_and_clean_review_colors, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, summarize_revisions,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml,
 };
 pub use bookmarks::{
     AddBookmarkResult, BookmarkInfo, BookmarkIssue, DeleteBookmarkResult, add_bookmark,
-    delete_bookmark, list_bookmarks, validate_bookmarks,
+    delete_bookmark, list_bookmarks,
 };
 pub use chart::{
     ChartAxisInfo, ChartInfo, ChartSeriesInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec,
@@ -54,10 +54,9 @@ pub use chart::{
 pub use comments::{
     AddCommentPatchResult, AddCommentResult, CommentAllocState, CommentExportFormat,
     CommentExportOptions, CommentExportReport, CommentItem, CommentReplyItem, CommentThread,
-    DeleteCommentResult, add_comment, add_comment_into_patches, add_comment_with_range,
-    delete_comment, ensure_comments_in_content_types, ensure_comments_in_rels,
-    export_comments_threads, parse_comment_export_format, parse_comments, parse_comments_full,
-    parse_comments_with_anchors, resolve_comment,
+    DeleteCommentResult, add_comment_into_patches, ensure_comments_in_content_types,
+    ensure_comments_in_rels, export_comments_threads, parse_comment_export_format, parse_comments,
+    parse_comments_full, resolve_comment,
 };
 pub use diff::{DiffReport, diff_documents};
 pub use edit::{
@@ -83,7 +82,7 @@ pub use figure::{
 };
 pub use footnotes::{
     AddNotePatchResult, AddNoteResult, ConvertNotesResult, ConvertedNoteMapping, NoteItem,
-    NoteKind, add_note, add_note_into_patches, convert_note, delete_note, delete_note_with_opts,
+    NoteKind, add_note, add_note_into_patches, convert_note, delete_note_with_opts,
     ensure_notes_in_content_types, ensure_notes_in_rels, list_notes, max_note_id,
 };
 pub use format::{
@@ -124,11 +123,9 @@ pub use lint::{
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
-    ExportMarkdownExtOptions, ExportMarkdownOptions, ExportMarkdownResult, ExtractedMedia,
-    MarkdownDocxParts, MarkdownView, ParsedFrontmatter, append_markdown_to_doc,
-    append_markdown_to_doc_ext, append_markdown_to_pkg, append_markdown_to_pkg_ext,
-    export_markdown, export_markdown_ext, export_markdown_with_ext_opts,
-    export_markdown_with_media_sink, markdown_to_docx_parts, parse_yaml_frontmatter,
+    ExportMarkdownExtOptions, ExportMarkdownOptions, ExportMarkdownResult, MarkdownView,
+    ParsedFrontmatter, append_markdown_to_pkg_ext, export_markdown_with_ext_opts,
+    parse_yaml_frontmatter,
 };
 pub use merge::{
     MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite, MergeReport,
@@ -180,10 +177,11 @@ pub use styles::{
     BibParaHardeningOptions, BibParaHardeningReport, HardenBibliographyStyleOptions,
     HardenBibliographyStyleReport, HardenTocStylesOptions, HardenTocStylesReport, StyleDef,
     StyleImportOptions, StyleImportReport, StyleSpec, TocInsertOptions, TocInsertReport, TocKind,
-    apply_paragraph_style, clear_direct_formatting, clear_direct_formatting_into_patches,
-    clear_direct_formatting_paras_into_patches, create_or_update_style, default_minimal_styles_xml,
-    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
-    ensure_theme_in_rels, harden_bibliography_paragraphs, harden_bibliography_paragraphs_with_opts,
+    apply_paragraph_style, clear_direct_formatting, clear_direct_formatting_for_indices,
+    clear_direct_formatting_into_patches, clear_direct_formatting_paras_into_patches,
+    create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
+    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
+    harden_bibliography_paragraphs, harden_bibliography_paragraphs_with_opts,
     harden_bibliography_styles, harden_toc_styles, import_styles_xml,
     insert_or_refresh_toc_field_with_opts, insert_toc_field, insert_toc_field_with_opts,
     list_styles, parse_toc_level_range, resolve_style_id, sync_line_number_character_style,
@@ -220,15 +218,13 @@ pub use xref::{
     LinkTableXrefReport, LinkXrefReport, NumberedEqLayout, NumberedEqOptions, NumberedEqReport,
     NumberingMode, OrphanCaption, RenumberEdit, TableBlock, TableReorderReport, TableScope,
     TableSyncReport, TocSyncOptions, TocSyncReport, XrefEntry, XrefOptions, XrefSyncReport,
-    detect_equation_blocks, detect_equation_blocks_with_opts, detect_figure_blocks,
-    detect_figure_blocks_with_opts, detect_table_blocks, detect_table_blocks_with_opts,
-    extract_front_matter, find_orphan_captions, insert_numbered_equation, link_equation_xrefs,
-    link_equation_xrefs_with_opts, link_figure_xrefs, link_figure_xrefs_with_opts,
-    link_table_xrefs, link_table_xrefs_with_opts, list_xrefs, renumber_cross_doc_mentions,
-    reorder_figures, reorder_figures_by_label, reorder_tables, reorder_tables_by_label,
-    sync_equations_auto, sync_equations_auto_with_opts, sync_figures_auto,
-    sync_figures_auto_with_opts, sync_front_matter_paragraphs, sync_native_xrefs, sync_tables_auto,
-    sync_tables_auto_with_opts, sync_toc_fields, sync_toc_fields_with_opts,
+    detect_equation_blocks_with_opts, detect_figure_blocks_with_opts,
+    detect_table_blocks_with_opts, extract_front_matter, find_orphan_captions,
+    insert_numbered_equation, link_equation_xrefs_with_opts, link_figure_xrefs_with_opts,
+    link_table_xrefs_with_opts, list_xrefs, renumber_cross_doc_mentions, reorder_figures_by_label,
+    reorder_tables_by_label, sync_equations_auto_with_opts, sync_figures_auto_with_opts,
+    sync_front_matter_paragraphs, sync_native_xrefs, sync_tables_auto_with_opts, sync_toc_fields,
+    sync_toc_fields_with_opts,
 };
 
 #[derive(Debug, Error)]

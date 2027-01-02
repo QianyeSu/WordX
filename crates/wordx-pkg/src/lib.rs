@@ -137,7 +137,7 @@ pub fn decode_xml_bytes_to_string(part: &str, bytes: Vec<u8>) -> Result<String, 
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let is_le = bytes[0] == 0xFF;
         let payload = &bytes[2..];
-        if payload.len() % 2 != 0 {
+        if !payload.len().is_multiple_of(2) {
             return Err(PkgError::Encoding {
                 part: part.to_string(),
                 detail: format!(
@@ -147,8 +147,7 @@ pub fn decode_xml_bytes_to_string(part: &str, bytes: Vec<u8>) -> Result<String, 
                 ),
             });
         }
-        let units = payload.chunks_exact(2).map(|chunk| {
-            let pair = [chunk[0], chunk[1]];
+        let units = payload.as_chunks::<2>().0.iter().map(|&pair| {
             if is_le {
                 u16::from_le_bytes(pair)
             } else {
@@ -879,8 +878,7 @@ fn max_cd_bytes_for_limits(limits: &PackageLimits) -> u64 {
     const MAX_CD_BYTES: u64 = 32 * 1024 * 1024;
     (limits.max_entries as u64)
         .saturating_mul(4096)
-        .max(1024 * 1024)
-        .min(MAX_CD_BYTES)
+        .clamp(1024 * 1024, MAX_CD_BYTES)
 }
 
 pub(crate) fn max_backup_archive_bytes(limits: &PackageLimits) -> u64 {
@@ -1285,8 +1283,8 @@ fn cfb_dir_entry_name_matches_encrypted(entry: &[u8]) -> Option<bool> {
         return None;
     }
     let mut name_utf16 = Vec::with_capacity(name_len / 2);
-    for pair in entry[..name_len].chunks_exact(2) {
-        let code = u16::from_le_bytes([pair[0], pair[1]]);
+    for &pair in entry[..name_len].as_chunks::<2>().0 {
+        let code = u16::from_le_bytes(pair);
         if code == 0 {
             break;
         }
@@ -1393,8 +1391,8 @@ fn inspect_ole2_cfb_encryption<R: Read + Seek>(reader: &mut R) -> Result<Ole2Pro
     let num_difat_sectors = u32::from_le_bytes([hdr[72], hdr[73], hdr[74], hdr[75]]);
 
     let mut difat = [0xFFFF_FFFFu32; 109];
-    for (idx, chunk) in hdr[76..512].chunks_exact(4).enumerate() {
-        difat[idx] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (idx, &chunk) in hdr[76..512].as_chunks::<4>().0.iter().enumerate() {
+        difat[idx] = u32::from_le_bytes(chunk);
     }
 
     let mut sector_buf = vec![0u8; sector_size];
@@ -1416,7 +1414,7 @@ fn inspect_ole2_cfb_encryption<R: Read + Seek>(reader: &mut R) -> Result<Ole2Pro
         if reader.read_exact(&mut sector_buf).is_err() {
             break;
         }
-        for entry in sector_buf.chunks_exact(128) {
+        for entry in sector_buf.as_chunks::<128>().0 {
             if let Some(is_enc) = cfb_dir_entry_name_matches_encrypted(entry) {
                 saw_valid_entry = true;
                 if is_enc {

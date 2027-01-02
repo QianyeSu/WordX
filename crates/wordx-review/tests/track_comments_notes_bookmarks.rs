@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 
+use wordx_review::accept::summarize_revisions_in_parts;
+use wordx_review::comments::{
+    add_comment_with_range_and_extensible, delete_comment_with_extensible,
+};
 use wordx_review::{
-    CommentExportOptions, MergeFeedbackOptions, NoteKind, ParaSelector, RevisionFilter,
-    accept_all_revisions, accept_revisions, add_bookmark, add_comment, add_comment_with_range,
-    convert_note, delete_bookmark, delete_comment, delete_note, export_comments_threads,
-    list_bookmarks, list_notes, list_revisions, merge_coauthor_feedback,
-    parse_comments_with_anchors, reject_all_revisions, reject_revisions,
+    CommentExportOptions, MergeFeedbackOptions, NoteKind, ParaSelector, PartValidationScan,
+    RevisionFilter, accept_all_revisions, accept_revisions, add_bookmark, convert_note,
+    delete_bookmark, delete_note_with_opts, export_comments_threads, list_bookmarks, list_notes,
+    list_revisions, merge_coauthor_feedback, parse_comments_full, reject_revisions,
     scan_and_clean_review_colors, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, summarize_revisions,
-    validate_bookmarks,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml,
 };
 use wordx_review::{MergePackageRead, MergePackageWrite, ReviewError};
 use wordx_span::{DocumentIndex, verify_well_formed_part_xml, verify_well_formed_xml};
@@ -83,7 +85,8 @@ fn accept_trpr_ins_with_trpr_change_and_reject_empty_trpr_change_do_not_crash() 
         r#"</w:tbl></w:body></w:document>"#,
     );
     let idx_del = DocumentIndex::parse(doc_del).unwrap();
-    let (rej, rep_r) = reject_all_revisions(doc_del, &idx_del).unwrap();
+    let (rej, rep_r) =
+        reject_revisions(doc_del, &idx_del, &RevisionFilter::default(), true).unwrap();
     verify_well_formed_part_xml(&rej).unwrap();
     assert_eq!(rep_r.del_restored, 1);
     assert_eq!(rep_r.prop_changes_removed, 1);
@@ -135,7 +138,8 @@ fn accept_unescapes_author_and_handles_numbering_and_cell_revisions() {
     assert!(entries.iter().any(|e| e.kind == "cellDel"));
     assert!(entries.iter().any(|e| e.kind == "cellMerge"));
 
-    let summary = summarize_revisions(doc, &idx, Some("O'Brien & Co"));
+    let summary =
+        summarize_revisions_in_parts(&[("word/document.xml", doc)], Some("O'Brien & Co")).unwrap();
     assert_eq!(summary.total_revisions, 5);
 
     let filter = RevisionFilter {
@@ -245,7 +249,7 @@ fn comments_unescaping_skips_deleted_fallback_preserves_attrs_and_nested_runs() 
         r#"<w:p w14:paraId="22222222" custom="a>b"/>"#,
         r#"</w:body></w:document>"#,
     );
-    let parsed = parse_comments_with_anchors(comments_xml, doc_xml).unwrap();
+    let parsed = parse_comments_full(comments_xml, doc_xml, None).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].id, "1");
     assert_eq!(parsed[0].author, "O'Brien & Co");
@@ -253,13 +257,15 @@ fn comments_unescaping_skips_deleted_fallback_preserves_attrs_and_nested_runs() 
     assert_eq!(parsed[0].text, "Live note");
     assert_eq!(parsed[0].anchored_text.as_deref(), Some("Keep text"));
 
-    // add_comment on self-closing <w:p .../> and <w:p custom="a>b"> preserves attributes
-    let added = add_comment(
+    // add_comment_with_range_and_extensible on self-closing <w:p .../> and <w:p custom="a>b"> preserves attributes
+    let (added, _) = add_comment_with_range_and_extensible(
         doc_xml,
         Some(comments_xml),
         None,
         None,
+        None,
         &ParaSelector::Index(1),
+        None,
         None,
         "On empty para",
         "O'Brien & Co",
@@ -275,7 +281,7 @@ fn comments_unescaping_skips_deleted_fallback_preserves_attrs_and_nested_runs() 
             .contains(r#"<w:p w14:paraId="22222222" custom="a>b">"#)
     );
 
-    // delete_comment preserves sibling <w:noBreakHyphen/> and nested <w:r> inside <w:txbxContent>
+    // delete_comment_with_extensible preserves sibling <w:noBreakHyphen/> and nested <w:r> inside <w:txbxContent>
     let doc_nested_del = concat!(
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
@@ -286,7 +292,9 @@ fn comments_unescaping_skips_deleted_fallback_preserves_attrs_and_nested_runs() 
         r#"<w:commentRangeEnd w:id="1"/>"#,
         r#"</w:p></w:body></w:document>"#,
     );
-    let del_res = delete_comment(doc_nested_del, comments_xml, None, None, "1", true).unwrap();
+    let (del_res, _) =
+        delete_comment_with_extensible(doc_nested_del, comments_xml, None, None, None, "1", true)
+            .unwrap();
     verify_well_formed_part_xml(&del_res.updated_doc_xml).unwrap();
     assert!(del_res.updated_doc_xml.contains("<w:noBreakHyphen/>"));
     assert!(del_res.updated_doc_xml.contains("<w:drawing>"));
@@ -381,7 +389,11 @@ fn merge_feedback_handles_textbox_multiparacomments_ns_remaps_dedup_and_escaping
     let merged_idx = DocumentIndex::parse(&merged_doc).unwrap();
     assert!(merged_idx.ignorable_ok);
     assert!(merged_idx.revision_stats.unpaired_move_markers.is_empty());
-    assert!(validate_bookmarks(&merged_doc).is_empty());
+    assert!(
+        PartValidationScan::scan("word/document.xml", &merged_doc)
+            .bookmark_issues
+            .is_empty()
+    );
     // Must not keep duplicate w14:paraId="00000002" inside textbox
     assert!(
         merged_doc.matches(r#"w14:paraId="00000002""#).count() <= 1,
@@ -396,7 +408,7 @@ fn merge_feedback_handles_textbox_multiparacomments_ns_remaps_dedup_and_escaping
 
     let merged_comments = into_pkg.read_part_string("word/comments.xml").unwrap();
     assert!(!merged_comments.contains("&amp;apos;"));
-    let parsed_c = parse_comments_with_anchors(&merged_comments, &merged_doc).unwrap();
+    let parsed_c = parse_comments_full(&merged_comments, &merged_doc, None).unwrap();
     assert_eq!(parsed_c.len(), 3);
     assert_eq!(parsed_c[1].author, "O'Brien & Co");
     assert_eq!(parsed_c[1].initials, "O&C");
@@ -431,7 +443,7 @@ fn footnotes_protects_separators_syncs_ns_and_skips_deleted_fallback_prchange() 
     );
 
     // 1. Protect id=0 separator
-    assert!(delete_note(doc, notes, 0, NoteKind::Footnote).is_err());
+    assert!(delete_note_with_opts(doc, notes, 0, NoteKind::Footnote, false).is_err());
 
     // 2. list_notes skips del/moveFrom/Fallback
     let listed = list_notes(notes, doc, NoteKind::Footnote).unwrap();
@@ -450,8 +462,8 @@ fn footnotes_protects_separators_syncs_ns_and_skips_deleted_fallback_prchange() 
     );
     assert!(conv.updated_doc_xml.contains(r#"<w:del><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r></w:del>"#));
 
-    // 4. delete_note preserves sibling <w:noBreakHyphen/> and outer <w:drawing> on nested <w:r>
-    let (del_doc, _) = delete_note(doc, notes, 2, NoteKind::Footnote).unwrap();
+    // 4. delete_note_with_opts preserves sibling <w:noBreakHyphen/> and outer <w:drawing> on nested <w:r>
+    let (del_doc, _) = delete_note_with_opts(doc, notes, 2, NoteKind::Footnote, false).unwrap();
     verify_well_formed_part_xml(&del_doc).unwrap();
     assert!(del_doc.contains("<w:noBreakHyphen/>"));
     assert!(del_doc.contains("<w:drawing>"));
@@ -480,7 +492,11 @@ fn bookmarks_case_insensitive_dup_trim_id_open_tag_gt_and_sibling_end() {
     verify_well_formed_part_xml(&del.updated_doc_xml).unwrap();
     assert_eq!(del.removed_starts, 1);
     assert_eq!(del.removed_ends, 0);
-    assert!(validate_bookmarks(&del.updated_doc_xml).is_empty());
+    assert!(
+        PartValidationScan::scan("word/document.xml", &del.updated_doc_xml)
+            .bookmark_issues
+            .is_empty()
+    );
     let remaining = list_bookmarks(&del.updated_doc_xml, false).unwrap();
     assert!(remaining.iter().any(|b| b.name == "BmOther" && b.paired));
 }
@@ -492,8 +508,9 @@ fn add_comment_with_range_preserves_self_closing_end_para_attrs() {
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
         r#"<w:body><w:p w14:paraId="11111111" custom="x"/><w:p w14:paraId="22222222" custom="y"/></w:body></w:document>"#,
     );
-    let res = add_comment_with_range(
+    let (res, _) = add_comment_with_range_and_extensible(
         doc,
+        None,
         None,
         None,
         None,
@@ -598,9 +615,10 @@ fn merge_feedback_isolates_textbox_edits_and_remaps_media_and_multiparacomments(
         into_pkg.read_part_bytes("word/media/image2.png").unwrap(),
         b"FROM_PNG"
     );
-    let parsed_c = parse_comments_with_anchors(
+    let parsed_c = parse_comments_full(
         &into_pkg.read_part_string("word/comments.xml").unwrap(),
         &merged_doc,
+        None,
     )
     .unwrap();
     assert_eq!(parsed_c.len(), 1);
@@ -669,9 +687,10 @@ fn merge_feedback_preserves_inner_textbox_comment_when_outer_para_spliced() {
 
     let merged_doc = into_pkg.read_part_string("word/document.xml").unwrap();
     verify_well_formed_part_xml(&merged_doc).unwrap();
-    let parsed_c = parse_comments_with_anchors(
+    let parsed_c = parse_comments_full(
         &into_pkg.read_part_string("word/comments.xml").unwrap(),
         &merged_doc,
+        None,
     )
     .unwrap();
     assert_eq!(parsed_c.len(), 1);
@@ -753,9 +772,10 @@ fn merge_feedback_skips_deleted_comment_markers_and_bookmarks_trims_id_on_delete
     .unwrap();
     assert_eq!(rep.comments_imported, 1);
     let merged_doc = into_pkg.read_part_string("word/document.xml").unwrap();
-    let parsed_c = parse_comments_with_anchors(
+    let parsed_c = parse_comments_full(
         &into_pkg.read_part_string("word/comments.xml").unwrap(),
         &merged_doc,
+        None,
     )
     .unwrap();
     assert_eq!(parsed_c[0].para_idx, Some(1));
