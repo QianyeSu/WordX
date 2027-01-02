@@ -22,7 +22,7 @@ Detailed CLI flags, locators, and formatting options moved out of `SKILL.md` for
 ## Editing, Comments, Reviews & Batching
 
 - **Creation & Markdown Round-Trip**:
-  - `wordx new paper.docx [--from-md draft.md]` (`wordx_new` with `from_md`/`md`) creates `.docx` files from Markdown with YAML frontmatter -> `docProps/core.xml`, native footnotes, callouts, GFM task lists, pipe-table alignments, Headings 1–6, and fenced code blocks (zero trailing blank paragraph).
+  - `wordx new paper.docx [--from-dotx template.dotx] [--from-md draft.md] [--clear-body]` (`wordx_new` with `from_dotx`, `from_md`/`md`, or both together) creates `.docx` files from templates and/or Markdown with YAML frontmatter -> `docProps/core.xml` (explicit `title`/`author` override frontmatter), native footnotes, callouts, GFM task lists, pipe-table alignments, Headings 1–6, and fenced code blocks (zero trailing blank paragraph when using `--from-md` or `--from-dotx --from-md --clear-body`).
   - `wordx edit append-md` supports the same rich Markdown features.
 - **Safety, `--word-sync` & Rollback**:
   - Pass `--if-match <SHA256>` on any mutating CLI command (or `if_match` in MCP) to guard against external edits since inspection.
@@ -52,13 +52,13 @@ Detailed CLI flags, locators, and formatting options moved out of `SKILL.md` for
 ## Tables, Lists, Typography & Layout
 
 - **Tables & Lists**:
-  - `wordx table set-cell | append-row | insert-row | delete-row [--track] | convert-to-text | merge | split | widths | props [--rows 1-6] [--cols 0,2-4] [--fit-text false] | style --preset three-line | sync | reorder | link | checkbox`
-  - Supports tracked `<w:trPr>` row revisions, reading-order unwrap, logical `grid_col` coordinates `[rXcY..cZ span=S]` + `[vMerge=...]` in `table read` matching `table set-cell --col`, and `<w14:checkbox>` SDTs.
+  - `wordx table set-cell | append-row | insert-row | delete-row [--track] | convert-to-text | merge | split | widths | props [--rows 1-6] [--cols 0,2-4] [--fit-text false] [--track --author ...] | style --preset three-line [--track --author ...] | sync | reorder | link | checkbox`
+  - Supports tracked `<w:trPr>` row revisions and `<w:tblPrChange>`/`<w:trPrChange>`/`<w:tcPrChange>`/`<w:pPrChange>` table property revisions, reading-order unwrap, logical `grid_col` coordinates `[rXcY..cZ span=S]` + `[vMerge=...]` in `table read` matching `table set-cell --col`, and `<w14:checkbox>` SDTs.
   - `wordx list ls | add`
 - **Typography, Styles & Page Layout**:
-  - `wordx format text [--caps true|false|clear] [--clear-char-spacing] [--sync-numbering] [--replace-font "FROM=TO"]`
-  - `wordx format para [--first-line ... | --hanging ...] [--space-before 0pt] [--space-after 6pt] [--outline-level 0..9|body|clear]` (`--first-line` conflicts with `--hanging`; `--include-tables` applies to `--all`, while `--para`/`--range` already target table paragraphs)
-  - `wordx format page | preset | sections | page-break | landscape | page-num | styles | style-set [--sync-numbering] | clear | clean-outline`
+  - `wordx format text [--caps true|false|clear] [--clear-char-spacing] [--sync-numbering] [--replace-font "FROM=TO"] [--track --author ...]`
+  - `wordx format para [--first-line ... | --hanging ...] [--space-before 0pt] [--space-after 6pt] [--outline-level 0..9|body|clear] [--track --author ...]` (`--first-line` conflicts with `--hanging`; `--include-tables` applies to `--all`, while `--para`/`--range` already target table paragraphs)
+  - `wordx format page [--track --author ...] | preset [--track --author ...] | sections | page-break | landscape | page-num | styles | style-set [--sync-numbering] | clear | clean-outline` (`--track`/`--author` or MCP `track`/`author` on `wordx_format_apply` emits opt-in `<w:rPrChange>`/`<w:pPrChange>`/`<w:sectPrChange>` property revisions and enables `<w:trackRevisions/>`)
   - `wordx format fonts [--clean-unused] [-o <OUT>] [--dry-run]` (prunes unreferenced `<w:font>` declarations and orphaned embeds)
   - `wordx format toc [--levels 1-3] [--label "Extended Data Fig."] [--populate|--no-populate] [--wrap-sdt] [--harden-styles] [--update-fields-on-open]` (pure-Rust cached TOC/TOF/LOT population, in-place refresh of existing `<w:sdt>` when `--after` is omitted (`refreshed_existing`), `<w:sdt>` wrapping, dot-leader tab stops)
   - `wordx format toc-styles [--latin-font ...] [--cjk-font ...] [--levels 1-3]` (scopes `TOC 1`–`TOC 9` hardening, e.g. `"1-3"` or `"2-4"`)

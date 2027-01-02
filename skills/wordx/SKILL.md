@@ -26,7 +26,7 @@ Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, 
 - Target paragraphs stably by index (`p18`), `w14:paraId` (`id:1A2B3C4D`), bookmark (`bm:SecMethods`), `--anchor`, comma lists, or inclusive ranges (`p1..p3`).
 - Edit text with inline `**bold**`, `*italic*`, `^sup^`, `$latex$`, and Track Changes (`--track` / `track: true`) via `wordx edit` or the `wordx_edit_*` MCP tools.
 - Combine multi-step edits into one atomic transaction with `wordx batch paper.docx --script ops.json` or `wordx_batch`.
-- Create or append rich Markdown (YAML frontmatter, tables, callouts, footnotes, code blocks) via `wordx new --from-md` / `wordx_new` or `wordx edit append-md`.
+- Create or append rich Markdown (YAML frontmatter, tables, callouts, footnotes, code blocks) via `wordx new [--from-dotx] [--from-md] [--clear-body]` / `wordx_new` or `wordx edit append-md`.
 - Keep quiet-open field sync as default (`wordx sync-fields` / `wordx_xref_sync`); pass `--update-fields-on-open` only when Word should prompt on open.
 
 ### 3. Concurrency Guards & Rollback
@@ -43,7 +43,7 @@ Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, 
 ## MCP Tool Index (50 Tools by `--toolset`)
 
 ### `core` (22 tools)
-- `wordx_new`: Create a clean `.docx` from blank/preset, `.dotx` template, or Markdown (`from_md` / `md`).
+- `wordx_new`: Create a clean `.docx` from blank/preset, `.dotx` template, Markdown (`from_md` / `md`), or `.dotx` + Markdown (`clear_body`).
 - `wordx_inspect`: Inspect document metadata, paragraph count, `sha256`, `mc:Ignorable`, citations, math, and revisions.
 - `wordx_outline`: Extract heading hierarchy and section structure.
 - `wordx_stats`: Compute word, character, and paragraph counts with section/reference/caption filters.
