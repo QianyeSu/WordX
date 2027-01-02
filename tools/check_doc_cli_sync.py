@@ -255,6 +255,8 @@ class HelpCache:
                 [str(self.wordx_bin), *subcommand_path, "--help"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             if proc.returncode != 0:
@@ -383,20 +385,25 @@ def run_self_test(cache: HelpCache) -> None:
             3,
             'wordx --no-backup edit replace-text paper.docx --para id:1A2B3C4D --old "a" --new "b" --track',
         ),
+        DocumentedCommand(
+            "self-test",
+            4,
+            'wordx format text paper.docx --replace-font "Arial=Times New Roman"',
+        ),
     ]
     for cmd in valid_cmds:
         errs = validate_command(cmd, cache)
         assert not errs, f"Expected valid command to pass, got: {errs}"
 
     invalid_flag_cmd = DocumentedCommand(
-        "self-test", 4, "wordx validate paper.docx --profile nature"
+        "self-test", 5, "wordx validate paper.docx --profile nature"
     )
     errs = validate_command(invalid_flag_cmd, cache)
     assert errs and any("--profile" in e for e in errs), (
         f"Expected `--profile` on `wordx validate` to fail, got: {errs}"
     )
 
-    invalid_subcmd = DocumentedCommand("self-test", 5, "wordx does-not-exist paper.docx")
+    invalid_subcmd = DocumentedCommand("self-test", 6, "wordx does-not-exist paper.docx")
     errs = validate_command(invalid_subcmd, cache)
     assert errs and any("unknown subcommand" in e for e in errs), (
         f"Expected unknown subcommand to fail, got: {errs}"
@@ -405,6 +412,11 @@ def run_self_test(cache: HelpCache) -> None:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(
         description="Verify documented wordx CLI commands against the compiled wordx binary."
     )
