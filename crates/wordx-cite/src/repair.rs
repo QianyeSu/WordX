@@ -1109,12 +1109,17 @@ fn find_style_start_tag_span(pref_xml: &str) -> Option<(usize, usize)> {
 
 fn find_attr_value_span_in_tag(tag: &str, attr_name: &str) -> Option<(usize, usize)> {
     let bytes = tag.as_bytes();
-    let mut i = "<style".len();
     let end_limit = if tag.ends_with("/>") {
-        bytes.len() - 2
+        bytes.len().saturating_sub(2)
+    } else if tag.ends_with('>') {
+        bytes.len().saturating_sub(1)
     } else {
-        bytes.len() - 1
+        return None;
     };
+    let mut i = tag
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(end_limit)
+        .min(end_limit);
     while i < end_limit {
         while i < end_limit && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -1637,6 +1642,7 @@ fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) 
 struct RevisionElemSpan {
     is_del: bool,
     is_empty: bool,
+    rev_id: Option<u64>,
     open_span: ByteSpan,
     close_span: ByteSpan,
     outer_span: ByteSpan,
@@ -1660,7 +1666,7 @@ struct WrappableZoteroField {
 fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut stack: Vec<(bool, ByteSpan, String, String, usize)> = Vec::new();
+    let mut stack: Vec<(bool, Option<u64>, ByteSpan, String, String, usize)> = Vec::new();
     let mut out = Vec::new();
 
     loop {
@@ -1680,6 +1686,9 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
                 let name = qn.as_ref();
                 if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom") {
                     let is_del = matches!(name, "w:del" | "w:moveFrom");
+                    let rev_id = wordx_span::attr_value_strict(e, "w:id")
+                        .or_else(|| wordx_span::attr_value_strict(e, "id"))
+                        .and_then(|v| v.trim().parse::<u64>().ok());
                     let open_span = ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -1687,7 +1696,7 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
                     let open_tag = open_span.slice(xml).to_string();
                     let close_tag = format!("</{name}>");
                     let depth = stack.len();
-                    stack.push((is_del, open_span, open_tag, close_tag, depth));
+                    stack.push((is_del, rev_id, open_span, open_tag, close_tag, depth));
                 }
             }
             Event::Empty(ref e) => {
@@ -1695,6 +1704,9 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
                 let name = qn.as_ref();
                 if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom") {
                     let is_del = matches!(name, "w:del" | "w:moveFrom");
+                    let rev_id = wordx_span::attr_value_strict(e, "w:id")
+                        .or_else(|| wordx_span::attr_value_strict(e, "id"))
+                        .and_then(|v| v.trim().parse::<u64>().ok());
                     let span = ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -1702,6 +1714,7 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
                     out.push(RevisionElemSpan {
                         is_del,
                         is_empty: true,
+                        rev_id,
                         open_span: span,
                         close_span: span,
                         outer_span: span,
@@ -1719,7 +1732,8 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
                 let qn = e.name();
                 let name = qn.as_ref();
                 if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom")
-                    && let Some((is_del, open_span, open_tag, close_tag, depth)) = stack.pop()
+                    && let Some((is_del, rev_id, open_span, open_tag, close_tag, depth)) =
+                        stack.pop()
                 {
                     let close_span = ByteSpan {
                         start: ev_start,
@@ -1728,6 +1742,7 @@ fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteErr
                     out.push(RevisionElemSpan {
                         is_del,
                         is_empty: false,
+                        rev_id,
                         open_span,
                         close_span,
                         outer_span: ByteSpan {
@@ -1875,88 +1890,23 @@ fn zotero_field_payload_info(
 }
 
 fn reopen_revision_tag_with_id(open_tag: &str, new_id: u64) -> String {
-    let bytes = open_tag.as_bytes();
-    let end_limit = if open_tag.ends_with("/>") {
-        bytes.len().saturating_sub(2)
-    } else if open_tag.ends_with('>') {
-        bytes.len().saturating_sub(1)
-    } else {
-        return open_tag.to_string();
-    };
-    let mut i = open_tag
-        .find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(end_limit);
-    while i < end_limit {
-        while i < end_limit && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= end_limit {
-            break;
-        }
-        let name_start = i;
-        while i < end_limit && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = &open_tag[name_start..i];
-        while i < end_limit && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < end_limit && bytes[i] == b'=' {
-            i += 1;
-            while i < end_limit && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < end_limit && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < end_limit && bytes[i] != quote {
-                    i += 1;
-                }
-                let val_end = i;
-                if i < end_limit {
-                    i += 1;
-                }
-                if matches!(name, "w:id" | "id") {
-                    return format!(
-                        "{}{}{}",
-                        &open_tag[..val_start],
-                        new_id,
-                        &open_tag[val_end..]
-                    );
-                }
-            }
-        }
+    if let Some((val_start, val_end)) = find_attr_value_span_in_tag(open_tag, "w:id")
+        .or_else(|| find_attr_value_span_in_tag(open_tag, "id"))
+    {
+        return format!(
+            "{}{}{}",
+            &open_tag[..val_start],
+            new_id,
+            &open_tag[val_end..]
+        );
     }
-    format!(
-        "{} w:id=\"{}\"{}",
-        &open_tag[..end_limit],
-        new_id,
-        &open_tag[end_limit..]
-    )
-}
-
-fn extract_revision_id_num(open_tag: &str) -> Option<u64> {
-    let wrapped = if open_tag.trim_end().ends_with("/>") {
+    if let Some(prefix) = open_tag.strip_suffix("/>") {
+        format!(r#"{prefix} w:id="{new_id}"/>"#)
+    } else if let Some(prefix) = open_tag.strip_suffix('>') {
+        format!(r#"{prefix} w:id="{new_id}">"#)
+    } else {
         open_tag.to_string()
-    } else if let Some(space_or_gt) = open_tag.find(|c: char| c.is_ascii_whitespace() || c == '>') {
-        let tag_name = open_tag[1..space_or_gt].trim_end_matches('/');
-        format!("{open_tag}</{tag_name}>")
-    } else {
-        return None;
-    };
-    let mut reader = Reader::from_str(&wrapped);
-    if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        for attr in e.attributes().flatten() {
-            if matches!(attr.key.as_ref(), "w:id" | "id")
-                && let Ok(val) = wordx_span::decode_attr_value(&attr)
-                && let Ok(num) = val.trim().parse::<u64>()
-            {
-                return Some(num);
-            }
-        }
     }
-    None
 }
 
 fn unwrap_zotero_track_hazards_in_part(
@@ -1991,11 +1941,16 @@ fn unwrap_zotero_track_hazards_in_part(
     let rev_elems = collect_revision_elements(xml)?;
     let max_seen_rev_id = rev_elems
         .iter()
-        .filter_map(|r| extract_revision_id_num(&r.open_tag))
+        .filter_map(|r| r.rev_id)
         .max()
         .unwrap_or(0)
         .max(index.revision_stats.max_id);
     let mut next_rev_id = max_seen_rev_id.saturating_add(1);
+    let mut next_reopen_tag = |open_tag: &str| -> String {
+        let id = next_rev_id;
+        next_rev_id = next_rev_id.saturating_add(1);
+        reopen_revision_tag_with_id(open_tag, id)
+    };
     let del_elems: Vec<&RevisionElemSpan> = rev_elems.iter().filter(|r| r.is_del).collect();
     let ins_elems: Vec<&RevisionElemSpan> = rev_elems.iter().filter(|r| !r.is_del).collect();
 
@@ -2242,9 +2197,7 @@ fn unwrap_zotero_track_hazards_in_part(
                             patches.insert_at(f.full_span.start, &ins.close_tag);
                         }
                     } else if !before.trim().is_empty() {
-                        let reopened = reopen_revision_tag_with_id(&ins.open_tag, next_rev_id);
-                        next_rev_id = next_rev_id.saturating_add(1);
-                        patches.insert_at(cursor, reopened);
+                        patches.insert_at(cursor, next_reopen_tag(&ins.open_tag));
                         patches.insert_at(f.full_span.start, &ins.close_tag);
                     }
                     cursor = f.full_span.end;
@@ -2254,9 +2207,7 @@ fn unwrap_zotero_track_hazards_in_part(
                 if after.trim().is_empty() {
                     patches.delete(ins.close_span);
                 } else {
-                    let reopened = reopen_revision_tag_with_id(&ins.open_tag, next_rev_id);
-                    next_rev_id = next_rev_id.saturating_add(1);
-                    patches.insert_at(cursor, reopened);
+                    patches.insert_at(cursor, next_reopen_tag(&ins.open_tag));
                 }
                 unwrapped_ins[ins_idx] = true;
                 continue;
@@ -2300,9 +2251,7 @@ fn unwrap_zotero_track_hazards_in_part(
                         if after.trim().is_empty() {
                             patches.delete(ins.close_span);
                         } else {
-                            let reopened = reopen_revision_tag_with_id(&ins.open_tag, next_rev_id);
-                            next_rev_id = next_rev_id.saturating_add(1);
-                            patches.insert_at(f.full_span.end, reopened);
+                            patches.insert_at(f.full_span.end, next_reopen_tag(&ins.open_tag));
                         }
                         unwrapped_field_indices.insert(f.field_index);
                         unwrapped_ins[ins_idx] = true;
