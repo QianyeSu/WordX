@@ -168,7 +168,7 @@ pre {
   font-weight: 500;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  line-height: 1;
+  line-height: 1.35;
 }
 
 .rail {
@@ -1024,8 +1024,7 @@ pre {
   line-height: 1.6;
 }
 
-.cell-desc code,
-.spec-row__val code {
+.cell-desc code {
   font-size: 12px;
   padding: 1px 4px;
   background: var(--bg-sunken);
@@ -1457,31 +1456,118 @@ pre {
   min-width: 0;
   background: var(--bg-raised);
   padding: 28px 26px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 22px;
+}
+
+.split-panel__top {
+  min-width: 0;
 }
 
 .split-panel__head {
-  margin: 0 0 18px;
+  margin: 0 0 16px;
   color: var(--ink-strong);
+  line-height: 1.4;
+}
+
+.install-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--line);
+  background: var(--bg);
+  margin-bottom: 14px;
+}
+
+.install-tab {
+  min-width: 0;
+  padding: 10px 8px;
+  border-right: 1px solid var(--line);
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.35;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.install-tab:last-child {
+  border-right: none;
+}
+
+.install-tab:hover {
+  color: var(--ink-strong);
+  background: var(--bg-raised);
+}
+
+.install-tab.is-active {
+  background: var(--invert-bg);
+  color: var(--invert-fg);
+}
+
+.install-tab:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: -2px;
 }
 
 .install-box {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px 18px;
+  gap: 14px;
+  padding: 14px 16px;
   border: 1px solid var(--line-strong);
   background: var(--bg);
-  margin-bottom: 16px;
 }
 
 .install-cmd {
-  font-size: 14px;
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
   color: var(--ink-strong);
   overflow-x: auto;
   white-space: nowrap;
   padding: 4px 6px;
   margin: -4px -6px;
+}
+
+.invert-block--compact {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  font-size: 10px;
+}
+
+.verify-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 16px;
+  border: 1px solid var(--line);
+  background: var(--bg-raised);
+}
+
+.verify-box__main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  flex: 1;
+}
+
+.verify-box__label {
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.verify-cmd {
+  font-size: 12.5px;
+  color: var(--ink-strong);
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 2px 4px;
+  margin: -2px -4px;
 }
 
 .install-alt {
@@ -1493,6 +1579,7 @@ pre {
   display: flex;
   align-items: stretch;
   justify-content: space-between;
+  gap: 12px;
   border-bottom: 1px solid var(--line);
   padding-left: 14px;
   min-height: 36px;
@@ -1503,6 +1590,8 @@ pre {
   align-items: center;
   color: var(--faint);
   font-size: 10px;
+  line-height: 1.4;
+  padding: 8px 0;
 }
 
 .install-alt__pre {
@@ -1516,42 +1605,10 @@ pre {
   background: var(--bg-raised);
 }
 
-.spec-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.spec-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 11px 0;
-  border-top: 1px solid var(--line);
-  font-size: 13.5px;
-}
-
-.spec-row:last-child {
-  padding-bottom: 0;
-}
-
-.spec-row__key {
-  font-family: var(--font-mono);
-  color: var(--ink-strong);
-  font-weight: 500;
-  flex-shrink: 0;
-}
-
-.spec-row__val {
-  color: var(--muted);
-  text-align: right;
-}
-
 .get-links {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 22px;
 }
 
 .site-footer {
@@ -1968,13 +2025,25 @@ html[data-ruler-scrub="on"] {
     display: none;
   }
 
-  .spec-row {
-    flex-direction: column;
-    gap: 4px;
+  .split-panel {
+    padding: 20px 18px;
+    gap: 16px;
   }
 
-  .spec-row__val {
-    text-align: left;
+  .install-tab {
+    padding: 10px 6px;
+    letter-spacing: 0.08em;
+  }
+
+  .install-box,
+  .verify-box {
+    padding: 12px 12px;
+    gap: 10px;
+  }
+
+  .verify-box__main {
+    flex-wrap: wrap;
+    gap: 4px 12px;
   }
 }
 
@@ -2021,6 +2090,7 @@ html[data-ruler-scrub="on"] {
   .ruler-anchor__label,
   .invert-block,
   .hero-install__copy,
+  .install-tab,
   .stage-status {
     transition: none;
   }
@@ -2028,14 +2098,18 @@ html[data-ruler-scrub="on"] {
 
 @media (forced-colors: active) {
   .seg-btn.is-active,
-  .seg-btn[aria-pressed="true"] {
+  .seg-btn[aria-pressed="true"],
+  .install-tab.is-active,
+  .install-tab[aria-selected="true"] {
     forced-color-adjust: none;
     background: Highlight;
     color: HighlightText;
   }
 
   .seg-btn.is-active:focus-visible,
-  .seg-btn[aria-pressed="true"]:focus-visible {
+  .seg-btn[aria-pressed="true"]:focus-visible,
+  .install-tab.is-active:focus-visible,
+  .install-tab[aria-selected="true"]:focus-visible {
     outline-color: HighlightText;
   }
 }
