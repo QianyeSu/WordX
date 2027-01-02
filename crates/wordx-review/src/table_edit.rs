@@ -16,6 +16,7 @@ use crate::layout::{
 };
 use crate::ooxml_props::{parse_raw_children, ppr_rank, upsert_ranked_child};
 use crate::rich::compile_inline_xml;
+use crate::track::{FormatTrackOptions, PropChangeKind, prop_children_changed};
 use crate::{ReviewError, TrackChangeBuilder};
 
 fn resolve_cell_by_logical_col(
@@ -1640,6 +1641,32 @@ pub fn table_style_preset_into_patches(
     cant_split: bool,
     patches: &mut PatchSet,
 ) -> Result<EditReport, ReviewError> {
+    table_style_preset_into_patches_with_track(
+        doc_xml,
+        index,
+        table_idx,
+        preset,
+        repeat_header,
+        cant_split,
+        patches,
+        None,
+    )
+}
+
+/// Appends parameterized table border preset patches for `table_idx` into `patches`,
+/// emitting `<w:tblPrChange>`, `<w:trPrChange>`, and `<w:tcPrChange>` revisions when
+/// `tracker` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn table_style_preset_into_patches_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    table_idx: usize,
+    preset: TablePreset,
+    repeat_header: bool,
+    cant_split: bool,
+    patches: &mut PatchSet,
+    mut tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<EditReport, ReviewError> {
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
         ReviewError::Edit(format!(
             "table index {table_idx} out of range (0..{})",
@@ -1664,11 +1691,15 @@ pub fn table_style_preset_into_patches(
     })?;
 
     let mut local_patches = PatchSet::new();
+    let mut tracked_emitted = false;
+    let mut updated_count = 0usize;
+
     let mut tbl_children = if let Some(sp) = tbl_pr_span {
         parse_raw_children(sp.slice(doc_xml))?.1
     } else {
         Vec::new()
     };
+    let prior_tbl_children = tbl_children.clone();
     upsert_ranked_child(
         &mut tbl_children,
         "w:tblBorders",
@@ -1678,13 +1709,33 @@ pub fn table_style_preset_into_patches(
     if preset == TablePreset::ThreeLine || is_full_width_table(&tbl_children, doc_xml, tbl.span) {
         ensure_centered_if_unaligned(&mut tbl_children);
     }
-    let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
-    if let Some(sp) = tbl_pr_span {
-        local_patches.replace(sp, tbl_pr_xml);
-    } else {
-        local_patches.insert_at(tbl_insert_offset, tbl_pr_xml);
+    let tbl_changed = prop_children_changed(
+        PropChangeKind::TblPr,
+        prior_tbl_children
+            .iter()
+            .map(|(n, r)| (n.as_str(), r.as_str())),
+        tbl_children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+    );
+    if tracker.is_none() || tbl_changed {
+        if tbl_changed && let Some(tb) = tracker.as_deref_mut() {
+            let change_xml =
+                tb.build_prop_change_from_raw_children(PropChangeKind::TblPr, &prior_tbl_children);
+            upsert_ranked_child(
+                &mut tbl_children,
+                "w:tblPrChange",
+                change_xml,
+                tbl_pr_child_rank,
+            );
+            tracked_emitted = true;
+        }
+        let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
+        if let Some(sp) = tbl_pr_span {
+            local_patches.replace(sp, tbl_pr_xml);
+        } else {
+            local_patches.insert_at(tbl_insert_offset, tbl_pr_xml);
+        }
+        updated_count += 1;
     }
-    let mut updated_count = 1usize;
 
     if repeat_header || cant_split {
         for (r_idx, tr_open_end, tr_pr_span) in row_pr_slots {
@@ -1697,6 +1748,7 @@ pub fn table_style_preset_into_patches(
             } else {
                 Vec::new()
             };
+            let prior_tr_children = tr_children.clone();
             if cant_split {
                 upsert_ranked_child(
                     &mut tr_children,
@@ -1713,11 +1765,33 @@ pub fn table_style_preset_into_patches(
                     tr_pr_child_rank,
                 );
             }
-            let tr_pr_xml = render_pr_container("w:trPr", &tr_children);
-            if let Some(sp) = tr_pr_span {
-                local_patches.replace(sp, tr_pr_xml);
-            } else {
-                local_patches.insert_at(tr_open_end, tr_pr_xml);
+            let tr_changed = prop_children_changed(
+                PropChangeKind::TrPr,
+                prior_tr_children
+                    .iter()
+                    .map(|(n, r)| (n.as_str(), r.as_str())),
+                tr_children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+            );
+            if tracker.is_none() || tr_changed {
+                if tr_changed && let Some(tb) = tracker.as_deref_mut() {
+                    let change_xml = tb.build_prop_change_from_raw_children(
+                        PropChangeKind::TrPr,
+                        &prior_tr_children,
+                    );
+                    upsert_ranked_child(
+                        &mut tr_children,
+                        "w:trPrChange",
+                        change_xml,
+                        tr_pr_child_rank,
+                    );
+                    tracked_emitted = true;
+                }
+                let tr_pr_xml = render_pr_container("w:trPr", &tr_children);
+                if let Some(sp) = tr_pr_span {
+                    local_patches.replace(sp, tr_pr_xml);
+                } else {
+                    local_patches.insert_at(tr_open_end, tr_pr_xml);
+                }
             }
         }
     }
@@ -1734,15 +1808,45 @@ pub fn table_style_preset_into_patches(
             continue;
         };
 
-        patch_borders_container(
-            doc_xml,
-            &mut local_patches,
-            slot.tc_pr.as_ref(),
-            slot.tc_open_end,
-            "w:tcPr",
-            &borders_xml,
-        );
-        updated_count += 1;
+        if let Some(tb) = tracker.as_deref_mut() {
+            let mut tc_children = if let Some(ref pr) = slot.tc_pr {
+                parse_raw_children(pr.full_span.slice(doc_xml))?.1
+            } else {
+                Vec::new()
+            };
+            let prior_tc_children = tc_children.clone();
+            upsert_tc_pr_child(&mut tc_children, "w:tcBorders", borders_xml);
+            let tc_changed = prop_children_changed(
+                PropChangeKind::TcPr,
+                prior_tc_children
+                    .iter()
+                    .map(|(n, r)| (n.as_str(), r.as_str())),
+                tc_children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+            );
+            if tc_changed {
+                let change_xml = tb
+                    .build_prop_change_from_raw_children(PropChangeKind::TcPr, &prior_tc_children);
+                upsert_tc_pr_child(&mut tc_children, "w:tcPrChange", change_xml);
+                tracked_emitted = true;
+                let rebuilt = render_tc_pr(&tc_children);
+                if let Some(ref pr) = slot.tc_pr {
+                    local_patches.replace(pr.full_span, rebuilt);
+                } else {
+                    local_patches.insert_at(slot.tc_open_end, rebuilt);
+                }
+                updated_count += 1;
+            }
+        } else {
+            patch_borders_container(
+                doc_xml,
+                &mut local_patches,
+                slot.tc_pr.as_ref(),
+                slot.tc_open_end,
+                "w:tcPr",
+                &borders_xml,
+            );
+            updated_count += 1;
+        }
     }
 
     let action_name = match preset {
@@ -1754,7 +1858,7 @@ pub fn table_style_preset_into_patches(
         action: action_name,
         para_idx: table_idx,
         replacements: updated_count,
-        track_changes: false,
+        track_changes: tracked_emitted,
     })
 }
 
@@ -1769,9 +1873,23 @@ pub fn table_style_preset(
     repeat_header: bool,
     cant_split: bool,
 ) -> Result<(String, EditReport), ReviewError> {
+    table_style_preset_with_track(doc_xml, table_idx, preset, repeat_header, cant_split, None)
+}
+
+/// Applies a parameterized table border preset with optional Track Changes property-revision
+/// emission (`<w:tblPrChange>`, `<w:trPrChange>`, `<w:tcPrChange>`) when `track` is `Some`.
+pub fn table_style_preset_with_track(
+    doc_xml: &str,
+    table_idx: usize,
+    preset: TablePreset,
+    repeat_header: bool,
+    cant_split: bool,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, EditReport), ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
     let mut patches = PatchSet::new();
-    let rep = table_style_preset_into_patches(
+    let rep = table_style_preset_into_patches_with_track(
         doc_xml,
         &index,
         table_idx,
@@ -1779,8 +1897,13 @@ pub fn table_style_preset(
         repeat_header,
         cant_split,
         &mut patches,
+        tracker.as_mut(),
     )?;
-    let updated = patches.apply(doc_xml)?;
+    let updated = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
     Ok((updated, rep))
 }
 
@@ -2132,19 +2255,25 @@ fn patch_paragraph_h_align(
     patches: &mut PatchSet,
     para_span: ByteSpan,
     jc_val: &str,
-) -> Result<(), ReviewError> {
+    tracker: Option<&mut TrackChangeBuilder>,
+    tracked_emitted: &mut bool,
+) -> Result<bool, ReviewError> {
     let para_xml = para_span.slice(doc_xml);
     if !para_xml.contains("</w:p>")
         && let Some(prefix) = para_xml.strip_suffix("/>")
     {
+        let mut children = vec![("w:jc".to_string(), format!(r#"<w:jc w:val="{jc_val}"/>"#))];
+        if let Some(tb) = tracker {
+            let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::PPr, &[]);
+            upsert_ranked_child(&mut children, "w:pPrChange", change_xml, ppr_rank);
+            *tracked_emitted = true;
+        }
+        let ppr_xml = render_pr_container("w:pPr", &children);
         patches.replace(
             para_span,
-            format!(
-                r#"{}><w:pPr><w:jc w:val="{jc_val}"/></w:pPr></w:p>"#,
-                prefix.trim_end()
-            ),
+            format!("{}>{}</w:p>", prefix.trim_end(), ppr_xml),
         );
-        return Ok(());
+        return Ok(true);
     }
 
     let mut reader = Reader::from_str(para_xml);
@@ -2196,20 +2325,40 @@ fn patch_paragraph_h_align(
 
     if let Some(sp) = ppr_span {
         let mut children = parse_raw_children(sp.slice(doc_xml))?.1;
+        let prior_children = children.clone();
         upsert_ranked_child(
             &mut children,
             "w:jc",
             format!(r#"<w:jc w:val="{jc_val}"/>"#),
             ppr_rank,
         );
-        patches.replace(sp, render_pr_container("w:pPr", &children));
-    } else if let Some(open_end) = p_open_end {
-        patches.insert_at(
-            open_end,
-            format!(r#"<w:pPr><w:jc w:val="{jc_val}"/></w:pPr>"#),
+        let changed = prop_children_changed(
+            PropChangeKind::PPr,
+            prior_children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+            children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
         );
+        if tracker.is_none() || changed {
+            if changed && let Some(tb) = tracker {
+                let change_xml =
+                    tb.build_prop_change_from_raw_children(PropChangeKind::PPr, &prior_children);
+                upsert_ranked_child(&mut children, "w:pPrChange", change_xml, ppr_rank);
+                *tracked_emitted = true;
+            }
+            patches.replace(sp, render_pr_container("w:pPr", &children));
+            return Ok(true);
+        }
+        return Ok(false);
+    } else if let Some(open_end) = p_open_end {
+        let mut children = vec![("w:jc".to_string(), format!(r#"<w:jc w:val="{jc_val}"/>"#))];
+        if let Some(tb) = tracker {
+            let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::PPr, &[]);
+            upsert_ranked_child(&mut children, "w:pPrChange", change_xml, ppr_rank);
+            *tracked_emitted = true;
+        }
+        patches.insert_at(open_end, render_pr_container("w:pPr", &children));
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn cell_mar_rank(name: &str) -> u8 {
@@ -2259,6 +2408,20 @@ pub fn table_set_props_into_patches(
     table_idx: usize,
     spec: &TablePropsSpec,
     patches: &mut PatchSet,
+) -> Result<EditReport, ReviewError> {
+    table_set_props_into_patches_with_track(doc_xml, index, table_idx, spec, patches, None)
+}
+
+/// Appends row/cell/table property patches for `table_idx` into `patches`, emitting
+/// `<w:tblPrChange>`, `<w:trPrChange>`, `<w:tcPrChange>`, and cell `<w:pPrChange>`
+/// revisions when `tracker` is `Some`.
+pub fn table_set_props_into_patches_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    table_idx: usize,
+    spec: &TablePropsSpec,
+    patches: &mut PatchSet,
+    mut tracker: Option<&mut TrackChangeBuilder>,
 ) -> Result<EditReport, ReviewError> {
     if spec.tbl_header.is_none()
         && spec.cant_split.is_none()
@@ -2373,6 +2536,7 @@ pub fn table_set_props_into_patches(
     let patches_out = patches;
     let patches = &mut local_patches;
     let mut updates = 0usize;
+    let mut tracked_emitted = false;
 
     let table_scoped_h_align = spec
         .h_align
@@ -2389,6 +2553,7 @@ pub fn table_set_props_into_patches(
         } else {
             Vec::new()
         };
+        let prior_tbl_children = tbl_children.clone();
 
         if let Some(ha) = table_scoped_h_align {
             upsert_ranked_child(
@@ -2473,13 +2638,35 @@ pub fn table_set_props_into_patches(
             );
         }
 
-        let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
-        if let Some(sp) = tbl_pr_span {
-            patches.replace(sp, tbl_pr_xml);
-        } else {
-            patches.insert_at(tbl_open_end, tbl_pr_xml);
+        let tbl_changed = prop_children_changed(
+            PropChangeKind::TblPr,
+            prior_tbl_children
+                .iter()
+                .map(|(n, r)| (n.as_str(), r.as_str())),
+            tbl_children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        );
+        if tracker.is_none() || tbl_changed {
+            if tbl_changed && let Some(tb) = tracker.as_deref_mut() {
+                let change_xml = tb.build_prop_change_from_raw_children(
+                    PropChangeKind::TblPr,
+                    &prior_tbl_children,
+                );
+                upsert_ranked_child(
+                    &mut tbl_children,
+                    "w:tblPrChange",
+                    change_xml,
+                    tbl_pr_child_rank,
+                );
+                tracked_emitted = true;
+            }
+            let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
+            if let Some(sp) = tbl_pr_span {
+                patches.replace(sp, tbl_pr_xml);
+            } else {
+                patches.insert_at(tbl_open_end, tbl_pr_xml);
+            }
+            updates += 1;
         }
-        updates += 1;
     }
 
     // 2. Row-level <w:tblHeader/> and <w:cantSplit/> inside <w:trPr>.
@@ -2505,6 +2692,7 @@ pub fn table_set_props_into_patches(
             continue;
         }
         let mut tr_children = row_tr_children[r_idx].clone();
+        let prior_tr_children = tr_children.clone();
         if touch_split {
             match spec.cant_split {
                 Some(true) => upsert_ranked_child(
@@ -2528,6 +2716,28 @@ pub fn table_set_props_into_patches(
                 Some(false) => tr_children.retain(|(n, _)| n != "w:tblHeader"),
                 None => {}
             }
+        }
+
+        let tr_changed = prop_children_changed(
+            PropChangeKind::TrPr,
+            prior_tr_children
+                .iter()
+                .map(|(n, r)| (n.as_str(), r.as_str())),
+            tr_children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        );
+        if tracker.is_some() && !tr_changed {
+            continue;
+        }
+        if tr_changed && let Some(tb) = tracker.as_deref_mut() {
+            let change_xml =
+                tb.build_prop_change_from_raw_children(PropChangeKind::TrPr, &prior_tr_children);
+            upsert_ranked_child(
+                &mut tr_children,
+                "w:trPrChange",
+                change_xml,
+                tr_pr_child_rank,
+            );
+            tracked_emitted = true;
         }
 
         let (tr_open_end, tr_pr_span) = row_pr_slots[r_idx];
@@ -2603,6 +2813,7 @@ pub fn table_set_props_into_patches(
                             || spec.fit_text.is_some()));
 
                 if touch_tc_pr {
+                    let prior_tc_children = tc_pr_children.clone();
                     let mut tc_pr_changed = false;
                     if let Some(borders_xml) = preset_borders {
                         upsert_ranked_child(
@@ -2671,24 +2882,49 @@ pub fn table_set_props_into_patches(
                     }
 
                     if tc_pr_changed {
-                        let rebuilt = render_tc_pr(&tc_pr_children);
-                        match (tc_pr_span, rebuilt.is_empty()) {
-                            (Some(sp), true) => patches.delete(sp),
-                            (Some(sp), false) => patches.replace(sp, rebuilt),
-                            (None, true) => {}
-                            (None, false) => {
-                                let tc_open_end = cell.span.start + tc_open_tag.len();
-                                patches.insert_at(tc_open_end, rebuilt);
+                        let effective_delta = prop_children_changed(
+                            PropChangeKind::TcPr,
+                            prior_tc_children
+                                .iter()
+                                .map(|(n, r)| (n.as_str(), r.as_str())),
+                            tc_pr_children.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+                        );
+                        if tracker.is_none() || effective_delta {
+                            if effective_delta && let Some(tb) = tracker.as_deref_mut() {
+                                let change_xml = tb.build_prop_change_from_raw_children(
+                                    PropChangeKind::TcPr,
+                                    &prior_tc_children,
+                                );
+                                upsert_tc_pr_child(&mut tc_pr_children, "w:tcPrChange", change_xml);
+                                tracked_emitted = true;
                             }
+                            let rebuilt = render_tc_pr(&tc_pr_children);
+                            match (tc_pr_span, rebuilt.is_empty()) {
+                                (Some(sp), true) => patches.delete(sp),
+                                (Some(sp), false) => patches.replace(sp, rebuilt),
+                                (None, true) => {}
+                                (None, false) => {
+                                    let tc_open_end = cell.span.start + tc_open_tag.len();
+                                    patches.insert_at(tc_open_end, rebuilt);
+                                }
+                            }
+                            updates += 1;
                         }
-                        updates += 1;
                     }
                 }
 
                 if in_cell_filter && let Some(ha) = cell_scoped_h_align {
                     for &p_span in &cell.paragraph_spans {
-                        patch_paragraph_h_align(doc_xml, patches, p_span, ha.as_w_val())?;
-                        updates += 1;
+                        if patch_paragraph_h_align(
+                            doc_xml,
+                            patches,
+                            p_span,
+                            ha.as_w_val(),
+                            tracker.as_deref_mut(),
+                            &mut tracked_emitted,
+                        )? {
+                            updates += 1;
+                        }
                     }
                 }
             }
@@ -2700,7 +2936,7 @@ pub fn table_set_props_into_patches(
         action: "table_set_props".to_string(),
         para_idx: table_idx,
         replacements: updates,
-        track_changes: false,
+        track_changes: tracked_emitted,
     })
 }
 
@@ -2715,10 +2951,34 @@ pub fn table_set_props(
     table_idx: usize,
     spec: &TablePropsSpec,
 ) -> Result<(String, EditReport), ReviewError> {
+    table_set_props_with_track(doc_xml, table_idx, spec, None)
+}
+
+/// Applies row/cell/table properties with optional Track Changes property-revision
+/// emission (`<w:tblPrChange>`, `<w:trPrChange>`, `<w:tcPrChange>`, cell `<w:pPrChange>`)
+/// when `track` is `Some`.
+pub fn table_set_props_with_track(
+    doc_xml: &str,
+    table_idx: usize,
+    spec: &TablePropsSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, EditReport), ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
     let mut patches = PatchSet::new();
-    let rep = table_set_props_into_patches(doc_xml, &index, table_idx, spec, &mut patches)?;
-    let updated = patches.apply(doc_xml)?;
+    let rep = table_set_props_into_patches_with_track(
+        doc_xml,
+        &index,
+        table_idx,
+        spec,
+        &mut patches,
+        tracker.as_mut(),
+    )?;
+    let updated = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
     Ok((updated, rep))
 }
 

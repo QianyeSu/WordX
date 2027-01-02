@@ -5,13 +5,14 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     CellMarginsSpec, CellVAlign, CrossDocRenumberOptions, EditOptions, EditReport,
-    EquationSyncReport, LinkEquationXrefReport, LinkTableXrefReport, RichMode, TableExportFormat,
-    TableExportReport, TableFormulaReport, TableFromCsvOptions, TableFromCsvReport, TableHAlign,
-    TablePreset, TablePropsSpec, TableReorderReport, TableScope, TableSyncReport, XrefOptions,
-    link_equation_xrefs_with_opts, link_table_xrefs_with_opts, reorder_tables_by_label,
-    sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_convert_to_text,
-    table_delete_row_tracked, table_export, table_from_csv, table_insert_row, table_merge_cells,
-    table_set_formula, table_set_props, table_split_cell, table_style_preset,
+    EquationSyncReport, FormatTrackOptions, LinkEquationXrefReport, LinkTableXrefReport, RichMode,
+    TableExportFormat, TableExportReport, TableFormulaReport, TableFromCsvOptions,
+    TableFromCsvReport, TableHAlign, TablePreset, TablePropsSpec, TableReorderReport, TableScope,
+    TableSyncReport, XrefOptions, link_equation_xrefs_with_opts, link_table_xrefs_with_opts,
+    reorder_tables_by_label, sync_equations_auto_with_opts, sync_tables_auto_with_opts,
+    table_convert_to_text, table_delete_row_tracked, table_export, table_from_csv,
+    table_insert_row, table_merge_cells, table_set_formula, table_set_props_with_track,
+    table_split_cell, table_style_preset_with_track,
 };
 use wordx_span::DocumentIndex;
 
@@ -187,6 +188,7 @@ pub fn cmd_table_link(
     cmd_entity_xref_link::<TableXrefEntity>(input, opts, commit)
 }
 
+#[cfg(test)]
 pub fn apply_table_style_with_opts(
     pkg: &mut DocxPackage,
     table_idx: usize,
@@ -194,32 +196,58 @@ pub fn apply_table_style_with_opts(
     repeat_header: bool,
     cant_split: bool,
 ) -> Result<EditReport, String> {
+    apply_table_style_with_track(pkg, table_idx, preset, repeat_header, cant_split, None)
+}
+
+pub fn apply_table_style_with_track(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    preset: &str,
+    repeat_header: bool,
+    cant_split: bool,
+    track: Option<&FormatTrackOptions>,
+) -> Result<EditReport, String> {
     let parsed = TablePreset::parse(preset).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) = table_style_preset(&doc_xml, table_idx, parsed, repeat_header, cant_split)
-        .map_err(|e| e.to_string())?;
+    let (updated, rep) = table_style_preset_with_track(
+        &doc_xml,
+        table_idx,
+        parsed,
+        repeat_header,
+        cant_split,
+        track,
+    )
+    .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn cmd_table_style(
+pub fn cmd_table_style_with_track(
     input: &Path,
     output: Option<&Path>,
     table_idx: usize,
     preset: &str,
     repeat_header: bool,
     cant_split: bool,
+    track: Option<&FormatTrackOptions>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_style_with_opts(&mut pkg, table_idx, preset, repeat_header, cant_split)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let rep = apply_table_style_with_track(
+        &mut pkg,
+        table_idx,
+        preset,
+        repeat_header,
+        cant_split,
+        track,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, rep.track_changes, commit)?;
 
     if json_out {
         emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
@@ -856,19 +884,31 @@ pub fn build_table_props_spec(
     })
 }
 
+#[cfg(test)]
 pub fn apply_table_props(
     pkg: &mut DocxPackage,
     table_idx: usize,
     spec: &TablePropsSpec,
 ) -> Result<EditReport, String> {
+    apply_table_props_with_track(pkg, table_idx, spec, None)
+}
+
+pub fn apply_table_props_with_track(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    spec: &TablePropsSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<EditReport, String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) = table_set_props(&doc_xml, table_idx, spec).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        table_set_props_with_track(&doc_xml, table_idx, spec, track).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_table_props(
     input: &Path,
@@ -888,6 +928,53 @@ pub fn cmd_table_props(
     margin_left: Option<u32>,
     margin_right: Option<u32>,
     fit_text: Option<bool>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    cmd_table_props_with_track(
+        input,
+        output,
+        table_idx,
+        rows_raw,
+        cols_raw,
+        tbl_header,
+        cant_split,
+        shading,
+        v_align,
+        h_align,
+        preset,
+        margin,
+        margin_top,
+        margin_bottom,
+        margin_left,
+        margin_right,
+        fit_text,
+        None,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_props_with_track(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    rows_raw: Option<&str>,
+    cols_raw: Option<&str>,
+    tbl_header: Option<bool>,
+    cant_split: Option<bool>,
+    shading: Option<&str>,
+    v_align: Option<&str>,
+    h_align: Option<&str>,
+    preset: Option<&str>,
+    margin: Option<u32>,
+    margin_top: Option<u32>,
+    margin_bottom: Option<u32>,
+    margin_left: Option<u32>,
+    margin_right: Option<u32>,
+    fit_text: Option<bool>,
+    track: Option<&FormatTrackOptions>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -917,8 +1004,8 @@ pub fn cmd_table_props(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_props(&mut pkg, table_idx, &spec)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let rep = apply_table_props_with_track(&mut pkg, table_idx, &spec, track)?;
+    let save_rep = commit_package(&mut pkg, input, dest, rep.track_changes, commit)?;
 
     #[derive(Serialize)]
     struct TablePropsCliReport {

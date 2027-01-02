@@ -22,18 +22,19 @@ use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
     CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions,
     FigureAuditExtendedOptions, FigureHAlign, FigurePropsUpdate, FigureScope, FigureSelector,
-    FigureWrapMode, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
+    FigureWrapMode, FormatPreset, FormatTrackOptions, HeaderFooterSlot, IndentSpec, LineNumberMode,
     LineNumberStyleSpec, LineSpacingSpec, LintProfile, LintSeverity, MathFormatOptions,
     MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope,
     ParaSelector, RichMode, ScopeQuery, SdtSelector, SplitParaOptions, StatsFilterOptions,
     TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
     clear_direct_formatting_for_indices, edit_delete_paragraph, edit_insert_paragraph,
-    edit_split_paragraph, format_math_in_scope, format_para_with_clear_tabs, format_preset,
-    format_revision_summary_markdown, format_text, list_bookmarks, list_figures, list_hyperlinks,
-    list_notes, list_numbered_paragraphs, list_styles, list_textboxes, list_xrefs, normalize_color,
-    parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
-    parse_font_size_pt, parse_length_twips, parse_pt_value, read_textbox, sdt_get, sdt_list,
-    table_append_row, table_export, table_set_cell, toggle_checkbox,
+    edit_split_paragraph, format_math_in_scope, format_para_with_clear_tabs_tracked,
+    format_preset_with_track, format_revision_summary_markdown, format_text_with_track,
+    list_bookmarks, list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs,
+    list_styles, list_textboxes, list_xrefs, normalize_color, parse_comment_export_format,
+    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
+    parse_length_twips, parse_pt_value, read_textbox, sdt_get, sdt_list, table_append_row,
+    table_export, table_set_cell, toggle_checkbox,
 };
 use wordx_span::settings::{
     parse_compatibility_mode, parse_even_and_odd_headers, parse_mirror_margins,
@@ -102,11 +103,12 @@ use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
     apply_format_bib_style_full, apply_format_break, apply_format_clean_outline,
     apply_format_fonts_with_predecoded, apply_format_landscape, apply_format_page_border,
-    apply_format_page_break, apply_format_page_num_with_opts, apply_format_page_pkg_with_settings,
-    apply_format_style_set_with_opts, apply_format_toc_styles, apply_format_toc_with_opts,
-    apply_format_watermark, apply_header_footer_list, apply_header_footer_set_with_even_odd,
-    apply_header_footer_unlink, apply_replace_font, parse_outline_level_opt,
-    parse_replace_font_spec, parse_tri_bool, parse_twips_or_length,
+    apply_format_page_break, apply_format_page_num_with_opts,
+    apply_format_page_pkg_with_settings_and_track, apply_format_style_set_with_opts,
+    apply_format_toc_styles, apply_format_toc_with_opts, apply_format_watermark,
+    apply_header_footer_list, apply_header_footer_set_with_even_odd, apply_header_footer_unlink,
+    apply_replace_font, parse_outline_level_opt, parse_replace_font_spec, parse_tri_bool,
+    parse_twips_or_length,
 };
 use crate::output::WriteHashes;
 use crate::review_cmds::{
@@ -118,8 +120,8 @@ use crate::review_cmds::{
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_convert_to_text, apply_table_delete_row_tracked,
     apply_table_from_csv, apply_table_insert_row, apply_table_link, apply_table_merge,
-    apply_table_props, apply_table_reorder, apply_table_set_formula, apply_table_split,
-    apply_table_style_with_opts, apply_table_sync, apply_table_widths, build_table_props_spec,
+    apply_table_props_with_track, apply_table_reorder, apply_table_set_formula, apply_table_split,
+    apply_table_style_with_track, apply_table_sync, apply_table_widths, build_table_props_spec,
     parse_u32_list, parse_usize_list, resolve_csv_delimiter, resolve_table_export_format,
 };
 
@@ -5177,14 +5179,17 @@ fn dispatch_tool_with_opts(
                     let preset = opt_str(args, "preset").unwrap_or("three-line");
                     let repeat_header = opt_bool(args, "repeat_header", true);
                     let cant_split = opt_bool(args, "cant_split", true);
-                    let rep = apply_table_style_with_opts(
+                    let track_opts = track.then(|| FormatTrackOptions::new(author));
+                    let rep = apply_table_style_with_track(
                         &mut ctx.pkg,
                         table,
                         preset,
                         repeat_header,
                         cant_split,
+                        track_opts.as_ref(),
                     )?;
-                    ctx.commit_report(rep, false, write_hashes)
+                    let has_track_changes = rep.track_changes;
+                    ctx.commit_report(rep, has_track_changes, write_hashes)
                 }
                 "sync" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
@@ -5390,8 +5395,15 @@ fn dispatch_tool_with_opts(
                         opt_u32_arg("margin_right")?,
                         args.get("fit_text").and_then(|v| v.as_bool()),
                     )?;
-                    let rep = apply_table_props(&mut ctx.pkg, table, &spec)?;
-                    ctx.commit_report(rep, false, write_hashes)
+                    let track_opts = track.then(|| FormatTrackOptions::new(author));
+                    let rep = apply_table_props_with_track(
+                        &mut ctx.pkg,
+                        table,
+                        &spec,
+                        track_opts.as_ref(),
+                    )?;
+                    let has_track_changes = rep.track_changes;
+                    ctx.commit_report(rep, has_track_changes, write_hashes)
                 }
                 "set_formula" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -6016,6 +6028,9 @@ fn dispatch_tool_with_opts(
                 .map_err(|e| e.to_string())?;
             let styles_xml = ctx.pkg.read_part_string("word/styles.xml").ok();
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+            let track_opts = track.then(|| FormatTrackOptions::new(author));
 
             let (updated, rep) = match target {
                 "text" => {
@@ -6083,7 +6098,8 @@ fn dispatch_tool_with_opts(
                         clear_char_spacing: opt_bool(args, "clear_char_spacing", false),
                     };
                     let (updated, rep) =
-                        format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
+                        format_text_with_track(&doc_xml, &idx, &scope, &spec, track_opts.as_ref())
+                            .map_err(|e| e.to_string())?;
                     if opt_bool(args, "sync_numbering", false)
                         && ctx.pkg.has_part("word/numbering.xml")
                     {
@@ -6197,8 +6213,15 @@ fn dispatch_tool_with_opts(
                             .and_then(|v| v.as_bool()),
                         outline_lvl,
                     };
-                    format_para_with_clear_tabs(&doc_xml, &idx, &scope, &spec, clear_tabs)
-                        .map_err(|e| e.to_string())?
+                    format_para_with_clear_tabs_tracked(
+                        &doc_xml,
+                        &idx,
+                        &scope,
+                        &spec,
+                        clear_tabs,
+                        track_opts.as_ref(),
+                    )
+                    .map_err(|e| e.to_string())?
                 }
                 "page" => {
                     let m = opt_str(args, "margin")
@@ -6325,30 +6348,33 @@ fn dispatch_tool_with_opts(
                         col_sep: args.get("col_sep").and_then(|v| v.as_bool()),
                     };
                     let section = opt_nonneg_usize_strict(args, "section", "page")?;
-                    let rep = apply_format_page_pkg_with_settings(
+                    let rep = apply_format_page_pkg_with_settings_and_track(
                         &mut ctx.pkg,
                         section,
                         &spec,
                         mirror_margins,
                         even_odd,
+                        track_opts.as_ref(),
                     )?;
                     let settings_xml = ctx.pkg.read_part_string("word/settings.xml").ok();
                     let cur_mirror = parse_mirror_margins(settings_xml.as_deref());
                     let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
+                    let has_track_changes = track && rep.items_updated > 0 && !spec.is_sect_empty();
                     return ctx.commit_with_fields(
                         json!({
                             "report": rep,
                             "mirror_margins": cur_mirror,
                             "even_and_odd_headers": cur_even_odd
                         }),
-                        false,
+                        has_track_changes,
                         write_hashes,
                     );
                 }
                 "preset" => {
                     let preset =
                         FormatPreset::parse(req_str(args, "preset")?).map_err(|e| e.to_string())?;
-                    format_preset(&doc_xml, preset).map_err(|e| e.to_string())?
+                    format_preset_with_track(&doc_xml, preset, track_opts.as_ref())
+                        .map_err(|e| e.to_string())?
                 }
                 "page_break" => {
                     let after = req_str(args, "after")?;
@@ -6660,7 +6686,8 @@ fn dispatch_tool_with_opts(
             };
 
             ctx.pkg.set_part_string("word/document.xml", &updated);
-            ctx.commit_report(rep, false, write_hashes)
+            let has_track_changes = track && rep.items_updated > 0;
+            ctx.commit_report(rep, has_track_changes, write_hashes)
         }
         "wordx_review_accept_all" => {
             let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
@@ -9933,6 +9960,8 @@ fn build_tool_definitions() -> Vec<Value> {
                     "sz": { "type": "integer", "minimum": 1 },
                     "space": { "type": "integer", "minimum": 0 },
                     "offset_from": { "type": "string", "enum": ["page", "text"] },
+                    "track": { "type": "boolean", "description": "Emit OOXML property Track Changes (<w:rPrChange>/<w:pPrChange>/<w:sectPrChange>) for text/para/page/preset targets" },
+                    "author": { "type": "string", "description": "Author name for Track Changes when track=true" },
                     "word_sync": { "type": "boolean" },
                     "if_match": { "type": "string" },
                     "dry_run": { "type": "boolean" }

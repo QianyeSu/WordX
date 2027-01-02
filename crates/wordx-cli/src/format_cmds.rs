@@ -10,24 +10,24 @@ use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_review::{
     AlignKind, BibParaHardeningOptions, BibParaHardeningReport, CleanOutlineReport,
     CleanUnusedFontsReport, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport,
-    HardenBibliographyStyleOptions, HardenBibliographyStyleReport, HardenTocStylesOptions,
-    HardenTocStylesReport, HeaderFooterKind, HeaderFooterListReport, HeaderFooterSlot, IndentSpec,
-    LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, MathFormatOptions, MathFormatReport,
-    OrientationKind, PageBorderResult, PageBorderSpec, PageBorderStyle, PageLayoutSpec,
-    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, ScopeQuery,
-    SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec,
-    TextFormatSpec, TocInsertOptions, TocKind, UnlinkHeaderFooterResult, WatermarkResult,
-    WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
+    FormatTrackOptions, HardenBibliographyStyleOptions, HardenBibliographyStyleReport,
+    HardenTocStylesOptions, HardenTocStylesReport, HeaderFooterKind, HeaderFooterListReport,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
+    MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult, PageBorderSpec,
+    PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope,
+    ParaSelector, ScopeQuery, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec,
+    StyleDef, StyleSpec, TextFormatSpec, TocInsertOptions, TocKind, UnlinkHeaderFooterResult,
+    WatermarkResult, WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
     clean_stray_outline_levels, clean_unused_fonts_in_font_table,
     clear_direct_formatting_for_indices, create_or_update_style, default_minimal_styles_xml,
     ensure_styles_in_content_types, ensure_styles_in_rels, format_math_in_scope,
-    format_para_with_clear_tabs, format_preset, format_text,
+    format_para_with_clear_tabs_tracked, format_preset_with_track, format_text_with_track,
     harden_bibliography_paragraphs_with_opts, harden_bibliography_styles, harden_toc_styles,
     insert_or_refresh_toc_field_with_opts, insert_section_break, list_headers_footers,
     list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
     parse_toc_level_range, replace_font_in_font_table, replace_font_in_xml, resolve_style_id,
     set_header_footer, set_page_border, set_section_page_numbers, sync_line_number_character_style,
-    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
+    unlink_header_footer, update_section_layout_with_track, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 use wordx_span::settings::{
@@ -475,6 +475,7 @@ pub fn cmd_format_text_with_opts(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_format_text_with_scope(
     input: &Path,
@@ -496,6 +497,57 @@ pub fn cmd_format_text_with_scope(
     clear_char_spacing: bool,
     sync_numbering: bool,
     replace_font: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    cmd_format_text_with_scope_and_track(
+        input,
+        output,
+        all,
+        include_tables,
+        range,
+        anchor,
+        scope_query,
+        font,
+        east_asia,
+        size,
+        color,
+        bold,
+        italic,
+        caps,
+        underline,
+        highlight,
+        clear_char_spacing,
+        sync_numbering,
+        replace_font,
+        None,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_text_with_scope_and_track(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    anchor: Option<&str>,
+    scope_query: &ScopeQuery,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size: Option<&str>,
+    color: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    caps: Option<&str>,
+    underline: Option<&str>,
+    highlight: Option<&str>,
+    clear_char_spacing: bool,
+    sync_numbering: bool,
+    replace_font: Option<&str>,
+    track: Option<&FormatTrackOptions>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -616,7 +668,8 @@ pub fn cmd_format_text_with_scope(
         clear_char_spacing,
     };
 
-    let (updated, rep) = format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        format_text_with_track(&doc_xml, &idx, &scope, &spec, track).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
     let mut synced_levels = 0usize;
@@ -639,7 +692,8 @@ pub fn cmd_format_text_with_scope(
         }
     }
 
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let has_track_changes = track.is_some() && rep.items_updated > 0;
+    let save_rep = commit_package(&mut pkg, input, dest, has_track_changes, commit)?;
 
     if json_out {
         emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
@@ -798,6 +852,7 @@ pub fn cmd_format_para_with_opts(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_format_para_with_scope(
     input: &Path,
@@ -827,6 +882,73 @@ pub fn cmd_format_para_with_scope(
     suppress_line_numbers: Option<bool>,
     outline_lvl: Option<&str>,
     clear_tabs: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    cmd_format_para_with_scope_and_track(
+        input,
+        output,
+        all,
+        include_tables,
+        range,
+        anchor,
+        scope_query,
+        align,
+        line_spacing,
+        space_before,
+        space_after,
+        first_line,
+        hanging,
+        left_indent,
+        right_indent,
+        set_style,
+        keep_next,
+        keep_lines,
+        page_break_before,
+        widow_control,
+        auto_space_cjk,
+        kinsoku,
+        overflow_punct,
+        bidi,
+        suppress_line_numbers,
+        outline_lvl,
+        clear_tabs,
+        None,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_para_with_scope_and_track(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    anchor: Option<&str>,
+    scope_query: &ScopeQuery,
+    align: Option<&str>,
+    line_spacing: Option<&str>,
+    space_before: Option<&str>,
+    space_after: Option<&str>,
+    first_line: Option<&str>,
+    hanging: Option<&str>,
+    left_indent: Option<&str>,
+    right_indent: Option<&str>,
+    set_style: Option<&str>,
+    keep_next: Option<bool>,
+    keep_lines: Option<bool>,
+    page_break_before: Option<bool>,
+    widow_control: Option<bool>,
+    auto_space_cjk: Option<bool>,
+    kinsoku: Option<bool>,
+    overflow_punct: Option<bool>,
+    bidi: Option<bool>,
+    suppress_line_numbers: Option<bool>,
+    outline_lvl: Option<&str>,
+    clear_tabs: bool,
+    track: Option<&FormatTrackOptions>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -895,10 +1017,12 @@ pub fn cmd_format_para_with_scope(
         outline_lvl: outline_lvl.map(parse_outline_level_opt).transpose()?,
     };
 
-    let (updated, rep) = format_para_with_clear_tabs(&doc_xml, &idx, &scope, &spec, clear_tabs)
-        .map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        format_para_with_clear_tabs_tracked(&doc_xml, &idx, &scope, &spec, clear_tabs, track)
+            .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let has_track_changes = track.is_some() && rep.items_updated > 0;
+    let save_rep = commit_package(&mut pkg, input, dest, has_track_changes, commit)?;
 
     if json_out {
         emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
@@ -922,17 +1046,28 @@ pub fn parse_twips_or_length(raw: &str) -> Result<u32, String> {
     parse_length_twips(trimmed).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_format_page_pkg(
     pkg: &mut DocxPackage,
     section: Option<usize>,
     spec: &PageLayoutSpec,
 ) -> Result<FormatReport, String> {
+    apply_format_page_pkg_with_track(pkg, section, spec, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_page_pkg_with_track(
+    pkg: &mut DocxPackage,
+    section: Option<usize>,
+    spec: &PageLayoutSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<FormatReport, String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated_doc, rep) =
-        update_section_layout(&doc_xml, section, spec).map_err(|e| e.to_string())?;
+    let (updated_doc, rep) = update_section_layout_with_track(&doc_xml, section, spec, track)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated_doc);
 
     if let Some(ref ln_style) = spec.line_number_style
@@ -1003,14 +1138,15 @@ pub fn apply_settings_page_flags(
     Ok(changed)
 }
 
-/// Applies section-level [`PageLayoutSpec`] updates and optional document-level
-/// `word/settings.xml` toggles (`mirror_margins`, `even_odd`) to a `.docx` package.
-pub fn apply_format_page_pkg_with_settings(
+/// Applies section-level [`PageLayoutSpec`] updates (with optional `<w:sectPrChange>`
+/// tracking) and optional `word/settings.xml` toggles (`mirror_margins`, `even_odd`).
+pub fn apply_format_page_pkg_with_settings_and_track(
     pkg: &mut DocxPackage,
     section: Option<usize>,
     spec: &PageLayoutSpec,
     mirror_margins: Option<bool>,
     even_odd: Option<bool>,
+    track: Option<&FormatTrackOptions>,
 ) -> Result<FormatReport, String> {
     let has_ln_style = spec
         .line_number_style
@@ -1020,7 +1156,7 @@ pub fn apply_format_page_pkg_with_settings(
         || has_ln_style
         || (mirror_margins.is_none() && even_odd.is_none())
     {
-        apply_format_page_pkg(pkg, section, spec)?
+        apply_format_page_pkg_with_track(pkg, section, spec, track)?
     } else {
         if let Some(sec_idx) = section {
             let doc_xml = pkg
@@ -1047,6 +1183,7 @@ pub fn apply_format_page_pkg_with_settings(
     Ok(rep)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 /// Executes `wordx format page` on `input`, applying section geometry/margins/gutter
 /// and optional `word/settings.xml` toggles (`--mirror-margins`, `--even-odd`).
@@ -1074,6 +1211,65 @@ pub fn cmd_format_page(
     mirror_margins: Option<bool>,
     even_odd: Option<bool>,
     section: Option<usize>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    cmd_format_page_with_track(
+        input,
+        output,
+        paper,
+        orientation,
+        margin,
+        margin_top,
+        margin_bottom,
+        margin_left,
+        margin_right,
+        gutter,
+        line_numbers,
+        line_number_font,
+        line_number_size,
+        line_number_color,
+        doc_grid,
+        lines_per_page,
+        chars_per_line,
+        columns,
+        col_space,
+        col_sep,
+        mirror_margins,
+        even_odd,
+        section,
+        None,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_page_with_track(
+    input: &Path,
+    output: Option<&Path>,
+    paper: Option<&str>,
+    orientation: Option<&str>,
+    margin: Option<&str>,
+    margin_top: Option<&str>,
+    margin_bottom: Option<&str>,
+    margin_left: Option<&str>,
+    margin_right: Option<&str>,
+    gutter: Option<&str>,
+    line_numbers: Option<&str>,
+    line_number_font: Option<&str>,
+    line_number_size: Option<&str>,
+    line_number_color: Option<&str>,
+    doc_grid: Option<&str>,
+    lines_per_page: Option<u32>,
+    chars_per_line: Option<u32>,
+    columns: Option<u32>,
+    col_space: Option<&str>,
+    col_sep: Option<bool>,
+    mirror_margins: Option<bool>,
+    even_odd: Option<bool>,
+    section: Option<usize>,
+    track: Option<&FormatTrackOptions>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1148,12 +1344,19 @@ pub fn cmd_format_page(
     };
 
     let dry_run = commit.dry_run;
-    let rep =
-        apply_format_page_pkg_with_settings(&mut pkg, section, &spec, mirror_margins, even_odd)?;
+    let rep = apply_format_page_pkg_with_settings_and_track(
+        &mut pkg,
+        section,
+        &spec,
+        mirror_margins,
+        even_odd,
+        track,
+    )?;
     let settings_xml = pkg.read_part_string("word/settings.xml").ok();
     let cur_mirror = parse_mirror_margins(settings_xml.as_deref());
     let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let has_track_changes = track.is_some() && !spec.is_sect_empty() && rep.items_updated > 0;
+    let save_rep = commit_package(&mut pkg, input, dest, has_track_changes, commit)?;
 
     #[derive(Serialize)]
     struct PageCliReport {
@@ -1189,10 +1392,11 @@ pub fn cmd_format_page(
     Ok(())
 }
 
-pub fn cmd_format_preset(
+pub fn cmd_format_preset_with_track(
     input: &Path,
     output: Option<&Path>,
     preset_name: &str,
+    track: Option<&FormatTrackOptions>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1204,9 +1408,11 @@ pub fn cmd_format_preset(
         .map_err(|e| e.to_string())?;
 
     let dry_run = commit.dry_run;
-    let (updated, rep) = format_preset(&doc_xml, preset).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        format_preset_with_track(&doc_xml, preset, track).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let has_track_changes = track.is_some() && rep.items_updated > 0;
+    let save_rep = commit_package(&mut pkg, input, dest, has_track_changes, commit)?;
 
     if json_out {
         emit_write_json(&rep, dest, dry_run, save_rep.as_ref())?;
