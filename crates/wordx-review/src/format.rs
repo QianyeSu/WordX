@@ -2355,14 +2355,6 @@ pub(crate) fn format_page_with_tracker(
     ))
 }
 
-#[allow(dead_code)]
-pub(crate) fn patch_sect_pr_xml(
-    existing_sect: &str,
-    spec: &PageLayoutSpec,
-) -> Result<String, ReviewError> {
-    Ok(patch_sect_pr_xml_with_track(existing_sect, spec, None)?.0)
-}
-
 pub(crate) fn patch_sect_pr_xml_with_track(
     existing_sect: &str,
     spec: &PageLayoutSpec,
