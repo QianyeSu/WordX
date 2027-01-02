@@ -457,3 +457,119 @@ fn cite_unlink_json_and_export_bib_dedup_warnings_and_50_mcp_tools() {
         unlinked_doc.display().to_string()
     );
 }
+
+#[test]
+fn figure_and_table_xref_cli_preserves_text_json_and_validation_messages() {
+    let dir = TempDirGuard::create_unique("cli_xref_parity");
+    let doc = dir.join("manuscript.docx");
+    create_new_docx(&doc, &NewDocOptions::default()).unwrap();
+    {
+        let mut pkg = DocxPackage::open(&doc).unwrap();
+        let xml = pkg.read_part_string("word/document.xml").unwrap();
+        let body_insert = concat!(
+            "<w:p><w:r><w:t>Figure 2. First figure caption.</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>See Figure 2 and Table 2 for details.</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>Table 2. First table caption.</w:t></w:r></w:p>",
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        );
+        let updated = xml.replace("<w:sectPr", &format!("{body_insert}<w:sectPr"));
+        pkg.set_part_string("word/document.xml", &updated);
+        save_plain(&mut pkg, &doc);
+    }
+
+    let bin = env!("CARGO_BIN_EXE_wordx");
+
+    let fig_sync_txt = Command::new(bin)
+        .args(["figure", "sync", "--dry-run"])
+        .arg(&doc)
+        .output()
+        .unwrap();
+    assert!(fig_sync_txt.status.success());
+    let fig_sync_stdout = String::from_utf8_lossy(&fig_sync_txt.stdout);
+    assert!(
+        fig_sync_stdout.contains("[DRY-RUN] Synced Main scope ("),
+        "stdout={fig_sync_stdout}"
+    );
+    assert!(
+        fig_sync_stdout.contains("figure(s),"),
+        "stdout={fig_sync_stdout}"
+    );
+
+    let tbl_sync_txt = Command::new(bin)
+        .args(["table", "sync", "--dry-run"])
+        .arg(&doc)
+        .output()
+        .unwrap();
+    assert!(tbl_sync_txt.status.success());
+    let tbl_sync_stdout = String::from_utf8_lossy(&tbl_sync_txt.stdout);
+    assert!(
+        tbl_sync_stdout.contains("[DRY-RUN] Synced Main table scope ("),
+        "stdout={tbl_sync_stdout}"
+    );
+    assert!(
+        tbl_sync_stdout.contains("table(s),"),
+        "stdout={tbl_sync_stdout}"
+    );
+
+    let fig_sync_json = Command::new(bin)
+        .args(["figure", "sync", "--dry-run", "--json"])
+        .arg(&doc)
+        .output()
+        .unwrap();
+    assert!(fig_sync_json.status.success());
+    let fig_sync_val: Value = serde_json::from_slice(&fig_sync_json.stdout).unwrap();
+    assert_eq!(fig_sync_val["scope"], "main");
+    assert_eq!(fig_sync_val["figures_detected"], 1);
+    assert_eq!(fig_sync_val["replacements"], 2);
+
+    let tbl_sync_json = Command::new(bin)
+        .args(["table", "sync", "--dry-run", "--json"])
+        .arg(&doc)
+        .output()
+        .unwrap();
+    assert!(tbl_sync_json.status.success());
+    let tbl_sync_val: Value = serde_json::from_slice(&tbl_sync_json.stdout).unwrap();
+    assert_eq!(tbl_sync_val["scope"], "main");
+    assert_eq!(tbl_sync_val["tables_detected"], 1);
+    assert_eq!(tbl_sync_val["replacements"], 2);
+
+    let fig_link_txt = Command::new(bin)
+        .args(["figure", "link", "--dry-run"])
+        .arg(&doc)
+        .output()
+        .unwrap();
+    assert!(fig_link_txt.status.success());
+    let fig_link_stdout = String::from_utf8_lossy(&fig_link_txt.stdout);
+    assert!(
+        fig_link_stdout.contains("caption SEQ field(s) and")
+            && !fig_link_stdout.contains("table caption SEQ field(s)"),
+        "stdout={fig_link_stdout}"
+    );
+
+    let tbl_link_txt = Command::new(bin)
+        .args(["table", "link", "--dry-run"])
+        .arg(&doc)
+        .output()
+        .unwrap();
+    assert!(tbl_link_txt.status.success());
+    let tbl_link_stdout = String::from_utf8_lossy(&tbl_link_txt.stdout);
+    assert!(
+        tbl_link_stdout.contains("table caption SEQ field(s) and"),
+        "stdout={tbl_link_stdout}"
+    );
+
+    for sub in ["figure", "table"] {
+        let bad_reorder = Command::new(bin)
+            .args([sub, "reorder", "--dry-run"])
+            .arg(&doc)
+            .output()
+            .unwrap();
+        assert!(!bad_reorder.status.success());
+        let stderr = String::from_utf8_lossy(&bad_reorder.stderr);
+        assert!(
+            stderr
+                .contains("specify at least one of --order <comma-list> or --delete <comma-list>"),
+            "sub={sub} stderr={stderr}"
+        );
+    }
+}
