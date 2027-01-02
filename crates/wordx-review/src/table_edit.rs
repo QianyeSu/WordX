@@ -72,6 +72,7 @@ fn patch_cell_paragraphs_preserving_nested_tables(
     cell: &TableCellSpan,
     offset_base: usize,
     rebuilt_paras: String,
+    clear_non_leading: bool,
 ) {
     if cell.has_nested_table
         && let (Some(&first_nested), Some(&last_nested)) = (
@@ -91,7 +92,7 @@ fn patch_cell_paragraphs_preserving_nested_tables(
             } else if p.start >= last_nested.end {
                 trail_first.get_or_insert(p);
                 trail_last = Some(p);
-            } else {
+            } else if clear_non_leading {
                 patches.delete(ByteSpan {
                     start: p.start - offset_base,
                     end: p.end - offset_base,
@@ -107,18 +108,20 @@ fn patch_cell_paragraphs_preserving_nested_tables(
                 },
                 rebuilt_paras,
             );
-            if let (Some(tfp), Some(tlp)) = (trail_first, trail_last) {
-                // Keep a trailing <w:p/> after the final nested <w:tbl> per ECMA-376 while
-                // clearing stale trailing paragraph text.
-                patches.replace(
-                    ByteSpan {
-                        start: tfp.start - offset_base,
-                        end: tlp.end - offset_base,
-                    },
-                    "<w:p/>".to_string(),
-                );
-            } else {
-                patches.insert_at(last_nested.end - offset_base, "<w:p/>".to_string());
+            if clear_non_leading {
+                if let (Some(tfp), Some(tlp)) = (trail_first, trail_last) {
+                    // Keep a trailing <w:p/> after the final nested <w:tbl> per ECMA-376 while
+                    // clearing stale trailing paragraph text already absorbed into `rebuilt_paras`.
+                    patches.replace(
+                        ByteSpan {
+                            start: tfp.start - offset_base,
+                            end: tlp.end - offset_base,
+                        },
+                        "<w:p/>".to_string(),
+                    );
+                } else {
+                    patches.insert_at(last_nested.end - offset_base, "<w:p/>".to_string());
+                }
             }
         } else if let (Some(fp), Some(lp)) = (trail_first, trail_last) {
             patches.replace(
@@ -206,6 +209,7 @@ fn build_cloned_row_xml_with_next_rev_id(
                     cell,
                     row_base,
                     rebuilt_paras,
+                    false,
                 );
             }
         } else {
@@ -215,6 +219,7 @@ fn build_cloned_row_xml_with_next_rev_id(
                 cell,
                 row_base,
                 rebuilt_paras,
+                false,
             );
         }
     }
@@ -399,7 +404,7 @@ pub fn table_set_cell_into_patches(
         *next_rev_id = tb.next_id();
     }
 
-    patch_cell_paragraphs_preserving_nested_tables(patches, doc_xml, cell, 0, rebuilt_paras);
+    patch_cell_paragraphs_preserving_nested_tables(patches, doc_xml, cell, 0, rebuilt_paras, false);
 
     Ok((
         EditReport {
@@ -3115,6 +3120,7 @@ pub fn table_set_formula(
         target_cell,
         0,
         rebuilt_para,
+        false,
     );
     let updated = patches.apply(doc_xml)?;
 
@@ -3916,6 +3922,7 @@ pub fn table_merge_cells(
                             lead,
                             body_start,
                             rebuilt_outer,
+                            true,
                         );
                         body_patches.apply(body)?
                     } else {
@@ -5327,13 +5334,12 @@ mod tests {
             preserve_heading_props: false,
         };
 
-        // 1. table_set_cell on outer cell (0,0) preserves nested <w:tbl> verbatim and clears stale trailing outer text.
+        // 1. table_set_cell on outer cell (0,0) preserves nested <w:tbl> and trailing outer <w:p> verbatim.
         let idx0 = DocumentIndex::parse(&doc).unwrap();
         let (d1, _) = table_set_cell(&doc, &idx0, 0, 0, 0, "UpdatedOuter", &plain_opts).unwrap();
         assert!(d1.contains(inner_tbl));
         assert!(d1.contains("UpdatedOuter"));
-        assert!(!d1.contains("OuterAfter"));
-        assert!(d1.contains(&format!("{inner_tbl}<w:p/>")));
+        assert!(d1.contains("OuterAfter"));
         let idx1 = DocumentIndex::parse(&d1).unwrap();
         assert_eq!(idx1.tables.len(), 2);
         let inner1 = parse_table_structure(&d1, idx1.tables[1].span).unwrap();
@@ -6368,7 +6374,7 @@ mod tests {
     }
 
     #[test]
-    fn table_set_cell_and_formula_clear_trailing_and_inter_table_paragraphs_around_nested_tables() {
+    fn table_set_cell_and_formula_preserve_nested_and_trailing_while_merge_clears_duplication() {
         let inner_one =
             r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
         let inner_two =
@@ -6394,22 +6400,28 @@ mod tests {
         wordx_span::verify_well_formed_part_xml(&set_out).unwrap();
         assert!(set_out.contains("BrandNew"));
         assert!(!set_out.contains("LeadOld"));
-        assert!(!set_out.contains("InterOld"));
-        assert!(!set_out.contains("TrailOld"));
+        assert!(set_out.contains("TrailOld"));
         assert!(set_out.contains(inner_one));
         assert!(set_out.contains(inner_two));
-        assert!(set_out.contains(&format!("{inner_two}<w:p/></w:tc>")));
 
         let (formula_out, rep) = table_set_formula(&doc, 0, 1, 0, "=SUM(ABOVE)").unwrap();
         verify_well_formed_xml(&formula_out).unwrap();
         wordx_span::verify_well_formed_part_xml(&formula_out).unwrap();
         assert_eq!(rep.cached_value, "10");
         assert!(!formula_out.contains("LeadOld"));
-        assert!(!formula_out.contains("InterOld"));
-        assert!(!formula_out.contains("TrailOld"));
+        assert!(formula_out.contains("TrailOld"));
         assert!(formula_out.contains(inner_one));
         assert!(formula_out.contains(inner_two));
-        assert!(formula_out.contains(&format!("{inner_two}<w:p/></w:tc>")));
+
+        let merged_out = table_merge_cells(&doc, 0, 1, 0, 1, 1).unwrap();
+        verify_well_formed_xml(&merged_out).unwrap();
+        wordx_span::verify_well_formed_part_xml(&merged_out).unwrap();
+        assert_eq!(merged_out.matches("InterOld").count(), 1);
+        assert_eq!(merged_out.matches("TrailOld").count(), 1);
+        assert!(merged_out.contains("30"));
+        assert!(merged_out.contains(inner_one));
+        assert!(merged_out.contains(inner_two));
+        assert!(merged_out.contains(&format!("{inner_two}<w:p/></w:tc>")));
     }
 
     #[test]
