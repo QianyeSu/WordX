@@ -23504,6 +23504,11 @@ mod tests {
             total_props >= 800,
             "expected all tool properties to be preserved, got {total_props}"
         );
+        let serialized = serde_json::to_string(defs).expect("serialize tool definitions");
+        assert!(
+            serialized.is_ascii(),
+            "MCP tool definitions must remain ASCII-only for Windows default-locale stdout compatibility"
+        );
     }
 
     #[test]

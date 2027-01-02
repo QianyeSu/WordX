@@ -41,7 +41,7 @@ impl JsonSchema for StringOrArray {
     }
 }
 
-/// Numeric value or formatted string (e.g. `12`, `"12pt"`, `"小四"`).
+/// Numeric value or formatted string (e.g. `12`, `"12pt"`, `"10.5pt"`).
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum NumberOrString {
@@ -1998,7 +1998,7 @@ struct WordxFormatApplyParams {
     /// Font rename specification `"FROM=TO"` for `action="replace_font"` or `action="text"`.
     #[serde(default)]
     replace_font: Option<String>,
-    /// Font size in points or Chinese size keyword (e.g. `12`, `"10.5pt"`, `"小四"`).
+    /// Font size in points or Chinese size keyword (e.g. `12`, `"10.5pt"`, `"12pt"`).
     #[serde(default)]
     size: Option<NumberOrString>,
     /// Hex RGB text or border color (e.g. `"000000"`, `"#1F4E79"`).
@@ -2178,13 +2178,13 @@ struct WordxFormatApplyParams {
     /// East Asian font family for `action="toc_styles"` or `action="bib_style"`/`action="harden_bib_style"`.
     #[serde(default)]
     cjk_font: Option<String>,
-    /// For `action="math"`: convert ASCII `-` inside `<m:t>` to Unicode minus `−` (U+2212); defaults to false.
+    /// For `action="math"`: convert ASCII `-` inside `<m:t>` to Unicode minus (U+2212); defaults to false.
     #[serde(default)]
     fix_minus: Option<bool>,
     /// For `action="math"`: normalize `<m:sty>` and split merged operator/Roman-identifier math runs; defaults to true.
     #[serde(default)]
     normalize_sty: Option<bool>,
-    /// For `action="math"`: strictly convert ASCII `-` inside `<m:t>` to Unicode minus `−` without mutating `<m:sty>` or font tags; defaults to false.
+    /// For `action="math"`: strictly convert ASCII `-` inside `<m:t>` to Unicode minus (U+2212) without mutating `<m:sty>` or font tags; defaults to false.
     #[serde(default)]
     only_minus: Option<bool>,
     /// For `action="math"`: additional tokens to force upright (`<m:sty m:val="p"/>`), comma-separated string or array (e.g. `"O,A,c"`).

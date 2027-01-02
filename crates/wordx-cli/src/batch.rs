@@ -295,7 +295,7 @@ pub enum BatchOp {
         /// East Asian font family name (e.g. `SimSun`).
         #[serde(default)]
         east_asia: Option<String>,
-        /// Font size in points or Chinese size keyword (e.g. `12pt`, `10.5`, `小四`, `五号`).
+        /// Font size in points or Chinese size keyword (e.g. `12pt`, `10.5`, `12`).
         #[serde(default)]
         size: Option<String>,
         /// Hex RGB text color (e.g. `000000` or `#1F4E79`).
@@ -832,7 +832,7 @@ pub enum BatchOp {
         /// East Asian font family name.
         #[serde(default)]
         east_asia: Option<String>,
-        /// Font size in points or Chinese size keyword (e.g. `12pt`, `小四`).
+        /// Font size in points or Chinese size keyword (e.g. `12pt`, `10.5`).
         #[serde(default)]
         size: Option<String>,
         /// Set or clear bold style formatting.
