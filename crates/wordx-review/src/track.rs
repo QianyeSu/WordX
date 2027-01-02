@@ -83,8 +83,118 @@ pub fn finalize_split_ins_patch(
     ByteSpan { start, end }
 }
 
-/// Builds Track Changes `<w:ins>` and `<w:del>` wrappers with explicit author,
-/// ISO-8601 timestamp, and monotonically increasing `w:id`.
+/// Configuration for opt-in OOXML property-change tracking (`*PrChange`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatTrackOptions {
+    pub author: String,
+    pub date_iso: Option<String>,
+}
+
+impl FormatTrackOptions {
+    pub fn new(author: impl Into<String>) -> Self {
+        Self {
+            author: author.into(),
+            date_iso: None,
+        }
+    }
+
+    pub fn resolved_date(&self) -> String {
+        self.date_iso
+            .clone()
+            .unwrap_or_else(crate::time_util::utc_now_iso8601)
+    }
+
+    pub fn builder_for_doc(&self, doc_xml: &str) -> TrackChangeBuilder {
+        let max_id = max_rev_id_in_doc(doc_xml);
+        TrackChangeBuilder::new(&self.author, self.resolved_date(), max_id)
+    }
+
+    pub fn builder_from_next_id(&self, next_id: u64) -> TrackChangeBuilder {
+        TrackChangeBuilder::from_next_id(&self.author, self.resolved_date(), next_id)
+    }
+}
+
+/// Supported OOXML property containers for `*PrChange` revision tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropChangeKind {
+    RPr,
+    PPr,
+    SectPr,
+    TblPr,
+    TrPr,
+    TcPr,
+}
+
+impl PropChangeKind {
+    pub const fn pr_tag(self) -> &'static str {
+        match self {
+            Self::RPr => "w:rPr",
+            Self::PPr => "w:pPr",
+            Self::SectPr => "w:sectPr",
+            Self::TblPr => "w:tblPr",
+            Self::TrPr => "w:trPr",
+            Self::TcPr => "w:tcPr",
+        }
+    }
+
+    pub const fn change_tag(self) -> &'static str {
+        match self {
+            Self::RPr => "w:rPrChange",
+            Self::PPr => "w:pPrChange",
+            Self::SectPr => "w:sectPrChange",
+            Self::TblPr => "w:tblPrChange",
+            Self::TrPr => "w:trPrChange",
+            Self::TcPr => "w:tcPrChange",
+        }
+    }
+
+    /// Returns `true` when `child_tag` must be excluded from the prior-state
+    /// snapshot inside `<w:*PrChange>` (any nested `*PrChange` or container-specific
+    /// tail elements disallowed in ECMA-376 prior-property snapshots).
+    pub fn is_excluded_from_snapshot(self, child_tag: &str) -> bool {
+        if child_tag == self.change_tag() {
+            return true;
+        }
+        match self {
+            Self::RPr => matches!(child_tag, "w:ins" | "w:del"),
+            Self::PPr => matches!(child_tag, "w:rPr" | "w:sectPr"),
+            Self::TrPr => matches!(child_tag, "w:ins" | "w:del"),
+            Self::TcPr => matches!(child_tag, "w:cellIns" | "w:cellDel" | "w:cellMerge"),
+            Self::SectPr | Self::TblPr => false,
+        }
+    }
+}
+
+/// Scans `doc_xml` for the highest existing revision `w:id` across `<w:ins>`, `<w:del>`,
+/// move markers, and `*PrChange` elements.
+pub(crate) fn max_rev_id_in_doc(doc_xml: &str) -> u64 {
+    let stats_max = DocumentStats::scan_streaming(doc_xml.as_bytes())
+        .map(|s| s.revision_max_id)
+        .unwrap_or(0);
+    stats_max.max(max_rev_id_in_fragment(doc_xml))
+}
+
+/// Returns `true` when the live property children (excluding `*PrChange`) differ
+/// between `before` and `after`.
+pub(crate) fn prop_children_changed<'a, I, J>(kind: PropChangeKind, before: I, after: J) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+    J: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let change_tag = kind.change_tag();
+    let mut b = before.into_iter().filter(|(n, _)| *n != change_tag);
+    let mut a = after.into_iter().filter(|(n, _)| *n != change_tag);
+    loop {
+        match (b.next(), a.next()) {
+            (None, None) => return false,
+            (Some((_, rb)), Some((_, ra))) if rb == ra => continue,
+            _ => return true,
+        }
+    }
+}
+
+/// Builds Track Changes `<w:ins>`, `<w:del>`, and `<w:*PrChange>` elements with
+/// explicit author, ISO-8601 timestamp, and monotonically increasing `w:id`.
 #[derive(Debug, Clone)]
 pub struct TrackChangeBuilder {
     pub author: String,
@@ -148,6 +258,52 @@ impl TrackChangeBuilder {
         Ok(format!(
             r#"<w:del w:id="{id}" w:author="{author}" w:date="{date}">{runs_xml}</w:del>"#
         ))
+    }
+
+    /// Snapshots a prior property container (`prior_container_xml`) and wraps it in
+    /// the matching `<w:*PrChange w:id="..." w:author="..." w:date="...">` element.
+    ///
+    /// Any existing nested `*PrChange` child (and container-specific disallowed tail
+    /// elements) is stripped from the prior snapshot so illegal nested property
+    /// revisions are never emitted.
+    pub fn build_prop_change(
+        &mut self,
+        kind: PropChangeKind,
+        prior_container_xml: Option<&str>,
+    ) -> Result<String, crate::ReviewError> {
+        let prior_children = match prior_container_xml {
+            Some(xml) if !xml.trim().is_empty() => crate::ooxml_props::parse_raw_children(xml)?.1,
+            _ => Vec::new(),
+        };
+        Ok(self.build_prop_change_from_raw_children(kind, &prior_children))
+    }
+
+    /// Builds `<w:*PrChange ...>` directly from pre-parsed `(tag_name, raw_xml)`
+    /// direct children of the prior property container.
+    pub fn build_prop_change_from_raw_children(
+        &mut self,
+        kind: PropChangeKind,
+        prior_children: &[(String, String)],
+    ) -> String {
+        let pr_tag = kind.pr_tag();
+        let change_tag = kind.change_tag();
+        let mut inner = String::new();
+        for (name, raw) in prior_children {
+            if !kind.is_excluded_from_snapshot(name) {
+                inner.push_str(raw);
+            }
+        }
+        let snapshot = if inner.is_empty() {
+            format!("<{pr_tag}/>")
+        } else {
+            format!("<{pr_tag}>{inner}</{pr_tag}>")
+        };
+        let id = self.alloc_id();
+        let author = escape_xml_attr(&self.author);
+        let date = escape_xml_attr(&self.date_iso);
+        format!(
+            r#"<{change_tag} w:id="{id}" w:author="{author}" w:date="{date}">{snapshot}</{change_tag}>"#
+        )
     }
 }
 

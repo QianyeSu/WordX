@@ -22,18 +22,19 @@ use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
     CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions,
     FigureAuditExtendedOptions, FigureHAlign, FigurePropsUpdate, FigureScope, FigureSelector,
-    FigureWrapMode, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
+    FigureWrapMode, FormatPreset, FormatTrackOptions, HeaderFooterSlot, IndentSpec, LineNumberMode,
     LineNumberStyleSpec, LineSpacingSpec, LintProfile, LintSeverity, MathFormatOptions,
     MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope,
     ParaSelector, RichMode, ScopeQuery, SdtSelector, SplitParaOptions, StatsFilterOptions,
     TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
     clear_direct_formatting_for_indices, edit_delete_paragraph, edit_insert_paragraph,
-    edit_split_paragraph, format_math_in_scope, format_para_with_clear_tabs, format_preset,
-    format_revision_summary_markdown, format_text, list_bookmarks, list_figures, list_hyperlinks,
-    list_notes, list_numbered_paragraphs, list_styles, list_textboxes, list_xrefs, normalize_color,
-    parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
-    parse_font_size_pt, parse_pt_value, read_textbox, sdt_get, sdt_list, table_append_row,
-    table_export, table_set_cell, toggle_checkbox,
+    edit_split_paragraph, format_math_in_scope, format_para_with_clear_tabs_tracked,
+    format_preset_with_track, format_revision_summary_markdown, format_text_with_track,
+    list_bookmarks, list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs,
+    list_styles, list_textboxes, list_xrefs, normalize_color, parse_comment_export_format,
+    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
+    parse_pt_value, read_textbox, sdt_get, sdt_list, table_append_row, table_export,
+    table_set_cell, toggle_checkbox,
 };
 use wordx_span::settings::{
     parse_compatibility_mode, parse_even_and_odd_headers, parse_mirror_margins,
@@ -63,7 +64,7 @@ use crate::commands::build_lint_issues;
 use crate::commands::{
     CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
     StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
-    apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
+    apply_new_from_dotx_and_md, apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
     apply_template_inspect_with_predecoded, apply_textbox_replace, build_inspect_report_fast,
     build_inspect_report_from_cached, build_lint_issues_with_predecoded,
     build_outline_report_with_predecoded, build_read_page_with_scope,
@@ -102,13 +103,13 @@ use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
     apply_format_bib_style_full, apply_format_break, apply_format_clean_outline,
     apply_format_fonts_with_predecoded, apply_format_landscape, apply_format_page_border,
-    apply_format_page_break, apply_format_page_num_with_opts, apply_format_page_pkg_with_settings,
-    apply_format_style_set_with_opts, apply_format_toc_styles, apply_format_toc_with_opts,
-    apply_format_watermark, apply_header_footer_list, apply_header_footer_set_with_even_odd,
-    apply_header_footer_unlink, apply_replace_font, parse_outline_level_opt,
-    parse_replace_font_spec, parse_tri_bool, parse_twips_or_length,
+    apply_format_page_break, apply_format_page_num_with_opts,
+    apply_format_page_pkg_with_settings_and_track, apply_format_style_set_with_opts,
+    apply_format_toc_styles, apply_format_toc_with_opts, apply_format_watermark,
+    apply_header_footer_list, apply_header_footer_set_with_even_odd, apply_header_footer_unlink,
+    apply_replace_font, parse_outline_level_opt, parse_replace_font_spec, parse_tri_bool,
+    parse_twips_or_length,
 };
-use crate::mcp_schema::build_tool_definitions;
 use crate::output::WriteHashes;
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
@@ -119,8 +120,8 @@ use crate::review_cmds::{
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_convert_to_text, apply_table_delete_row_tracked,
     apply_table_from_csv, apply_table_insert_row, apply_table_link, apply_table_merge,
-    apply_table_props, apply_table_reorder, apply_table_set_formula, apply_table_split,
-    apply_table_style_with_opts, apply_table_sync, apply_table_widths, build_table_props_spec,
+    apply_table_props_with_track, apply_table_reorder, apply_table_set_formula, apply_table_split,
+    apply_table_style_with_track, apply_table_sync, apply_table_widths, build_table_props_spec,
     parse_u32_list, parse_usize_list, resolve_csv_delimiter, resolve_table_export_format,
 };
 
@@ -1654,22 +1655,151 @@ impl McpDocCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolMutability {
+    AlwaysReadOnly,
+    ConditionalReadOnly,
+    AlwaysMutating,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToolMetadata {
+    name: &'static str,
+    mutability: ToolMutability,
+    read_only_hint: bool,
+    destructive_hint: bool,
+    idempotent_hint: bool,
+    open_world_hint: bool,
+}
+
+impl ToolMetadata {
+    const fn always_read_only(name: &'static str, open_world_hint: bool) -> Self {
+        Self {
+            name,
+            mutability: ToolMutability::AlwaysReadOnly,
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint,
+        }
+    }
+
+    const fn conditional_read_only(
+        name: &'static str,
+        destructive_hint: bool,
+        idempotent_hint: bool,
+        open_world_hint: bool,
+    ) -> Self {
+        Self {
+            name,
+            mutability: ToolMutability::ConditionalReadOnly,
+            read_only_hint: false,
+            destructive_hint,
+            idempotent_hint,
+            open_world_hint,
+        }
+    }
+
+    const fn always_mutating(
+        name: &'static str,
+        destructive_hint: bool,
+        idempotent_hint: bool,
+        open_world_hint: bool,
+    ) -> Self {
+        Self {
+            name,
+            mutability: ToolMutability::AlwaysMutating,
+            read_only_hint: false,
+            destructive_hint,
+            idempotent_hint,
+            open_world_hint,
+        }
+    }
+
+    fn annotations_json(&self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only_hint,
+            "destructiveHint": self.destructive_hint,
+            "idempotentHint": self.idempotent_hint,
+            "openWorldHint": self.open_world_hint,
+        })
+    }
+}
+
+const TOOL_METADATA: &[ToolMetadata] = &[
+    // Always read-only tools (14)
+    ToolMetadata::always_read_only("wordx_inspect", false),
+    ToolMetadata::always_read_only("wordx_outline", false),
+    ToolMetadata::always_read_only("wordx_read", false),
+    ToolMetadata::always_read_only("wordx_search", false),
+    ToolMetadata::always_read_only("wordx_validate", false),
+    ToolMetadata::always_read_only("wordx_lint", false),
+    ToolMetadata::always_read_only("wordx_comments_list", false),
+    ToolMetadata::always_read_only("wordx_table_read", false),
+    ToolMetadata::always_read_only("wordx_cite_audit", false),
+    ToolMetadata::always_read_only("wordx_cite_db_info", false),
+    ToolMetadata::always_read_only("wordx_cite_search", true),
+    ToolMetadata::always_read_only("wordx_figure_list", false),
+    ToolMetadata::always_read_only("wordx_format_inspect", false),
+    ToolMetadata::always_read_only("wordx_review_list", false),
+    // Conditional read-only tools (19)
+    ToolMetadata::conditional_read_only("wordx_math_render", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_cite_list", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_stats", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_footnote", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_header_footer", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_bookmark", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_xref_sync", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_list", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_sdt", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_link", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_cite_edit", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_cite_sync_preview", true, false, true),
+    ToolMetadata::conditional_read_only("wordx_format_apply", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_sanitize", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_export", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_edit_replace_text", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_meta", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_chart", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_eq_xref", true, false, true),
+    // Always mutating tools (17)
+    ToolMetadata::always_mutating("wordx_new", true, false, false),
+    ToolMetadata::always_mutating("wordx_edit_insert_paragraph", false, false, false),
+    ToolMetadata::always_mutating("wordx_edit_delete_paragraph", true, false, false),
+    ToolMetadata::always_mutating("wordx_table_edit", true, false, false),
+    ToolMetadata::always_mutating("wordx_cite_inject", false, false, true),
+    ToolMetadata::always_mutating("wordx_cite_unlink", true, true, false),
+    ToolMetadata::always_mutating("wordx_figure_edit", true, false, false),
+    ToolMetadata::always_mutating("wordx_comments_add", false, false, false),
+    ToolMetadata::always_mutating("wordx_review_accept_all", true, true, false),
+    ToolMetadata::always_mutating("wordx_batch", true, false, false),
+    ToolMetadata::always_mutating("wordx_review_accept", true, true, false),
+    ToolMetadata::always_mutating("wordx_review_reject", true, true, false),
+    ToolMetadata::always_mutating("wordx_diff", false, true, false),
+    ToolMetadata::always_mutating("wordx_merge", true, false, false),
+    ToolMetadata::always_mutating("wordx_comments_resolve", false, true, false),
+    ToolMetadata::always_mutating("wordx_comments_delete", true, false, false),
+    ToolMetadata::always_mutating("wordx_cite_bib_init", false, false, false),
+];
+
+fn tool_metadata(name: &str) -> Option<&'static ToolMetadata> {
+    TOOL_METADATA.iter().find(|meta| meta.name == name)
+}
+
+fn tool_visible_in_read_only(name: &str) -> bool {
+    !matches!(
+        tool_metadata(name).map(|meta| meta.mutability),
+        Some(ToolMutability::AlwaysMutating) | None
+    )
+}
+
 fn tool_is_mutating(name: &str, args: &Value) -> bool {
+    match tool_metadata(name).map(|meta| meta.mutability) {
+        Some(ToolMutability::AlwaysReadOnly) => return false,
+        Some(ToolMutability::AlwaysMutating) | None => return true,
+        Some(ToolMutability::ConditionalReadOnly) => {}
+    }
     match name {
-        "wordx_inspect"
-        | "wordx_outline"
-        | "wordx_read"
-        | "wordx_search"
-        | "wordx_validate"
-        | "wordx_lint"
-        | "wordx_comments_list"
-        | "wordx_table_read"
-        | "wordx_cite_audit"
-        | "wordx_cite_db_info"
-        | "wordx_cite_search"
-        | "wordx_figure_list"
-        | "wordx_format_inspect"
-        | "wordx_review_list" => false,
         "wordx_math_render" => match opt_str(args, "action") {
             Some("list") => false,
             Some("replace" | "delete" | "insert_numbered") => true,
@@ -2382,14 +2512,18 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                 })
             }
             "tools/list" => {
+                let read_only = sandbox.is_read_only();
                 let tools: Vec<&Value> = tool_definitions()
                     .iter()
                     .filter(|t| {
-                        let Some(allowed) = &allowed_toolsets else {
-                            return true;
-                        };
                         let tname = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        allowed.contains(tool_group(tname))
+                        if read_only && !tool_visible_in_read_only(tname) {
+                            return false;
+                        }
+                        match &allowed_toolsets {
+                            Some(allowed) => allowed.contains(tool_group(tname)),
+                            None => true,
+                        }
                     })
                     .collect();
                 json!({
@@ -3484,9 +3618,6 @@ fn dispatch_tool_with_opts(
             let from_dotx = opt_str(args, "from_dotx");
             let from_md = opt_str(args, "from_md");
             let inline_md = opt_str(args, "md");
-            if from_dotx.is_some() && (from_md.is_some() || inline_md.is_some()) {
-                return Err("cannot specify both 'from_dotx' and 'from_md'/'md'".to_string());
-            }
             if from_md.is_some() && inline_md.is_some() {
                 return Err("specify only one of 'from_md' or 'md'".to_string());
             }
@@ -3543,14 +3674,31 @@ fn dispatch_tool_with_opts(
             let creator = opt_str(args, "author").or(default_author);
             let rep = if let Some(dotx_raw) = from_dotx {
                 let dotx_path = sandbox.check_read_path(Path::new(dotx_raw))?;
-                apply_new_from_dotx(
-                    &dest,
-                    &dotx_path,
-                    opt_bool(args, "clear_body", false),
-                    opt_str(args, "title"),
-                    creator,
-                    force,
-                )?
+                if from_md.is_some() || inline_md.is_some() {
+                    let md_path = match from_md {
+                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                        None => None,
+                    };
+                    apply_new_from_dotx_and_md(
+                        &dest,
+                        &dotx_path,
+                        md_path.as_deref(),
+                        inline_md,
+                        opt_bool(args, "clear_body", false),
+                        opt_str(args, "title"),
+                        creator,
+                        force,
+                    )?
+                } else {
+                    apply_new_from_dotx(
+                        &dest,
+                        &dotx_path,
+                        opt_bool(args, "clear_body", false),
+                        opt_str(args, "title"),
+                        creator,
+                        force,
+                    )?
+                }
             } else if from_md.is_some() || inline_md.is_some() {
                 let md_path = match from_md {
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
@@ -5027,14 +5175,17 @@ fn dispatch_tool_with_opts(
                     let preset = opt_str(args, "preset").unwrap_or("three-line");
                     let repeat_header = opt_bool(args, "repeat_header", true);
                     let cant_split = opt_bool(args, "cant_split", true);
-                    let rep = apply_table_style_with_opts(
+                    let track_opts = track.then(|| FormatTrackOptions::new(author));
+                    let rep = apply_table_style_with_track(
                         &mut ctx.pkg,
                         table,
                         preset,
                         repeat_header,
                         cant_split,
+                        track_opts.as_ref(),
                     )?;
-                    ctx.commit_report(rep, false, write_hashes)
+                    let has_track_changes = rep.track_changes;
+                    ctx.commit_report(rep, has_track_changes, write_hashes)
                 }
                 "sync" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
@@ -5244,8 +5395,15 @@ fn dispatch_tool_with_opts(
                         opt_margin_arg("margin_right")?,
                         args.get("fit_text").and_then(|v| v.as_bool()),
                     )?;
-                    let rep = apply_table_props(&mut ctx.pkg, table, &spec)?;
-                    ctx.commit_report(rep, false, write_hashes)
+                    let track_opts = track.then(|| FormatTrackOptions::new(author));
+                    let rep = apply_table_props_with_track(
+                        &mut ctx.pkg,
+                        table,
+                        &spec,
+                        track_opts.as_ref(),
+                    )?;
+                    let has_track_changes = rep.track_changes;
+                    ctx.commit_report(rep, has_track_changes, write_hashes)
                 }
                 "set_formula" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
@@ -5870,6 +6028,9 @@ fn dispatch_tool_with_opts(
                 .map_err(|e| e.to_string())?;
             let styles_xml = ctx.pkg.read_part_string("word/styles.xml").ok();
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+            let track_opts = track.then(|| FormatTrackOptions::new(author));
 
             let (updated, rep) = match target {
                 "text" => {
@@ -5937,7 +6098,8 @@ fn dispatch_tool_with_opts(
                         clear_char_spacing: opt_bool(args, "clear_char_spacing", false),
                     };
                     let (updated, rep) =
-                        format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
+                        format_text_with_track(&doc_xml, &idx, &scope, &spec, track_opts.as_ref())
+                            .map_err(|e| e.to_string())?;
                     if opt_bool(args, "sync_numbering", false)
                         && ctx.pkg.has_part("word/numbering.xml")
                     {
@@ -6051,8 +6213,15 @@ fn dispatch_tool_with_opts(
                             .and_then(|v| v.as_bool()),
                         outline_lvl,
                     };
-                    format_para_with_clear_tabs(&doc_xml, &idx, &scope, &spec, clear_tabs)
-                        .map_err(|e| e.to_string())?
+                    format_para_with_clear_tabs_tracked(
+                        &doc_xml,
+                        &idx,
+                        &scope,
+                        &spec,
+                        clear_tabs,
+                        track_opts.as_ref(),
+                    )
+                    .map_err(|e| e.to_string())?
                 }
                 "page" => {
                     let opt_page_margin = |field: &str| -> Result<Option<u32>, String> {
@@ -6177,30 +6346,33 @@ fn dispatch_tool_with_opts(
                         col_sep: args.get("col_sep").and_then(|v| v.as_bool()),
                     };
                     let section = opt_nonneg_usize_strict(args, "section", "page")?;
-                    let rep = apply_format_page_pkg_with_settings(
+                    let rep = apply_format_page_pkg_with_settings_and_track(
                         &mut ctx.pkg,
                         section,
                         &spec,
                         mirror_margins,
                         even_odd,
+                        track_opts.as_ref(),
                     )?;
                     let settings_xml = ctx.pkg.read_part_string("word/settings.xml").ok();
                     let cur_mirror = parse_mirror_margins(settings_xml.as_deref());
                     let cur_even_odd = parse_even_and_odd_headers(settings_xml.as_deref());
+                    let has_track_changes = track && rep.items_updated > 0 && !spec.is_sect_empty();
                     return ctx.commit_with_fields(
                         json!({
                             "report": rep,
                             "mirror_margins": cur_mirror,
                             "even_and_odd_headers": cur_even_odd
                         }),
-                        false,
+                        has_track_changes,
                         write_hashes,
                     );
                 }
                 "preset" => {
                     let preset =
                         FormatPreset::parse(req_str(args, "preset")?).map_err(|e| e.to_string())?;
-                    format_preset(&doc_xml, preset).map_err(|e| e.to_string())?
+                    format_preset_with_track(&doc_xml, preset, track_opts.as_ref())
+                        .map_err(|e| e.to_string())?
                 }
                 "page_break" => {
                     let after = req_str(args, "after")?;
@@ -6512,7 +6684,8 @@ fn dispatch_tool_with_opts(
             };
 
             ctx.pkg.set_part_string("word/document.xml", &updated);
-            ctx.commit_report(rep, false, write_hashes)
+            let has_track_changes = track && rep.items_updated > 0;
+            ctx.commit_report(rep, has_track_changes, write_hashes)
         }
         "wordx_review_accept_all" => {
             let mut ctx = McpMutationCtx::open(args, sandbox, cfg, DryRunPathPolicy::RequireWrite)?;
@@ -9046,6 +9219,30 @@ fn mcp_math_insert_numbered(
     ctx.commit_report(rep, false, write_hashes)
 }
 
+fn tool_annotations_json(name: &str) -> Value {
+    tool_metadata(name)
+        .map(ToolMetadata::annotations_json)
+        .unwrap_or_else(|| {
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            })
+        })
+}
+
+fn build_tool_definitions() -> Vec<Value> {
+    let mut defs = crate::mcp_schema::build_tool_definitions();
+    for def in &mut defs {
+        if let Some(obj) = def.as_object_mut() {
+            let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+            obj.insert("annotations".to_string(), tool_annotations_json(name));
+        }
+    }
+    defs
+}
+
 pub fn tool_definitions() -> &'static [Value] {
     static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(build_tool_definitions);
     &TOOLS
@@ -9821,6 +10018,348 @@ mod tests {
         assert!(!first.is_empty());
         assert_eq!(first.len(), second.len());
         assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+    }
+
+    #[test]
+    fn tool_metadata_matches_definitions_annotations_and_mutability() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50);
+        assert_eq!(TOOL_METADATA.len(), 50);
+
+        let mut meta_names = BTreeSet::new();
+        let mut always_ro = 0usize;
+        let mut conditional_ro = 0usize;
+        let mut always_mut = 0usize;
+
+        for meta in TOOL_METADATA {
+            assert!(
+                meta_names.insert(meta.name),
+                "duplicate TOOL_METADATA entry: {}",
+                meta.name
+            );
+            match meta.mutability {
+                ToolMutability::AlwaysReadOnly => {
+                    always_ro += 1;
+                    assert!(
+                        meta.read_only_hint && !meta.destructive_hint,
+                        "always read-only tool {} must set readOnlyHint=true and destructiveHint=false",
+                        meta.name
+                    );
+                    assert!(
+                        !tool_is_mutating(meta.name, &json!({})),
+                        "always read-only tool {} must not be mutating",
+                        meta.name
+                    );
+                    assert!(tool_visible_in_read_only(meta.name));
+                }
+                ToolMutability::ConditionalReadOnly => {
+                    conditional_ro += 1;
+                    assert!(
+                        !meta.read_only_hint,
+                        "conditional tool {} must set readOnlyHint=false",
+                        meta.name
+                    );
+                    assert!(tool_visible_in_read_only(meta.name));
+                }
+                ToolMutability::AlwaysMutating => {
+                    always_mut += 1;
+                    assert!(
+                        !meta.read_only_hint,
+                        "always mutating tool {} must set readOnlyHint=false",
+                        meta.name
+                    );
+                    assert!(
+                        tool_is_mutating(meta.name, &json!({})),
+                        "always mutating tool {} must be mutating",
+                        meta.name
+                    );
+                    assert!(!tool_visible_in_read_only(meta.name));
+                }
+            }
+        }
+
+        assert_eq!(always_ro, 14);
+        assert_eq!(conditional_ro, 19);
+        assert_eq!(always_mut, 17);
+
+        let mut def_names = BTreeSet::new();
+        for def in defs {
+            let name = def["name"].as_str().expect("tool name");
+            assert!(def_names.insert(name), "duplicate tool definition: {name}");
+            let meta = tool_metadata(name)
+                .unwrap_or_else(|| panic!("tool '{name}' missing from TOOL_METADATA"));
+            let ann = def["annotations"]
+                .as_object()
+                .unwrap_or_else(|| panic!("tool '{name}' missing annotations object"));
+            assert_eq!(ann.len(), 4, "tool '{name}' annotations field count");
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(meta.read_only_hint),
+                "readOnlyHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(meta.destructive_hint),
+                "destructiveHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(meta.idempotent_hint),
+                "idempotentHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(meta.open_world_hint),
+                "openWorldHint mismatch for {name}"
+            );
+        }
+        assert_eq!(def_names, meta_names);
+
+        // Verify external network / Zotero BBT callers vs local file tools.
+        for open_world_tool in [
+            "wordx_cite_sync_preview",
+            "wordx_cite_search",
+            "wordx_cite_inject",
+            "wordx_eq_xref",
+        ] {
+            let meta = tool_metadata(open_world_tool).expect("open-world tool metadata");
+            assert!(
+                meta.open_world_hint,
+                "{open_world_tool} should set openWorldHint=true"
+            );
+        }
+        for local_tool in [
+            "wordx_read",
+            "wordx_inspect",
+            "wordx_validate",
+            "wordx_edit_delete_paragraph",
+            "wordx_batch",
+        ] {
+            let meta = tool_metadata(local_tool).expect("local tool metadata");
+            assert!(
+                !meta.open_world_hint,
+                "{local_tool} should set openWorldHint=false"
+            );
+        }
+
+        // Verify every conditional tool has both a read-only and a mutating invocation in tool_is_mutating().
+        let conditional_cases: &[(&str, Value, Value)] = &[
+            (
+                "wordx_math_render",
+                json!({ "action": "list" }),
+                json!({ "action": "delete" }),
+            ),
+            (
+                "wordx_cite_list",
+                json!({ "file": "a.docx" }),
+                json!({ "file": "a.docx", "output": "refs.bib" }),
+            ),
+            (
+                "wordx_stats",
+                json!({ "file": "a.docx" }),
+                json!({ "file": "a.docx", "sync_app_xml": true }),
+            ),
+            (
+                "wordx_footnote",
+                json!({ "action": "list" }),
+                json!({ "action": "add" }),
+            ),
+            (
+                "wordx_header_footer",
+                json!({ "action": "list" }),
+                json!({ "action": "set" }),
+            ),
+            (
+                "wordx_bookmark",
+                json!({ "action": "list" }),
+                json!({ "action": "add" }),
+            ),
+            (
+                "wordx_xref_sync",
+                json!({ "action": "list" }),
+                json!({ "action": "sync" }),
+            ),
+            (
+                "wordx_list",
+                json!({ "action": "ls" }),
+                json!({ "action": "insert" }),
+            ),
+            (
+                "wordx_sdt",
+                json!({ "action": "list" }),
+                json!({ "action": "set" }),
+            ),
+            (
+                "wordx_link",
+                json!({ "action": "list" }),
+                json!({ "action": "add" }),
+            ),
+            (
+                "wordx_cite_edit",
+                json!({ "action": "relink", "dry_run": true }),
+                json!({ "action": "relink" }),
+            ),
+            (
+                "wordx_cite_sync_preview",
+                json!({ "action": "prefs_get" }),
+                json!({ "action": "sync" }),
+            ),
+            (
+                "wordx_format_apply",
+                json!({ "target": "compat" }),
+                json!({ "target": "compat", "upgrade": true }),
+            ),
+            (
+                "wordx_sanitize",
+                json!({ "inspect_only": true }),
+                json!({ "inspect_only": false }),
+            ),
+            (
+                "wordx_export",
+                json!({ "action": "md" }),
+                json!({ "action": "md", "output": "out.md" }),
+            ),
+            (
+                "wordx_edit_replace_text",
+                json!({ "template_action": "inspect" }),
+                json!({ "para": "p0", "old": "a", "new": "b" }),
+            ),
+            (
+                "wordx_meta",
+                json!({ "action": "get" }),
+                json!({ "action": "set" }),
+            ),
+            (
+                "wordx_chart",
+                json!({ "action": "list" }),
+                json!({ "action": "update" }),
+            ),
+            (
+                "wordx_eq_xref",
+                json!({ "action": "sync_fields", "dry_run": true }),
+                json!({ "action": "sync_fields" }),
+            ),
+        ];
+        assert_eq!(conditional_cases.len(), conditional_ro);
+        for (name, ro_args, mut_args) in conditional_cases {
+            assert_eq!(
+                tool_metadata(name).map(|m| m.mutability),
+                Some(ToolMutability::ConditionalReadOnly),
+                "{name} must be classified as ConditionalReadOnly"
+            );
+            assert!(
+                !tool_is_mutating(name, ro_args),
+                "{name} should be read-only for {ro_args}"
+            );
+            assert!(
+                tool_is_mutating(name, mut_args),
+                "{name} should be mutating for {mut_args}"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_list_filters_always_mutating_in_read_only_and_composes_with_toolsets() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_readonly_list_filter_test");
+        let dir = _dir_guard.path().to_path_buf();
+        let cfg = WordxConfig::default();
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+
+        // 1. Standard writable session advertises all 50 tools with annotations.
+        let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let rw_resp: Value = serde_json::from_slice(&rw_out).unwrap();
+        let rw_tools = rw_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(rw_tools.len(), 50);
+        for tool in rw_tools {
+            let ann = tool["annotations"].as_object().expect("annotations object");
+            assert!(ann["readOnlyHint"].is_boolean());
+            assert!(ann["destructiveHint"].is_boolean());
+            assert!(ann["idempotentHint"].is_boolean());
+            assert!(ann["openWorldHint"].is_boolean());
+        }
+
+        // 2. Read-only session omits all 17 always-mutating tools and keeps 14 RO + 19 conditional = 33.
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resp: Value = serde_json::from_slice(&ro_out).unwrap();
+        let ro_tools = ro_resp["result"]["tools"].as_array().unwrap();
+        let ro_names: BTreeSet<&str> = ro_tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(ro_names.len(), 33);
+        for meta in TOOL_METADATA {
+            match meta.mutability {
+                ToolMutability::AlwaysReadOnly | ToolMutability::ConditionalReadOnly => {
+                    assert!(
+                        ro_names.contains(meta.name),
+                        "expected {} in read-only tools/list",
+                        meta.name
+                    );
+                }
+                ToolMutability::AlwaysMutating => {
+                    assert!(
+                        !ro_names.contains(meta.name),
+                        "always-mutating tool {} must be excluded from read-only tools/list",
+                        meta.name
+                    );
+                }
+            }
+        }
+
+        // 3. Read-only + --toolset returns the exact intersection of both filters.
+        let scoped_opts = McpOptions {
+            toolsets: vec!["cite".to_string(), "review".to_string()],
+            ..McpOptions::default()
+        };
+        let mut scoped_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req.as_bytes()),
+            &mut scoped_out,
+            &ro_sandbox,
+            &scoped_opts,
+            &cfg,
+        )
+        .unwrap();
+        let scoped_resp: Value = serde_json::from_slice(&scoped_out).unwrap();
+        let scoped_names: BTreeSet<&str> = scoped_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let expected_intersection: BTreeSet<&str> = TOOL_METADATA
+            .iter()
+            .filter(|m| {
+                m.mutability != ToolMutability::AlwaysMutating
+                    && matches!(tool_group(m.name), "cite" | "review")
+            })
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(scoped_names, expected_intersection);
+        assert!(scoped_names.contains("wordx_cite_audit"));
+        assert!(scoped_names.contains("wordx_sanitize"));
+        assert!(!scoped_names.contains("wordx_cite_inject"));
+        assert!(!scoped_names.contains("wordx_comments_delete"));
+        assert!(!scoped_names.contains("wordx_read"));
     }
 
     #[test]
@@ -16242,7 +16781,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 33);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("<untrusted_docx_content>"));
@@ -16681,7 +17220,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 2);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 33);
 
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let raw = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
@@ -23837,5 +24376,196 @@ mod tests {
             .read_part_string("word/styles.xml")
             .unwrap();
         assert!(legacy_styles.contains(r#"w:val="FF0000""#));
+    }
+
+    #[test]
+    fn mcp_wordx_new_dotx_with_markdown_and_dry_run() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_dotx_md");
+        let dir = _dir_guard.path().to_path_buf();
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_dotx_md_outside");
+        let outside_md = _outside_guard.path().join("outside.md");
+        std::fs::write(&outside_md, "# Blocked\n").unwrap();
+
+        let dotx_path = dir.join("template.dotx");
+        let md_path = dir.join("input.md");
+        let out_file_md = dir.join("from_file.docx");
+        let out_inline_md = dir.join("from_inline.docx");
+        let out_dry = dir.join("dry_run.docx");
+
+        let base_bytes = wordx_pkg::build_scaffold_bytes(&wordx_pkg::NewDocOptions {
+            preset: wordx_pkg::NewDocPreset::Blank,
+            paper: wordx_pkg::PaperPreset::Letter,
+            title: Some("Template Title".to_string()),
+            author: Some("Template Author".to_string()),
+            force: true,
+        })
+        .unwrap();
+        let mut tpkg = DocxPackage::from_bytes(base_bytes).unwrap();
+        let ct = tpkg
+            .read_part_string("[Content_Types].xml")
+            .unwrap()
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            );
+        tpkg.set_part_string("[Content_Types].xml", &ct);
+        let doc = tpkg.read_part_string("word/document.xml").unwrap().replace(
+            "<w:sectPr",
+            "<w:p><w:r><w:t>Cover Block</w:t></w:r></w:p><w:sectPr",
+        );
+        tpkg.set_part_string("word/document.xml", &doc);
+        tpkg.save_atomic(&dotx_path, wordx_pkg::SaveOptions::default())
+            .unwrap();
+
+        std::fs::write(
+            &md_path,
+            "---\ntitle: YAML Title\nauthor: YAML Author\n---\n\n# Branded Heading\n\nBody copy.\n",
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let dotx_s = dotx_path.display().to_string();
+        let md_s = md_path.display().to_string();
+        let outside_md_s = outside_md.display().to_string();
+        let out_file_s = out_file_md.display().to_string();
+        let out_inline_s = out_inline_md.display().to_string();
+        let out_dry_s = out_dry.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_dry_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &md_s,
+                        "clear_body": true,
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_dry_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &outside_md_s,
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_file_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &md_s,
+                        "clear_body": true,
+                        "title": "MCP Override Title"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_inline_s,
+                        "from_dotx": &dotx_s,
+                        "md": "# Inline Section\n\nAppended after cover.\n",
+                        "clear_body": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_new",
+                    "arguments": {
+                        "file": &out_dry_s,
+                        "from_dotx": &dotx_s,
+                        "from_md": &md_s,
+                        "md": "# Conflict\n"
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+
+        let parse_payload = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // id 1: dry_run succeeds without writing output
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        let p0 = parse_payload(&resps[0]);
+        assert_eq!(p0["dry_run"], true);
+        assert_eq!(p0["preset"], "dotx");
+        assert!(!out_dry.exists());
+
+        // id 2: dry_run enforces sandbox read-path check on from_md
+        assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+
+        // id 3: from_dotx + from_md + clear_body succeeds with markdown report & metadata precedence
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let p2 = parse_payload(&resps[2]);
+        assert_eq!(p2["preset"], "dotx");
+        assert_eq!(p2["paper"], "letter");
+        assert!(
+            p2["markdown"]["base"]["paragraphs_inserted"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        let pkg3 = DocxPackage::open(&out_file_md).unwrap();
+        let doc3 = pkg3.read_part_string("word/document.xml").unwrap();
+        assert!(!doc3.contains("Cover Block"));
+        assert!(doc3.contains("Branded Heading"));
+        let core3 = pkg3.read_part_string("docProps/core.xml").unwrap();
+        assert!(core3.contains("<dc:title>MCP Override Title</dc:title>"));
+        assert!(core3.contains("<dc:creator>YAML Author</dc:creator>"));
+        assert!(build_validate_report(&out_file_md).unwrap().ok);
+
+        // id 4: from_dotx + inline md + clear_body=false preserves cover block
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        let p3 = parse_payload(&resps[3]);
+        assert!(
+            p3["markdown"]["base"]["paragraphs_inserted"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        let pkg4 = DocxPackage::open(&out_inline_md).unwrap();
+        let doc4 = pkg4.read_part_string("word/document.xml").unwrap();
+        assert!(doc4.find("Cover Block").unwrap() < doc4.find("Inline Section").unwrap());
+        assert!(build_validate_report(&out_inline_md).unwrap().ok);
+
+        // id 5: from_md + inline md remains mutually exclusive
+        assert_eq!(resps[4]["result"]["isError"], true, "{}", resps[4]);
     }
 }

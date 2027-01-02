@@ -1011,16 +1011,16 @@ struct WordxNewParams {
     /// Built-in OOXML document preset (defaults to `blank`).
     #[serde(default)]
     preset: Option<NewPreset>,
-    /// Path to a macro-free `.dotx` Word template.
+    /// Path to a macro-free `.dotx` Word template (can be combined with `from_md` or `md`).
     #[serde(default)]
     from_dotx: Option<String>,
-    /// Path to a Markdown file (with optional YAML frontmatter) to populate into the new `.docx`.
+    /// Path to a Markdown file (with optional YAML frontmatter) to populate into the new `.docx` (can be combined with `from_dotx`).
     #[serde(default)]
     from_md: Option<String>,
-    /// Inline Markdown content (with optional YAML frontmatter) to populate into the new `.docx`.
+    /// Inline Markdown content (with optional YAML frontmatter) to populate into the new `.docx` (can be combined with `from_dotx`).
     #[serde(default)]
     md: Option<String>,
-    /// Replace template body content with a single empty paragraph while preserving `sectPr`/styles/headers.
+    /// Strip template sample body paragraphs while preserving `sectPr`/styles/headers (when combined with `from_md`/`md`, replaces the template body cleanly without a trailing blank paragraph).
     #[serde(default)]
     clear_body: Option<bool>,
     /// Document title written to `docProps/core.xml`.
@@ -2233,6 +2233,12 @@ struct WordxFormatApplyParams {
     /// Also create or harden the `Zotero Bibliography` style alongside `Bibliography` (`action="bib_style"`/`action="harden_bib_style"`).
     #[serde(default)]
     create_zotero_bibliography: Option<bool>,
+    /// Emit OOXML property Track Changes (`<w:rPrChange>`/`<w:pPrChange>`/`<w:sectPrChange>`) for `text`/`para`/`page`/`preset` actions.
+    #[serde(default)]
+    track: Option<bool>,
+    /// Author name for Track Changes when `track=true`.
+    #[serde(default)]
+    author: Option<String>,
     #[serde(flatten)]
     mutation: MutationCommonParams,
 }
@@ -3286,7 +3292,7 @@ pub fn build_tool_definitions() -> Vec<Value> {
     vec![
         typed_tool_def::<WordxNewParams>(
             "wordx_new",
-            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter), a .dotx template (from_dotx), or Markdown (from_md/md).",
+            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter), a .dotx template (from_dotx), Markdown (from_md/md), or a .dotx template populated with Markdown (from_dotx + from_md/md).",
         ),
         typed_tool_def::<WordxInspectParams>(
             "wordx_inspect",

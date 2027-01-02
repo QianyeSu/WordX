@@ -293,10 +293,20 @@ fn scan_complex_fields_slice(
     Ok((tracker.into_current_stack(), per_para))
 }
 
+#[cfg(test)]
+thread_local! {
+    static PREFIX_COMPLEX_FIELD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EDITABLE_CLUSTER_XML_BYTES_SCANNED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Scans `doc_xml[..para_start]` to recover any open complex field stack (`begin`..`end`)
 /// crossing into `para_span` from earlier paragraphs, ignoring `<mc:Fallback>` and
 /// isolating `<w:txbxContent>` scopes.
 fn scan_incoming_complex_fields(doc_xml: &str, para_start: usize) -> Result<Vec<bool>, SpanError> {
+    #[cfg(test)]
+    PREFIX_COMPLEX_FIELD_SCANS.with(|c| c.set(c.get() + 1));
+
     if para_start > doc_xml.len() || !doc_xml.is_char_boundary(para_start) {
         return Err(SpanError::InvalidSpan {
             start: para_start,
@@ -358,6 +368,8 @@ pub fn extract_editable_clusters_with_context(
 ) -> Result<Vec<EditableCluster>, SpanError> {
     let base = para_span.start;
     let para_xml = validate_para_span(doc_xml, para_span)?;
+    #[cfg(test)]
+    EDITABLE_CLUSTER_XML_BYTES_SCANNED.with(|c| c.set(c.get() + para_xml.len()));
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
 
@@ -2980,7 +2992,11 @@ mod tests {
             "single-paragraph Zotero field should leave sparse incoming table empty"
         );
 
-        let scan_all = |doc: &str, idx: &DocumentIndex| -> (usize, std::time::Duration) {
+        let scan_all = |doc: &str,
+                        idx: &DocumentIndex|
+         -> (usize, std::time::Duration, usize, usize) {
+            PREFIX_COMPLEX_FIELD_SCANS.with(|c| c.set(0));
+            EDITABLE_CLUSTER_XML_BYTES_SCANNED.with(|c| c.set(0));
             let start = std::time::Instant::now();
             let mut total_clusters = 0usize;
             for p in &idx.paragraphs {
@@ -2989,24 +3005,48 @@ mod tests {
                     extract_editable_clusters_with_context(doc, p.span, false, incoming).unwrap();
                 total_clusters += clusters.len();
             }
-            (total_clusters, start.elapsed())
+            let elapsed = start.elapsed();
+            let prefix_scans = PREFIX_COMPLEX_FIELD_SCANS.with(std::cell::Cell::get);
+            let xml_bytes_scanned = EDITABLE_CLUSTER_XML_BYTES_SCANNED.with(std::cell::Cell::get);
+            (total_clusters, elapsed, prefix_scans, xml_bytes_scanned)
         };
 
         // Warm up once, then measure both.
         let _ = scan_all(&doc_no_field, &idx_no_field);
-        let (clusters_no_field, dur_no_field) = scan_all(&doc_no_field, &idx_no_field);
-        let (clusters_with_field, dur_with_field) = scan_all(&doc_with_field, &idx_with_field);
+        let (clusters_no_field, dur_no_field, prefix_scans_no_field, bytes_no_field) =
+            scan_all(&doc_no_field, &idx_no_field);
+        let (clusters_with_field, dur_with_field, prefix_scans_with_field, bytes_with_field) =
+            scan_all(&doc_with_field, &idx_with_field);
 
         assert_eq!(clusters_no_field, 2000);
         assert_eq!(clusters_with_field, 2000);
 
-        // With prefix re-parsing, doc_with_field is >25x slower than doc_no_field at 2000 paragraphs.
-        // With precomputed incoming states, both perform identical O(N) work (~1.0x ratio).
-        let baseline_ns = dur_no_field.as_nanos().max(1);
-        let with_field_ns = dur_with_field.as_nanos();
+        let ratio = dur_with_field.as_secs_f64() / dur_no_field.as_secs_f64().max(1e-6);
+        eprintln!(
+            "indexed_scan_scales_linearly_with_early_zotero_field_at_2000_paragraphs: no_field={dur_no_field:?} (prefix_scans={prefix_scans_no_field}, bytes={bytes_no_field}/{}), with_field={dur_with_field:?} (prefix_scans={prefix_scans_with_field}, bytes={bytes_with_field}/{}), ratio={ratio:.2}x",
+            doc_no_field.len(),
+            doc_with_field.len(),
+        );
+
+        // With precomputed incoming states, neither scan performs prefix rescans and both visit
+        // each paragraph's XML bytes at most once in a single linear pass.
+        assert_eq!(
+            prefix_scans_no_field, 0,
+            "indexed scan without early field should perform zero prefix rescans"
+        );
+        assert_eq!(
+            prefix_scans_with_field, 0,
+            "indexed scan with early Zotero field should perform zero prefix rescans"
+        );
         assert!(
-            with_field_ns <= baseline_ns * 4,
-            "indexed scan with early Zotero field regressed to super-linear time: with_field={dur_with_field:?} vs no_field={dur_no_field:?}"
+            bytes_no_field > 0 && bytes_no_field <= doc_no_field.len(),
+            "expected scanned XML bytes without field ({bytes_no_field}) to be in 1..={}",
+            doc_no_field.len()
+        );
+        assert!(
+            bytes_with_field > 0 && bytes_with_field <= doc_with_field.len(),
+            "expected scanned XML bytes with early Zotero field ({bytes_with_field}) to be in 1..={}",
+            doc_with_field.len()
         );
     }
 

@@ -65,11 +65,11 @@ use format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, cmd_format_bib_style, cmd_format_break,
     cmd_format_clean_outline, cmd_format_clear_with_scope, cmd_format_compat, cmd_format_fonts,
     cmd_format_fonts_clean, cmd_format_inspect_with_scope, cmd_format_landscape,
-    cmd_format_math_with_scope, cmd_format_page, cmd_format_page_border, cmd_format_page_break,
-    cmd_format_page_num, cmd_format_para_with_scope, cmd_format_preset, cmd_format_sections,
-    cmd_format_style_set_with_opts, cmd_format_styles, cmd_format_text_with_scope,
-    cmd_format_toc_styles, cmd_format_toc_with_opts, cmd_format_watermark, cmd_header_footer_list,
-    cmd_header_footer_set, cmd_header_footer_unlink,
+    cmd_format_math_with_scope, cmd_format_page_border, cmd_format_page_break, cmd_format_page_num,
+    cmd_format_page_with_track, cmd_format_para_with_scope_and_track, cmd_format_preset_with_track,
+    cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
+    cmd_format_text_with_scope_and_track, cmd_format_toc_styles, cmd_format_toc_with_opts,
+    cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
 use review_cmds::{
     cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept,
@@ -80,11 +80,11 @@ use review_cmds::{
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_convert_to_text, cmd_table_delete_row_tracked,
     cmd_table_export, cmd_table_from_csv, cmd_table_insert_row, cmd_table_link, cmd_table_merge,
-    cmd_table_props, cmd_table_reorder, cmd_table_set_formula, cmd_table_split, cmd_table_style,
-    cmd_table_sync, cmd_table_widths,
+    cmd_table_props_with_track, cmd_table_reorder, cmd_table_set_formula, cmd_table_split,
+    cmd_table_style_with_track, cmd_table_sync, cmd_table_widths,
 };
 use wordx_cite::{CitationAuditOptions, ZoteroSearchFilter};
-use wordx_review::{HeaderFooterSlot, ScopeQuery, StatsFilterOptions};
+use wordx_review::{FormatTrackOptions, HeaderFooterSlot, ScopeQuery, StatsFilterOptions};
 
 use crate::batch::cmd_batch;
 use crate::commands::ProfileArg;
@@ -146,12 +146,19 @@ struct CommitArgs {
 /// Shared Track Changes flags (`--track` and `--author`).
 #[derive(Debug, Clone, Default, Args)]
 struct TrackArgs {
-    /// Emit Word Track Changes (<w:ins> / <w:del> / <w:pPrChange>) instead of silent edits
+    /// Emit Word Track Changes (<w:ins> / <w:del> / <w:*PrChange>) instead of silent edits
     #[arg(long)]
     track: bool,
     /// Author name recorded on Track Changes elements (defaults to configured wordx author)
     #[arg(long)]
     author: Option<String>,
+}
+
+impl TrackArgs {
+    fn to_format_track(&self, default_author: &str) -> Option<FormatTrackOptions> {
+        self.track
+            .then(|| FormatTrackOptions::new(self.author.as_deref().unwrap_or(default_author)))
+    }
 }
 
 /// Shared arguments for `figure sync` and `table sync`.
@@ -402,20 +409,20 @@ impl InsertParaArgs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, or Markdown (--from-md)
+    /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, Markdown (--from-md), or a .dotx template populated with Markdown (--from-dotx + --from-md)
     New {
         /// Output path for the newly created `.docx` file
         file: PathBuf,
         /// Built-in OOXML template preset (`blank`, `academic-en`, `academic-zh`, `nature`, `cover-letter`)
         #[arg(long, default_value = "blank")]
         preset: String,
-        /// Create `.docx` from an existing Word `.dotx` template file
+        /// Create `.docx` from an existing Word `.dotx` template file (can be combined with `--from-md`)
         #[arg(long)]
         from_dotx: Option<PathBuf>,
-        /// Convert a Markdown file (with headings, lists, tables, `$...$`/`$$...$$` math) into `.docx`
+        /// Convert a Markdown file (with headings, lists, tables, `$...$`/`$$...$$` math) into `.docx` (can be combined with `--from-dotx`)
         #[arg(long)]
         from_md: Option<PathBuf>,
-        /// Strip sample body paragraphs when creating from `--from-dotx` (keep styles, headers, footers, numbering)
+        /// Strip sample body paragraphs when creating from `--from-dotx` (keep styles, headers, footers, numbering; replaces template body cleanly when combined with `--from-md`)
         #[arg(long)]
         clear_body: bool,
         /// Document title written to `docProps/core.xml` (`dc:title`)
@@ -1375,6 +1382,8 @@ enum TableCmd {
         /// Allow table rows to split across page breaks (omit `<w:cantSplit/>`)
         #[arg(long)]
         allow_row_split: bool,
+        #[command(flatten)]
+        track_args: TrackArgs,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -1609,6 +1618,8 @@ enum TableCmd {
         /// Enable or disable cell Fit Text (<w:tcFitText/>) on targeted cells
         #[arg(long, action = clap::ArgAction::Set)]
         fit_text: Option<bool>,
+        #[command(flatten)]
+        track_args: TrackArgs,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -3665,6 +3676,8 @@ enum FormatCmd {
         #[arg(long)]
         replace_font: Option<String>,
         #[command(flatten)]
+        track_args: TrackArgs,
+        #[command(flatten)]
         commit: CommitArgs,
         /// Emit machine-readable JSON output
         #[arg(long)]
@@ -3746,6 +3759,8 @@ enum FormatCmd {
         #[arg(long)]
         clear_tabs: bool,
         #[command(flatten)]
+        track_args: TrackArgs,
+        #[command(flatten)]
         commit: CommitArgs,
         /// Emit machine-readable JSON output
         #[arg(long)]
@@ -3818,6 +3833,8 @@ enum FormatCmd {
         /// 0-based section index to update (updates all sections if omitted)
         #[arg(long)]
         section: Option<usize>,
+        #[command(flatten)]
+        track_args: TrackArgs,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -3840,6 +3857,8 @@ enum FormatCmd {
         file: PathBuf,
         /// Built-in typography preset (`nature-manuscript`, `nature-cover-letter`, or `cn-thesis`)
         preset: String,
+        #[command(flatten)]
+        track_args: TrackArgs,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -5455,31 +5474,36 @@ fn run_main() -> u8 {
                 clear_char_spacing,
                 sync_numbering,
                 replace_font,
+                track_args,
                 commit,
                 json,
-            } => cmd_format_text_with_scope(
-                &file,
-                commit.output.as_deref(),
-                scope.all,
-                include_tables,
-                range.as_deref(),
-                anchor.as_deref(),
-                &scope.to_scope_query(),
-                font.as_deref(),
-                east_asia.as_deref(),
-                size.as_deref(),
-                color.as_deref(),
-                bold,
-                italic,
-                caps.as_deref(),
-                underline.as_deref(),
-                highlight.as_deref(),
-                clear_char_spacing,
-                sync_numbering,
-                replace_font.as_deref(),
-                make_commit_args(&commit, &cfg),
-                json,
-            ),
+            } => {
+                let track_opts = track_args.to_format_track(&cfg.author);
+                cmd_format_text_with_scope_and_track(
+                    &file,
+                    commit.output.as_deref(),
+                    scope.all,
+                    include_tables,
+                    range.as_deref(),
+                    anchor.as_deref(),
+                    &scope.to_scope_query(),
+                    font.as_deref(),
+                    east_asia.as_deref(),
+                    size.as_deref(),
+                    color.as_deref(),
+                    bold,
+                    italic,
+                    caps.as_deref(),
+                    underline.as_deref(),
+                    highlight.as_deref(),
+                    clear_char_spacing,
+                    sync_numbering,
+                    replace_font.as_deref(),
+                    track_opts.as_ref(),
+                    make_commit_args(&commit, &cfg),
+                    json,
+                )
+            }
             FormatCmd::Para {
                 file,
                 scope,
@@ -5506,39 +5530,44 @@ fn run_main() -> u8 {
                 suppress_line_numbers,
                 outline_lvl,
                 clear_tabs,
+                track_args,
                 commit,
                 json,
-            } => cmd_format_para_with_scope(
-                &file,
-                commit.output.as_deref(),
-                scope.all,
-                include_tables,
-                range.as_deref(),
-                anchor.as_deref(),
-                &scope.to_scope_query(),
-                align.as_deref(),
-                line_spacing.as_deref(),
-                space_before.as_deref(),
-                space_after.as_deref(),
-                first_line.as_deref(),
-                hanging.as_deref(),
-                left_indent.as_deref(),
-                right_indent.as_deref(),
-                set_style.as_deref(),
-                keep_next,
-                keep_lines,
-                page_break_before,
-                widow_control,
-                auto_space_cjk,
-                kinsoku,
-                overflow_punct,
-                bidi,
-                suppress_line_numbers,
-                outline_lvl.as_deref(),
-                clear_tabs,
-                make_commit_args(&commit, &cfg),
-                json,
-            ),
+            } => {
+                let track_opts = track_args.to_format_track(&cfg.author);
+                cmd_format_para_with_scope_and_track(
+                    &file,
+                    commit.output.as_deref(),
+                    scope.all,
+                    include_tables,
+                    range.as_deref(),
+                    anchor.as_deref(),
+                    &scope.to_scope_query(),
+                    align.as_deref(),
+                    line_spacing.as_deref(),
+                    space_before.as_deref(),
+                    space_after.as_deref(),
+                    first_line.as_deref(),
+                    hanging.as_deref(),
+                    left_indent.as_deref(),
+                    right_indent.as_deref(),
+                    set_style.as_deref(),
+                    keep_next,
+                    keep_lines,
+                    page_break_before,
+                    widow_control,
+                    auto_space_cjk,
+                    kinsoku,
+                    overflow_punct,
+                    bidi,
+                    suppress_line_numbers,
+                    outline_lvl.as_deref(),
+                    clear_tabs,
+                    track_opts.as_ref(),
+                    make_commit_args(&commit, &cfg),
+                    json,
+                )
+            }
             FormatCmd::Page {
                 file,
                 paper,
@@ -5562,53 +5591,63 @@ fn run_main() -> u8 {
                 mirror_margins,
                 even_odd,
                 section,
+                track_args,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_format_page(
-                &file,
-                output.as_deref(),
-                paper.as_deref(),
-                orientation.as_deref(),
-                margin.as_deref(),
-                margin_top.as_deref(),
-                margin_bottom.as_deref(),
-                margin_left.as_deref(),
-                margin_right.as_deref(),
-                gutter.as_deref(),
-                line_numbers.as_deref(),
-                line_number_font.as_deref(),
-                line_number_size.as_deref(),
-                line_number_color.as_deref(),
-                doc_grid.as_deref(),
-                lines_per_page,
-                chars_per_line,
-                columns,
-                col_space.as_deref(),
-                col_sep,
-                mirror_margins,
-                even_odd,
-                section,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let track_opts = track_args.to_format_track(&cfg.author);
+                cmd_format_page_with_track(
+                    &file,
+                    output.as_deref(),
+                    paper.as_deref(),
+                    orientation.as_deref(),
+                    margin.as_deref(),
+                    margin_top.as_deref(),
+                    margin_bottom.as_deref(),
+                    margin_left.as_deref(),
+                    margin_right.as_deref(),
+                    gutter.as_deref(),
+                    line_numbers.as_deref(),
+                    line_number_font.as_deref(),
+                    line_number_size.as_deref(),
+                    line_number_color.as_deref(),
+                    doc_grid.as_deref(),
+                    lines_per_page,
+                    chars_per_line,
+                    columns,
+                    col_space.as_deref(),
+                    col_sep,
+                    mirror_margins,
+                    even_odd,
+                    section,
+                    track_opts.as_ref(),
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+            }
             FormatCmd::Preset {
                 file,
                 preset,
+                track_args,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_format_preset(
-                &file,
-                output.as_deref(),
-                &preset,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let track_opts = track_args.to_format_track(&cfg.author);
+                cmd_format_preset_with_track(
+                    &file,
+                    output.as_deref(),
+                    &preset,
+                    track_opts.as_ref(),
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+            }
             FormatCmd::Sections { file, json } => cmd_format_sections(&file, json),
             FormatCmd::PageBreak {
                 file,
@@ -6049,21 +6088,26 @@ fn run_main() -> u8 {
                 preset,
                 no_repeat_header,
                 allow_row_split,
+                track_args,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_table_style(
-                &file,
-                output.as_deref(),
-                table,
-                &preset,
-                !no_repeat_header,
-                !allow_row_split,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let track_opts = track_args.to_format_track(&cfg.author);
+                cmd_table_style_with_track(
+                    &file,
+                    output.as_deref(),
+                    table,
+                    &preset,
+                    !no_repeat_header,
+                    !allow_row_split,
+                    track_opts.as_ref(),
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+            }
             TableCmd::InsertRow {
                 file,
                 table,
@@ -6192,32 +6236,37 @@ fn run_main() -> u8 {
                 margin_left,
                 margin_right,
                 fit_text,
+                track_args,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_table_props(
-                &file,
-                output.as_deref(),
-                table,
-                rows.as_deref(),
-                cols.as_deref(),
-                tbl_header,
-                cant_split,
-                shading.as_deref(),
-                v_align.as_deref(),
-                h_align.as_deref(),
-                preset.as_deref(),
-                margin,
-                margin_top,
-                margin_bottom,
-                margin_left,
-                margin_right,
-                fit_text,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let track_opts = track_args.to_format_track(&cfg.author);
+                cmd_table_props_with_track(
+                    &file,
+                    output.as_deref(),
+                    table,
+                    rows.as_deref(),
+                    cols.as_deref(),
+                    tbl_header,
+                    cant_split,
+                    shading.as_deref(),
+                    v_align.as_deref(),
+                    h_align.as_deref(),
+                    preset.as_deref(),
+                    margin,
+                    margin_top,
+                    margin_bottom,
+                    margin_left,
+                    margin_right,
+                    fit_text,
+                    track_opts.as_ref(),
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+            }
             TableCmd::SetFormula {
                 file,
                 table,

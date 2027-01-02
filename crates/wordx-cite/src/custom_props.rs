@@ -425,6 +425,7 @@ fn apply_patch_to_zotero_pref_xml(
     let mut in_prefs = false;
 
     let mut data_close_pos: Option<usize> = None;
+    let mut data_empty_close: Option<(ByteSpan, String)> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -438,6 +439,19 @@ fn apply_patch_to_zotero_pref_xml(
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_empty = matches!(ev, Event::Empty(_));
                 match e.local_name().as_ref() {
+                    "data"
+                        if is_empty && data_empty_close.is_none() && data_close_pos.is_none() =>
+                    {
+                        if let Some(rel_slash) = pref_xml[ev_start..ev_end].rfind("/>") {
+                            data_empty_close = Some((
+                                ByteSpan {
+                                    start: ev_start + rel_slash,
+                                    end: ev_end,
+                                },
+                                e.name().as_ref().to_string(),
+                            ));
+                        }
+                    }
                     "style" if style_span.is_none() => {
                         style_empty = is_empty;
                         style_span = Some(ByteSpan {
@@ -503,6 +517,7 @@ fn apply_patch_to_zotero_pref_xml(
     }
 
     let mut patches = PatchSet::new();
+    let mut insert_at_close = String::new();
 
     // 1. Update <style .../> if style_id, locale, or has_bibliography is patched
     let mut style_updates: Vec<(&str, String)> = Vec::new();
@@ -541,13 +556,12 @@ fn apply_patch_to_zotero_pref_xml(
                 rebuilt.push('>');
             }
             patches.replace(sp, rebuilt);
-        } else if let Some(ins) = data_close_pos {
-            let mut created = String::from("<style");
+        } else if data_close_pos.is_some() || data_empty_close.is_some() {
+            insert_at_close.push_str("<style");
             for (uk, uv) in style_updates {
-                created.push_str(&format!(r#" {uk}="{}""#, escape_xml_attr(&uv)));
+                insert_at_close.push_str(&format!(r#" {uk}="{}""#, escape_xml_attr(&uv)));
             }
-            created.push_str("/>");
-            patches.insert_at(ins, created);
+            insert_at_close.push_str("/>");
         }
     }
 
@@ -604,8 +618,16 @@ fn apply_patch_to_zotero_pref_xml(
 
         if let Some(sp) = prefs_span {
             patches.replace(sp, rebuilt);
-        } else if let Some(ins) = data_close_pos {
-            patches.insert_at(ins, rebuilt);
+        } else if data_close_pos.is_some() || data_empty_close.is_some() {
+            insert_at_close.push_str(&rebuilt);
+        }
+    }
+
+    if !insert_at_close.is_empty() {
+        if let Some(ins) = data_close_pos {
+            patches.insert_at(ins, insert_at_close);
+        } else if let Some((slash_span, data_qname)) = data_empty_close {
+            patches.replace(slash_span, format!(">{insert_at_close}</{data_qname}>"));
         }
     }
 
@@ -1366,5 +1388,56 @@ mod tests {
         let (out, removed) = remove_zotero_prefs(xml).unwrap();
         assert_eq!(removed, 0);
         assert_eq!(out, xml);
+    }
+
+    #[test]
+    fn write_zotero_prefs_coalesces_missing_style_and_prefs_and_expands_self_closing_data() {
+        let missing_both = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>&lt;data data-version="3" zotero-version="7.0.0"&gt;&lt;session id="s1"/&gt;&lt;/data&gt;</vt:lpwstr></property>"#,
+            r#"</Properties>"#,
+        );
+        let patch = ZoteroPrefsPatch {
+            style_id: Some("nature".to_string()),
+            delay_citation_updates: Some(true),
+            ..Default::default()
+        };
+        let (updated, prefs, changed) =
+            write_zotero_prefs(Some(missing_both), &patch, "s1").unwrap();
+        assert!(changed);
+        verify_well_formed_xml(&updated).unwrap();
+        assert_eq!(
+            prefs.style_id.as_deref(),
+            Some("http://www.zotero.org/styles/nature")
+        );
+        assert_eq!(prefs.delay_citation_updates, Some(true));
+        assert_eq!(prefs.session_id.as_deref(), Some("s1"));
+        let reread = read_zotero_prefs(Some(&updated)).unwrap().unwrap();
+        assert_eq!(reread, prefs);
+
+        let self_closing = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>&lt;data data-version="3" zotero-version="7.0"/&gt;</vt:lpwstr></property>"#,
+            r#"</Properties>"#,
+        );
+        let (unchanged_xml, unchanged_prefs, unchanged_flag) =
+            write_zotero_prefs(Some(self_closing), &ZoteroPrefsPatch::default(), "s1").unwrap();
+        assert!(!unchanged_flag);
+        assert_eq!(unchanged_xml, self_closing);
+        assert_eq!(unchanged_prefs.style_id, None);
+
+        let (expanded_xml, expanded_prefs, expanded_flag) =
+            write_zotero_prefs(Some(self_closing), &patch, "s1").unwrap();
+        assert!(expanded_flag);
+        verify_well_formed_xml(&expanded_xml).unwrap();
+        assert_eq!(
+            expanded_prefs.style_id.as_deref(),
+            Some("http://www.zotero.org/styles/nature")
+        );
+        assert_eq!(expanded_prefs.delay_citation_updates, Some(true));
+        let expanded_reread = read_zotero_prefs(Some(&expanded_xml)).unwrap().unwrap();
+        assert_eq!(expanded_reread, expanded_prefs);
     }
 }

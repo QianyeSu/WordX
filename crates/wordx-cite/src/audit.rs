@@ -4639,7 +4639,17 @@ fn strip_subtitle_for_prefix(raw: &str) -> Option<&str> {
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    static NORMALIZE_CROSSCHECK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MATCHES_LAYERS_3_TO_5_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FIELD_SPAN_CURSOR_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn normalize_crosscheck_with_raw_ends(raw: &str) -> (String, Vec<usize>) {
+    #[cfg(test)]
+    NORMALIZE_CROSSCHECK_CALLS.with(|c| c.set(c.get() + 1));
+
     let mut dedup_chars: Vec<(char, usize)> = Vec::with_capacity(raw.len());
     let mut prev_space = true;
     for (byte_idx, ch) in raw.char_indices() {
@@ -5182,6 +5192,9 @@ fn matches_layers_3_to_5(
     colliding_nums: &HashSet<usize>,
     year_known_in_r: bool,
 ) -> bool {
+    #[cfg(test)]
+    MATCHES_LAYERS_3_TO_5_CALLS.with(|c| c.set(c.get() + 1));
+
     let year_in_r = if year_known_in_r {
         true
     } else {
@@ -6064,6 +6077,8 @@ fn extract_paragraph_text_outside_fields(
                             .get(span_idx)
                             .is_some_and(|sp| sp.end <= abs_pos)
                         {
+                            #[cfg(test)]
+                            FIELD_SPAN_CURSOR_STEPS.with(|c| c.set(c.get() + 1));
                             span_idx += 1;
                         }
                         let inside_field = field_spans
@@ -8696,6 +8711,20 @@ mod tests {
         let doc_500 = build_synthetic_manuscript_xml(500);
         let opts = CitationAuditOptions::default();
 
+        let reset_counters = || {
+            NORMALIZE_CROSSCHECK_CALLS.with(|c| c.set(0));
+            MATCHES_LAYERS_3_TO_5_CALLS.with(|c| c.set(0));
+            FIELD_SPAN_CURSOR_STEPS.with(|c| c.set(0));
+        };
+        let read_counters = || {
+            (
+                NORMALIZE_CROSSCHECK_CALLS.with(std::cell::Cell::get),
+                MATCHES_LAYERS_3_TO_5_CALLS.with(std::cell::Cell::get),
+                FIELD_SPAN_CURSOR_STEPS.with(std::cell::Cell::get),
+            )
+        };
+
+        reset_counters();
         let t0 = std::time::Instant::now();
         let rep_100 = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc_100)],
@@ -8706,7 +8735,9 @@ mod tests {
         )
         .unwrap();
         let elapsed_100 = t0.elapsed();
+        let (norm_100, layers_3_to_5_100, cursor_steps_100) = read_counters();
 
+        reset_counters();
         let t1 = std::time::Instant::now();
         let rep_500 = audit_citations_in_parts_with_options(
             &[("word/document.xml", &doc_500)],
@@ -8717,6 +8748,7 @@ mod tests {
         )
         .unwrap();
         let elapsed_500 = t1.elapsed();
+        let (norm_500, layers_3_to_5_500, cursor_steps_500) = read_counters();
 
         assert_eq!(rep_100.total_citations, 100);
         assert_eq!(rep_500.total_citations, 500);
@@ -8740,12 +8772,33 @@ mod tests {
         );
         let ratio = elapsed_500.as_secs_f64() / elapsed_100.as_secs_f64().max(1e-6);
         eprintln!(
-            "audit_citations_in_parts_with_options benchmark: 100 refs = {:?}, 500 refs = {:?}, 500/100 ratio = {:.2}x",
+            "audit_citations_in_parts_with_options benchmark: 100 refs = {:?} (norm={norm_100}, layers3_5={layers_3_to_5_100}, cursor_steps={cursor_steps_100}), 500 refs = {:?} (norm={norm_500}, layers3_5={layers_3_to_5_500}, cursor_steps={cursor_steps_500}), 500/100 ratio = {:.2}x",
             elapsed_100, elapsed_500, ratio
         );
+        assert_eq!(
+            norm_100, 100,
+            "expected each of 100 references to be normalized once"
+        );
+        assert_eq!(
+            norm_500, 500,
+            "expected each of 500 references to be normalized once"
+        );
+        assert_eq!(
+            layers_3_to_5_100, 0,
+            "expected Phase 1 matching to avoid fallback layers 3-5 for 100 references"
+        );
+        assert_eq!(
+            layers_3_to_5_500, 0,
+            "expected Phase 1 matching to avoid fallback layers 3-5 for 500 references"
+        );
         assert!(
-            ratio < 20.0,
-            "expected sub-quadratic scaling between 100 and 500 references, got {ratio:.2}x ({elapsed_100:?} vs {elapsed_500:?})"
+            cursor_steps_100 > 0 && cursor_steps_100 <= 100,
+            "expected bounded monotonic cursor steps for 100 references, got {cursor_steps_100}"
+        );
+        assert_eq!(
+            cursor_steps_500,
+            cursor_steps_100 * 5,
+            "expected field-span cursor steps to scale linearly between 100 and 500 references"
         );
     }
 }
