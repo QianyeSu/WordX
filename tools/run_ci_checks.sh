@@ -219,11 +219,13 @@ run_guardrails() {
   node --check docs/app.js
   node --check npm/wordx/bin/wordx.js
 
-  echo "==> Checking Git hook and CI script permissions and syntax"
+  echo "==> Checking Git hook and repository shell script permissions and syntax"
   test -x .githooks/pre-commit
   sh -n .githooks/pre-commit
   test -x tools/run_ci_checks.sh
   bash -n tools/run_ci_checks.sh
+  test -x tools/with_ramdisk.sh
+  bash -n tools/with_ramdisk.sh
 
   echo "==> Compile-checking Python release and guardrail scripts"
   (

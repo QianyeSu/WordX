@@ -20,12 +20,21 @@ require_tool() {
   fi
 }
 
+run_shellcheck_if_available() {
+  script_path="$1"
+  if command -v shellcheck >/dev/null 2>&1; then
+    if ! shellcheck "$script_path"; then
+      printf "pre-commit: ShellCheck failed for '%s'. Fix the reported issues and re-stage.\n" "$script_path" >&2
+      exit 1
+    fi
+  fi
+}
+
 check_rust_fmt=0
 check_guardrails=0
 check_guardrails_self_test=0
-check_hook_syntax=0
-check_ci_script=0
 check_npm_manifest=0
+checked_bash=0
 checked_node=0
 checked_python=0
 
@@ -60,10 +69,30 @@ while IFS= read -r path; do
       fi
       ;;
     .githooks/pre-commit)
-      check_hook_syntax=1
+      if ! test -x "$path"; then
+        printf "pre-commit: '%s' is not executable. Run 'chmod +x %s' and re-stage.\n" "$path" "$path" >&2
+        exit 1
+      fi
+      if ! sh -n "$path"; then
+        printf "pre-commit: Shell syntax check failed for '%s'. Fix the syntax error and re-stage.\n" "$path" >&2
+        exit 1
+      fi
+      run_shellcheck_if_available "$path"
       ;;
-    tools/run_ci_checks.sh)
-      check_ci_script=1
+    tools/*.sh)
+      if ! test -x "$path"; then
+        printf "pre-commit: '%s' is not executable. Run 'chmod +x %s' and re-stage.\n" "$path" "$path" >&2
+        exit 1
+      fi
+      if [ "$checked_bash" -eq 0 ]; then
+        require_tool "bash" "check Bash script syntax" "Install Bash or ensure 'bash' is on your PATH."
+        checked_bash=1
+      fi
+      if ! bash -n "$path"; then
+        printf "pre-commit: Bash syntax check failed for '%s'. Fix the syntax error and re-stage.\n" "$path" >&2
+        exit 1
+      fi
+      run_shellcheck_if_available "$path"
       ;;
     npm/wordx/package.json)
       check_npm_manifest=1
@@ -88,29 +117,6 @@ while IFS= read -r path; do
 done <<EOF
 $staged_files
 EOF
-
-if [ "$check_hook_syntax" -eq 1 ]; then
-  if [ ! -x .githooks/pre-commit ]; then
-    printf "pre-commit: '.githooks/pre-commit' must be executable (chmod +x .githooks/pre-commit).\n" >&2
-    exit 1
-  fi
-  if ! sh -n .githooks/pre-commit; then
-    printf "pre-commit: Shell syntax check failed for '.githooks/pre-commit'. Fix the syntax error and re-stage.\n" >&2
-    exit 1
-  fi
-fi
-
-if [ "$check_ci_script" -eq 1 ]; then
-  require_tool "bash" "check CI script syntax" "Install Bash or ensure 'bash' is on your PATH."
-  if [ ! -x tools/run_ci_checks.sh ]; then
-    printf "pre-commit: 'tools/run_ci_checks.sh' must be executable (chmod +x tools/run_ci_checks.sh).\n" >&2
-    exit 1
-  fi
-  if ! bash -n tools/run_ci_checks.sh; then
-    printf "pre-commit: Bash syntax check failed for 'tools/run_ci_checks.sh'. Fix the syntax error and re-stage.\n" >&2
-    exit 1
-  fi
-fi
 
 if [ "$check_npm_manifest" -eq 1 ]; then
   if [ "$checked_python" -eq 0 ]; then

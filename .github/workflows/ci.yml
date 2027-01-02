@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -345,6 +345,11 @@ jobs:
           printf '%s  %s\n' "$ACTIONLINT_SHA256" "$RUNNER_TEMP/actionlint/${ARCHIVE}" | sha256sum --check -
           tar -xzf "$RUNNER_TEMP/actionlint/${ARCHIVE}" -C "$RUNNER_TEMP/actionlint" actionlint
           "$RUNNER_TEMP/actionlint/actionlint"
+
+      - name: Lint shell scripts with ShellCheck
+        run: |
+          set -euo pipefail
+          shellcheck .githooks/pre-commit tools/run_ci_checks.sh tools/with_ramdisk.sh
 
       - name: Run static docs, script, manifest, and guardrail checks
         shell: bash
