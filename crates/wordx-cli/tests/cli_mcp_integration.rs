@@ -694,3 +694,240 @@ fn cli_global_no_backup_suppresses_session_backup_across_write_commands() {
         );
     }
 }
+
+#[test]
+fn tracked_property_changes_across_cli_mcp_and_batch() {
+    let dir = TempDirGuard::create_unique("prop_change_cli_mcp_batch");
+    let build_fixture_with_table = |path: &Path| {
+        build_scoped_fixture(path);
+        let mut pkg = DocxPackage::open(path).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let tbl_xml = concat!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/></w:tblPr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+        );
+        let updated = doc_xml.replacen("<w:sectPr", &format!("{tbl_xml}<w:sectPr"), 1);
+        pkg.set_part_string("word/document.xml", &updated);
+        save_plain(&mut pkg, path);
+    };
+
+    // 1. CLI format text/para/page/preset and table style/props with --track + --author
+    let cli_doc = dir.join("cli_tracked.docx");
+    build_fixture_with_table(&cli_doc);
+    let cli_doc_s = cli_doc.to_str().unwrap();
+
+    // Untracked by default: no *PrChange and no <w:trackRevisions/>
+    run_wordx_json(&[
+        "format",
+        "text",
+        cli_doc_s,
+        "--all",
+        "--color",
+        "112233",
+        "--no-backup",
+        "--json",
+    ]);
+    {
+        let pkg = DocxPackage::open(&cli_doc).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let settings_xml = pkg.read_part_string("word/settings.xml").unwrap();
+        assert!(!doc_xml.contains("<w:rPrChange"));
+        assert!(!settings_xml.contains("trackRevisions"));
+    }
+
+    // Tracked CLI format text, para, page, and table style/props
+    run_wordx_json(&[
+        "format",
+        "text",
+        cli_doc_s,
+        "--all",
+        "--color",
+        "AA0000",
+        "--track",
+        "--author",
+        "CliReviewer",
+        "--no-backup",
+        "--json",
+    ]);
+    run_wordx_json(&[
+        "format",
+        "para",
+        cli_doc_s,
+        "--all",
+        "--align",
+        "center",
+        "--track",
+        "--author",
+        "CliReviewer",
+        "--no-backup",
+        "--json",
+    ]);
+    run_wordx_json(&[
+        "format",
+        "page",
+        cli_doc_s,
+        "--paper",
+        "a4",
+        "--track",
+        "--author",
+        "CliReviewer",
+        "--no-backup",
+        "--json",
+    ]);
+    run_wordx_json(&[
+        "table",
+        "style",
+        cli_doc_s,
+        "--table",
+        "0",
+        "--preset",
+        "three-line",
+        "--track",
+        "--author",
+        "CliReviewer",
+        "--no-backup",
+        "--json",
+    ]);
+    run_wordx_json(&[
+        "table",
+        "props",
+        cli_doc_s,
+        "--table",
+        "0",
+        "--rows",
+        "0",
+        "--shading",
+        "EEEEEE",
+        "--track",
+        "--author",
+        "CliReviewer",
+        "--no-backup",
+        "--json",
+    ]);
+    {
+        let pkg = DocxPackage::open(&cli_doc).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let settings_xml = pkg.read_part_string("word/settings.xml").unwrap();
+        assert!(doc_xml.contains("<w:rPrChange "));
+        assert!(doc_xml.contains("<w:pPrChange "));
+        assert!(doc_xml.contains("<w:sectPrChange "));
+        assert!(doc_xml.contains("<w:tblPrChange "));
+        assert!(doc_xml.contains("<w:trPrChange "));
+        assert!(doc_xml.contains("<w:tcPrChange "));
+        assert!(doc_xml.contains(r#"w:author="CliReviewer""#));
+        assert!(settings_xml.contains("<w:trackRevisions/>"));
+    }
+
+    // review list + accept all round-trip via CLI
+    let rev_list = run_wordx_json(&["review", "list", cli_doc_s, "--json"]);
+    assert!(
+        rev_list.as_array().is_some_and(|arr| !arr.is_empty()),
+        "expected revisions in review list, got {rev_list}"
+    );
+    run_wordx_json(&["review", "accept-all", cli_doc_s, "--no-backup", "--json"]);
+    let rev_after = run_wordx_json(&["review", "list", cli_doc_s, "--json"]);
+    assert!(
+        rev_after.as_array().is_some_and(|arr| arr.is_empty()),
+        "expected 0 revisions after accept --all, got {rev_after}"
+    );
+
+    // 2. MCP wordx_format_apply + wordx_table with track=true
+    let mcp_doc = dir.join("mcp_tracked.docx");
+    build_fixture_with_table(&mcp_doc);
+    let mcp_doc_s = mcp_doc.to_str().unwrap();
+    let resps = run_mcp(
+        &dir,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": mcp_doc_s,
+                        "target": "preset",
+                        "preset": "nature-manuscript",
+                        "track": true,
+                        "author": "McpReviewer"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": mcp_doc_s,
+                        "action": "style",
+                        "table": 0,
+                        "preset": "grid",
+                        "track": true,
+                        "author": "McpReviewer"
+                    }
+                }
+            }),
+        ],
+    );
+    assert_eq!(resps.len(), 2);
+    for resp in &resps {
+        assert!(
+            resp.get("error").is_none() && resp["result"]["isError"].as_bool() != Some(true),
+            "MCP call failed: {resp}"
+        );
+    }
+    {
+        let pkg = DocxPackage::open(&mcp_doc).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let settings_xml = pkg.read_part_string("word/settings.xml").unwrap();
+        assert!(doc_xml.contains("<w:rPrChange "));
+        assert!(doc_xml.contains("<w:pPrChange "));
+        assert!(doc_xml.contains("<w:sectPrChange "));
+        assert!(doc_xml.contains("<w:tblPrChange "));
+        assert!(doc_xml.contains(r#"w:author="McpReviewer""#));
+        assert!(settings_xml.contains("<w:trackRevisions/>"));
+    }
+
+    // 3. Batch script with per-op track=true and author
+    let batch_doc = dir.join("batch_tracked.docx");
+    build_fixture_with_table(&batch_doc);
+    let batch_script = dir.join("batch_ops.json");
+    fs::write(
+        &batch_script,
+        serde_json::to_string_pretty(&json!({
+            "ops": [
+                { "op": "format_text", "all": true, "bold": true, "track": true, "author": "BatchEd" },
+                { "op": "format_para", "all": true, "align": "right", "track": true, "author": "BatchEd" },
+                { "op": "format_page", "paper": "a4", "track": true, "author": "BatchEd" },
+                { "op": "table_style", "table": 0, "preset": "three-line", "track": true, "author": "BatchEd" },
+                { "op": "table_props", "table": 0, "rows": [0], "shading": "DDDDDD", "track": true, "author": "BatchEd" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    run_wordx_json(&[
+        "batch",
+        batch_doc.to_str().unwrap(),
+        "--script",
+        batch_script.to_str().unwrap(),
+        "--no-backup",
+        "--json",
+    ]);
+    {
+        let pkg = DocxPackage::open(&batch_doc).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let settings_xml = pkg.read_part_string("word/settings.xml").unwrap();
+        assert!(doc_xml.contains("<w:rPrChange "));
+        assert!(doc_xml.contains("<w:pPrChange "));
+        assert!(doc_xml.contains("<w:sectPrChange "));
+        assert!(doc_xml.contains("<w:tblPrChange "));
+        assert!(doc_xml.contains("<w:tcPrChange "));
+        assert!(doc_xml.contains(r#"w:author="BatchEd""#));
+        assert!(settings_xml.contains("<w:trackRevisions/>"));
+    }
+}

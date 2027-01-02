@@ -10,19 +10,20 @@ use wordx_review::edit::{
 };
 use wordx_review::{
     AddCommentPatchResult, AddHyperlinkPatchResult, AddNotePatchResult, AlignKind,
-    CommentAllocState, EditOptions, EditReport, FormatPreset, FormatReport, HeaderFooterSlot,
-    IndentSpec, LineNumberMode, LineSpacingSpec, MetaSetSpec, NoteKind, OrientationKind,
-    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, RichMode, TablePreset,
-    TablePropsSpec, TextFormatSpec, add_comment_into_patches, add_hyperlink_into_patches,
-    add_note_into_patches, clear_direct_formatting_paras_into_patches,
+    CommentAllocState, EditOptions, EditReport, FormatPreset, FormatReport, FormatTrackOptions,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, MetaSetSpec, NoteKind,
+    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, RichMode,
+    TablePreset, TablePropsSpec, TextFormatSpec, add_comment_into_patches,
+    add_hyperlink_into_patches, add_note_into_patches, clear_direct_formatting_paras_into_patches,
     edit_delete_paragraph_into_patches, edit_insert_paragraph_into_patches,
     ensure_comments_in_content_types, ensure_comments_in_rels, ensure_notes_in_content_types,
-    ensure_notes_in_rels, format_page, format_para_into_patches, format_preset,
-    format_text_into_patches, max_note_id, max_rel_id_in_rels, normalize_color, parse_font_size_pt,
-    parse_length_twips, parse_pt_value, resolve_paragraph, resolve_scope,
+    ensure_notes_in_rels, format_page_with_track,
+    format_para_with_clear_tabs_into_patches_with_track, format_preset_with_track,
+    format_text_into_patches_with_track, max_note_id, max_rel_id_in_rels, normalize_color,
+    parse_font_size_pt, parse_length_twips, parse_pt_value, resolve_paragraph, resolve_scope,
     table_append_row_into_patches, table_set_cell_into_patches,
-    table_set_col_widths_in_section_into_patches, table_set_props_into_patches,
-    table_style_preset_into_patches, toggle_checkbox_into_patches,
+    table_set_col_widths_in_section_into_patches, table_set_props_into_patches_with_track,
+    table_style_preset_into_patches_with_track, toggle_checkbox_into_patches,
 };
 use wordx_span::{DocumentIndex, OMML_NS_URI, PatchSet, ensure_part_xmlns};
 
@@ -238,6 +239,10 @@ pub enum BatchOp {
         italic: Option<bool>,
         #[serde(default)]
         clear_char_spacing: bool,
+        #[serde(default)]
+        track: Option<bool>,
+        #[serde(default)]
+        author: Option<String>,
     },
     FormatPara {
         #[serde(default)]
@@ -268,6 +273,10 @@ pub enum BatchOp {
         set_style: Option<String>,
         #[serde(default)]
         suppress_line_numbers: Option<bool>,
+        #[serde(default)]
+        track: Option<bool>,
+        #[serde(default)]
+        author: Option<String>,
     },
     FormatPage {
         #[serde(default)]
@@ -278,9 +287,17 @@ pub enum BatchOp {
         margin: Option<String>,
         #[serde(default)]
         line_numbers: Option<String>,
+        #[serde(default)]
+        track: Option<bool>,
+        #[serde(default)]
+        author: Option<String>,
     },
     FormatPreset {
         preset: String,
+        #[serde(default)]
+        track: Option<bool>,
+        #[serde(default)]
+        author: Option<String>,
     },
     CiteInject {
         #[serde(default)]
@@ -440,6 +457,10 @@ pub enum BatchOp {
         table: usize,
         #[serde(default = "default_three_line")]
         preset: String,
+        #[serde(default)]
+        track: Option<bool>,
+        #[serde(default)]
+        author: Option<String>,
     },
     TableInsertRow {
         #[serde(default)]
@@ -651,6 +672,10 @@ pub enum BatchOp {
         margin_right: Option<u32>,
         #[serde(default)]
         fit_text: Option<bool>,
+        #[serde(default)]
+        track: Option<bool>,
+        #[serde(default)]
+        author: Option<String>,
     },
     ListAdd {
         #[serde(default = "default_bullet_kind")]
@@ -2094,6 +2119,7 @@ impl BatchDocSession {
         pkg: &DocxPackage,
         table: usize,
         preset: &str,
+        track: Option<&FormatTrackOptions>,
     ) -> Result<EditReport, String> {
         let parsed = TablePreset::parse(preset).map_err(|e| e.to_string())?;
         self.prepare_table_edit(pkg, table)?;
@@ -2105,7 +2131,8 @@ impl BatchDocSession {
             .index
             .as_ref()
             .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-        let rep = table_style_preset_into_patches(
+        let mut tracker = track.map(|opts| opts.builder_from_next_id(self.next_rev_id));
+        let rep = table_style_preset_into_patches_with_track(
             doc_xml,
             idx,
             table,
@@ -2113,8 +2140,12 @@ impl BatchDocSession {
             true,
             true,
             &mut self.pending_patches,
+            tracker.as_mut(),
         )
         .map_err(|e| e.to_string())?;
+        if let Some(t) = tracker {
+            self.next_rev_id = t.next_id();
+        }
         self.dirty_tables.insert(table);
         Ok(rep)
     }
@@ -2153,6 +2184,7 @@ impl BatchDocSession {
         pkg: &DocxPackage,
         table: usize,
         spec: &TablePropsSpec,
+        track: Option<&FormatTrackOptions>,
     ) -> Result<EditReport, String> {
         self.prepare_table_edit(pkg, table)?;
         let doc_xml = self
@@ -2163,9 +2195,19 @@ impl BatchDocSession {
             .index
             .as_ref()
             .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-        let rep =
-            table_set_props_into_patches(doc_xml, idx, table, spec, &mut self.pending_patches)
-                .map_err(|e| e.to_string())?;
+        let mut tracker = track.map(|opts| opts.builder_from_next_id(self.next_rev_id));
+        let rep = table_set_props_into_patches_with_track(
+            doc_xml,
+            idx,
+            table,
+            spec,
+            &mut self.pending_patches,
+            tracker.as_mut(),
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(t) = tracker {
+            self.next_rev_id = t.next_id();
+        }
         self.dirty_tables.insert(table);
         Ok(rep)
     }
@@ -2276,6 +2318,7 @@ impl BatchDocSession {
             &DocumentIndex,
             &[usize],
             &mut PatchSet,
+            &mut u64,
         ) -> Result<(FormatReport, Vec<usize>), String>,
     {
         let target_indices =
@@ -2288,8 +2331,13 @@ impl BatchDocSession {
             .index
             .as_ref()
             .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-        let (rep, modified_paras) =
-            apply_fn(doc_xml, idx, &target_indices, &mut self.pending_patches)?;
+        let (rep, modified_paras) = apply_fn(
+            doc_xml,
+            idx,
+            &target_indices,
+            &mut self.pending_patches,
+            &mut self.next_rev_id,
+        )?;
         if marks_style_dirty && !modified_paras.is_empty() {
             self.has_dirty_style_edits = true;
         }
@@ -2315,6 +2363,7 @@ impl BatchDocSession {
         anchor: Option<&str>,
         style: Option<&str>,
         spec: &TextFormatSpec,
+        track: Option<&FormatTrackOptions>,
     ) -> Result<FormatReport, String> {
         self.apply_format_scoped(
             pkg,
@@ -2325,9 +2374,21 @@ impl BatchDocSession {
             anchor,
             style,
             false,
-            |doc_xml, idx, target_indices, patches| {
-                format_text_into_patches(doc_xml, idx, target_indices, spec, patches)
-                    .map_err(|e| e.to_string())
+            |doc_xml, idx, target_indices, patches, next_rev_id| {
+                let mut tracker = track.map(|opts| opts.builder_from_next_id(*next_rev_id));
+                let res = format_text_into_patches_with_track(
+                    doc_xml,
+                    idx,
+                    target_indices,
+                    spec,
+                    patches,
+                    tracker.as_mut(),
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(t) = tracker {
+                    *next_rev_id = t.next_id();
+                }
+                Ok(res)
             },
         )
     }
@@ -2343,6 +2404,7 @@ impl BatchDocSession {
         anchor: Option<&str>,
         style: Option<&str>,
         spec: &ParaFormatSpec,
+        track: Option<&FormatTrackOptions>,
     ) -> Result<FormatReport, String> {
         self.apply_format_scoped(
             pkg,
@@ -2353,9 +2415,22 @@ impl BatchDocSession {
             anchor,
             style,
             spec.set_style.is_some(),
-            |doc_xml, idx, target_indices, patches| {
-                format_para_into_patches(doc_xml, idx, target_indices, spec, patches)
-                    .map_err(|e| e.to_string())
+            |doc_xml, idx, target_indices, patches, next_rev_id| {
+                let mut tracker = track.map(|opts| opts.builder_from_next_id(*next_rev_id));
+                let res = format_para_with_clear_tabs_into_patches_with_track(
+                    doc_xml,
+                    idx,
+                    target_indices,
+                    spec,
+                    false,
+                    patches,
+                    tracker.as_mut(),
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(t) = tracker {
+                    *next_rev_id = t.next_id();
+                }
+                Ok(res)
             },
         )
     }
@@ -2725,7 +2800,12 @@ fn execute_batch_script_with_stats(
                 bold,
                 italic,
                 clear_char_spacing,
+                track,
+                author: op_author,
             } => {
+                let use_track = track.unwrap_or(default_track);
+                let eff_author = op_author.as_deref().unwrap_or(&author);
+                let track_opts = use_track.then(|| FormatTrackOptions::new(eff_author));
                 let spec = TextFormatSpec {
                     font,
                     east_asia,
@@ -2754,8 +2834,12 @@ fn execute_batch_script_with_stats(
                         anchor.as_deref(),
                         style.as_deref(),
                         &spec,
+                        track_opts.as_ref(),
                     )
                     .map_err(|e| format!("op[{step_idx}] format_text: {e}"))?;
+                if use_track && rep.items_updated > 0 {
+                    track_used = true;
+                }
                 details.push(format!("format_text ({} runs)", rep.items_updated));
             }
             BatchOp::FormatPara {
@@ -2773,7 +2857,12 @@ fn execute_batch_script_with_stats(
                 hanging,
                 set_style,
                 suppress_line_numbers,
+                track,
+                author: op_author,
             } => {
+                let use_track = track.unwrap_or(default_track);
+                let eff_author = op_author.as_deref().unwrap_or(&author);
+                let track_opts = use_track.then(|| FormatTrackOptions::new(eff_author));
                 let spec = ParaFormatSpec {
                     align: align
                         .as_deref()
@@ -2811,8 +2900,12 @@ fn execute_batch_script_with_stats(
                         anchor.as_deref(),
                         style.as_deref(),
                         &spec,
+                        track_opts.as_ref(),
                     )
                     .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?;
+                if use_track && rep.items_updated > 0 {
+                    track_used = true;
+                }
                 details.push(format!("format_para ({} paras)", rep.items_updated));
             }
             BatchOp::FormatPage {
@@ -2820,7 +2913,12 @@ fn execute_batch_script_with_stats(
                 orientation,
                 margin,
                 line_numbers,
+                track,
+                author: op_author,
             } => {
+                let use_track = track.unwrap_or(default_track);
+                let eff_author = op_author.as_deref().unwrap_or(&author);
+                let track_opts = use_track.then(|| FormatTrackOptions::new(eff_author));
                 let m = margin
                     .as_deref()
                     .map(parse_length_twips)
@@ -2849,16 +2947,33 @@ fn execute_batch_script_with_stats(
                     ..Default::default()
                 };
                 let rep = session
-                    .with_doc_xml_mutation(&pkg, |doc_xml| format_page(doc_xml, &spec))
+                    .with_doc_xml_mutation(&pkg, |doc_xml| {
+                        format_page_with_track(doc_xml, &spec, track_opts.as_ref())
+                    })
                     .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?;
+                if use_track && rep.items_updated > 0 {
+                    track_used = true;
+                }
                 details.push(format!("format_page ({} sections)", rep.items_updated));
             }
-            BatchOp::FormatPreset { preset } => {
+            BatchOp::FormatPreset {
+                preset,
+                track,
+                author: op_author,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                let eff_author = op_author.as_deref().unwrap_or(&author);
+                let track_opts = use_track.then(|| FormatTrackOptions::new(eff_author));
                 let p = FormatPreset::parse(&preset)
                     .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
                 let rep = session
-                    .with_doc_xml_mutation(&pkg, |doc_xml| format_preset(doc_xml, p))
+                    .with_doc_xml_mutation(&pkg, |doc_xml| {
+                        format_preset_with_track(doc_xml, p, track_opts.as_ref())
+                    })
                     .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
+                if use_track && rep.items_updated > 0 {
+                    track_used = true;
+                }
                 details.push(format!(
                     "format_preset {preset} ({} updates)",
                     rep.items_updated
@@ -3178,10 +3293,21 @@ fn execute_batch_script_with_stats(
                     rep.captions_linked, rep.prose_refs_linked
                 ));
             }
-            BatchOp::TableStyle { table, preset } => {
+            BatchOp::TableStyle {
+                table,
+                preset,
+                track,
+                author: op_author,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                let eff_author = op_author.as_deref().unwrap_or(&author);
+                let track_opts = use_track.then(|| FormatTrackOptions::new(eff_author));
                 let rep = session
-                    .apply_table_style(&pkg, table, &preset)
+                    .apply_table_style(&pkg, table, &preset, track_opts.as_ref())
                     .map_err(|e| format!("op[{step_idx}] table_style: {e}"))?;
+                if rep.track_changes {
+                    track_used = true;
+                }
                 details.push(format!(
                     "table_style t{table} {preset} ({} cells)",
                     rep.replacements
@@ -3522,7 +3648,12 @@ fn execute_batch_script_with_stats(
                 margin_left,
                 margin_right,
                 fit_text,
+                track,
+                author: op_author,
             } => {
+                let use_track = track.unwrap_or(default_track);
+                let eff_author = op_author.as_deref().unwrap_or(&author);
+                let track_opts = use_track.then(|| FormatTrackOptions::new(eff_author));
                 let spec = build_table_props_spec(
                     rows,
                     cols,
@@ -3541,8 +3672,11 @@ fn execute_batch_script_with_stats(
                 )
                 .map_err(|e| format!("op[{step_idx}] table_props: {e}"))?;
                 let rep = session
-                    .apply_table_props(&pkg, table, &spec)
+                    .apply_table_props(&pkg, table, &spec, track_opts.as_ref())
                     .map_err(|e| format!("op[{step_idx}] table_props: {e}"))?;
+                if rep.track_changes {
+                    track_used = true;
+                }
                 details.push(format!(
                     "table_props t{table} ({} updates)",
                     rep.replacements
