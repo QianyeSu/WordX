@@ -6379,7 +6379,7 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                             if st.para_has_sect_pr && !st.para_sect_continuous {
                                 st.cur_page += match st.para_sect_parity {
                                     1 if st.cur_page % 2 == 1 => 2,
-                                    2 if st.cur_page % 2 == 0 => 2,
+                                    2 if st.cur_page.is_multiple_of(2) => 2,
                                     _ => 1,
                                 };
                                 st.just_broke_explicit = true;

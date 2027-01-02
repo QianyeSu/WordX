@@ -589,8 +589,8 @@ unsafe fn compress_blocks_aarch64(state: &mut [u32; 8], blocks: &[u8]) {
     }
 
     // SAFETY: `sha2` target feature is enabled; `state` is `[u32; 8]` (4-byte aligned),
-    // `SHA256_K` is `[u32; 64]` (4-byte aligned), and each `block` from `chunks_exact(64)`
-    // provides 64 readable bytes.
+    // `SHA256_K` is `[u32; 64]` (4-byte aligned), and each `block` from `as_chunks::<64>().0`
+    // is a `&[u8; 64]` providing 64 readable bytes.
     unsafe {
         let mut abcd = vld1q_u32(state.as_ptr());
         let mut efgh = vld1q_u32(state.as_ptr().add(4));
@@ -626,7 +626,7 @@ unsafe fn compress_blocks_aarch64(state: &mut [u32; 8], blocks: &[u8]) {
             }};
         }
 
-        for block in blocks.chunks_exact(64) {
+        for block in blocks.as_chunks::<64>().0 {
             let abcd_save = abcd;
             let efgh_save = efgh;
 
@@ -678,7 +678,8 @@ unsafe fn compress_blocks_x86_sha(state: &mut [u32; 8], blocks: &[u8]) {
 
     // SAFETY: `sha`, `sse4.1`, and `ssse3` target features are enabled; `_mm_loadu_si128`
     // and `_mm_storeu_si128` accept unaligned pointers, `state` is `[u32; 8]`, `SHA256_K`
-    // is `[u32; 64]`, and each `block` from `chunks_exact(64)` provides 64 readable bytes.
+    // is `[u32; 64]`, and each `block` from `as_chunks::<64>().0` is a `&[u8; 64]` providing
+    // 64 readable bytes.
     unsafe {
         // Pack [A, B, C, D] and [E, F, G, H] into SHA-NI lane layout:
         // abef = [F, E, B, A] and cdgh = [H, G, D, C].
@@ -709,7 +710,7 @@ unsafe fn compress_blocks_x86_sha(state: &mut [u32; 8], blocks: &[u8]) {
             }};
         }
 
-        for block in blocks.chunks_exact(64) {
+        for block in blocks.as_chunks::<64>().0 {
             let abef_save = abef;
             let cdgh_save = cdgh;
 
@@ -742,7 +743,7 @@ unsafe fn compress_blocks_x86_sha(state: &mut [u32; 8], blocks: &[u8]) {
 }
 
 fn compress_blocks_scalar(state: &mut [u32; 8], blocks: &[u8]) {
-    for block in blocks.chunks_exact(64) {
+    for block in blocks.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
