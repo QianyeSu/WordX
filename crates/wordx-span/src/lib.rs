@@ -22,7 +22,7 @@ pub use segments::{
     BarrierKind, EditableCluster, EditableRun, InsWrapperInfo, ProtectedBarrier,
     extract_editable_clusters, extract_editable_clusters_with_context,
     extract_editable_clusters_with_opts, extract_protected_barriers_with_context,
-    extract_protected_barriers_with_opts,
+    extract_protected_barriers_with_opts, scan_container_incoming_complex_fields,
 };
 pub use settings::{
     ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields,

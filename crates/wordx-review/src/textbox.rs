@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use wordx_span::style::{extract_cloned_para_style_template, strip_ppr_ins_del};
 use wordx_span::{
     ByteSpan, DocumentIndex, OMML_NS_URI, PatchSet, TextboxParagraphSpan, TextboxSpan,
-    ensure_part_xmlns, extract_editable_clusters_with_opts, extract_para_style_template,
-    inject_ppr_revision_marker,
+    ensure_part_xmlns, extract_editable_clusters_with_context, extract_para_style_template,
+    inject_ppr_revision_marker, scan_container_incoming_complex_fields,
 };
 
 use crate::edit::{EditOptions, replace_in_para_span};
@@ -257,6 +257,7 @@ pub fn replace_textbox_text(
             }
             replace_textbox_substring(
                 doc_xml,
+                index,
                 tb,
                 old,
                 new_text,
@@ -320,9 +321,21 @@ fn has_protected_txbx_structure(raw: &str) -> bool {
     }
 }
 
+#[inline]
+fn lookup_incoming_cf(table: &[(usize, Vec<bool>)], para_start: usize) -> &[bool] {
+    if table.is_empty() {
+        return &[];
+    }
+    match table.binary_search_by_key(&para_start, |&(start, _)| start) {
+        Ok(idx) => table.get(idx).map_or(&[], |(_, stack)| stack.as_slice()),
+        Err(_) => &[],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replace_textbox_substring(
     doc_xml: &str,
+    index: &DocumentIndex,
     tb: &TextboxSpan,
     old_text: &str,
     new_text: &str,
@@ -340,6 +353,7 @@ fn replace_textbox_substring(
             let c = replace_in_para_span(
                 doc_xml,
                 p.span,
+                index.incoming_complex_fields(p.span.start),
                 old_text,
                 new_text,
                 replace_all,
@@ -361,11 +375,13 @@ fn replace_textbox_substring(
             )));
         }
 
-        if tb.fallback_content_span.is_some() {
+        if let Some(fb_content_span) = tb.fallback_content_span {
+            let fb_cf = scan_container_incoming_complex_fields(doc_xml, fb_content_span)?;
             for fb_span in &tb.fallback_para_spans {
                 let c = replace_in_para_span(
                     doc_xml,
                     *fb_span,
+                    lookup_incoming_cf(&fb_cf, fb_span.start),
                     old_text,
                     new_text,
                     replace_all,
@@ -419,10 +435,15 @@ fn replace_textbox_substring(
     }
 
     // Standalone Legacy VML <v:textbox> or Fallback-only textbox.
+    let fb_cf = match tb.fallback_content_span {
+        Some(fb_content_span) => scan_container_incoming_complex_fields(doc_xml, fb_content_span)?,
+        None => Vec::new(),
+    };
     for fb_span in &tb.fallback_para_spans {
         let c = replace_in_para_span(
             doc_xml,
             *fb_span,
+            lookup_incoming_cf(&fb_cf, fb_span.start),
             old_text,
             new_text,
             replace_all,
@@ -552,7 +573,7 @@ fn patch_txbx_content_full(
                 };
 
                 let mut del_runs = String::new();
-                let clusters = extract_editable_clusters_with_opts(doc_xml, p_span, true)?;
+                let clusters = extract_editable_clusters_with_context(doc_xml, p_span, true, &[])?;
                 for cluster in &clusters {
                     for r in &cluster.runs {
                         if !r.text.is_empty() {
@@ -872,5 +893,445 @@ mod tests {
         assert!(whole_out.contains(&format!(r#"xmlns:m="{OMML_NS_URI}""#)));
         assert!(whole_out.contains("<m:oMath>"));
         wordx_span::verify_well_formed_part_xml(&whole_out).unwrap();
+    }
+
+    fn build_prefixed_textbox_and_trailing_para_doc(
+        prefix_target_bytes: usize,
+        textbox_para_count: usize,
+    ) -> String {
+        let mut xml = String::with_capacity(prefix_target_bytes + 16_384);
+        xml.push_str(concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Intro </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>1</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        ));
+
+        let filler = "<w:p><w:r><w:t>Representative academic prose paragraph filler used to grow the document prefix before the trailing textbox and split target paragraph.</w:t></w:r></w:p>";
+        let filler_count = prefix_target_bytes / filler.len();
+        for _ in 0..filler_count {
+            xml.push_str(filler);
+        }
+
+        let mut txbx_paras = String::new();
+        for i in 0..textbox_para_count {
+            txbx_paras.push_str(&format!(
+                r#"<w:p><w:r><w:t>Callout line {i} token_old value</w:t></w:r></w:p>"#
+            ));
+        }
+
+        xml.push_str(r#"<w:p><w:r><mc:AlternateContent>"#);
+        xml.push_str(r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="2" name="BenchBox"/><wps:wsp><wps:cNvPr id="0" name=""/><wps:txbx><w:txbxContent>"#);
+        xml.push_str(&txbx_paras);
+        xml.push_str(
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+        );
+        xml.push_str(r#"<mc:Fallback><w:pict><v:shape id="_x0000_s1026" alt="BenchBox"><v:textbox><w:txbxContent>"#);
+        xml.push_str(&txbx_paras);
+        xml.push_str(r#"</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"#);
+        xml.push_str(r#"</mc:AlternateContent></w:r></w:p>"#);
+        xml.push_str(
+            r#"<w:p><w:r><w:t>Trailing body sentence before anchor. Trailing body sentence after anchor.</w:t></w:r></w:p>"#,
+        );
+        xml.push_str(r#"</w:body></w:document>"#);
+        xml
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for textbox edit and anchored split prefix scaling"]
+    fn bench_textbox_and_split_prefix_scaling() {
+        use crate::edit::ParaSelector;
+        use crate::edit_split::{SplitParaOptions, edit_split_paragraph};
+
+        let median_ms = |mut samples: Vec<std::time::Duration>| -> f64 {
+            samples.sort();
+            let mid = samples.len() / 2;
+            if samples.len().is_multiple_of(2) {
+                (samples[mid - 1].as_secs_f64() + samples[mid].as_secs_f64()) * 500.0
+            } else {
+                samples[mid].as_secs_f64() * 1000.0
+            }
+        };
+
+        for (label, prefix_bytes) in [("1MB", 1_000_000usize), ("10MB", 10_000_000usize)] {
+            let doc = build_prefixed_textbox_and_trailing_para_doc(prefix_bytes, 20);
+            let idx = DocumentIndex::parse(&doc).unwrap();
+            let last_para_idx = idx.paragraphs.len() - 1;
+
+            let sub_opts = EditOptions {
+                track_changes: false,
+                author: "Bench".to_string(),
+                date_iso: Some("2026-01-01T00:00:00Z".to_string()),
+                mode: RichMode::Plain,
+                allow_citation_delete: false,
+                word_diff: true,
+                preserve_heading_props: false,
+            };
+            let tracked_opts = EditOptions {
+                track_changes: true,
+                ..sub_opts.clone()
+            };
+            let split_opts = SplitParaOptions {
+                anchor: Some("before anchor.".to_string()),
+                track_changes: false,
+                ..Default::default()
+            };
+            let whole_replacement = (0..20)
+                .map(|i| format!("Updated line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let mut sub_times = Vec::with_capacity(10);
+            let mut whole_times = Vec::with_capacity(10);
+            let mut split_times = Vec::with_capacity(10);
+
+            for _ in 0..10 {
+                let t0 = std::time::Instant::now();
+                let (_, rep) = replace_textbox_text(
+                    &doc,
+                    &idx,
+                    &TextboxSelector::Index(0),
+                    Some("token_old"),
+                    "token_new",
+                    true,
+                    &sub_opts,
+                )
+                .unwrap();
+                sub_times.push(t0.elapsed());
+                assert_eq!(rep.replacements, 20);
+
+                let t1 = std::time::Instant::now();
+                let (_, rep_w) = replace_textbox_text(
+                    &doc,
+                    &idx,
+                    &TextboxSelector::Index(0),
+                    None,
+                    &whole_replacement,
+                    false,
+                    &tracked_opts,
+                )
+                .unwrap();
+                whole_times.push(t1.elapsed());
+                assert!(rep_w.choice_updated && rep_w.fallback_updated);
+
+                let t2 = std::time::Instant::now();
+                let (_, rep_s) = edit_split_paragraph(
+                    &doc,
+                    &idx,
+                    &ParaSelector::Index(last_para_idx),
+                    &split_opts,
+                )
+                .unwrap();
+                split_times.push(t2.elapsed());
+                assert!(rep_s.first_para_text.ends_with("before anchor."));
+            }
+
+            println!(
+                "[{label} prefix, doc={} bytes] median over 10 iters: textbox_substring={:.2}ms, textbox_tracked_whole={:.2}ms, anchored_split={:.3}ms",
+                doc.len(),
+                median_ms(sub_times),
+                median_ms(whole_times),
+                median_ms(split_times),
+            );
+        }
+    }
+
+    #[test]
+    fn choice_and_fallback_substring_and_tracked_whole_replace_with_earlier_body_field() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="2" name="BoxWithBodyField"/><wps:wsp><wps:cNvPr id="0" name=""/><wps:txbx><w:txbxContent><w:p><w:r><w:t>Alpha token</w:t></w:r></w:p><w:p><w:r><w:t>Beta token</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+            r#"<mc:Fallback><w:pict><v:shape id="_x0000_s1026" alt="BoxWithBodyField"><v:textbox><w:txbxContent><w:p><w:r><w:t>Alpha token</w:t></w:r></w:p><w:p><w:r><w:t>Beta token</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"#,
+            r#"</mc:AlternateContent></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Editor".to_string(),
+            date_iso: Some("2026-01-01T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        let (sub_out, sub_rep) = replace_textbox_text(
+            doc,
+            &idx,
+            &TextboxSelector::Index(0),
+            Some("token"),
+            "updated",
+            true,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(sub_rep.replacements, 2);
+        assert!(sub_rep.choice_updated && sub_rep.fallback_updated);
+        let sub_idx = DocumentIndex::parse(&sub_out).unwrap();
+        assert_eq!(sub_idx.textboxes[0].text, "Alpha updated\nBeta updated");
+        assert_eq!(
+            sub_idx.textboxes[0].fallback_text.as_deref(),
+            Some("Alpha updated\nBeta updated")
+        );
+        wordx_span::verify_well_formed_part_xml(&sub_out).unwrap();
+
+        let tracked_opts = EditOptions {
+            track_changes: true,
+            ..opts
+        };
+        let (whole_out, whole_rep) = replace_textbox_text(
+            doc,
+            &idx,
+            &TextboxSelector::Index(0),
+            None,
+            "Line One\nLine Two",
+            false,
+            &tracked_opts,
+        )
+        .unwrap();
+        assert!(whole_rep.choice_updated && whole_rep.fallback_updated);
+        assert!(whole_out.contains("<w:del "));
+        assert!(whole_out.contains("<w:ins "));
+        let whole_idx = DocumentIndex::parse(&whole_out).unwrap();
+        assert_eq!(whole_idx.textboxes[0].text, "Line One\nLine Two");
+        assert_eq!(
+            whole_idx.textboxes[0].fallback_text.as_deref(),
+            Some("Line One\nLine Two")
+        );
+        wordx_span::verify_well_formed_part_xml(&whole_out).unwrap();
+    }
+
+    #[test]
+    fn fallback_textbox_multiparagraph_complex_field_protects_field_result_and_edits_trailing_text()
+    {
+        let txbx_inner = concat!(
+            r#"<w:p><w:r><w:t>Start </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF Target </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>PROTECTED_TARGET</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> EDITABLE_TARGET</w:t></w:r></w:p>"#,
+        );
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml"><w:body>"#,
+                r#"<w:p><w:r><mc:AlternateContent>"#,
+                r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="2" name="FieldBox"/><wps:wsp><wps:cNvPr id="0" name=""/><wps:txbx><w:txbxContent>{inner}</w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+                r#"<mc:Fallback><w:pict><v:shape id="_x0000_s1026" alt="FieldBox"><v:textbox><w:txbxContent>{inner}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"#,
+                r#"</mc:AlternateContent></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            inner = txbx_inner,
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Editor".to_string(),
+            date_iso: None,
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+            preserve_heading_props: false,
+        };
+
+        // Attempting to replace text inside the multi-paragraph complex field result must fail.
+        let err = replace_textbox_text(
+            &doc,
+            &idx,
+            &TextboxSelector::Index(0),
+            Some("PROTECTED_TARGET"),
+            "MUTATED",
+            false,
+            &opts,
+        )
+        .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("protected") || err_msg.contains("not found in any editable segment"),
+            "unexpected error: {err_msg}"
+        );
+
+        // Replacing editable text after <w:fldChar w:fldCharType="end"/> updates both Choice and Fallback
+        // while keeping the protected field result untouched in both branches.
+        let (updated, rep) = replace_textbox_text(
+            &doc,
+            &idx,
+            &TextboxSelector::Index(0),
+            Some("EDITABLE_TARGET"),
+            "DONE",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+        assert!(rep.choice_updated && rep.fallback_updated);
+        assert_eq!(updated.matches("PROTECTED_TARGET").count(), 2);
+        assert_eq!(updated.matches("DONE").count(), 2);
+        assert!(!updated.contains("EDITABLE_TARGET"));
+        wordx_span::verify_well_formed_part_xml(&updated).unwrap();
+
+        // Also test a Fallback-only <mc:Fallback><v:textbox> directly so container-bounded
+        // scanning rejects edits inside the multi-paragraph field result and edits trailing text.
+        let fb_only_doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"><w:body>"#,
+                r#"<w:p><w:r><mc:AlternateContent>"#,
+                r#"<mc:Fallback><w:pict><v:shape id="_x0000_s1027" alt="FallbackOnlyFieldBox"><v:textbox><w:txbxContent>{inner}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"#,
+                r#"</mc:AlternateContent></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            inner = txbx_inner,
+        );
+        let fb_idx = DocumentIndex::parse(&fb_only_doc).unwrap();
+        let fb_err = replace_textbox_text(
+            &fb_only_doc,
+            &fb_idx,
+            &TextboxSelector::Index(0),
+            Some("PROTECTED_TARGET"),
+            "MUTATED",
+            false,
+            &opts,
+        )
+        .unwrap_err();
+        let fb_err_msg = fb_err.to_string();
+        assert!(
+            fb_err_msg.contains("protected")
+                || fb_err_msg.contains("not found in any editable segment"),
+            "unexpected fallback-only error: {fb_err_msg}"
+        );
+
+        let (fb_updated, fb_rep) = replace_textbox_text(
+            &fb_only_doc,
+            &fb_idx,
+            &TextboxSelector::Index(0),
+            Some("EDITABLE_TARGET"),
+            "DONE",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(fb_rep.replacements, 1);
+        assert!(!fb_rep.choice_updated && fb_rep.fallback_updated);
+        assert_eq!(fb_updated.matches("PROTECTED_TARGET").count(), 1);
+        assert_eq!(fb_updated.matches("DONE").count(), 1);
+        assert!(!fb_updated.contains("EDITABLE_TARGET"));
+        wordx_span::verify_well_formed_part_xml(&fb_updated).unwrap();
+    }
+
+    #[test]
+    fn prefix_growth_with_early_field_does_not_scale_textbox_or_split_context_work() {
+        use crate::edit::ParaSelector;
+        use crate::edit_split::{SplitParaOptions, edit_split_paragraph};
+
+        // Compare 200 KB vs 2 MB prefixes (10x growth) with an early <w:fldChar>.
+        // Measure the context-sensitive per-paragraph work (replace_in_para_span / patch_txbx_content_full
+        // and replace_textbox_text with vs without an early field) so the assertion stays deterministic
+        // even under debug/fast-test builds.
+        let small_doc = build_prefixed_textbox_and_trailing_para_doc(100_000, 12);
+        let large_doc = build_prefixed_textbox_and_trailing_para_doc(1_000_000, 12);
+        let small_idx = DocumentIndex::parse(&small_doc).unwrap();
+        let large_idx = DocumentIndex::parse(&large_doc).unwrap();
+
+        let measure_textbox_patch_ops = |doc: &str, idx: &DocumentIndex| -> std::time::Duration {
+            let tb = &idx.textboxes[0];
+            let fb_span = tb.fallback_content_span.unwrap();
+            let choice_spans: Vec<ByteSpan> = tb.paragraphs.iter().map(|p| p.span).collect();
+            let lines: Vec<&str> = (0..12).map(|_| "Updated line").collect();
+            let mut rev = TrackChangeBuilder::new("Bench", "2026-01-01T00:00:00Z", 0);
+
+            let t0 = std::time::Instant::now();
+            let mut sub_patches = PatchSet::new();
+            for p in &tb.paragraphs {
+                let c = replace_in_para_span(
+                    doc,
+                    p.span,
+                    idx.incoming_complex_fields(p.span.start),
+                    "token_old",
+                    "token_new",
+                    true,
+                    true,
+                    RichMode::Plain,
+                    true,
+                    None,
+                    &mut sub_patches,
+                )
+                .unwrap();
+                assert_eq!(c, 1);
+            }
+            let fb_cf = scan_container_incoming_complex_fields(doc, fb_span).unwrap();
+            for s in &tb.fallback_para_spans {
+                let c = replace_in_para_span(
+                    doc,
+                    *s,
+                    lookup_incoming_cf(&fb_cf, s.start),
+                    "token_old",
+                    "token_new",
+                    true,
+                    true,
+                    RichMode::Plain,
+                    true,
+                    None,
+                    &mut sub_patches,
+                )
+                .unwrap();
+                assert_eq!(c, 1);
+            }
+            let mut whole_patches = PatchSet::new();
+            patch_txbx_content_full(
+                doc,
+                tb.choice_content_span.unwrap(),
+                &choice_spans,
+                &lines,
+                RichMode::Plain,
+                Some(&mut rev),
+                &mut whole_patches,
+            )
+            .unwrap();
+            patch_txbx_content_full(
+                doc,
+                fb_span,
+                &tb.fallback_para_spans,
+                &lines,
+                RichMode::Plain,
+                Some(&mut rev),
+                &mut whole_patches,
+            )
+            .unwrap();
+            t0.elapsed()
+        };
+
+        // Warm up once, then measure.
+        let _ = measure_textbox_patch_ops(&small_doc, &small_idx);
+        let small_dur = measure_textbox_patch_ops(&small_doc, &small_idx);
+        let large_dur = measure_textbox_patch_ops(&large_doc, &large_idx);
+
+        // With O(K * N) prefix rescans, 10x prefix growth scales this loop ~10x.
+        // With threaded context, both do identical textbox-bounded work (~1x).
+        let small_ns = small_dur.as_nanos().max(1);
+        let large_ns = large_dur.as_nanos();
+        assert!(
+            large_ns <= small_ns * 4 + 25_000_000,
+            "10x prefix growth scaled textbox context work proportionally: small={small_dur:?}, large={large_dur:?}"
+        );
+
+        // Also verify end-to-end anchored split succeeds on the large prefixed document.
+        let last_para = large_idx.paragraphs.len() - 1;
+        let (_, split_rep) = edit_split_paragraph(
+            &large_doc,
+            &large_idx,
+            &ParaSelector::Index(last_para),
+            &SplitParaOptions {
+                anchor: Some("before anchor.".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(split_rep.first_para_text.ends_with("before anchor."));
     }
 }

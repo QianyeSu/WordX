@@ -5,9 +5,8 @@ use wordx_cite::detect_citations;
 use wordx_span::{
     BarrierKind, ByteSpan, DocumentIndex, EditableCluster, EditableRun, InsWrapperInfo,
     ParagraphSpan, PatchSet, ProtectedBarrier, RunBuilder, RunStyle,
-    extract_editable_clusters_with_context, extract_editable_clusters_with_opts,
-    extract_para_style_template, extract_protected_barriers_with_context,
-    extract_protected_barriers_with_opts, inject_ppr_revision_marker,
+    extract_editable_clusters_with_context, extract_para_style_template,
+    extract_protected_barriers_with_context, inject_ppr_revision_marker,
 };
 
 use crate::diff::{DiffSpan, diff_token_slices, token_offsets, tokenize_for_diff};
@@ -2222,7 +2221,7 @@ pub fn edit_replace_text_into_patches(
     let count = replace_in_para_span_detailed(
         doc_xml,
         para.span,
-        Some(index.incoming_complex_fields(para.span.start)),
+        index.incoming_complex_fields(para.span.start),
         old_text,
         new_text,
         replace_all,
@@ -2308,6 +2307,7 @@ pub fn edit_replace_text_detailed(
 pub(crate) fn replace_in_para_span(
     doc_xml: &str,
     para_span: ByteSpan,
+    incoming_cf: &[bool],
     old_text: &str,
     new_text: &str,
     replace_all: bool,
@@ -2321,7 +2321,7 @@ pub(crate) fn replace_in_para_span(
     replace_in_para_span_detailed(
         doc_xml,
         para_span,
-        None,
+        incoming_cf,
         old_text,
         new_text,
         replace_all,
@@ -2339,7 +2339,7 @@ pub(crate) fn replace_in_para_span(
 pub(crate) fn replace_in_para_span_detailed(
     doc_xml: &str,
     para_span: ByteSpan,
-    incoming_cf: Option<&[bool]>,
+    incoming_cf: &[bool],
     old_text: &str,
     new_text: &str,
     replace_all: bool,
@@ -2352,10 +2352,8 @@ pub(crate) fn replace_in_para_span_detailed(
     tracker: &mut VertAlignTracker,
 ) -> Result<usize, ReviewError> {
     let para_xml = para_span.slice(doc_xml);
-    let clusters = match incoming_cf {
-        Some(cf) => extract_editable_clusters_with_context(doc_xml, para_span, include_sdt, cf)?,
-        None => extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?,
-    };
+    let clusters =
+        extract_editable_clusters_with_context(doc_xml, para_span, include_sdt, incoming_cf)?;
     let tpl = extract_para_style_template(para_xml);
     let mut count = 0usize;
     let has_barrier_token = contains_barrier_token(old_text);
@@ -3523,7 +3521,7 @@ impl BarrierReplacePlan {
 fn apply_barrier_aware_replace(
     doc_xml: &str,
     para_span: ByteSpan,
-    incoming_cf: Option<&[bool]>,
+    incoming_cf: &[bool],
     clusters: &[EditableCluster],
     old_text: &str,
     new_text: &str,
@@ -3538,10 +3536,8 @@ fn apply_barrier_aware_replace(
     patches: &mut PatchSet,
     tracker: &mut VertAlignTracker,
 ) -> Result<usize, ReviewError> {
-    let barriers = match incoming_cf {
-        Some(cf) => extract_protected_barriers_with_context(doc_xml, para_span, include_sdt, cf)?,
-        None => extract_protected_barriers_with_opts(doc_xml, para_span, include_sdt)?,
-    };
+    let barriers =
+        extract_protected_barriers_with_context(doc_xml, para_span, include_sdt, incoming_cf)?;
     if barriers.is_empty() {
         return Ok(0);
     }
