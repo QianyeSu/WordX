@@ -68,11 +68,17 @@ jobs:
               "benchmarks/**",
               "*.md",
           ]
+          cli_doc_files = {
+              "README.md",
+              "npm/wordx/README.md",
+              "docs/app.js",
+              "docs/assets/wordx-readme-hero.svg",
+          }
           if not files:
               print("true")
               sys.exit(0)
           for f in files:
-              if not any(fnmatch.fnmatch(f, pat) for pat in doc_globs):
+              if f in cli_doc_files or not any(fnmatch.fnmatch(f, pat) for pat in doc_globs):
                   print("true")
                   sys.exit(0)
           print("false")
@@ -281,6 +287,16 @@ jobs:
           assert "wordx_read" in tool_names, tool_names
           print(f"CI_SMOKE_OK version={expected_ver} tools={len(tool_names)}")
           PY
+
+      - name: Verify documented CLI commands against wordx binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="wordx"
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            exe="wordx.exe"
+          fi
+          python3 -B tools/check_doc_cli_sync.py --wordx "target/fast-test/${exe}" --self-test
 
   msrv:
     needs: changes

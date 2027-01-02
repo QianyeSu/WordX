@@ -285,6 +285,10 @@ run_guardrails() {
     echo "==> Checking JavaScript syntax"
     node --check docs/app.js
     node --check npm/wordx/bin/wordx.js
+    node --check npm/wordx/test/wordx.test.js
+
+    echo "==> Running npm launcher unit tests"
+    node --test npm/wordx/test/wordx.test.js
   fi
 
   echo "==> Checking Git hook and repository shell script permissions and syntax"
@@ -302,7 +306,8 @@ run_guardrails() {
     PYTHONPYCACHEPREFIX="${pycache_dir}" "${PYTHON_CMD[@]}" -B -m py_compile \
       tools/release/stage_npm.py \
       tools/release/render_formula.py \
-      tools/check_ci_guardrails.py
+      tools/check_ci_guardrails.py \
+      tools/check_doc_cli_sync.py
   )
 
   echo "==> Validating Cargo version, npm manifest structure, and docs assets"

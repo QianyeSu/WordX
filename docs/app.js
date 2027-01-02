@@ -33,9 +33,8 @@
       'eye.wordxMeta': 'PURE RUST · OOXML BYTE-SPAN · V0.2.0',
       'hero.title': 'Edit Word at <em class="accent">byte</em> precision.',
       'hero.sub': 'Surgical UTF-8 byte-span patching for .docx manuscripts—preserving native Cambria Math OMML, Track Changes, and offline Zotero fields intact.',
-      'hero.ctaInstall': 'NPM INSTALL -G WORDX',
-      'hero.ctaDocs': 'DOCUMENTATION ↗',
-      'hero.ctaGithub': 'VIEW ON GITHUB ↗',
+      'hero.ctaInstall': 'npm install -g wordx',
+      'hero.ctaDocs': 'CLI &amp; MCP REFERENCE ↘',
       'hero.meta': 'MIT OR APACHE-2.0 · MACOS · LINUX · WINDOWS · 51 MCP TOOLS',
       'stage.p1': 'Track Changes &amp; Math',
       'stage.p2': 'Offline Zotero',
@@ -126,12 +125,12 @@
       'qs.rtd': 'Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> on push to <code>main</code>.',
       'qs.cf': 'Framework preset <code>None</code>, output directory <code>docs</code>.',
       'qs.vc': 'Set Root Directory to <code>docs</code> with zero build command.',
-      'qs.docsBtn': 'READ THE DOCS ↗',
+      'qs.docsBtn': 'FULL README ↗',
       'qs.repoBtn': 'GITHUB REPO ↗',
       'qs.archBtn': 'ARCHITECTURE ↗',
       'qs.skillBtn': 'AGENT SKILL ↗',
       'foot.copy': 'WORDX V0.2.0 · MIT OR APACHE-2.0 · PURE-RUST OOXML',
-      'foot.docs': 'DOCS',
+      'foot.docs': 'REFERENCE',
       'foot.arch': 'ARCHITECTURE',
       'foot.skill': 'SKILL',
       'foot.issues': 'ISSUES',
@@ -179,9 +178,8 @@
       'eye.wordxMeta': '纯 RUST 内核 · OOXML 字节切片 · V0.2.0',
       'hero.title': '以<em class="accent">字节级</em>精度，手术式编辑 Word。',
       'hero.sub': '基于 UTF-8 字节跨度切片原地修订 .docx 手稿——原生 Cambria Math OMML 公式、Track Changes 修订与离线 Zotero 域分毫不损。',
-      'hero.ctaInstall': 'NPM INSTALL -G WORDX',
-      'hero.ctaDocs': '在线文档 ↗',
-      'hero.ctaGithub': '访问 GITHUB ↗',
+      'hero.ctaInstall': 'npm install -g wordx',
+      'hero.ctaDocs': 'CLI 与 MCP 参考 ↘',
       'hero.meta': 'MIT OR APACHE-2.0 · MACOS · LINUX · WINDOWS · 51 个 MCP 工具',
       'stage.p1': '修订与公式',
       'stage.p2': '离线 Zotero',
@@ -272,12 +270,12 @@
       'qs.rtd': '已内置 <code>.readthedocs.yaml</code>，推送至 <code>main</code> 自动发布 <code>docs/</code>。',
       'qs.cf': 'Framework preset 选 <code>None</code>，输出目录填 <code>docs</code>。',
       'qs.vc': '将 Root Directory 设为 <code>docs</code>，零构建命令直接上线。',
-      'qs.docsBtn': '阅读文档 ↗',
+      'qs.docsBtn': '完整 README ↗',
       'qs.repoBtn': 'GITHUB 仓库 ↗',
       'qs.archBtn': '架构说明 ↗',
       'qs.skillBtn': 'AGENT 技能 ↗',
       'foot.copy': 'WORDX V0.2.0 · MIT OR APACHE-2.0 · 纯 RUST 外科手术级 OOXML',
-      'foot.docs': '在线文档',
+      'foot.docs': '参考命令',
       'foot.arch': '架构说明',
       'foot.skill': 'SKILL',
       'foot.issues': '问题反馈',
@@ -486,7 +484,8 @@
       lang: 'cli',
       code: [
         '# Structural OOXML invariants, ZIP case-collision, media magic & OLE2 EncryptedPackage check',
-        'wordx validate paper.docx --profile nature --json',
+        'wordx validate paper.docx --json',
+        'wordx lint paper.docx --profile nature --json',
         '',
         '# Word-level redline diff & clean --word-sync (skips Save() on unmodified docs)',
         'wordx diff v1.docx v2.docx -o redline.docx --author "Editor"',
@@ -1228,15 +1227,16 @@
     if (!btn || !text) {
       return;
     }
+    var labelEl = btn.querySelector('[data-copy-label]') || btn;
     var dict = I18N[state.lang] || I18N.en;
     var orig = dict['btn.copy'];
     var copied = dict['btn.copied'];
     function flash() {
       var curDict = I18N[state.lang] || I18N.en;
-      btn.textContent = curDict['btn.copied'] || copied;
+      labelEl.textContent = curDict['btn.copied'] || copied;
       announceStatus(curDict[statusKey] || curDict['a11y.copied']);
       window.setTimeout(function () {
-        btn.textContent = (I18N[state.lang] && I18N[state.lang]['btn.copy']) || orig;
+        labelEl.textContent = (I18N[state.lang] && I18N[state.lang]['btn.copy']) || orig;
       }, 1400);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1450,7 +1450,7 @@
 
   function updateSectionMarks() {
     var maxScroll = getMaxScroll();
-    var offset = 84;
+    var offset = rulerState.topbarH;
     var track = document.getElementById('ruler-track');
     var trackH = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
     var pad = rulerState.pad;
@@ -1467,7 +1467,7 @@
       if (!el || !mark) {
         continue;
       }
-      var top = el.getBoundingClientRect().top + window.scrollY - (i === 0 ? 48 : offset);
+      var top = el.getBoundingClientRect().top + window.scrollY - offset;
       var prog = Math.max(0, Math.min(1, top / maxScroll));
       rulerState.sectionProgs[i] = prog;
       mark.style.setProperty('--prog', prog.toFixed(6));
@@ -1482,7 +1482,7 @@
   }
 
   function updateActiveSection() {
-    var probe = window.scrollY + 140;
+    var probe = window.scrollY + rulerState.topbarH + 8;
     var activeIdx = 0;
     for (var i = 0; i < SECTIONS.length; i++) {
       var el = document.getElementById(SECTIONS[i].id);
@@ -1896,6 +1896,14 @@
       copyCodeBtn.addEventListener('click', function () {
         var snippet = CODE_SNIPPETS[state.tab];
         copyWithFeedback(copyCodeBtn, snippet ? snippet.code : '', 'a11y.copiedCode');
+      });
+    }
+
+    var heroCopyInstallBtn = document.getElementById('hero-copy-install-btn');
+    if (heroCopyInstallBtn) {
+      heroCopyInstallBtn.addEventListener('click', function () {
+        var cmd = document.getElementById('hero-install-cmd');
+        copyWithFeedback(heroCopyInstallBtn, cmd ? cmd.textContent.trim() : 'npm install -g wordx', 'a11y.copiedInstall');
       });
     }
 
