@@ -135,7 +135,7 @@ fn read_review_parts_with_predecoded<'a>(
     Ok(out)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn apply_review_list_with_part(
     pkg: &DocxPackage,
     part: Option<&str>,
@@ -823,14 +823,6 @@ pub fn cmd_comments_export(
         }
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-pub fn apply_review_summary(
-    pkg: &DocxPackage,
-    author: Option<&str>,
-) -> Result<RevisionSummaryReport, String> {
-    apply_review_summary_with_part(pkg, author, None)
 }
 
 pub fn apply_review_summary_with_part(

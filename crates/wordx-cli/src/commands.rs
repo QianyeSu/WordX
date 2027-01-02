@@ -4910,7 +4910,7 @@ fn build_lint_issues_with_context(
     Ok((issues, doc_xml, styles_xml, idx))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_lint_issues(
     pkg: &DocxPackage,
     profile: LintProfile,
