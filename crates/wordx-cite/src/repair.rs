@@ -2251,7 +2251,7 @@ fn unwrap_zotero_track_hazards_in_part(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::audit_citations_in_parts;
+    use crate::audit::{CitationAuditOptions, audit_citations_in_parts_with_options};
     use crate::backend::{BibEntry, ZoteroLiveBuilder, build_zotero_bib_field_xml};
     use crate::custom_props::{default_zotero_pref_xml, read_zotero_prefs};
     use crate::validate::validate_citations;
@@ -2386,7 +2386,7 @@ mod tests {
             .find(|(p, _)| p == "word/footnotes.xml")
             .unwrap()
             .1;
-        let audit = audit_citations_in_parts(
+        let audit = audit_citations_in_parts_with_options(
             &[
                 ("word/document.xml", &doc),
                 ("word/footnotes.xml", repaired_fn),
@@ -2394,6 +2394,7 @@ mod tests {
             Some(new_custom),
             None,
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -2503,11 +2504,12 @@ mod tests {
                 "hasBibliography=&quot;0&quot;",
                 "hasBibliography=&quot;1&quot;",
             );
-        let audit = audit_citations_in_parts(
+        let audit = audit_citations_in_parts_with_options(
             &[("word/document.xml", &updated_doc_xml)],
             Some(&custom_bib),
             None,
             None,
+            CitationAuditOptions::default(),
         )
         .unwrap();
         assert!(
@@ -2729,9 +2731,14 @@ mod tests {
         assert_eq!(report.unwrapped[1].kind, CitationKind::EndNoteReflist);
         assert_eq!(report.unrecoverable.len(), 2);
 
-        let audit_after =
-            audit_citations_in_parts(&[("word/document.xml", &updated_doc_xml)], None, None, None)
-                .unwrap();
+        let audit_after = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &updated_doc_xml)],
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
         // Only the <w:del> and corrupt fields retain track hazards.
         assert_eq!(audit_after.track_changes_hazards.len(), 2);
     }

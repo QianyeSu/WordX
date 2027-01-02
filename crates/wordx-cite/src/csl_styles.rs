@@ -916,14 +916,6 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
     })
 }
 
-/// Parses a CSL style header directly from an XML string.
-pub fn parse_csl_style_header(
-    xml: &str,
-    file_path: Option<&Path>,
-) -> Result<CslStyleInfo, CiteError> {
-    parse_csl_style_header_from_reader(Cursor::new(xml.as_bytes()), file_path)
-}
-
 /// Streams and parses the `<info>` header of a `.csl` file on disk.
 pub fn parse_csl_style_file(path: &Path) -> Result<CslStyleInfo, CiteError> {
     let expanded = crate::zotero_db::expand_tilde(path);
@@ -2618,15 +2610,6 @@ pub(crate) fn search_remote_csl_styles_with_env(
     })
 }
 
-/// Converts a built-in catalog slice into `BTreeMap<slug, JournalAlias>` when external
-/// callers need quick lookup by slug.
-pub fn builtin_catalog_by_slug() -> BTreeMap<&'static str, &'static JournalAlias> {
-    builtin_journal_catalog()
-        .iter()
-        .map(|e| (e.slug.as_str(), e))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2653,7 +2636,7 @@ mod tests {
             r#"</info>"#,
             r#"<citation><unclosed_tag_after_info>"#,
         );
-        let info = parse_csl_style_header(xml, None).unwrap();
+        let info = parse_csl_style_header_from_reader(Cursor::new(xml.as_bytes()), None).unwrap();
         assert_eq!(
             info.id,
             "http://www.zotero.org/styles/chinese-gb7714-2015-numeric"
@@ -2695,7 +2678,11 @@ mod tests {
         );
         assert_eq!(r_jclim.preview_style, PreviewCiteStyle::AuthorYear);
 
-        assert!(builtin_catalog_by_slug().contains_key("american-geophysical-union"));
+        assert!(
+            builtin_journal_catalog()
+                .iter()
+                .any(|e| e.slug == "american-geophysical-union")
+        );
     }
 
     #[test]

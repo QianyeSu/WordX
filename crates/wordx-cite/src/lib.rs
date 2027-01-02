@@ -84,9 +84,9 @@ pub use audit::{
     BalancedFieldSpanIndex, CitationAuditOptions, CitationLocation, CiteAuditReport,
     DuplicateBibliographyWork, DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem,
     RunPiece, ScannedSupParagraph, StaleCitedItem, SuperscriptFinding, SuperscriptIssueKind,
-    SuperscriptXmlScanner, UncitedLibraryItem, audit_citations_in_parts,
-    audit_citations_in_parts_with_options, collect_cited_keys_and_dois,
-    evaluate_superscript_findings_from_runs, scan_superscript_findings_in_part,
+    SuperscriptXmlScanner, UncitedLibraryItem, audit_citations_in_parts_with_options,
+    collect_cited_keys_and_dois, evaluate_superscript_findings_from_runs,
+    scan_superscript_findings_in_part,
 };
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
@@ -95,8 +95,7 @@ pub use backend::{
 };
 pub use bbt::{BbtClient, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS};
 pub use bib_file::{
-    BibFileBackend, entry_to_bibtex, export_bibtex, parse_bibtex, parse_csl_json, parse_ris,
-    unescape_latex,
+    BibFileBackend, entry_to_bibtex, parse_bibtex, parse_csl_json, parse_ris, unescape_latex,
 };
 pub use bib_sync::{
     AuthorCase, CiteMergeOptions, CiteMergeReport, CiteMergedGroup, CiteRemoveOptions,
@@ -118,11 +117,11 @@ pub use csl_styles::{
     CslFetchOptions, CslRemoteSearchOptions, CslSourceOverride, CslStyleInfo, JournalAlias,
     RemoteCslStyleEntry, RemoteStyleSearchReport, ResolvedJournalStyle, StyleFetchReport,
     StyleInstallReport, StyleListReport, StyleRemoveReport, StyleSearchReport,
-    builtin_catalog_by_slug, builtin_journal_catalog, fetch_csl_style, get_csl_style_info,
-    get_csl_style_info_slug_or_uri, install_csl_style, list_csl_styles, parse_csl_style_file,
-    parse_csl_style_header, parse_csl_style_header_from_reader, redact_home_path, remove_csl_style,
-    resolve_journal_style, resolve_journal_style_from_file, resolve_journal_style_slug_or_uri,
-    scan_installed_csl_styles, search_csl_styles, search_remote_csl_styles,
+    builtin_journal_catalog, fetch_csl_style, get_csl_style_info, get_csl_style_info_slug_or_uri,
+    install_csl_style, list_csl_styles, parse_csl_style_file, parse_csl_style_header_from_reader,
+    redact_home_path, remove_csl_style, resolve_journal_style, resolve_journal_style_from_file,
+    resolve_journal_style_slug_or_uri, scan_installed_csl_styles, search_csl_styles,
+    search_remote_csl_styles,
 };
 pub use custom_props::{
     CustomXmlCiteMetadata, ZoteroPrefs, ZoteroPrefsPatch, chunk_zotero_pref,
@@ -137,12 +136,10 @@ pub use detect::{
 };
 pub use endnote::{
     EndNoteCiteEntry, EndNoteFieldData, EndNoteRecord, UnformatEndNoteItem, UnformatEndNoteReport,
-    parse_endnote_en_cite_field, parse_endnote_en_cite_xml, unformat_endnote_citations,
-    unformat_endnote_citations_in_parts,
+    parse_endnote_en_cite_field, unformat_endnote_citations_in_parts,
 };
 pub use export::{
-    BibExportFormat, ExportedBibReport, export_embedded_citations,
-    export_embedded_citations_in_parts, parse_bib_export_format,
+    BibExportFormat, ExportedBibReport, export_embedded_citations_in_parts, parse_bib_export_format,
 };
 pub use itemdata_sync::{
     SyncItemDataEntryResult, SyncItemDataOptions, SyncItemDataReport, sync_zotero_itemdata_in_parts,
@@ -158,8 +155,7 @@ pub use unlink::{
 };
 pub use upgrade::{
     RelinkConfidence, RelinkMatchItem, RelinkPlainReport, UpgradeTempReport, UpgradedTempCitation,
-    relink_plain_citations, relink_plain_citations_in_parts, upgrade_temp_citations,
-    upgrade_temp_citations_in_parts,
+    relink_plain_citations_in_parts, upgrade_temp_citations_in_parts,
 };
 pub use validate::{CitationErrorItem, CitationValidationReport, validate_citations};
 pub use word_sources::{WordSourceEntry, parse_word_sources_xml, scan_word_sources_in_parts};
@@ -172,8 +168,7 @@ pub use zotero_db::{
 };
 pub use zotero_import::{
     CiteImportOptions, DEFAULT_CONNECTOR_BATCH_SIZE, DEFAULT_ZOTERO_PORT, SkippedImportItem,
-    ZoteroConnectorCollection, ZoteroImportOptions, ZoteroImportReport,
-    bib_entry_to_connector_item, import_bib_entries_with_opts, import_bib_files_to_zotero,
+    ZoteroConnectorCollection, ZoteroImportReport, import_bib_entries_with_opts,
     import_bib_files_to_zotero_with_opts, parse_cite_import_with_opts, redact_path_display,
     resolve_zotero_port,
 };
