@@ -32,6 +32,8 @@ run_shellcheck_if_available() {
 
 check_rust_fmt=0
 check_guardrails=0
+check_guardrails_self_test=0
+check_npm_manifest=0
 checked_bash=0
 checked_node=0
 checked_python=0
@@ -62,6 +64,9 @@ while IFS= read -r path; do
         printf "pre-commit: Python syntax check failed for '%s'. Fix the syntax error and re-stage.\n" "$path" >&2
         exit 1
       fi
+      if [ "$path" = "tools/check_ci_guardrails.py" ]; then
+        check_guardrails_self_test=1
+      fi
       ;;
     .githooks/pre-commit)
       if ! test -x "$path"; then
@@ -89,6 +94,19 @@ while IFS= read -r path; do
       fi
       run_shellcheck_if_available "$path"
       ;;
+    npm/wordx/package.json)
+      check_npm_manifest=1
+      ;;
+    docs/assets/*.svg)
+      if [ "$checked_python" -eq 0 ]; then
+        require_tool "python3" "validate SVG XML" "Install Python 3 or ensure 'python3' is on your PATH."
+        checked_python=1
+      fi
+      if ! PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import pathlib, sys, xml.etree.ElementTree as ET; ET.parse(pathlib.Path(sys.argv[1]))' "$path"; then
+        printf "pre-commit: SVG XML validation failed for '%s'. Fix the XML error and re-stage.\n" "$path" >&2
+        exit 1
+      fi
+      ;;
   esac
 
   case "$path" in
@@ -100,10 +118,48 @@ done <<EOF
 $staged_files
 EOF
 
+if [ "$check_npm_manifest" -eq 1 ]; then
+  if [ "$checked_python" -eq 0 ]; then
+    require_tool "python3" "validate npm manifest structure" "Install Python 3 or ensure 'python3' is on your PATH."
+    checked_python=1
+  fi
+  if ! PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
+import json
+import pathlib
+
+npm_meta = json.loads(pathlib.Path("npm/wordx/package.json").read_text(encoding="utf-8"))
+assert npm_meta["bin"]["wordx"] == "bin/wordx.js", npm_meta
+assert npm_meta["repository"]["url"] == "git+https://github.com/QianyeSu/WordX.git", npm_meta
+expected_platforms = {
+    "wordx-darwin-arm64",
+    "wordx-darwin-x64",
+    "wordx-linux-x64",
+    "wordx-linux-arm64",
+    "wordx-win32-x64",
+}
+assert set(npm_meta.get("optionalDependencies", {}).keys()) == expected_platforms, npm_meta
+PY
+  then
+    printf "pre-commit: npm manifest validation failed for 'npm/wordx/package.json'. Fix the manifest structure and re-stage.\n" >&2
+    exit 1
+  fi
+fi
+
 if [ "$check_rust_fmt" -eq 1 ]; then
   require_tool "cargo" "check Rust formatting" "Install the Rust toolchain (rustup/cargo) or ensure 'cargo' is on your PATH."
   if ! cargo fmt --all -- --check; then
     printf "pre-commit: Rust formatting check failed. Run 'cargo fmt --all' and re-stage your changes.\n" >&2
+    exit 1
+  fi
+fi
+
+if [ "$check_guardrails_self_test" -eq 1 ]; then
+  if [ "$checked_python" -eq 0 ]; then
+    require_tool "python3" "run CI guardrails self-test" "Install Python 3 or ensure 'python3' is on your PATH."
+    checked_python=1
+  fi
+  if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --self-test; then
+    printf "pre-commit: CI guardrails self-test failed. Fix the reported issues above and re-stage.\n" >&2
     exit 1
   fi
 fi
@@ -114,12 +170,12 @@ if [ "$check_guardrails" -eq 1 ]; then
     checked_python=1
   fi
   if [ "${WORDX_PRECOMMIT_CPD:-0}" = "1" ]; then
-    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.5; then
+    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --staged --cpd --cpd-threshold 0.5; then
       printf "pre-commit: CI guardrails (with CPD) failed. Fix the reported issues above and re-stage.\n" >&2
       exit 1
     fi
   else
-    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py; then
+    if ! PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --staged; then
       printf "pre-commit: CI guardrails failed. Fix the reported issues above and re-stage.\n" >&2
       exit 1
     fi

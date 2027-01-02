@@ -1717,7 +1717,7 @@ where
     let m = b.len();
     let n_i = n as isize;
     let m_i = m as isize;
-    let max_d = (n + m + 1) / 2;
+    let max_d = (n + m).div_ceil(2);
     let max_d_i = max_d as isize;
     let offset_i = max_d_i;
     let vec_len = 2 * max_d + 1;

@@ -47,8 +47,8 @@ use crate::cite_cmds::{
     apply_cite_audit_in_library_with_wal_and_options, apply_cite_bib_init,
     apply_cite_edit_with_specs_in_library_with_opts, apply_cite_export_bib,
     apply_cite_import_with_opts, apply_cite_inject_with_bbt_and_library, apply_cite_merge,
-    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_relink, apply_cite_remove,
-    apply_cite_repair_with_options, apply_cite_styles_info, apply_cite_styles_install,
+    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_relink_with_styles_dir,
+    apply_cite_remove, apply_cite_repair_with_options, apply_cite_styles_install,
     apply_cite_styles_list, apply_cite_styles_remove, apply_cite_styles_search,
     apply_cite_styles_search_remote, apply_cite_switch_style, apply_cite_sync_itemdata,
     apply_cite_sync_preview_with_compiled_csl, apply_cite_sync_preview_with_csl,
@@ -88,11 +88,11 @@ use crate::edit_cmds::{
     apply_edit_append_md_ext,
 };
 use crate::figure_cmds::{
-    FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, apply_cross_docs_renumber,
-    apply_figure_audit_with_opts, apply_figure_fix_overflow, apply_figure_insert_extended,
-    apply_figure_link, apply_figure_props, apply_figure_renumber, apply_figure_reorder,
-    apply_figure_replace, apply_figure_sync, apply_xref_sync_with_opts, build_xref_opts,
-    parse_renumber_rule, rule_to_old_new_pairs,
+    FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, XrefReorderOptions,
+    apply_cross_docs_renumber, apply_figure_audit_with_opts, apply_figure_fix_overflow,
+    apply_figure_insert_extended, apply_figure_link, apply_figure_props, apply_figure_renumber,
+    apply_figure_reorder, apply_figure_replace, apply_figure_sync, apply_xref_sync_with_opts,
+    build_xref_opts, parse_renumber_rule, rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
@@ -633,9 +633,20 @@ fn validate_mcp_zotero_port(
     }
 }
 
+/// Typed result of validating an MCP CSL style reference.
+///
+/// Separates canonicalized, sandbox-validated filesystem paths from bare style slugs/aliases
+/// and remote Zotero style URIs so downstream MCP handlers never probe `SlugOrUri` values
+/// against the server process working directory via `Path::is_file()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum McpStyleRef {
+    File(PathBuf),
+    SlugOrUri(String),
+}
+
 /// Validates a CSL style reference (alias, Zotero style URI, or sandboxed `.csl` path)
 /// before any filesystem `.exists()` probe.
-fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, String> {
+fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<McpStyleRef, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty style identifier".to_string());
@@ -647,7 +658,7 @@ fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, Str
                 "invalid control character in style URI '{trimmed}'"
             ));
         }
-        return Ok(trimmed.to_string());
+        return Ok(McpStyleRef::SlugOrUri(trimmed.to_string()));
     }
     let p = Path::new(trimmed);
     validate_lexical_path(p)?;
@@ -663,9 +674,9 @@ fn validate_mcp_style_ref(raw: &str, sandbox: &McpSandbox) -> Result<String, Str
         || trimmed.starts_with('~')
         || lower.ends_with(".csl");
     if looks_path_like {
-        return Ok(sandbox.check_read_path(p)?.display().to_string());
+        return Ok(McpStyleRef::File(sandbox.check_read_path(p)?));
     }
-    Ok(trimmed.to_string())
+    Ok(McpStyleRef::SlugOrUri(trimmed.to_string()))
 }
 
 fn check_dry_run_dest(
@@ -2188,7 +2199,14 @@ fn check_output_overwrite_policy(
                     .or_else(|| opt_str(args, "style"))
                     .or_else(|| opt_str(args, "slug"))
                 {
-                    let checked_ref = validate_mcp_style_ref(slug_raw, sandbox)?;
+                    let checked_ref = match validate_mcp_style_ref(slug_raw, sandbox)? {
+                        McpStyleRef::SlugOrUri(s) => s,
+                        McpStyleRef::File(_) => {
+                            return Err(format!(
+                                "styles_fetch requires a style slug or remote URL, not a local file path '{slug_raw}'"
+                            ));
+                        }
+                    };
                     let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
                     if let Some(expected_slug) = wordx_cite::csl_styles::expected_csl_fetch_slug(
                         &checked_ref,
@@ -2198,9 +2216,10 @@ fn check_output_overwrite_policy(
                     {
                         check_csl_slug_overwrite(&styles_dir, &expected_slug, opts.no_overwrite)?;
                     }
-                    if let Ok(resolved) =
-                        wordx_cite::resolve_journal_style(&checked_ref, Some(&styles_dir))
-                    {
+                    if let Ok(resolved) = wordx_cite::resolve_journal_style_slug_or_uri(
+                        &checked_ref,
+                        Some(&styles_dir),
+                    ) {
                         check_csl_slug_overwrite(&styles_dir, &resolved.slug, opts.no_overwrite)?;
                     }
                 }
@@ -2209,22 +2228,28 @@ fn check_output_overwrite_policy(
                 if let Some(style_raw) = opt_str(args, "style").filter(|s| !s.is_empty()) {
                     let style_checked = validate_mcp_style_ref(style_raw, sandbox)?;
                     let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
-                    let would_fetch = match wordx_cite::resolve_journal_style(
-                        &style_checked,
-                        Some(&styles_dir),
-                    ) {
-                        Ok(r) => !r.installed,
-                        Err(_) => true,
-                    };
-                    if would_fetch
-                        && let Some(expected_slug) =
-                            wordx_cite::csl_styles::expected_csl_fetch_slug(
-                                &style_checked,
-                                opt_str(args, "source"),
-                            )
-                            .map_err(|e| e.to_string())?
-                    {
-                        check_csl_slug_overwrite(&styles_dir, &expected_slug, opts.no_overwrite)?;
+                    if let McpStyleRef::SlugOrUri(ref style_slug) = style_checked {
+                        let would_fetch = match wordx_cite::resolve_journal_style_slug_or_uri(
+                            style_slug,
+                            Some(&styles_dir),
+                        ) {
+                            Ok(r) => !r.installed,
+                            Err(_) => true,
+                        };
+                        if would_fetch
+                            && let Some(expected_slug) =
+                                wordx_cite::csl_styles::expected_csl_fetch_slug(
+                                    style_slug,
+                                    opt_str(args, "source"),
+                                )
+                                .map_err(|e| e.to_string())?
+                        {
+                            check_csl_slug_overwrite(
+                                &styles_dir,
+                                &expected_slug,
+                                opts.no_overwrite,
+                            )?;
+                        }
                     }
                 }
             }
@@ -3114,16 +3139,24 @@ fn mcp_cite_relink(
     let style = opt_str(args, "style")
         .map(|s| validate_mcp_style_ref(s, sandbox))
         .transpose()?;
+    let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
+    let (style_arg, allow_direct_file) = match &style {
+        Some(McpStyleRef::File(p)) => (Some(p.display().to_string()), true),
+        Some(McpStyleRef::SlugOrUri(s)) => (Some(s.clone()), false),
+        None => (None, false),
+    };
     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
     let has_if_match = commit_opts.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let (rep, custom_props_updated) = apply_cite_relink(
+    let (rep, custom_props_updated) = apply_cite_relink_with_styles_dir(
         &mut pkg,
         explicit_db.as_deref(),
         None,
         bib_file.as_deref(),
         library,
-        style.as_deref(),
+        style_arg.as_deref(),
+        Some(&styles_dir),
+        allow_direct_file,
         dry_run,
     )?;
     let sr = if has_if_match
@@ -5032,14 +5065,16 @@ fn dispatch_tool_with_opts(
                     let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_table_reorder(
                         &mut pkg,
-                        scope,
-                        opt_str(args, "order"),
-                        opt_str(args, "delete"),
-                        numbering,
-                        chapter,
-                        custom_label,
-                        track,
-                        author,
+                        &XrefReorderOptions {
+                            scope,
+                            order_spec: opt_str(args, "order"),
+                            delete_spec: opt_str(args, "delete"),
+                            numbering,
+                            chapter,
+                            custom_label,
+                            track,
+                            author,
+                        },
                     )?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
@@ -5650,14 +5685,16 @@ fn dispatch_tool_with_opts(
                     let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_figure_reorder(
                         &mut pkg,
-                        scope,
-                        opt_str(args, "order"),
-                        opt_str(args, "delete"),
-                        numbering,
-                        chapter,
-                        custom_label,
-                        track,
-                        author,
+                        &XrefReorderOptions {
+                            scope,
+                            order_spec: opt_str(args, "order"),
+                            delete_spec: opt_str(args, "delete"),
+                            numbering,
+                            chapter,
+                            custom_label,
+                            track,
+                            author,
+                        },
                     )?;
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let sr = mcp_commit_package(
@@ -7106,13 +7143,21 @@ fn dispatch_tool_with_opts(
                         allowed_zotero_port,
                         "zotero_port",
                     )?;
-                    let cite_style = opt_str(args, "cite_style")
+                    let cite_style_ref = opt_str(args, "cite_style")
                         .map(|s| validate_mcp_style_ref(s, sandbox))
                         .transpose()?;
+                    let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
+                    let (cite_style, disallow_direct_csl_file) = match cite_style_ref {
+                        Some(McpStyleRef::File(p)) => (Some(p.display().to_string()), false),
+                        Some(McpStyleRef::SlugOrUri(s)) => (Some(s), true),
+                        None => (None, true),
+                    };
                     let requested_zotero_refresh = opt_bool(args, "zotero_refresh", false);
                     let sync_opts = SyncFieldsOptions {
                         offline_cite_preview: opt_bool(args, "offline_cite_preview", false),
                         cite_style,
+                        styles_dir: Some(styles_dir),
+                        disallow_direct_csl_file,
                         word_refresh: opt_bool(args, "word_refresh", false),
                         zotero_refresh: requested_zotero_refresh && !dry_run,
                         zotero_port: port,
@@ -8372,7 +8417,18 @@ fn dispatch_tool_with_opts(
                         .ok_or_else(|| "missing required 'style_ref' parameter".to_string())?;
                     let checked_style_ref = validate_mcp_style_ref(style_ref, sandbox)?;
                     let styles_dir = resolve_mcp_styles_dir_for_read(args, sandbox)?;
-                    let rep = apply_cite_styles_info(&checked_style_ref, Some(&styles_dir))?;
+                    let rep = match checked_style_ref {
+                        McpStyleRef::File(path) => {
+                            wordx_cite::parse_csl_style_file(&path).map_err(|e| e.to_string())?
+                        }
+                        McpStyleRef::SlugOrUri(slug_or_uri) => {
+                            wordx_cite::get_csl_style_info_slug_or_uri(
+                                &slug_or_uri,
+                                Some(&styles_dir),
+                            )
+                            .map_err(|e| e.to_string())?
+                        }
+                    };
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
                 "styles_install" => {
@@ -8392,7 +8448,14 @@ fn dispatch_tool_with_opts(
                         .or_else(|| opt_str(args, "style"))
                         .or_else(|| opt_str(args, "slug"))
                         .ok_or_else(|| "missing required 'slug_or_url' parameter".to_string())?;
-                    let checked_ref = validate_mcp_style_ref(slug_or_url, sandbox)?;
+                    let checked_ref = match validate_mcp_style_ref(slug_or_url, sandbox)? {
+                        McpStyleRef::SlugOrUri(s) => s,
+                        McpStyleRef::File(_) => {
+                            return Err(format!(
+                                "styles_fetch requires a style slug or remote URL, not a local file path '{slug_or_url}'"
+                            ));
+                        }
+                    };
                     let styles_dir = resolve_mcp_styles_dir_for_write(args, sandbox)?;
                     let dry_run = opt_bool(args, "dry_run", false);
                     let allow_http = opt_bool(args, "allow_http", false);
@@ -8590,9 +8653,8 @@ fn dispatch_tool_with_opts(
                         bilingual,
                         author_case,
                     };
-                    let rep = if let Some(ref raw_csl) = csl_ref {
-                        let csl_path = Path::new(raw_csl);
-                        if csl_path.is_file() {
+                    let rep = match csl_ref {
+                        Some(McpStyleRef::File(ref csl_path)) => {
                             let compiled = wordx_cite::CompiledCslStyle::from_file_sandboxed(
                                 csl_path,
                                 styles_dir.as_deref(),
@@ -8601,19 +8663,47 @@ fn dispatch_tool_with_opts(
                             apply_cite_sync_preview_with_compiled_csl(
                                 &mut pkg, &compiled, sync_opts,
                             )?
-                        } else {
-                            let effective_styles_dir =
-                                styles_dir.or_else(|| input.parent().map(Path::to_path_buf));
-                            apply_cite_sync_preview_with_csl(
-                                &mut pkg,
-                                mode,
-                                Some(raw_csl.as_str()),
-                                effective_styles_dir.as_deref(),
-                                sync_opts,
+                        }
+                        Some(McpStyleRef::SlugOrUri(ref slug_or_uri)) => {
+                            let effective_styles_dir = match styles_dir {
+                                Some(d) => d,
+                                None => match input.parent().map(Path::to_path_buf) {
+                                    Some(p) => p,
+                                    None => resolve_mcp_styles_dir_for_read(args, sandbox)?,
+                                },
+                            };
+                            let resolved = wordx_cite::resolve_journal_style_slug_or_uri(
+                                slug_or_uri,
+                                Some(&effective_styles_dir),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let inst_raw = resolved
+                                .installed_path
+                                .as_deref()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "CSL style '{slug_or_uri}' has no local .csl file installed (pass a path to a .csl file or install it into --styles-dir)"
+                                    )
+                                })?;
+                            let expanded_inst = wordx_cite::expand_tilde(Path::new(inst_raw));
+                            let checked_inst = sandbox.check_read_path(&expanded_inst)?;
+                            if !checked_inst.is_file() {
+                                return Err(format!(
+                                    "CSL style '{slug_or_uri}' has no local .csl file installed (pass a path to a .csl file or install it into --styles-dir)"
+                                ));
+                            }
+                            let compiled = wordx_cite::CompiledCslStyle::from_file_sandboxed(
+                                &checked_inst,
+                                Some(&effective_styles_dir),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            apply_cite_sync_preview_with_compiled_csl(
+                                &mut pkg, &compiled, sync_opts,
                             )?
                         }
-                    } else {
-                        apply_cite_sync_preview_with_csl(&mut pkg, mode, None, None, sync_opts)?
+                        None => {
+                            apply_cite_sync_preview_with_csl(&mut pkg, mode, None, None, sync_opts)?
+                        }
                     };
                     let sr = mcp_commit_package(
                         &mut pkg,
@@ -8872,9 +8962,11 @@ fn dispatch_tool_with_opts(
                         if let Some(ref repo) = repo_url {
                             validate_mcp_remote_csl_url(repo, allow_http, true)?;
                         }
-                        let s_low = style_checked.to_ascii_lowercase();
-                        if s_low.starts_with("http://") || s_low.starts_with("https://") {
-                            validate_mcp_remote_csl_url(&style_checked, allow_http, false)?;
+                        if let McpStyleRef::SlugOrUri(ref style_slug) = style_checked {
+                            let s_low = style_slug.to_ascii_lowercase();
+                            if s_low.starts_with("http://") || s_low.starts_with("https://") {
+                                validate_mcp_remote_csl_url(style_slug, allow_http, false)?;
+                            }
                         }
                     }
                     let styles_dir = match opt_str(args, "styles_dir") {
@@ -8889,15 +8981,17 @@ fn dispatch_tool_with_opts(
                             if auto_fetch {
                                 Some(resolve_mcp_styles_dir_for_write(args, sandbox)?)
                             } else {
-                                let style_path = Path::new(&style_checked);
-                                Some(
-                                    style_path
+                                let fallback_dir = match &style_checked {
+                                    McpStyleRef::File(path) => path
                                         .parent()
-                                        .filter(|_| style_path.is_file())
                                         .or_else(|| input.parent())
                                         .unwrap_or(Path::new("."))
                                         .to_path_buf(),
-                                )
+                                    McpStyleRef::SlugOrUri(_) => {
+                                        input.parent().unwrap_or(Path::new(".")).to_path_buf()
+                                    }
+                                };
+                                Some(fallback_dir)
                             }
                         }
                     };
@@ -8908,9 +9002,13 @@ fn dispatch_tool_with_opts(
                     let dry_run = opt_bool(args, "dry_run", false);
                     let effective_no_overwrite = no_overwrite || !opt_bool(args, "overwrite", true);
                     let mut pre_fetched: Option<wordx_cite::StyleFetchReport> = None;
-                    if auto_fetch && !dry_run && effective_no_overwrite {
-                        let needs_fetch = match wordx_cite::resolve_journal_style(
-                            &style_checked,
+                    if auto_fetch
+                        && !dry_run
+                        && effective_no_overwrite
+                        && let McpStyleRef::SlugOrUri(ref style_slug) = style_checked
+                    {
+                        let needs_fetch = match wordx_cite::resolve_journal_style_slug_or_uri(
+                            style_slug,
                             styles_dir.as_deref(),
                         ) {
                             Ok(r) => !r.installed,
@@ -8926,7 +9024,7 @@ fn dispatch_tool_with_opts(
                             };
                             pre_fetched = Some(
                                 wordx_cite::csl_styles::fetch_csl_style_with_overwrite(
-                                    &style_checked,
+                                    style_slug,
                                     styles_dir.as_deref(),
                                     &fetch_opts,
                                     true,
@@ -8935,9 +9033,13 @@ fn dispatch_tool_with_opts(
                             );
                         }
                     }
+                    let (style_str, disallow_direct_csl_file) = match style_checked {
+                        McpStyleRef::File(p) => (p.display().to_string(), false),
+                        McpStyleRef::SlugOrUri(s) => (s, true),
+                    };
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let switch_opts = CiteSwitchStyleOptions {
-                        style: style_checked,
+                        style: style_str,
                         locale: opt_str(args, "locale").map(str::to_string),
                         sync_preview: opt_bool(args, "sync_preview", true),
                         with_bib: opt_bool(args, "with_bib", false),
@@ -8949,6 +9051,8 @@ fn dispatch_tool_with_opts(
                         allow_http,
                         configured_sources: cfg.to_csl_source_overrides(),
                         dry_run,
+                        disallow_direct_csl_file,
+                        sandbox_csl_loading: true,
                     };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let mut rep = apply_cite_switch_style(&mut pkg, &switch_opts)?;
@@ -22093,11 +22197,11 @@ mod tests {
         // 1. Untrimmed & lexical style_ref checks
         assert_eq!(
             validate_mcp_style_ref("  nature  ", &sandbox).unwrap(),
-            "nature"
+            McpStyleRef::SlugOrUri("nature".to_string())
         );
         assert_eq!(
             validate_mcp_style_ref("  http://www.zotero.org/styles/nature  ", &sandbox).unwrap(),
-            "http://www.zotero.org/styles/nature"
+            McpStyleRef::SlugOrUri("http://www.zotero.org/styles/nature".to_string())
         );
         let dotdot_outside = dir
             .join("..")
@@ -24131,7 +24235,7 @@ mod tests {
         // 2. validate_mcp_style_ref does NOT probe CWD via p.exists()
         assert_eq!(
             validate_mcp_style_ref("Cargo.toml", &rw).unwrap(),
-            "Cargo.toml"
+            McpStyleRef::SlugOrUri("Cargo.toml".to_string())
         );
         assert!(validate_mcp_style_ref("~/outside.csl", &rw).is_err());
 

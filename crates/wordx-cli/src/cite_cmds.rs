@@ -27,8 +27,8 @@ use wordx_cite::{
     mutate_zotero_citation_items_with_opts, parse_bib_export_format, read_zotero_prefs,
     redact_home_path, relink_plain_citations_in_parts, remove_csl_style,
     remove_zotero_citation_fields, repair_citations_in_parts_with_options, resolve_journal_style,
-    resolved_item_to_citation_item, scan_word_sources_in_parts, search_csl_styles,
-    search_remote_csl_styles, sync_zotero_citation_previews_in_parts_with_csl,
+    resolve_journal_style_slug_or_uri, resolved_item_to_citation_item, scan_word_sources_in_parts,
+    search_csl_styles, search_remote_csl_styles, sync_zotero_citation_previews_in_parts_with_csl,
     sync_zotero_citation_previews_in_parts_with_options, sync_zotero_itemdata_in_parts,
     unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, validate_citations,
     write_zotero_prefs,
@@ -3883,6 +3883,31 @@ pub fn apply_cite_relink(
     style: Option<&str>,
     dry_run: bool,
 ) -> Result<(RelinkPlainReport, bool), String> {
+    apply_cite_relink_with_styles_dir(
+        pkg,
+        explicit_db,
+        config_override,
+        bib_file,
+        library,
+        style,
+        None,
+        true,
+        dry_run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_relink_with_styles_dir(
+    pkg: &mut DocxPackage,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    library: Option<&str>,
+    style: Option<&str>,
+    styles_dir: Option<&Path>,
+    allow_direct_file: bool,
+    dry_run: bool,
+) -> Result<(RelinkPlainReport, bool), String> {
     let entries = load_citation_library_for_upgrade_or_relink(
         pkg,
         explicit_db,
@@ -3914,28 +3939,37 @@ pub fn apply_cite_relink(
 
     let style_trimmed = style.map(str::trim).filter(|s| !s.is_empty());
     let (resolved_style_uri, preview_style) = match style_trimmed {
-        Some(s) => match resolve_journal_style(s, None) {
-            Ok(r) => (Some(r.style_uri), Some(r.preview_style)),
-            Err(_) => {
-                if let Ok(ps) = parse_preview_cite_style(s) {
-                    let fallback_slug = match ps {
-                        PreviewCiteStyle::AuthorYear => Some("chicago"),
-                        PreviewCiteStyle::NatureNumeric => Some("nature"),
-                        PreviewCiteStyle::IeeeNumeric => Some("ieee"),
-                        PreviewCiteStyle::Apa7 => Some("apa7"),
-                        PreviewCiteStyle::Gbt7714Numeric => Some("gbt7714-numeric"),
-                        PreviewCiteStyle::Gbt7714AuthorYear => Some("gbt7714-author-year"),
-                    };
-                    let uri = fallback_slug
-                        .and_then(|slug| resolve_journal_style(slug, None).ok())
-                        .map(|r| r.style_uri)
-                        .unwrap_or_else(|| s.to_string());
-                    (Some(uri), Some(ps))
-                } else {
-                    (Some(s.to_string()), None)
+        Some(s) => {
+            let resolved = if allow_direct_file {
+                resolve_journal_style(s, styles_dir)
+            } else {
+                resolve_journal_style_slug_or_uri(s, styles_dir)
+            };
+            match resolved {
+                Ok(r) => (Some(r.style_uri), Some(r.preview_style)),
+                Err(_) => {
+                    if let Ok(ps) = parse_preview_cite_style(s) {
+                        let fallback_slug = match ps {
+                            PreviewCiteStyle::AuthorYear => Some("chicago"),
+                            PreviewCiteStyle::NatureNumeric => Some("nature"),
+                            PreviewCiteStyle::IeeeNumeric => Some("ieee"),
+                            PreviewCiteStyle::Apa7 => Some("apa7"),
+                            PreviewCiteStyle::Gbt7714Numeric => Some("gbt7714-numeric"),
+                            PreviewCiteStyle::Gbt7714AuthorYear => Some("gbt7714-author-year"),
+                        };
+                        let uri = fallback_slug
+                            .and_then(|slug| {
+                                resolve_journal_style_slug_or_uri(slug, styles_dir).ok()
+                            })
+                            .map(|r| r.style_uri)
+                            .unwrap_or_else(|| s.to_string());
+                        (Some(uri), Some(ps))
+                    } else {
+                        (Some(s.to_string()), None)
+                    }
                 }
             }
-        },
+        }
         None => (None, None),
     };
 
@@ -4460,6 +4494,8 @@ pub struct CiteSwitchStyleOptions {
     pub allow_http: bool,
     pub configured_sources: std::collections::BTreeMap<String, CslSourceOverride>,
     pub dry_run: bool,
+    pub disallow_direct_csl_file: bool,
+    pub sandbox_csl_loading: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -4579,7 +4615,14 @@ pub fn apply_cite_switch_style(
     opts: &CiteSwitchStyleOptions,
 ) -> Result<CiteSwitchStyleReport, String> {
     let mut auto_fetched: Option<StyleFetchReport> = None;
-    let initial_resolved = resolve_journal_style(&opts.style, opts.styles_dir.as_deref());
+    let resolve_style_ref = |style_ref: &str| {
+        if opts.disallow_direct_csl_file {
+            resolve_journal_style_slug_or_uri(style_ref, opts.styles_dir.as_deref())
+        } else {
+            resolve_journal_style(style_ref, opts.styles_dir.as_deref())
+        }
+    };
+    let initial_resolved = resolve_style_ref(&opts.style);
     let resolved = match initial_resolved {
         Ok(r) if r.installed || !opts.auto_fetch => r,
         Ok(r) => {
@@ -4598,8 +4641,8 @@ pub fn apply_cite_switch_style(
             let slug = fetch_rep.style.slug.clone();
             auto_fetched = Some(fetch_rep.clone());
             if !opts.dry_run {
-                resolve_journal_style(&slug, opts.styles_dir.as_deref())
-                    .or_else(|_| resolve_journal_style(&opts.style, opts.styles_dir.as_deref()))
+                resolve_journal_style_slug_or_uri(&slug, opts.styles_dir.as_deref())
+                    .or_else(|_| resolve_style_ref(&opts.style))
                     .map_err(|e| e.to_string())?
             } else {
                 ResolvedJournalStyle {
@@ -4646,7 +4689,7 @@ pub fn apply_cite_switch_style(
             let slug = fetch_rep.style.slug.clone();
             auto_fetched = Some(fetch_rep.clone());
             if !opts.dry_run {
-                resolve_journal_style(&slug, opts.styles_dir.as_deref())
+                resolve_journal_style_slug_or_uri(&slug, opts.styles_dir.as_deref())
                     .map_err(|e| e.to_string())?
             } else {
                 ResolvedJournalStyle {
@@ -4758,12 +4801,19 @@ pub fn apply_cite_switch_style(
             let expanded = expand_tilde(Path::new(inst_path));
             let candidate = if expanded.is_file() {
                 Some(expanded)
-            } else {
+            } else if !opts.disallow_direct_csl_file {
                 let direct = expand_tilde(Path::new(opts.style.trim()));
                 if direct.is_file() { Some(direct) } else { None }
+            } else {
+                None
             };
             if let Some(csl_path) = candidate {
-                match CompiledCslStyle::from_file(&csl_path, opts.styles_dir.as_deref()) {
+                let compiled_res = if opts.sandbox_csl_loading {
+                    CompiledCslStyle::from_file_sandboxed(&csl_path, opts.styles_dir.as_deref())
+                } else {
+                    CompiledCslStyle::from_file(&csl_path, opts.styles_dir.as_deref())
+                };
+                match compiled_res {
                     Ok(mut compiled) if !compiled.is_stub() => {
                         if opts.locale.as_deref().is_some_and(|l| !l.trim().is_empty()) {
                             compiled.set_locale_override(&effective_locale);

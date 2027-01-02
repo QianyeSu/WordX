@@ -1132,6 +1132,29 @@ pub(crate) fn infer_preview_style(
     }
 }
 
+/// Resolves a local `.csl` file path directly into canonical metadata.
+pub fn resolve_journal_style_from_file(path: &Path) -> Result<ResolvedJournalStyle, CiteError> {
+    let info = parse_csl_style_file(path)?;
+    let preview = infer_preview_style(
+        &info.slug,
+        info.citation_format.as_deref(),
+        info.default_locale.as_deref(),
+    );
+    Ok(ResolvedJournalStyle {
+        style_uri: info.id,
+        slug: info.slug,
+        title: info.title,
+        default_locale: info.default_locale.unwrap_or_else(|| "en-US".to_string()),
+        citation_format: info
+            .citation_format
+            .unwrap_or_else(|| "author-date".to_string()),
+        preview_style: preview,
+        installed: true,
+        installed_path: info.path,
+        matched_alias: None,
+    })
+}
+
 /// Resolves a style alias (e.g. `nature`, `gbt7714-numeric`, `jclim`), Zotero URI,
 /// installed slug, or local `.csl` file path into canonical metadata for `switch-style`
 /// and `cite styles info`.
@@ -1139,43 +1162,37 @@ pub fn resolve_journal_style(
     style_or_file: &str,
     styles_dir: Option<&Path>,
 ) -> Result<ResolvedJournalStyle, CiteError> {
-    resolve_journal_style_with_home(style_or_file, styles_dir, None)
+    resolve_journal_style_with_home(style_or_file, styles_dir, None, true)
+}
+
+/// Resolves a style alias, installed slug in `styles_dir`, or Zotero style URI without
+/// probing `style_or_uri` as a direct filesystem path against the process working directory.
+pub fn resolve_journal_style_slug_or_uri(
+    style_or_uri: &str,
+    styles_dir: Option<&Path>,
+) -> Result<ResolvedJournalStyle, CiteError> {
+    resolve_journal_style_with_home(style_or_uri, styles_dir, None, false)
 }
 
 fn resolve_journal_style_with_home(
     style_or_file: &str,
     styles_dir: Option<&Path>,
     home_override: Option<&Path>,
+    allow_direct_file: bool,
 ) -> Result<ResolvedJournalStyle, CiteError> {
     let raw = style_or_file.trim();
     if raw.is_empty() {
         return Err(CiteError::BibParse("empty style identifier".to_string()));
     }
 
-    let direct_path = match home_override {
-        Some(h) => crate::zotero_db::expand_tilde_with_home(Path::new(raw), Some(h)),
-        None => crate::zotero_db::expand_tilde(Path::new(raw)),
-    };
-    if direct_path.is_file() {
-        let info = parse_csl_style_file(&direct_path)?;
-        let preview = infer_preview_style(
-            &info.slug,
-            info.citation_format.as_deref(),
-            info.default_locale.as_deref(),
-        );
-        return Ok(ResolvedJournalStyle {
-            style_uri: info.id,
-            slug: info.slug,
-            title: info.title,
-            default_locale: info.default_locale.unwrap_or_else(|| "en-US".to_string()),
-            citation_format: info
-                .citation_format
-                .unwrap_or_else(|| "author-date".to_string()),
-            preview_style: preview,
-            installed: true,
-            installed_path: info.path,
-            matched_alias: None,
-        });
+    if allow_direct_file {
+        let direct_path = match home_override {
+            Some(h) => crate::zotero_db::expand_tilde_with_home(Path::new(raw), Some(h)),
+            None => crate::zotero_db::expand_tilde(Path::new(raw)),
+        };
+        if direct_path.is_file() {
+            return resolve_journal_style_from_file(&direct_path);
+        }
     }
 
     let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
@@ -1283,24 +1300,36 @@ pub fn get_csl_style_info(
     style_or_file: &str,
     styles_dir: Option<&Path>,
 ) -> Result<CslStyleInfo, CiteError> {
-    get_csl_style_info_with_home(style_or_file, styles_dir, None)
+    get_csl_style_info_with_home(style_or_file, styles_dir, None, true)
+}
+
+/// Retrieves full `CslStyleInfo` for an installed slug in `styles_dir`, URI, or catalog alias
+/// without probing `style_or_uri` as a direct filesystem path against the process working directory.
+pub fn get_csl_style_info_slug_or_uri(
+    style_or_uri: &str,
+    styles_dir: Option<&Path>,
+) -> Result<CslStyleInfo, CiteError> {
+    get_csl_style_info_with_home(style_or_uri, styles_dir, None, false)
 }
 
 fn get_csl_style_info_with_home(
     style_or_file: &str,
     styles_dir: Option<&Path>,
     home_override: Option<&Path>,
+    allow_direct_file: bool,
 ) -> Result<CslStyleInfo, CiteError> {
     let raw = style_or_file.trim();
     if raw.is_empty() {
         return Err(CiteError::BibParse("empty style identifier".to_string()));
     }
-    let direct = match home_override {
-        Some(h) => crate::zotero_db::expand_tilde_with_home(Path::new(raw), Some(h)),
-        None => crate::zotero_db::expand_tilde(Path::new(raw)),
-    };
-    if direct.is_file() {
-        return parse_csl_style_file(&direct);
+    if allow_direct_file {
+        let direct = match home_override {
+            Some(h) => crate::zotero_db::expand_tilde_with_home(Path::new(raw), Some(h)),
+            None => crate::zotero_db::expand_tilde(Path::new(raw)),
+        };
+        if direct.is_file() {
+            return parse_csl_style_file(&direct);
+        }
     }
 
     let candidate_dirs = candidate_csl_styles_dirs(styles_dir, None);
@@ -3779,15 +3808,23 @@ mod tests {
         )
         .unwrap();
 
-        let resolved =
-            resolve_journal_style_with_home("~/my_styles/custom-tilde.csl", None, Some(fake_home))
-                .unwrap();
+        let resolved = resolve_journal_style_with_home(
+            "~/my_styles/custom-tilde.csl",
+            None,
+            Some(fake_home),
+            true,
+        )
+        .unwrap();
         assert_eq!(resolved.slug, "custom-tilde");
         assert_eq!(resolved.title, "Tilde Expanded Style");
 
-        let info =
-            get_csl_style_info_with_home("~/my_styles/custom-tilde.csl", None, Some(fake_home))
-                .unwrap();
+        let info = get_csl_style_info_with_home(
+            "~/my_styles/custom-tilde.csl",
+            None,
+            Some(fake_home),
+            true,
+        )
+        .unwrap();
         assert_eq!(info.title, "Tilde Expanded Style");
 
         let dest_dir = fake_home.join("dest_styles");
@@ -3800,5 +3837,66 @@ mod tests {
         .unwrap();
         assert_eq!(installed.style.slug, "custom-tilde");
         assert!(dest_dir.join("custom-tilde.csl").is_file());
+    }
+
+    #[test]
+    fn slug_or_uri_lookups_skip_direct_file_probing() {
+        let dir = temp_test_dir("slug_or_uri_no_direct_file");
+        let styles_dir = dir.path().join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+        let outside_xml = dir.path().join("probe_target.xml");
+        fs::write(&outside_xml, "<canary_root></canary_root>").unwrap();
+        let outside_str = outside_xml.display().to_string();
+
+        let info_err = get_csl_style_info_slug_or_uri(&outside_str, Some(&styles_dir))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !info_err.contains("canary_root"),
+            "slug-only info must not read direct file: {info_err}"
+        );
+        assert!(
+            info_err.contains("not found"),
+            "expected not-found error, got: {info_err}"
+        );
+
+        let resolve_err = resolve_journal_style_slug_or_uri(&outside_str, Some(&styles_dir))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !resolve_err.contains("canary_root"),
+            "slug-only resolve must not read direct file: {resolve_err}"
+        );
+        assert!(
+            resolve_err.contains("unknown CSL style"),
+            "expected unknown style error, got: {resolve_err}"
+        );
+
+        // Built-in aliases, URIs, and installed styles inside styles_dir still resolve.
+        let nature = resolve_journal_style_slug_or_uri("nature", Some(&styles_dir)).unwrap();
+        assert_eq!(nature.slug, "nature");
+        let uri_style = resolve_journal_style_slug_or_uri(
+            "http://www.zotero.org/styles/nature",
+            Some(&styles_dir),
+        )
+        .unwrap();
+        assert_eq!(uri_style.slug, "nature");
+
+        let custom_csl = styles_dir.join("sandbox-custom.csl");
+        fs::write(
+            &custom_csl,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+                r#"<info><title>Sandbox Custom Style</title><id>http://www.zotero.org/styles/sandbox-custom</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+        let installed_info =
+            get_csl_style_info_slug_or_uri("sandbox-custom", Some(&styles_dir)).unwrap();
+        assert_eq!(installed_info.title, "Sandbox Custom Style");
+        let from_file = resolve_journal_style_from_file(&custom_csl).unwrap();
+        assert_eq!(from_file.slug, "sandbox-custom");
+        assert!(from_file.installed);
     }
 }
