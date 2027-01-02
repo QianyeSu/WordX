@@ -5048,7 +5048,13 @@ mod tests {
             DocumentIndex::parse(&accepted).unwrap().paragraphs[0].final_text,
             "Here we quantify weak trends"
         );
-        let (rejected, _) = crate::accept::reject_all_revisions(&updated, &idx_wd).unwrap();
+        let (rejected, _) = crate::accept::reject_revisions(
+            &updated,
+            &idx_wd,
+            &crate::accept::RevisionFilter::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             DocumentIndex::parse(&rejected).unwrap().paragraphs[0].final_text,
             "Here we analyze weak trends"
@@ -5204,7 +5210,13 @@ mod tests {
             DocumentIndex::parse(&accepted).unwrap().paragraphs[0].final_text,
             new_zh
         );
-        let (rejected, _) = crate::accept::reject_all_revisions(&updated, &parsed).unwrap();
+        let (rejected, _) = crate::accept::reject_revisions(
+            &updated,
+            &parsed,
+            &crate::accept::RevisionFilter::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             DocumentIndex::parse(&rejected).unwrap().paragraphs[0].final_text,
             old_zh
@@ -5492,7 +5504,13 @@ mod tests {
                 DocumentIndex::parse(&acc).unwrap().paragraphs[0].final_text,
                 "Sample one, Sample two, Sample three."
             );
-            let (rej, _) = crate::accept::reject_all_revisions(&u_tracked, &idx_t).unwrap();
+            let (rej, _) = crate::accept::reject_revisions(
+                &u_tracked,
+                &idx_t,
+                &crate::accept::RevisionFilter::default(),
+                true,
+            )
+            .unwrap();
             assert_eq!(
                 DocumentIndex::parse(&rej).unwrap().paragraphs[0].final_text,
                 "Example one, Example two, Example three."
@@ -6325,7 +6343,13 @@ mod tests {
             DocumentIndex::parse(&accepted).unwrap().paragraphs[0].final_text,
             "The key parameter  governs earlier studies (Smith, 2020) accurately."
         );
-        let (rejected, _) = crate::accept::reject_all_revisions(&u_wd, &idx_wd).unwrap();
+        let (rejected, _) = crate::accept::reject_revisions(
+            &u_wd,
+            &idx_wd,
+            &crate::accept::RevisionFilter::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             DocumentIndex::parse(&rejected).unwrap().paragraphs[0].final_text,
             "The parameter  controls prior work (Smith, 2020) cleanly."

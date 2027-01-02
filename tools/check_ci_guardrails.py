@@ -329,15 +329,8 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> list[str]:
     return errors
 
 
-def scan_pr_diff(root: pathlib.Path, base_ref: str) -> list[str]:
-    """Scan added lines in git diff <base_ref>...HEAD for guardrail regressions."""
-    diff = subprocess.check_output(
-        ["git", "diff", "--unified=0", "--no-color", f"{base_ref}...HEAD"],
-        cwd=root,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+def scan_diff_text(diff: str) -> list[str]:
+    """Scan added lines in a unified=0 git diff for guardrail regressions."""
     errors: list[str] = []
     current_file: str | None = None
     line_num = 0
@@ -358,6 +351,30 @@ def scan_pr_diff(root: pathlib.Path, base_ref: str) -> list[str]:
             errors.extend(check_diff_added_line(current_file, str(line_num), added))
             line_num += 1
     return errors
+
+
+def scan_pr_diff(root: pathlib.Path, base_ref: str) -> list[str]:
+    """Scan added lines in git diff <base_ref>...HEAD for guardrail regressions."""
+    diff = subprocess.check_output(
+        ["git", "diff", "--unified=0", "--no-color", f"{base_ref}...HEAD"],
+        cwd=root,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return scan_diff_text(diff)
+
+
+def scan_staged_diff(root: pathlib.Path) -> list[str]:
+    """Scan added lines in git diff --cached for guardrail regressions."""
+    diff = subprocess.check_output(
+        ["git", "diff", "--cached", "--unified=0", "--no-color"],
+        cwd=root,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return scan_diff_text(diff)
 
 
 def check_oversized_file_growth(
@@ -942,8 +959,8 @@ def run_cpd(
     return True, []
 
 
-def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
-    """Run privacy path scan, domain-naming hygiene, static OnceLock, workflow pinning, and optional PR-diff checks."""
+def run_all(root: pathlib.Path, base_ref: str | None = None, staged: bool = False) -> list[str]:
+    """Run privacy path scan, domain-naming hygiene, static OnceLock, workflow pinning, and optional diff checks."""
     errors: list[str] = []
     errors.extend(scan_local_paths(root))
     errors.extend(scan_domain_naming(root))
@@ -951,6 +968,8 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_workflow_action_pinning(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
+    if staged:
+        errors.extend(scan_staged_diff(root))
     return errors
 
 
@@ -1175,7 +1194,62 @@ def run_self_test() -> None:
         assert len(errs) == 1, (bad_uses, errs)
         assert ".github/workflows/ci.yml:1:" in errs[0], errs[0]
 
-    # 8. Static OnceLock guardrail (reject static OnceLock under crates/*/src/, allow struct fields)
+    # 8. Unified diff and --staged diff parsing (in-memory)
+    from unittest.mock import patch
+
+    sample_staged_diff = "\n".join(
+        [
+            "diff --git a/crates/wordx-cli/src/mcp.rs b/crates/wordx-cli/src/mcp.rs",
+            "--- a/crates/wordx-cli/src/mcp.rs",
+            "+++ b/crates/wordx-cli/src/mcp.rs",
+            "@@ -10,0 +11,3 @@",
+            "+    #[allow(dead_code)]",
+            "+    #[allow(clippy::unwrap_used)]",
+            "+    fn test_phase_2() {}",
+            "diff --git a/crates/wordx-cli/src/deleted.rs b/crates/wordx-cli/src/deleted.rs",
+            "--- a/crates/wordx-cli/src/deleted.rs",
+            "+++ /dev/null",
+            "@@ -1 +0,0 @@",
+            "-#[allow(dead_code)]",
+            "diff --git a/docs/app.js b/docs/app.js",
+            "--- a/docs/app.js",
+            "+++ b/docs/app.js",
+            "@@ -5,0 +6 @@",
+            f'+const p = "{USERS_PREFIX}alice/secret.docx";',
+        ]
+    )
+    diff_errs = scan_diff_text(sample_staged_diff)
+    assert len(diff_errs) == 4, diff_errs
+    assert any("crates/wordx-cli/src/mcp.rs:11:" in e and "dead_code" in e for e in diff_errs), diff_errs
+    assert any("crates/wordx-cli/src/mcp.rs:12:" in e and "clippy::" in e for e in diff_errs), diff_errs
+    assert any("crates/wordx-cli/src/mcp.rs:13:" in e and "milestone test name" in e for e in diff_errs), diff_errs
+    assert any("docs/app.js:6:" in e and "local path leak" in e for e in diff_errs), diff_errs
+
+    clean_staged_diff = "\n".join(
+        [
+            "diff --git a/crates/wordx-cli/src/mcp.rs b/crates/wordx-cli/src/mcp.rs",
+            "--- a/crates/wordx-cli/src/mcp.rs",
+            "+++ b/crates/wordx-cli/src/mcp.rs",
+            "@@ -1,0 +2,2 @@",
+            '+    #[expect(clippy::disallowed_methods, reason = "verified fixture")]',
+            "+    fn test_preserves_footnotes() {}",
+        ]
+    )
+    assert scan_diff_text(clean_staged_diff) == []
+
+    fake_root = pathlib.Path("/tmp/wordx-self-test-nonexistent")
+    with patch.object(subprocess, "check_output", return_value=sample_staged_diff) as mock_git:
+        staged_errs = scan_staged_diff(fake_root)
+    assert len(staged_errs) == 4, staged_errs
+    mock_git.assert_called_once_with(
+        ["git", "diff", "--cached", "--unified=0", "--no-color"],
+        cwd=fake_root,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    # 9. Static OnceLock guardrail (reject static OnceLock under crates/*/src/, allow struct fields)
     for bad_static in (
         "static FOO: OnceLock<i32> = OnceLock::new();\n",
         "pub(crate) static BAR: std::sync::OnceLock<Option<Regex>> = OnceLock::new();\n",
@@ -1221,6 +1295,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional git base ref (e.g. origin/main) for PR-diff added-line checks.",
     )
     parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Scan staged diff (git diff --cached) added lines for guardrail regressions.",
+    )
+    parser.add_argument(
         "--cpd",
         action="store_true",
         help="Run multiprocess rolling-hash copy-paste duplication check on crates/.",
@@ -1237,7 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     root = pathlib.Path(__file__).resolve().parent.parent
-    errors = run_all(root, base_ref=args.base_ref)
+    errors = run_all(root, base_ref=args.base_ref, staged=args.staged)
     if args.base_ref:
         for advisory in collect_oversized_file_advisories(root, args.base_ref):
             print(f"ADVISORY: {advisory}")
@@ -1255,7 +1334,12 @@ def main(argv: list[str] | None = None) -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    suffix = f" (diff base={args.base_ref})" if args.base_ref else ""
+    modes: list[str] = []
+    if args.base_ref:
+        modes.append(f"diff base={args.base_ref}")
+    if args.staged:
+        modes.append("staged")
+    suffix = f" ({', '.join(modes)})" if modes else ""
     print(f"CI_GUARDRAILS_OK{suffix}")
     return 0
 

@@ -825,36 +825,68 @@ struct ParaFrame {
     start: usize,
 }
 
-fn sort_target_paras(target_paras: Option<&[(usize, ByteSpan)]>) -> Option<Vec<(usize, ByteSpan)>> {
-    target_paras.map(|targets| {
-        let mut sorted = targets.to_vec();
-        sorted.sort_unstable_by_key(|(idx, s)| (s.start, s.len(), *idx));
-        sorted
-    })
+struct TargetParaCursor {
+    targets: Vec<(usize, ByteSpan)>,
+    next_idx: usize,
+    active: Vec<(usize, ByteSpan)>,
+    #[cfg(test)]
+    steps: usize,
 }
 
-fn resolve_target_para(
-    targets: &[(usize, ByteSpan)],
-    math_start: usize,
-    current_p: Option<ParaFrame>,
-    xml: &str,
-) -> Option<usize> {
-    let prefix_end = targets.partition_point(|(_, s)| s.start <= math_start);
-    let (matched_idx, matched_span) = targets[..prefix_end]
-        .iter()
-        .filter(|(_, s)| s.start <= math_start && math_start < s.end)
-        .min_by_key(|(_, s)| s.len())
-        .copied()?;
-
-    if let Some(cur_p) = current_p
-        && cur_p.start > matched_span.start
-    {
-        let tail = xml.as_bytes().get(matched_span.start..).unwrap_or(&[]);
-        if tail.starts_with(b"<w:p>") || tail.starts_with(b"<w:p ") {
-            return None;
+impl TargetParaCursor {
+    fn new(targets: &[(usize, ByteSpan)]) -> Self {
+        let mut sorted = targets.to_vec();
+        sorted.sort_unstable_by_key(|(idx, s)| (s.start, s.len(), *idx));
+        Self {
+            targets: sorted,
+            next_idx: 0,
+            active: Vec::new(),
+            #[cfg(test)]
+            steps: 0,
         }
     }
-    Some(matched_idx)
+
+    fn resolve(
+        &mut self,
+        math_start: usize,
+        current_p: Option<ParaFrame>,
+        xml: &str,
+    ) -> Option<usize> {
+        #[cfg(test)]
+        {
+            self.steps += self.active.len();
+        }
+        self.active.retain(|(_, s)| math_start < s.end);
+        while let Some(&(idx, span)) = self.targets.get(self.next_idx) {
+            if span.start > math_start {
+                break;
+            }
+            self.next_idx += 1;
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
+            if math_start < span.end {
+                self.active.push((idx, span));
+            }
+        }
+        #[cfg(test)]
+        {
+            self.steps += self.active.len();
+        }
+        let (matched_idx, matched_span) =
+            self.active.iter().min_by_key(|(_, s)| s.len()).copied()?;
+
+        if let Some(cur_p) = current_p
+            && cur_p.start > matched_span.start
+        {
+            let tail = xml.as_bytes().get(matched_span.start..).unwrap_or(&[]);
+            if tail.starts_with(b"<w:p>") || tail.starts_with(b"<w:p ") {
+                return None;
+            }
+        }
+        Some(matched_idx)
+    }
 }
 
 /// Normalizes OMML math runs and `<m:ctrlPr>` elements inside `xml` using
@@ -894,7 +926,7 @@ pub fn normalize_omml_xml_in_spans(
     let effective_normalize_sty = opts.normalize_sty && !opts.only_minus;
     let normalize_fonts = !opts.only_minus;
 
-    let sorted_targets = sort_target_paras(target_paras);
+    let mut target_cursor = target_paras.map(TargetParaCursor::new);
     let mut rep = MathFormatReport {
         font: target_font.to_string(),
         ..Default::default()
@@ -957,13 +989,9 @@ pub fn normalize_omml_xml_in_spans(
                 match qn.as_ref() {
                     "m:oMathPara" | "m:oMath" => {
                         if math_depth == 0 {
-                            if let Some(targets) = sorted_targets.as_deref() {
-                                active_math_para = resolve_target_para(
-                                    targets,
-                                    ev_start,
-                                    p_stack.last().copied(),
-                                    xml,
-                                );
+                            if let Some(cursor) = target_cursor.as_mut() {
+                                active_math_para =
+                                    cursor.resolve(ev_start, p_stack.last().copied(), xml);
                                 active_math_in_scope = active_math_para.is_some();
                             } else {
                                 active_math_in_scope = true;
@@ -2268,5 +2296,206 @@ mod tests {
         assert!(om_updated.contains("<m:t>x \u{2212} sin</m:t>"));
         assert!(om_updated.contains("<m:t>\u{2212}1</m:t>"));
         assert!(om_updated.contains("<m:t>lat-p</m:t>"));
+    }
+
+    #[test]
+    fn target_para_cursor_excludes_nested_paragraph_when_only_outer_targeted() {
+        let xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><m:oMath><m:r><m:t>a-b</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:pict><w:txbxContent><w:p><m:oMath><m:r><m:t>c-d</m:t></m:r></m:oMath></w:p></w:txbxContent></w:pict></w:r>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let outer_start = xml.find("<w:p>").unwrap();
+        let outer_end = xml.rfind("</w:p>").unwrap() + "</w:p>".len();
+        let inner_start = xml[outer_start + 5..].find("<w:p>").unwrap() + outer_start + 5;
+        let inner_end = xml[inner_start..].find("</w:p>").unwrap() + inner_start + "</w:p>".len();
+
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+            ..Default::default()
+        };
+
+        // Only outer <w:p> targeted: outer math is normalized, nested textbox <w:p> math is excluded.
+        let outer_only = [(
+            0,
+            ByteSpan {
+                start: outer_start,
+                end: outer_end,
+            },
+        )];
+        let (updated_outer, rep_outer) =
+            normalize_omml_xml_in_spans(xml, &opts, Some(&outer_only)).unwrap();
+        assert_eq!(rep_outer.math_blocks_scanned, 1);
+        assert_eq!(rep_outer.patched_paras, vec![0]);
+        assert!(updated_outer.contains("<m:t>a\u{2212}b</m:t>"));
+        assert!(updated_outer.contains("<m:t>c-d</m:t>"));
+
+        // Both outer and inner <w:p> targeted (in unsorted order): shortest containing span wins.
+        let both_unsorted = [
+            (
+                1,
+                ByteSpan {
+                    start: inner_start,
+                    end: inner_end,
+                },
+            ),
+            (
+                0,
+                ByteSpan {
+                    start: outer_start,
+                    end: outer_end,
+                },
+            ),
+        ];
+        let (updated_both, rep_both) =
+            normalize_omml_xml_in_spans(xml, &opts, Some(&both_unsorted)).unwrap();
+        assert_eq!(rep_both.math_blocks_scanned, 2);
+        assert_eq!(rep_both.patched_paras, vec![0, 1]);
+        assert!(updated_both.contains("<m:t>a\u{2212}b</m:t>"));
+        assert!(updated_both.contains("<m:t>c\u{2212}d</m:t>"));
+    }
+
+    #[test]
+    fn target_para_cursor_handles_overlapping_empty_and_unsorted_spans() {
+        let xml = "x".repeat(120);
+        // Unsorted input with overlapping non-nested spans, equal-length tie-breaking, and empty spans.
+        let targets = [
+            (2, ByteSpan { start: 30, end: 80 }), // len 50
+            (9, ByteSpan { start: 20, end: 20 }), // empty span (skipped)
+            (1, ByteSpan { start: 20, end: 40 }), // len 20
+            (0, ByteSpan { start: 10, end: 50 }), // len 40
+            (
+                7,
+                ByteSpan {
+                    start: 90,
+                    end: 110,
+                },
+            ), // len 20 (tie on start & len with idx 4)
+            (
+                4,
+                ByteSpan {
+                    start: 90,
+                    end: 110,
+                },
+            ), // len 20 (smaller idx wins tie)
+            (
+                8,
+                ByteSpan {
+                    start: 95,
+                    end: 115,
+                },
+            ), // len 20 (earlier start wins tie at 100)
+        ];
+        let mut cursor = TargetParaCursor::new(&targets);
+
+        assert_eq!(cursor.resolve(5, None, &xml), None);
+        assert_eq!(cursor.resolve(15, None, &xml), Some(0));
+        // Empty span [20, 20) is ignored; shortest active is [20, 40) -> idx 1.
+        assert_eq!(cursor.resolve(20, None, &xml), Some(1));
+        assert_eq!(cursor.resolve(35, None, &xml), Some(1));
+        // [20, 40) expired even though [30, 80) was pushed after it; [10, 50) (len 40) < [30, 80) (len 50).
+        assert_eq!(cursor.resolve(45, None, &xml), Some(0));
+        // [10, 50) expired; only [30, 80) remains.
+        assert_eq!(cursor.resolve(60, None, &xml), Some(2));
+        // All prior spans expired.
+        assert_eq!(cursor.resolve(85, None, &xml), None);
+        // Tie-breaking: (start=90, len=20, idx=4) precedes (90, 20, 7) and (95, 20, 8).
+        assert_eq!(cursor.resolve(100, None, &xml), Some(4));
+        // [90, 110) expired; [95, 115) remains.
+        assert_eq!(cursor.resolve(112, None, &xml), Some(8));
+        assert_eq!(cursor.resolve(115, None, &xml), None);
+    }
+
+    #[test]
+    fn normalize_omml_xml_in_spans_scales_linearly_on_large_synthetic_doc() {
+        const N: usize = 4_000;
+        let (xml, targets) = build_synthetic_equation_doc(N);
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+            ..Default::default()
+        };
+
+        let (_, rep) = normalize_omml_xml_in_spans(&xml, &opts, Some(&targets)).unwrap();
+        assert_eq!(rep.math_blocks_scanned, N);
+        assert_eq!(rep.patched_paras.len(), N);
+        assert_eq!(rep.patched_paras, (0..N).collect::<Vec<_>>());
+
+        // Verify TargetParaCursor lookup step count stays O(P + M) rather than O(P * M).
+        let mut cursor = TargetParaCursor::new(&targets);
+        for (idx, span) in &targets {
+            let math_start = span.start + "<w:p>".len();
+            let resolved = cursor.resolve(
+                math_start,
+                Some(ParaFrame {
+                    index: *idx,
+                    start: span.start,
+                }),
+                &xml,
+            );
+            assert_eq!(resolved, Some(*idx));
+        }
+        assert!(
+            cursor.steps <= 4 * N,
+            "expected linear O(P + M) lookup steps (<= {}), got {}",
+            4 * N,
+            cursor.steps
+        );
+    }
+
+    fn build_synthetic_equation_doc(para_count: usize) -> (String, Vec<(usize, ByteSpan)>) {
+        let header = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#;
+        let footer = "</w:body></w:document>";
+        let para_xml = r#"<w:p><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><m:t>x-1</m:t></m:r></m:oMath></w:p>"#;
+        let mut xml =
+            String::with_capacity(header.len() + footer.len() + para_count * para_xml.len());
+        xml.push_str(header);
+        let mut targets = Vec::with_capacity(para_count);
+        for idx in 0..para_count {
+            let start = xml.len();
+            xml.push_str(para_xml);
+            let end = xml.len();
+            targets.push((idx, ByteSpan { start, end }));
+        }
+        xml.push_str(footer);
+        (xml, targets)
+    }
+
+    #[test]
+    #[ignore = "manual release-mode scaling benchmark for normalize_omml_xml_in_spans"]
+    fn bench_normalize_omml_xml_in_spans_scaling() {
+        let opts = MathFormatOptions {
+            font: "Cambria Math".to_string(),
+            fix_minus: true,
+            normalize_sty: true,
+            ..Default::default()
+        };
+        let (xml_2k, targets_2k) = build_synthetic_equation_doc(2_000);
+        let (xml_8k, targets_8k) = build_synthetic_equation_doc(8_000);
+
+        // Warmup
+        let _ = normalize_omml_xml_in_spans(&xml_2k, &opts, Some(&targets_2k)).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let (_, rep_2k) = normalize_omml_xml_in_spans(&xml_2k, &opts, Some(&targets_2k)).unwrap();
+        let d_2k = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let (_, rep_8k) = normalize_omml_xml_in_spans(&xml_8k, &opts, Some(&targets_8k)).unwrap();
+        let d_8k = t1.elapsed();
+
+        assert_eq!(rep_2k.patched_paras.len(), 2_000);
+        assert_eq!(rep_8k.patched_paras.len(), 8_000);
+
+        let ms_2k = d_2k.as_secs_f64() * 1_000.0;
+        let ms_8k = d_8k.as_secs_f64() * 1_000.0;
+        let ratio = ms_8k / ms_2k;
+        println!(
+            "normalize_omml_xml_in_spans scaling: N=2000: {ms_2k:.2} ms, N=8000: {ms_8k:.2} ms, 4x ratio: {ratio:.2}x"
+        );
     }
 }
