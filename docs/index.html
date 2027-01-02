@@ -29,17 +29,17 @@
   <header class="topbar">
     <div class="rail topbar-inner">
       <div class="topbar-left">
-        <a href="#wordx" class="brand-cell" aria-label="WordX home">
-          <img src="assets/wordx-tile-icon.svg" alt="WordX" width="26" height="26" />
+        <a href="#wordx" class="brand-cell" aria-label="WordX home" data-i18n-aria-label="a11y.brandHome">
+          <img src="assets/wordx-tile-icon.svg" alt="" width="26" height="26" />
         </a>
       </div>
 
       <div class="topbar-right">
-        <div class="seg-group" role="group" aria-label="Language switcher">
+        <div class="seg-group" role="group" aria-label="Language switcher" data-i18n-aria-label="a11y.langSwitcher">
           <button type="button" id="lang-en" class="seg-btn hud-label is-active" lang="en" aria-pressed="true" data-lang="en">EN</button>
           <button type="button" id="lang-zh" class="seg-btn hud-label" lang="zh-CN" aria-pressed="false" data-lang="zh">中文</button>
         </div>
-        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria-label="a11y.themeToggle" aria-pressed="false" title="Toggle theme">
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria-label="a11y.themeToggle" aria-pressed="false" title="Toggle color theme" data-i18n-title="a11y.themeToggle">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
         <a class="github-cta hud-label" href="https://github.com/QianyeSu/WordX" target="_blank" rel="noopener noreferrer">
@@ -55,7 +55,7 @@
         </button>
       </div>
 
-      <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation">
+      <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation" data-i18n-aria-label="a11y.primaryNav">
         <a href="#wordx" class="nav-link hud-label is-active" aria-current="location" data-section="wordx" data-i18n="nav.wordx">WORDX</a>
         <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
         <a href="#architecture" class="nav-link hud-label" data-section="architecture" data-i18n="nav.architecture">ARCHITECTURE</a>
@@ -76,7 +76,7 @@
         </div>
 
         <div class="section-body section-body--hero">
-          <img class="hero-emblem" src="assets/wordx-logo.svg?v=0.2.0" alt="WordX cobalt emblem" width="128" height="128" />
+          <img class="hero-emblem" src="assets/wordx-logo.svg?v=0.2.0" alt="WordX cobalt emblem" data-i18n-alt="alt.heroEmblem" width="128" height="128" />
 
           <div class="hero-tag">
             <span class="hero-tag__name">Word<span class="hero-tag__accent">X</span></span>
@@ -99,15 +99,15 @@
           <p class="hero-meta hud-label" data-i18n="hero.meta">MIT OR APACHE-2.0 · MACOS · LINUX · WINDOWS · 50 MCP TOOLS</p>
 
           <!-- 4-Preset Interactive Split Live Stage -->
-          <div id="hero-stage" class="stage-shell" aria-label="Interactive live manuscript preview">
+          <div id="hero-stage" class="stage-shell" role="region" aria-label="Interactive live manuscript preview" data-i18n-aria-label="a11y.heroStage">
             <div class="stage-bar">
-              <div class="stage-presets" role="tablist" aria-label="Hero preview presets">
+              <div class="stage-presets" role="tablist" aria-label="Hero preview presets" data-i18n-aria-label="a11y.stagePresets">
                 <button type="button" id="stage-tab-track" class="stage-preset-btn hud-label is-active" role="tab" aria-selected="true" aria-controls="stage-split" tabindex="0" data-stage="track" data-i18n="stage.p1">Track Changes &amp; Math</button>
                 <button type="button" id="stage-tab-zotero" class="stage-preset-btn hud-label" role="tab" aria-selected="false" aria-controls="stage-split" tabindex="-1" data-stage="zotero" data-i18n="stage.p2">Offline Zotero</button>
                 <button type="button" id="stage-tab-xref" class="stage-preset-btn hud-label" role="tab" aria-selected="false" aria-controls="stage-split" tabindex="-1" data-stage="xref" data-i18n="stage.p3">Chinese Xref</button>
                 <button type="button" id="stage-tab-mcp" class="stage-preset-btn hud-label" role="tab" aria-selected="false" aria-controls="stage-split" tabindex="-1" data-stage="mcp" data-i18n="stage.p4">MCP Sandbox</button>
               </div>
-              <button type="button" id="stage-status" class="stage-status hud-label" aria-pressed="false" aria-label="Pause live preview auto-cycling" data-i18n-aria-label="a11y.stagePauseBtn" data-i18n="stage.auto">AUTO-CYCLING · HOVER TO PAUSE</button>
+              <button type="button" id="stage-status" class="stage-status hud-label" aria-pressed="false" data-i18n="stage.auto">AUTO-CYCLING · HOVER TO PAUSE</button>
               <div id="stage-progress" class="stage-progress is-running" aria-hidden="true"></div>
             </div>
 
@@ -118,7 +118,7 @@
         </div>
 
         <!-- Infinite Capability Marquee -->
-        <div class="marquee-band" aria-label="WordX capabilities marquee">
+        <div class="marquee-band">
           <div id="marquee-track" class="marquee-track">
             <!-- Populated by app.js for seamless EN/ZH dual-track loop -->
           </div>
@@ -202,21 +202,21 @@
             <figure class="plate-frame">
               <figcaption class="plate-caption hud-label" data-i18n="arch.plateWhy">FIG 01 · WHY WORDX — BYTE-SPAN SURGERY VS FULL-DOM REWRITERS</figcaption>
               <div class="plate-inner">
-                <img id="why-wordx-plate" src="assets/why-wordx.svg" alt="Why WordX: Surgical by design, Streaming and lean, Academic-grade fidelity, Agent-ready MCP" width="960" height="444" loading="lazy" />
+                <img id="why-wordx-plate" src="assets/why-wordx.svg" alt="Why WordX: Surgical by design, Streaming and lean, Academic-grade fidelity, Agent-ready MCP" data-i18n-alt="alt.whyWordx" width="960" height="444" loading="lazy" />
               </div>
             </figure>
 
             <figure class="plate-frame">
               <figcaption class="plate-caption hud-label" data-i18n="arch.platePipe">FIG 02 · BYTE-SPAN PIPELINE — PASSTHROUGH ZIP · PATCHSET · ATOMIC COMMIT</figcaption>
               <div class="plate-inner plate-inner--paper">
-                <img id="arch-pipeline-plate" src="assets/architecture-pipeline.svg" alt="4-stage surgical OOXML byte-span pipeline" width="960" height="280" loading="lazy" />
+                <img id="arch-pipeline-plate" src="assets/architecture-pipeline.svg" alt="4-stage surgical OOXML byte-span pipeline" data-i18n-alt="alt.archPipeline" width="960" height="280" loading="lazy" />
               </div>
             </figure>
 
             <figure class="plate-frame">
               <figcaption class="plate-caption hud-label" data-i18n="arch.plateZotero">FIG 03 · OFFLINE ZOTERO FLOW — 6-LEVEL READ-ONLY SQLITE · LIVE CSL FIELDS</figcaption>
               <div class="plate-inner plate-inner--paper">
-                <img id="zotero-flow-plate" src="assets/zotero-offline-flow.svg" alt="4-stage offline Zotero SQLite to Word field flow" width="960" height="280" loading="lazy" />
+                <img id="zotero-flow-plate" src="assets/zotero-offline-flow.svg" alt="4-stage offline Zotero SQLite to Word field flow" data-i18n-alt="alt.zoteroFlow" width="960" height="280" loading="lazy" />
               </div>
             </figure>
           </div>
@@ -244,7 +244,7 @@
 
           <div class="code-shell">
             <div class="code-tabs-bar">
-              <div class="code-tabs" role="tablist" aria-label="Reference workflow examples">
+              <div class="code-tabs" role="tablist" aria-label="Reference workflow examples" data-i18n-aria-label="a11y.codeTabs">
                 <button type="button" id="code-tab-cli" class="code-tab hud-label is-active" role="tab" aria-selected="true" aria-controls="code-panel" tabindex="0" data-tab="cli" data-i18n="tab.cli">CLI &amp; --part all</button>
                 <button type="button" id="code-tab-mcp" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-panel" tabindex="-1" data-tab="mcp" data-i18n="tab.mcp">MCP Sandbox</button>
                 <button type="button" id="code-tab-zotero" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-panel" tabindex="-1" data-tab="zotero" data-i18n="tab.zotero">Zotero &amp; CJK Bilingual</button>
@@ -324,7 +324,7 @@
             </details>
           </figure>
 
-          <div class="bench-strip" aria-label="Controlled 4-task benchmark summary">
+          <div class="bench-strip">
             <div class="bench-stat">
               <span class="bench-stat-val val-teal">−54.0%</span>
               <span class="bench-stat-label hud-label" data-i18n="bench.s1Label">OUTPUT TOKENS</span>
@@ -489,7 +489,7 @@ wordx mcp --allow-read-dir ./refs \
       </div>
       <div class="footer-inner">
         <div class="footer-brand">
-          <img src="assets/wordx-tile-icon.svg" alt="WordX icon" width="20" height="20" />
+          <img src="assets/wordx-tile-icon.svg" alt="" width="20" height="20" />
           <span class="hud-label" data-i18n="foot.copy">WORDX V0.2.0 · MIT OR APACHE-2.0 · PURE-RUST OOXML</span>
         </div>
         <div class="footer-links hud-label">
@@ -505,13 +505,14 @@ wordx mcp --allow-read-dir ./refs \
   </footer>
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
-  <aside aria-label="Page scroll controls">
-    <nav id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></nav>
+  <aside aria-label="Page scroll controls" data-i18n-aria-label="a11y.scrollControls">
+    <nav id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts" data-i18n-aria-label="a11y.sectionShortcuts"></nav>
     <div
       id="scroll-ruler"
       class="scroll-ruler"
       role="scrollbar"
       aria-label="Page scroll ruler"
+      data-i18n-aria-label="a11y.scrollRuler"
       aria-controls="main-content"
       aria-orientation="vertical"
       aria-valuemin="0"

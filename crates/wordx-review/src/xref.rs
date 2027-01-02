@@ -4099,11 +4099,21 @@ pub fn list_xrefs(index: &DocumentIndex) -> Vec<XrefEntry> {
 /// Recomputes cached display runs for all native `SEQ` fields and updates `REF`/`PAGEREF` fields.
 pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
+    #[derive(Clone, Copy)]
+    struct IndexedSeqField {
+        start: usize,
+        end: usize,
+        field_order: usize,
+        new_n: usize,
+    }
+
     let mut seq_counters: HashMap<String, usize> = HashMap::new();
     let mut seq_new_numbers: HashMap<usize, usize> = HashMap::new();
     let mut seq_hidden: HashSet<usize> = HashSet::new();
+    let mut seq_by_start: Vec<IndexedSeqField> = Vec::new();
+    let mut seq_first_by_para: HashMap<Option<usize>, usize> = HashMap::new();
 
-    for f in &index.fields {
+    for (field_order, f) in index.fields.iter().enumerate() {
         if !f.balanced {
             continue;
         }
@@ -4116,11 +4126,19 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
                 *c += 1;
             }
             seq_new_numbers.insert(f.index, *c);
+            seq_by_start.push(IndexedSeqField {
+                start: f.full_span.start,
+                end: f.full_span.end,
+                field_order,
+                new_n: *c,
+            });
+            seq_first_by_para.entry(f.para_idx).or_insert(*c);
             if seq_info.hidden {
                 seq_hidden.insert(f.index);
             }
         }
     }
+    seq_by_start.sort_unstable_by_key(|s| (s.start, s.field_order));
 
     let page_breaks = compute_page_breaks(doc_xml);
     let mut bm_names: HashSet<&str> = HashSet::with_capacity(index.bookmarks.len());
@@ -4138,20 +4156,29 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
         let page = page_at_offset(&page_breaks, bm.start_span.start);
         bm_to_page.insert(bm.name.clone(), (page, bm.start_span.start));
 
-        let mut resolved = None;
-        for f in &index.fields {
-            if let Some(&new_n) = seq_new_numbers.get(&f.index) {
-                let inside = if let Some(end_sp) = bm.end_span {
-                    f.full_span.start >= bm.start_span.start && f.full_span.end <= end_sp.end
-                } else {
-                    f.para_idx == bm.para_idx
-                };
-                if inside {
-                    resolved = Some(LabelKey::flat(new_n));
+        let mut resolved = if let Some(end_sp) = bm.end_span {
+            let pos = seq_by_start.partition_point(|s| s.start < bm.start_span.start);
+            let mut best: Option<(usize, usize)> = None;
+            for s in &seq_by_start[pos..] {
+                if s.start > end_sp.end {
                     break;
                 }
+                #[cfg(test)]
+                XREF_BM_FIELD_CHECKS.with(|c| c.set(c.get() + 1));
+                if s.end <= end_sp.end
+                    && best.is_none_or(|(best_order, _)| s.field_order < best_order)
+                {
+                    best = Some((s.field_order, s.new_n));
+                }
             }
-        }
+            best.map(|(_, new_n)| LabelKey::flat(new_n))
+        } else {
+            #[cfg(test)]
+            XREF_BM_FIELD_CHECKS.with(|c| c.set(c.get() + 1));
+            seq_first_by_para
+                .get(&bm.para_idx)
+                .map(|&new_n| LabelKey::flat(new_n))
+        };
         if resolved.is_none()
             && let Some(p_idx) = bm.para_idx
             && let Some(p) = index.paragraphs.get(p_idx)
@@ -4474,6 +4501,9 @@ pub(crate) fn has_toc_field_for_kind(
 #[cfg(test)]
 thread_local! {
     static SDT_SPAN_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static XREF_BM_FIELD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOC_CAPTION_FIELD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOC_BM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn find_sdt_content_spans(doc_xml: &str) -> Result<Vec<(ByteSpan, bool)>, ReviewError> {
@@ -4755,6 +4785,7 @@ fn collect_caption_candidates(
     index: &DocumentIndex,
     styles_cat: Option<&crate::styles::StylesRuntimeCatalog>,
     excluded_paras: &HashSet<usize>,
+    seq_ids_by_para: &HashMap<usize, Vec<String>>,
     label: &str,
 ) -> Result<Vec<(usize, String)>, ReviewError> {
     let cap_re = build_caption_label_prefix_regex(label)?;
@@ -4769,11 +4800,12 @@ fn collect_caption_candidates(
         if trimmed.is_empty() {
             continue;
         }
-        let has_seq = index.fields.iter().any(|f| {
-            f.para_idx == Some(para.index)
-                && f.balanced
-                && parse_seq_identifier(&f.instr_text)
-                    .is_some_and(|id| seq_matches_label(&id, label))
+        let has_seq = seq_ids_by_para.get(&para.index).is_some_and(|ids| {
+            ids.iter().any(|id| {
+                #[cfg(test)]
+                TOC_CAPTION_FIELD_CHECKS.with(|c| c.set(c.get() + 1));
+                seq_matches_label(id, label)
+            })
         });
         let has_cap_style = is_caption_style_id(para.style.as_deref(), styles_cat);
         if para.in_table && !has_seq && !has_cap_style {
@@ -4802,34 +4834,73 @@ fn collect_caption_candidates(
     Ok(out)
 }
 
-fn find_existing_para_bookmark<'a>(
-    index: &'a DocumentIndex,
-    para: &wordx_span::ParagraphSpan,
-) -> Option<&'a str> {
-    let mut best: Option<(u8, &'a str)> = None;
-    for bm in &index.bookmarks {
-        if bm.name == "_GoBack" || bm.name.is_empty() {
-            continue;
+struct ParaBookmarkIndex<'a> {
+    by_para_idx: HashMap<usize, (u8, usize, &'a str)>,
+    /// `(start_span.start, start_span.end, prio, bm_order, name)` sorted by `(start_span.start, bm_order)`.
+    by_start: Vec<(usize, usize, u8, usize, &'a str)>,
+}
+
+impl<'a> ParaBookmarkIndex<'a> {
+    fn new(bookmarks: &'a [wordx_span::BookmarkSpan]) -> Self {
+        let mut by_para_idx: HashMap<usize, (u8, usize, &'a str)> = HashMap::new();
+        let mut by_start: Vec<(usize, usize, u8, usize, &'a str)> =
+            Vec::with_capacity(bookmarks.len());
+
+        for (bm_order, bm) in bookmarks.iter().enumerate() {
+            if bm.name == "_GoBack" || bm.name.is_empty() {
+                continue;
+            }
+            let prio = if bm.name.starts_with("_Toc") {
+                0
+            } else if bm.name.starts_with("_Ref") {
+                1
+            } else if bm.name.starts_with("_Bm") {
+                2
+            } else {
+                3
+            };
+            let name = bm.name.as_str();
+            if let Some(p_idx) = bm.para_idx {
+                by_para_idx
+                    .entry(p_idx)
+                    .and_modify(|cur| {
+                        if (prio, bm_order) < (cur.0, cur.1) {
+                            *cur = (prio, bm_order, name);
+                        }
+                    })
+                    .or_insert((prio, bm_order, name));
+            }
+            by_start.push((bm.start_span.start, bm.start_span.end, prio, bm_order, name));
         }
-        let in_para = bm.para_idx == Some(para.index)
-            || (bm.start_span.start >= para.span.start && bm.start_span.end <= para.span.end);
-        if !in_para {
-            continue;
-        }
-        let prio = if bm.name.starts_with("_Toc") {
-            0
-        } else if bm.name.starts_with("_Ref") {
-            1
-        } else if bm.name.starts_with("_Bm") {
-            2
-        } else {
-            3
-        };
-        if best.is_none_or(|(bp, _)| prio < bp) {
-            best = Some((prio, bm.name.as_str()));
+
+        by_start.sort_unstable_by_key(|b| (b.0, b.3));
+        Self {
+            by_para_idx,
+            by_start,
         }
     }
-    best.map(|(_, name)| name)
+}
+
+fn find_existing_para_bookmark<'a>(
+    bm_index: &ParaBookmarkIndex<'a>,
+    para: &wordx_span::ParagraphSpan,
+) -> Option<&'a str> {
+    #[cfg(test)]
+    TOC_BM_CHECKS.with(|c| c.set(c.get() + 1));
+
+    let mut best: Option<(u8, usize, &'a str)> = bm_index.by_para_idx.get(&para.index).copied();
+    let pos = bm_index.by_start.partition_point(|b| b.0 < para.span.start);
+    for &(start, end, prio, bm_order, name) in &bm_index.by_start[pos..] {
+        if start > para.span.end {
+            break;
+        }
+        #[cfg(test)]
+        TOC_BM_CHECKS.with(|c| c.set(c.get() + 1));
+        if end <= para.span.end && best.is_none_or(|(bp, bo, _)| (prio, bm_order) < (bp, bo)) {
+            best = Some((prio, bm_order, name));
+        }
+    }
+    best.map(|(_, _, name)| name)
 }
 
 fn para_bookmark_insert_offsets(para_xml: &str, base: usize) -> Option<(usize, usize)> {
@@ -5402,6 +5473,7 @@ pub fn sync_toc_fields_with_opts(
         para_to_bm: HashMap::new(),
         created: Vec::new(),
     };
+    let para_bm_index = ParaBookmarkIndex::new(&index.bookmarks);
     let mut patches = PatchSet::new();
 
     let ensure_bookmark_for_para = |alloc: &mut BookmarkAlloc,
@@ -5413,7 +5485,7 @@ pub fn sync_toc_fields_with_opts(
         if let Some(existing) = alloc.para_to_bm.get(&p_idx) {
             return Ok((existing.clone(), para.span.start));
         }
-        if let Some(existing) = find_existing_para_bookmark(&index, para) {
+        if let Some(existing) = find_existing_para_bookmark(&para_bm_index, para) {
             let owned = existing.to_string();
             alloc.para_to_bm.insert(p_idx, owned.clone());
             return Ok((owned, para.span.start));
@@ -5459,6 +5531,7 @@ pub fn sync_toc_fields_with_opts(
 
     let mut next_rev_id = index.revision_stats.max_id + 1;
     let mut heading_cache: Option<Vec<(usize, u8, String)>> = None;
+    let mut seq_ids_by_para: Option<HashMap<usize, Vec<String>>> = None;
     let mut toc_fields_updated = 0usize;
     let mut sdt_toc_fields_updated = 0usize;
     let mut entries_populated = 0usize;
@@ -5514,10 +5587,27 @@ pub fn sync_toc_fields_with_opts(
                 list
             }
             TocTargetKind::Caption { label } => {
+                let seq_map = seq_ids_by_para.get_or_insert_with(|| {
+                    let mut map: HashMap<usize, Vec<String>> = HashMap::new();
+                    for f in &index.fields {
+                        #[cfg(test)]
+                        TOC_CAPTION_FIELD_CHECKS.with(|c| c.set(c.get() + 1));
+                        if !f.balanced {
+                            continue;
+                        }
+                        if let (Some(p_idx), Some(id)) =
+                            (f.para_idx, parse_seq_identifier(&f.instr_text))
+                        {
+                            map.entry(p_idx).or_default().push(id);
+                        }
+                    }
+                    map
+                });
                 let caps = collect_caption_candidates(
                     &index,
                     styles_cat.as_ref(),
                     &excluded_paras,
+                    seq_map,
                     label,
                 )?;
                 let style_id = resolve_toc_entry_style(styles_xml, "TableofFigures");
@@ -11655,5 +11745,309 @@ mod tests {
                 elapsed.as_secs_f64() * 1000.0
             );
         }
+    }
+
+    fn build_synthetic_sync_scaling_doc(para_count: usize) -> String {
+        let seq_fig_count = (para_count / 120).max(1);
+        let seq_tbl_count = (para_count / 120).max(1);
+        let heading_bm_count = (para_count / 60).max(1);
+        let zotero_bm_count = ((para_count * 4) / 30).max(1);
+        let non_seq_total = ((para_count * 450) / 3000).max(2 + zotero_bm_count);
+        let ref_field_count = non_seq_total - 2 - zotero_bm_count;
+
+        let mut xml = String::with_capacity(para_count * 180);
+        xml.push_str(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        // 2 caption TOC fields (Figure and Table).
+        xml.push_str(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \h \z \c "Figure" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>List of Figures</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+        xml.push_str(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \h \z \c "Table" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>List of Tables</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+
+        let mut bm_id = 1usize;
+        let mut emitted_paras = 2usize;
+
+        for k in 1..=seq_fig_count {
+            xml.push_str(&format!(
+                r#"<w:p><w:bookmarkStart w:id="{bm_id}" w:name="_RefFig{k}"/><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Figure \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>999</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>. Synthetic figure caption {k}.</w:t></w:r><w:bookmarkEnd w:id="{bm_id}"/></w:p>"#,
+            ));
+            bm_id += 1;
+            emitted_paras += 1;
+        }
+
+        for k in 1..=seq_tbl_count {
+            xml.push_str(&format!(
+                r#"<w:p><w:bookmarkStart w:id="{bm_id}" w:name="_RefTbl{k}"/><w:r><w:t xml:space="preserve">Table </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Table \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>999</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>. Synthetic table caption {k}.</w:t></w:r><w:bookmarkEnd w:id="{bm_id}"/></w:p>"#,
+            ));
+            bm_id += 1;
+            emitted_paras += 1;
+        }
+
+        for k in 1..=heading_bm_count {
+            xml.push_str(&format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:bookmarkStart w:id="{bm_id}" w:name="_Toc{k}"/><w:r><w:t>Section {k}</w:t></w:r><w:bookmarkEnd w:id="{bm_id}"/></w:p>"#,
+            ));
+            bm_id += 1;
+            emitted_paras += 1;
+        }
+
+        for k in 1..=zotero_bm_count {
+            xml.push_str(&format!(
+                r#"<w:p><w:bookmarkStart w:id="{bm_id}" w:name="ZOTERO_BREF_{k}"/><w:r><w:t xml:space="preserve">Citation prose {k} </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[{k}]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:bookmarkEnd w:id="{bm_id}"/></w:p>"#,
+            ));
+            bm_id += 1;
+            emitted_paras += 1;
+        }
+
+        for k in 1..=ref_field_count {
+            let target = ((k - 1) % seq_fig_count) + 1;
+            xml.push_str(&format!(
+                r#"<w:p><w:r><w:t xml:space="preserve">See Figure </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _RefFig{target} \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>999</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            ));
+            emitted_paras += 1;
+        }
+
+        for i in emitted_paras..para_count {
+            xml.push_str(&format!(
+                r#"<w:p><w:r><w:t>Plain academic body paragraph {i} discussing experimental findings.</w:t></w:r></w:p>"#,
+            ));
+        }
+
+        xml.push_str(r#"<w:sectPr/></w:body></w:document>"#);
+        xml
+    }
+
+    #[test]
+    fn bench_xref_and_toc_sync_scaling() {
+        let xml = build_synthetic_sync_scaling_doc(3000);
+        let idx = DocumentIndex::parse(&xml).unwrap();
+        assert_eq!(idx.paragraphs.len(), 3000);
+        assert_eq!(idx.fields.len(), 500);
+        assert_eq!(idx.bookmarks.len(), 500);
+
+        let mut xref_times_ms = Vec::with_capacity(5);
+        let mut toc_times_ms = Vec::with_capacity(5);
+
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let (synced, xref_rep) = sync_native_xrefs(&xml).unwrap();
+            let xref_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(xref_rep.seq_updated, 50);
+            assert_eq!(xref_rep.ref_updated, 48);
+            xref_times_ms.push(xref_ms);
+
+            let t1 = std::time::Instant::now();
+            let (_toc_xml, toc_rep) =
+                sync_toc_fields_with_opts(&synced, None, &TocSyncOptions::default()).unwrap();
+            let toc_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(toc_rep.toc_fields_found, 2);
+            assert_eq!(toc_rep.toc_fields_updated, 2);
+            assert_eq!(toc_rep.entries_populated, 50);
+            toc_times_ms.push(toc_ms);
+        }
+
+        xref_times_ms.sort_by(|a, b| a.total_cmp(b));
+        toc_times_ms.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "BENCH_SYNC_3000 paras={} fields={} bookmarks={} xref_median_ms={:.3} toc_median_ms={:.3} xref_runs={:?} toc_runs={:?}",
+            idx.paragraphs.len(),
+            idx.fields.len(),
+            idx.bookmarks.len(),
+            xref_times_ms[2],
+            toc_times_ms[2],
+            xref_times_ms,
+            toc_times_ms
+        );
+    }
+
+    #[test]
+    fn sync_native_xrefs_preindexed_seq_bookmark_parity() {
+        // Covers:
+        // - bookmark with end_span = Some(...) wrapping a single SEQ field
+        // - bookmark with end_span = Some(...) wrapping multiple SEQ fields (first in field_order wins)
+        // - bookmark with end_span = None (unclosed bookmarkStart in same paragraph as SEQ)
+        // - non-caption bookmarks (ZOTERO_BREF_*, _Toc*)
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="_TocHeading1"/><w:r><w:t>Introduction</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="2" w:name="ZOTERO_BREF_abc"/><w:r><w:t>Citation</w:t></w:r><w:bookmarkEnd w:id="2"/></w:p>"#,
+            // Single SEQ inside closed bookmark (becomes Figure 1)
+            r#"<w:p><w:bookmarkStart w:id="3" w:name="_RefSingle"/><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Figure \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:bookmarkEnd w:id="3"/></w:p>"#,
+            // Multiple SEQ fields inside one closed bookmark: Figure 2 then Table 1 -> lowest field_order (2) must win
+            r#"<w:p><w:bookmarkStart w:id="4" w:name="_RefMulti"/><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Figure \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>88</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> / Table </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Table \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>77</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:bookmarkEnd w:id="4"/></w:p>"#,
+            // Unclosed bookmark (end_span = None) in same paragraph as Figure 3
+            r#"<w:p><w:bookmarkStart w:id="5" w:name="_RefOpen"/><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Figure \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>66</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // REF fields targeting all three caption bookmarks
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _RefSingle \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Figure 99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _RefMulti \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Figure 88</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _RefOpen \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Figure 66</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        let (synced, rep) = sync_native_xrefs(doc).unwrap();
+        assert_eq!(rep.seq_updated, 4);
+        assert_eq!(rep.ref_updated, 3);
+        assert!(rep.broken_refs.is_empty());
+
+        let idx = DocumentIndex::parse(&synced).unwrap();
+        let ref_displays: Vec<&str> = idx
+            .fields
+            .iter()
+            .filter(|f| f.instr_text.contains("REF "))
+            .map(|f| f.display_text.as_str())
+            .collect();
+        assert_eq!(ref_displays, vec!["Figure 1", "Figure 2", "Figure 3"]);
+    }
+
+    #[test]
+    fn sync_toc_caption_discovery_shared_seq_map_parity() {
+        // Covers multiple caption labels (Figure + Table), table captions inside <w:tbl>,
+        // and paragraphs with non-SEQ fields that must not be misclassified as SEQ captions.
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \h \z \c "Figure" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>LOF</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \h \z \c "Table" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>LOT</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Body Figure SEQ caption
+            r#"<w:p><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Figure \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>. Body figure.</w:t></w:r></w:p>"#,
+            // Table cell with SEQ Table caption (included because has_seq) + plain cell (excluded because in_table && !has_seq && !has_cap_style)
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">Table </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ Table \* ARABIC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>. Caption inside table.</w:t></w:r></w:p><w:p><w:r><w:t>Table 2. Plain cell text without SEQ or caption style.</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            // Paragraph with non-SEQ field only
+            r#"<w:p><w:r><w:t xml:space="preserve">Prose with citation </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        let (synced, rep) =
+            sync_toc_fields_with_opts(doc, None, &TocSyncOptions::default()).unwrap();
+        assert_eq!(rep.toc_fields_found, 2);
+        assert_eq!(rep.toc_fields_updated, 2);
+        assert_eq!(rep.entries_populated, 2);
+        assert!(synced.contains("Figure 1. Body figure."));
+        assert!(synced.contains("Table 1. Caption inside table."));
+        assert!(
+            !synced.contains(r#"<w:hyperlink w:anchor="_Ref100003""#),
+            "plain table cell must not be promoted to caption entry"
+        );
+    }
+
+    #[test]
+    fn para_bookmark_index_priority_exclusion_and_span_fallback() {
+        use wordx_span::{BookmarkSpan, ByteSpan, ParagraphSpan};
+
+        let make_para = |index: usize, start: usize, end: usize| ParagraphSpan {
+            index,
+            span: ByteSpan { start, end },
+            p_pr_end: None,
+            in_table: false,
+            in_textbox: false,
+            table_idx: None,
+            row_idx: None,
+            col_idx: None,
+            para_id: None,
+            style: None,
+            plain_text: String::new(),
+            final_text: String::new(),
+            original_text: String::new(),
+            has_math: false,
+            has_citations: false,
+            has_revisions: false,
+            has_comments: false,
+            has_drawings: false,
+            has_hidden_text: false,
+        };
+        let make_bm = |id: &str, name: &str, para_idx: Option<usize>, start: usize, end: usize| {
+            BookmarkSpan {
+                id: id.to_string(),
+                name: name.to_string(),
+                para_idx,
+                start_span: ByteSpan { start, end },
+                end_span: None,
+            }
+        };
+
+        let p0 = make_para(0, 100, 200);
+        let p1 = make_para(1, 200, 300);
+        let p2 = make_para(2, 300, 400);
+        let p3 = make_para(3, 400, 500);
+        let p4 = make_para(4, 500, 600);
+
+        let bookmarks = vec![
+            // p0: _GoBack and empty must be ignored; priority order _Toc > _Ref > _Bm > other
+            make_bm("1", "_GoBack", Some(0), 105, 110),
+            make_bm("2", "", Some(0), 110, 115),
+            make_bm("3", "CustomBm", Some(0), 115, 120),
+            make_bm("4", "_BmFirst", Some(0), 120, 125),
+            make_bm("5", "_RefFirst", Some(0), 125, 130),
+            make_bm("6", "_TocWinner", Some(0), 130, 135),
+            make_bm("7", "_TocLater", Some(0), 135, 140),
+            // p1: only _GoBack and empty -> None
+            make_bm("8", "_GoBack", Some(1), 210, 215),
+            make_bm("9", "", Some(1), 215, 220),
+            // p2: span-containment fallback when bm.para_idx differs from para.index (None or wrong para)
+            make_bm("10", "_RefSpanFallback", None, 310, 320),
+            // p3: tie-breaking between span-containment match (earlier bm_order) and para_idx match (later bm_order)
+            make_bm("11", "_RefEarlierSpan", Some(99), 410, 420),
+            make_bm("12", "_RefLaterParaIdx", Some(3), 425, 435),
+            // p4: _Bm beats custom; custom alone still matches
+            make_bm("13", "ZOTERO_BREF_only", Some(4), 510, 520),
+        ];
+
+        let bm_index = ParaBookmarkIndex::new(&bookmarks);
+        assert_eq!(
+            find_existing_para_bookmark(&bm_index, &p0),
+            Some("_TocWinner")
+        );
+        assert_eq!(find_existing_para_bookmark(&bm_index, &p1), None);
+        assert_eq!(
+            find_existing_para_bookmark(&bm_index, &p2),
+            Some("_RefSpanFallback")
+        );
+        assert_eq!(
+            find_existing_para_bookmark(&bm_index, &p3),
+            Some("_RefEarlierSpan")
+        );
+        assert_eq!(
+            find_existing_para_bookmark(&bm_index, &p4),
+            Some("ZOTERO_BREF_only")
+        );
+    }
+
+    #[test]
+    fn xref_and_toc_sync_scales_near_linearly() {
+        let measure = |n: usize| -> (usize, usize, usize) {
+            let xml = build_synthetic_sync_scaling_doc(n);
+            XREF_BM_FIELD_CHECKS.with(|c| c.set(0));
+            let (synced, _) = sync_native_xrefs(&xml).unwrap();
+            let xref_checks = XREF_BM_FIELD_CHECKS.with(|c| c.get());
+
+            TOC_CAPTION_FIELD_CHECKS.with(|c| c.set(0));
+            TOC_BM_CHECKS.with(|c| c.set(0));
+            let _ = sync_toc_fields_with_opts(&synced, None, &TocSyncOptions::default()).unwrap();
+            let cap_checks = TOC_CAPTION_FIELD_CHECKS.with(|c| c.get());
+            let bm_checks = TOC_BM_CHECKS.with(|c| c.get());
+            (xref_checks, cap_checks, bm_checks)
+        };
+
+        let (xref_1k, cap_1k, bm_1k) = measure(1000);
+        let (xref_2k, cap_2k, bm_2k) = measure(2000);
+
+        let xref_ratio = xref_2k as f64 / xref_1k.max(1) as f64;
+        let cap_ratio = cap_2k as f64 / cap_1k.max(1) as f64;
+        let bm_ratio = bm_2k as f64 / bm_1k.max(1) as f64;
+
+        assert!(
+            xref_ratio < 2.5,
+            "sync_native_xrefs bookmark checks must scale near-linearly (1k={xref_1k}, 2k={xref_2k}, ratio={xref_ratio:.2})"
+        );
+        assert!(
+            cap_ratio < 2.5,
+            "caption TOC field checks must scale near-linearly (1k={cap_1k}, 2k={cap_2k}, ratio={cap_ratio:.2})"
+        );
+        assert!(
+            bm_ratio < 2.5,
+            "TOC bookmark reuse checks must scale near-linearly (1k={bm_1k}, 2k={bm_2k}, ratio={bm_ratio:.2})"
+        );
     }
 }
