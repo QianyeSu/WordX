@@ -2670,8 +2670,8 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                             }
                         };
                         let fenced = opts.untrusted_fence && is_untrusted_doc_read(name, &args);
-                        let compact = serde_json::to_string(&Value::Object(obj.clone()))
-                            .unwrap_or_else(|_| Value::Object(obj.clone()).to_string());
+                        let compact =
+                            serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_string());
                         let text = if fenced {
                             wrap_untrusted_fence(&compact)
                         } else {
