@@ -19,6 +19,7 @@
 
   var I18N = {
     en: {
+      'page.title': 'WordX v0.2.0 — Pure-Rust Surgical OOXML Engine',
       'nav.skip': 'Skip to main content',
       'nav.menuOpen': 'Open section navigation',
       'nav.menuClose': 'Close section navigation',
@@ -135,6 +136,19 @@
       'foot.skill': 'SKILL',
       'foot.issues': 'ISSUES',
       'foot.top': 'TOP ↑',
+      'alt.heroEmblem': 'WordX cobalt emblem',
+      'alt.whyWordx': 'Why WordX: Surgical by design, Streaming and lean, Academic-grade fidelity, Agent-ready MCP',
+      'alt.archPipeline': '4-stage surgical OOXML byte-span pipeline',
+      'alt.zoteroFlow': '4-stage offline Zotero SQLite to Word field flow',
+      'a11y.brandHome': 'WordX home',
+      'a11y.langSwitcher': 'Language switcher',
+      'a11y.primaryNav': 'Primary navigation',
+      'a11y.heroStage': 'Interactive live manuscript preview',
+      'a11y.stagePresets': 'Hero preview presets',
+      'a11y.codeTabs': 'Reference workflow examples',
+      'a11y.scrollControls': 'Page scroll controls',
+      'a11y.sectionShortcuts': 'Section shortcuts',
+      'a11y.scrollRuler': 'Page scroll ruler',
       'a11y.themeToggle': 'Toggle color theme',
       'a11y.stagePauseBtn': 'Pause live preview auto-cycling',
       'a11y.copyCode': 'Copy reference workflow commands',
@@ -152,6 +166,7 @@
       'a11y.stageResumed': 'Live preview auto-cycling resumed.'
     },
     zh: {
+      'page.title': 'WordX v0.2.0 — 纯 Rust 外科手术级 OOXML 引擎',
       'nav.skip': '跳到主要内容',
       'nav.menuOpen': '展开章节导航',
       'nav.menuClose': '收起章节导航',
@@ -268,6 +283,19 @@
       'foot.skill': 'SKILL',
       'foot.issues': '问题反馈',
       'foot.top': '顶部 ↑',
+      'alt.heroEmblem': 'WordX 钴蓝徽标',
+      'alt.whyWordx': '为何选择 WordX：外科手术级字节切片、流式低开销、学术级高保真、面向智能体的 MCP 服务',
+      'alt.archPipeline': '四阶段外科手术级 OOXML 字节切片流水线架构图',
+      'alt.zoteroFlow': '四阶段离线 Zotero SQLite 到 Word 引注域处理流程图',
+      'a11y.brandHome': 'WordX 首页',
+      'a11y.langSwitcher': '语言切换',
+      'a11y.primaryNav': '主导航',
+      'a11y.heroStage': '交互式手稿实时预览',
+      'a11y.stagePresets': '实时预览预设',
+      'a11y.codeTabs': '参考工作流示例',
+      'a11y.scrollControls': '页面滚动控制',
+      'a11y.sectionShortcuts': '章节快捷导航',
+      'a11y.scrollRuler': '页面滚动标尺',
       'a11y.themeToggle': '切换深浅色主题',
       'a11y.stagePauseBtn': '暂停实时预览自动轮播',
       'a11y.copyCode': '复制参考工作流命令',
@@ -932,6 +960,9 @@
 
     var nodes = document.querySelectorAll('[data-i18n]');
     var dict = I18N[state.lang];
+    if (dict['page.title'] !== undefined) {
+      document.title = dict['page.title'];
+    }
     for (var i = 0; i < nodes.length; i++) {
       var key = nodes[i].getAttribute('data-i18n');
       if (dict[key] !== undefined) {
@@ -944,6 +975,22 @@
       var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria-label');
       if (dict[ariaKey] !== undefined) {
         ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+      }
+    }
+
+    var altNodes = document.querySelectorAll('[data-i18n-alt]');
+    for (var m = 0; m < altNodes.length; m++) {
+      var altKey = altNodes[m].getAttribute('data-i18n-alt');
+      if (dict[altKey] !== undefined) {
+        altNodes[m].setAttribute('alt', dict[altKey]);
+      }
+    }
+
+    var titleNodes = document.querySelectorAll('[data-i18n-title]');
+    for (var t = 0; t < titleNodes.length; t++) {
+      var titleKey = titleNodes[t].getAttribute('data-i18n-title');
+      if (dict[titleKey] !== undefined) {
+        titleNodes[t].setAttribute('title', dict[titleKey]);
       }
     }
 
