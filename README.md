@@ -106,9 +106,10 @@ wordx read paper.docx --limit 40 --offset 0
 wordx edit replace-text paper.docx --para id:1A2B3C4D \
   --old "weak trend" --new "rate \$\\alpha_k\$ (*p* < 0.01)" --track
 
-# Offline Zotero citation injection & Nature pre-write validation
+# Offline Zotero citation injection, OOXML validation & Nature rule linting
 wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature --track
-wordx validate paper.docx --profile nature --json
+wordx validate paper.docx --json
+wordx lint paper.docx --profile nature --json
 ```
 
 <a id="built-for-agents"></a>
@@ -162,8 +163,8 @@ A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/
 
 ### CLI `--json` Output Schema Conventions
 
-- **Top-level JSON objects (`{...}`)**: Structured inspection, validation, audit, font-table, stats, outline, and all mutating commands (`inspect`, `outline`, `validate`, `stats`, `cite audit`, `format fonts`, `format inspect`, `review summary`, `doctor`, `edit *`, `format *`, `cite sync-*`, etc.) emit a single JSON object.
-- **Top-level JSON arrays (`[...]`)**: Unpaginated CLI list/query commands (`lint --json`, `comments list --json`, `table list --json`, `figure list --json`, `review list --json`, `format styles --json`, `format sections --json`, and unpaginated `read --format json` / `search --json`) emit a bare JSON array. Passing pagination flags (`--limit`, `--offset`, or `--max-chars`) to `read --format json` or `search --json` wraps results in a paginated object (`{ total, returned, offset, limit, has_more, next_offset, items, ... }`).
+- **Top-level JSON objects (`{...}`)**: Structured inspection, validation, linting, audit, font-table, stats, outline, and all mutating commands (`inspect`, `outline`, `validate`, `lint --json` returning `{ profile, summary, findings }`, `stats`, `cite audit`, `format fonts`, `format inspect`, `review summary`, `doctor`, `edit *`, `format *`, `cite sync-*`, etc.) emit a single JSON object.
+- **Top-level JSON arrays (`[...]`)**: Unpaginated CLI list/query commands (`comments list --json`, `table list --json`, `figure list --json`, `review list --json`, `format styles --json`, `format sections --json`, and unpaginated `read --format json` / `search --json`) emit a bare JSON array. Passing pagination flags (`--limit`, `--offset`, or `--max-chars`) to `read --format json` or `search --json` wraps results in a paginated object (`{ total, returned, offset, limit, has_more, next_offset, items, ... }`).
 - **MCP JSON objects & `structuredContent`**: Every MCP tool returns a top-level JSON object in both `content[0].text` and `structuredContent` (list/read tools use `{ total, items }` or paginated envelopes). When `--untrusted-fence` is enabled, `content[0].text` remains wrapped in `<untrusted_docx_content>` while `structuredContent` stays a parseable JSON object marked with `"untrusted": true`. MCP errors populate both `content[0].text` and `structuredContent` with `{ code, message, retryable, hint, details? }`.
 
 ### Custom Zotero Database Discovery Order

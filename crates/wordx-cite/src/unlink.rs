@@ -279,6 +279,31 @@ fn delete_fldchar_run_preserving_markers(
     delete_instr_runs_preserving_markers(xml, run_span, patches, deleted_spans)
 }
 
+struct RevWrapperFrame {
+    start: usize,
+    has_kept_child: bool,
+    had_deleted_instr: bool,
+    pending_deletes: Vec<ByteSpan>,
+}
+
+fn record_instr_delete(
+    sp: ByteSpan,
+    mark_kept: bool,
+    rev_stack: &mut [RevWrapperFrame],
+    patches: &mut PatchSet,
+    deleted_spans: &mut Vec<ByteSpan>,
+) {
+    if let Some(frame) = rev_stack.last_mut() {
+        frame.pending_deletes.push(sp);
+        frame.had_deleted_instr = true;
+        if mark_kept {
+            frame.has_kept_child = true;
+        }
+    } else {
+        push_delete_if_unoccupied(sp, patches, deleted_spans);
+    }
+}
+
 fn delete_instr_runs_preserving_markers(
     xml: &str,
     region: ByteSpan,
@@ -291,7 +316,6 @@ fn delete_instr_runs_preserving_markers(
     reader.config_mut().check_end_names = false;
 
     let mut fallback_depth = 0usize;
-    let mut del_depth = 0usize;
     let mut txbx_depth = 0usize;
     let mut run_depth = 0usize;
     let mut run_start = 0usize;
@@ -299,6 +323,7 @@ fn delete_instr_runs_preserving_markers(
     let mut run_has_non_instr = false;
     let mut target_start: Option<usize> = None;
     let mut target_spans: Vec<ByteSpan> = Vec::new();
+    let mut rev_stack: Vec<RevWrapperFrame> = Vec::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -316,6 +341,13 @@ fn delete_instr_runs_preserving_markers(
                 let qn = e.name();
                 let qname = qn.as_ref();
                 if qname == "mc:Fallback" {
+                    if fallback_depth == 0
+                        && txbx_depth == 0
+                        && run_depth == 0
+                        && let Some(frame) = rev_stack.last_mut()
+                    {
+                        frame.has_kept_child = true;
+                    }
                     fallback_depth += 1;
                     continue;
                 }
@@ -323,6 +355,12 @@ fn delete_instr_runs_preserving_markers(
                     continue;
                 }
                 if qname == "w:txbxContent" {
+                    if txbx_depth == 0
+                        && run_depth == 0
+                        && let Some(frame) = rev_stack.last_mut()
+                    {
+                        frame.has_kept_child = true;
+                    }
                     txbx_depth += 1;
                     continue;
                 }
@@ -330,8 +368,15 @@ fn delete_instr_runs_preserving_markers(
                     continue;
                 }
                 match qname {
-                    "w:del" | "w:moveFrom" => del_depth += 1,
-                    "w:r" if del_depth == 0 => {
+                    "w:del" | "w:ins" | "w:moveFrom" | "w:moveTo" if run_depth == 0 => {
+                        rev_stack.push(RevWrapperFrame {
+                            start: ev_start,
+                            has_kept_child: false,
+                            had_deleted_instr: false,
+                            pending_deletes: Vec::new(),
+                        });
+                    }
+                    "w:r" => {
                         if run_depth == 0 {
                             run_depth = 1;
                             run_start = ev_start;
@@ -349,7 +394,9 @@ fn delete_instr_runs_preserving_markers(
                     "w:rPr" if run_depth == 1 => {
                         rpr_depth += 1;
                     }
-                    "w:instrText" | "w:fldChar" if run_depth == 1 && rpr_depth == 0 => {
+                    "w:instrText" | "w:delInstrText" | "w:fldChar"
+                        if run_depth == 1 && rpr_depth == 0 =>
+                    {
                         if target_start.is_none() {
                             target_start = Some(ev_start);
                         }
@@ -357,20 +404,29 @@ fn delete_instr_runs_preserving_markers(
                     _ if run_depth == 1 && rpr_depth == 0 && target_start.is_none() => {
                         run_has_non_instr = true;
                     }
+                    _ if run_depth == 0 => {
+                        if let Some(frame) = rev_stack.last_mut() {
+                            frame.has_kept_child = true;
+                        }
+                    }
                     _ => {}
                 }
             }
             Event::Empty(ref e) => {
-                if fallback_depth > 0
-                    || txbx_depth > 0
-                    || del_depth > 0
-                    || run_depth != 1
-                    || rpr_depth > 0
-                {
+                if fallback_depth > 0 || txbx_depth > 0 {
+                    continue;
+                }
+                if run_depth == 0 {
+                    if let Some(frame) = rev_stack.last_mut() {
+                        frame.has_kept_child = true;
+                    }
+                    continue;
+                }
+                if run_depth != 1 || rpr_depth > 0 {
                     continue;
                 }
                 match e.name().as_ref() {
-                    "w:instrText" | "w:fldChar" if target_start.is_none() => {
+                    "w:instrText" | "w:delInstrText" | "w:fldChar" if target_start.is_none() => {
                         target_spans.push(ByteSpan {
                             start: region.start + ev_start,
                             end: region.start + ev_end,
@@ -381,6 +437,20 @@ fn delete_instr_runs_preserving_markers(
                         run_has_non_instr = true;
                     }
                     _ => {}
+                }
+            }
+            Event::Text(ref e) if fallback_depth == 0 && txbx_depth == 0 && run_depth == 0 => {
+                if !e.xml10_content().trim().is_empty()
+                    && let Some(frame) = rev_stack.last_mut()
+                {
+                    frame.has_kept_child = true;
+                }
+            }
+            Event::CData(ref e) if fallback_depth == 0 && txbx_depth == 0 && run_depth == 0 => {
+                if !e.as_ref().trim().is_empty()
+                    && let Some(frame) = rev_stack.last_mut()
+                {
+                    frame.has_kept_child = true;
                 }
             }
             Event::End(ref e) => {
@@ -401,11 +471,39 @@ fn delete_instr_runs_preserving_markers(
                     continue;
                 }
                 match qname {
-                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                    "w:del" | "w:ins" | "w:moveFrom" | "w:moveTo" if run_depth == 0 => {
+                        if let Some(frame) = rev_stack.pop() {
+                            if !frame.has_kept_child && frame.had_deleted_instr {
+                                let outer = ByteSpan {
+                                    start: region.start + frame.start,
+                                    end: region.start + ev_end,
+                                };
+                                record_instr_delete(
+                                    outer,
+                                    false,
+                                    &mut rev_stack,
+                                    patches,
+                                    deleted_spans,
+                                );
+                            } else if let Some(parent) = rev_stack.last_mut() {
+                                parent.pending_deletes.extend(frame.pending_deletes);
+                                parent.has_kept_child = true;
+                                if frame.had_deleted_instr {
+                                    parent.had_deleted_instr = true;
+                                }
+                            } else {
+                                for sp in frame.pending_deletes {
+                                    push_delete_if_unoccupied(sp, patches, deleted_spans);
+                                }
+                            }
+                        }
+                    }
                     "w:rPr" if run_depth == 1 && rpr_depth > 0 => {
                         rpr_depth = rpr_depth.saturating_sub(1);
                     }
-                    "w:instrText" | "w:fldChar" if run_depth == 1 && rpr_depth == 0 => {
+                    "w:instrText" | "w:delInstrText" | "w:fldChar"
+                        if run_depth == 1 && rpr_depth == 0 =>
+                    {
                         if let Some(ts) = target_start.take() {
                             target_spans.push(ByteSpan {
                                 start: region.start + ts,
@@ -421,12 +519,26 @@ fn delete_instr_runs_preserving_markers(
                                         start: region.start + run_start,
                                         end: region.start + ev_end,
                                     };
-                                    push_delete_if_unoccupied(sp, patches, deleted_spans);
+                                    record_instr_delete(
+                                        sp,
+                                        false,
+                                        &mut rev_stack,
+                                        patches,
+                                        deleted_spans,
+                                    );
                                 } else {
                                     for &sp in &target_spans {
-                                        push_delete_if_unoccupied(sp, patches, deleted_spans);
+                                        record_instr_delete(
+                                            sp,
+                                            true,
+                                            &mut rev_stack,
+                                            patches,
+                                            deleted_spans,
+                                        );
                                     }
                                 }
+                            } else if let Some(frame) = rev_stack.last_mut() {
+                                frame.has_kept_child = true;
                             }
                             run_depth = 0;
                             rpr_depth = 0;
@@ -440,6 +552,12 @@ fn delete_instr_runs_preserving_markers(
                 }
             }
             _ => {}
+        }
+    }
+
+    for frame in rev_stack {
+        for sp in frame.pending_deletes {
+            push_delete_if_unoccupied(sp, patches, deleted_spans);
         }
     }
     Ok(())
@@ -1086,5 +1204,51 @@ mod tests {
         let idx2 = DocumentIndex::parse(&unlinked).unwrap();
         assert_eq!(idx2.fields.len(), 0);
         assert_eq!(idx2.paragraphs[0].plain_text, "[1]2");
+    }
+
+    #[test]
+    fn unlink_removes_del_instr_text_and_prunes_emptied_revision_wrappers() {
+        let doc = wrap_doc(concat!(
+            "<w:body>",
+            // 1. <w:del><w:r><w:delInstrText>...</w:delInstrText></w:r></w:del> + <w:ins><w:r><w:instrText>...</w:instrText></w:r></w:ins>
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delInstrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"old":true} </w:delInstrText></w:r></w:del>"#,
+            r#"<w:ins w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[]} </w:instrText></w:r></w:ins>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // 2. Nested <w:ins><w:del><w:delInstrText/></w:del></w:ins> + kept <w:delText> & comment marker inside wrappers
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:ins w:id="3" w:author="A"><w:del w:id="4" w:author="A"><w:r><w:delInstrText> ADDIN ZOTERO_ITEM CSL_CITATION {"nested":true} </w:delInstrText></w:r></w:del></w:ins>"#,
+            r#"<w:del w:id="5" w:author="A"><w:r><w:delInstrText> OLD </w:delInstrText></w:r><w:r><w:delText>keep-del</w:delText></w:r></w:del>"#,
+            r#"<w:ins w:id="6" w:author="A"><w:commentRangeStart w:id="10"/><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c2","citationItems":[]} </w:instrText></w:r><w:commentRangeEnd w:id="10"/></w:ins>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[2]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // 3. Revision wrapper opening inside instruction region and closing after separate (must stay balanced)
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:ins w:id="7" w:author="A"><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c3","citationItems":[]} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[3]</w:t></w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            "</w:body>",
+        ));
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let (unlinked, rep) = unlink_citations(&doc, &idx, UnlinkScope::Zotero).unwrap();
+        assert_eq!(rep.fields_unlinked, 3);
+        wordx_span::verify_well_formed_xml(&unlinked).unwrap();
+        assert!(!unlinked.contains("delInstrText"));
+        assert!(!unlinked.contains("instrText"));
+        assert!(!unlinked.contains(r#"w:id="1""#));
+        assert!(!unlinked.contains(r#"w:id="2""#));
+        assert!(!unlinked.contains(r#"w:id="3""#));
+        assert!(!unlinked.contains(r#"w:id="4""#));
+        assert!(unlinked.contains(
+            r#"<w:del w:id="5" w:author="A"><w:r><w:delText>keep-del</w:delText></w:r></w:del>"#
+        ));
+        assert!(unlinked.contains(r#"<w:ins w:id="6" w:author="A"><w:commentRangeStart w:id="10"/><w:commentRangeEnd w:id="10"/></w:ins>"#));
+        assert!(
+            unlinked.contains(r#"<w:ins w:id="7" w:author="A"><w:r><w:t>[3]</w:t></w:r></w:ins>"#)
+        );
+
+        let idx2 = DocumentIndex::parse(&unlinked).unwrap();
+        assert_eq!(idx2.fields.len(), 0);
+        assert_eq!(idx2.paragraphs[0].plain_text, "[1]");
+        assert_eq!(idx2.paragraphs[1].plain_text, "[2]");
+        assert_eq!(idx2.paragraphs[2].plain_text, "[3]");
     }
 }

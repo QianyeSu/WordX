@@ -6,8 +6,8 @@ use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, decode_attr_value, escape_xml_attr,
-    extract_editable_clusters_with_context, extract_para_style_template,
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, decode_attr_lossy, decode_attr_value,
+    escape_xml_attr, extract_editable_clusters_with_context, extract_para_style_template,
     find_body_end_insert_offset, verify_well_formed_xml,
 };
 
@@ -1403,6 +1403,31 @@ pub fn ensure_svg_content_type(ct_xml: &str) -> Result<(String, bool), ReviewErr
     ensure_image_content_type(ct_xml, "svg", "image/svg+xml")
 }
 
+fn insert_into_opc_root(
+    xml: &str,
+    root_qname: &str,
+    insert_pos: Option<usize>,
+    root_empty_span: Option<ByteSpan>,
+    root_close_pos: Option<usize>,
+    tag: &str,
+    missing_err: &str,
+) -> Result<String, ReviewError> {
+    let mut patches = PatchSet::new();
+    if let Some(pos) = insert_pos {
+        patches.insert_at(pos, tag);
+    } else if let Some(empty_sp) = root_empty_span {
+        let open = empty_sp.slice(xml).trim_end_matches("/>").trim_end();
+        patches.replace(empty_sp, format!("{open}>{tag}</{root_qname}>"));
+    } else if let Some(close_idx) = root_close_pos {
+        patches.insert_at(close_idx, tag);
+    } else {
+        return Err(ReviewError::Xml(missing_err.to_string()));
+    }
+    let updated = patches.apply(xml)?;
+    verify_well_formed_xml(&updated)?;
+    Ok(updated)
+}
+
 /// Ensures `[Content_Types].xml` declares `<Default Extension="..." ContentType="..."/>`.
 pub fn ensure_image_content_type(
     ct_xml: &str,
@@ -1410,38 +1435,74 @@ pub fn ensure_image_content_type(
     content_type: &str,
 ) -> Result<(String, bool), ReviewError> {
     let mut reader = Reader::from_str(ct_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut root_qname = String::from("Types");
+    let mut first_override_pos: Option<usize> = None;
+    let mut root_close_pos: Option<usize> = None;
+    let mut root_empty_span: Option<ByteSpan> = None;
+
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "Default" {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(ev, Event::Empty(_));
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    root_qname = e.name().as_ref().to_string();
+                    if is_empty {
+                        root_empty_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                } else if e.local_name().as_ref() == "Default" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "Extension" && attr.value.eq_ignore_ascii_case(ext)
+                        if attr.key.as_ref() == "Extension"
+                            && decode_attr_lossy(&attr).eq_ignore_ascii_case(ext)
                         {
                             return Ok((ct_xml.to_string(), false));
                         }
                     }
+                } else if e.local_name().as_ref() == "Override" && first_override_pos.is_none() {
+                    first_override_pos = Some(ev_start);
+                }
+                if !is_empty {
+                    depth += 1;
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && e.local_name().as_ref() == "Types" {
+                    root_close_pos = Some(ev_start);
+                }
+            }
             _ => {}
         }
     }
 
+    let child_prefix = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
     let tag = format!(
-        r#"<Default Extension="{}" ContentType="{}"/>"#,
+        r#"<{child_prefix}Default Extension="{}" ContentType="{}"/>"#,
         escape_xml_attr(ext),
         escape_xml_attr(content_type)
     );
-    let insert_idx = ct_xml
-        .find("<Override")
-        .or_else(|| ct_xml.rfind("</Types>"))
-        .ok_or_else(|| ReviewError::Xml("missing </Types> in [Content_Types].xml".into()))?;
-    let mut updated = String::with_capacity(ct_xml.len() + tag.len());
-    updated.push_str(&ct_xml[..insert_idx]);
-    updated.push_str(&tag);
-    updated.push_str(&ct_xml[insert_idx..]);
-    verify_well_formed_xml(&updated)?;
+    let updated = insert_into_opc_root(
+        ct_xml,
+        &root_qname,
+        first_override_pos,
+        root_empty_span,
+        root_close_pos,
+        &tag,
+        "missing </Types> in [Content_Types].xml",
+    )?;
     Ok((updated, true))
 }
 
@@ -1451,41 +1512,75 @@ pub fn append_image_relationship(
     media_rel_target: &str,
 ) -> Result<(String, String), ReviewError> {
     let mut reader = Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(false);
     let mut max_id = 0usize;
+    let mut depth = 0usize;
+    let mut root_qname = String::from("Relationships");
+    let mut root_close_pos: Option<usize> = None;
+    let mut root_empty_span: Option<ByteSpan> = None;
+
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == "Relationship" {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(ev, Event::Empty(_));
+                if depth == 0 && e.local_name().as_ref() == "Relationships" {
+                    root_qname = e.name().as_ref().to_string();
+                    if is_empty {
+                        root_empty_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                } else if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "Id"
-                            && let Some(num) =
-                                attr.value.strip_prefix("rId").and_then(|s| s.parse().ok())
+                            && let Some(num) = decode_attr_lossy(&attr)
+                                .strip_prefix("rId")
+                                .and_then(|s| s.parse().ok())
                         {
                             max_id = max_id.max(num);
                         }
                     }
                 }
+                if !is_empty {
+                    depth += 1;
+                }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && e.local_name().as_ref() == "Relationships" {
+                    root_close_pos = Some(ev_start);
+                }
+            }
             _ => {}
         }
     }
 
     let rid = format!("rId{}", max_id + 1);
+    let child_prefix = root_qname
+        .split_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
     let rel_tag = format!(
-        r#"<Relationship Id="{}" Type="{IMAGE_REL_TYPE}" Target="{}"/>"#,
+        r#"<{child_prefix}Relationship Id="{}" Type="{IMAGE_REL_TYPE}" Target="{}"/>"#,
         escape_xml_attr(&rid),
         escape_xml_attr(media_rel_target)
     );
-    let close_idx = rels_xml
-        .rfind("</Relationships>")
-        .ok_or_else(|| ReviewError::Xml("missing </Relationships>".into()))?;
-    let mut updated = String::with_capacity(rels_xml.len() + rel_tag.len());
-    updated.push_str(&rels_xml[..close_idx]);
-    updated.push_str(&rel_tag);
-    updated.push_str(&rels_xml[close_idx..]);
-    verify_well_formed_xml(&updated)?;
+    let updated = insert_into_opc_root(
+        rels_xml,
+        &root_qname,
+        None,
+        root_empty_span,
+        root_close_pos,
+        &rel_tag,
+        "missing </Relationships>",
+    )?;
     Ok((updated, rid))
 }
 
@@ -4910,5 +5005,71 @@ mod tests {
                 .slice(&out_inline)
                 .contains("<w:drawing>")
         );
+    }
+
+    #[test]
+    fn content_type_and_rels_ignore_comments_and_expand_self_closing_roots() {
+        let count_live_defaults = |xml: &str, target_ext: &str| -> usize {
+            let mut reader = Reader::from_str(xml);
+            let mut count = 0usize;
+            loop {
+                match reader.read_event().unwrap() {
+                    Event::Eof => break,
+                    Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Default" => {
+                        if e.attributes().flatten().any(|a| {
+                            a.key.as_ref() == "Extension"
+                                && decode_attr_lossy(&a).eq_ignore_ascii_case(target_ext)
+                        }) {
+                            count += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            count
+        };
+
+        // 1. Commented <Override .../> and commented <Default .../> must be ignored
+        let ct_commented = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<!-- <Default Extension="png" ContentType="image/png"/><Override PartName="/word/custom.xml" ContentType="text/xml"/> -->"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"</Types>"#,
+        );
+        let (ct_png, changed_png) =
+            ensure_image_content_type(ct_commented, "png", "image/png").unwrap();
+        assert!(changed_png);
+        assert_eq!(count_live_defaults(&ct_png, "png"), 1, "{ct_png}");
+        let live_png_pos = ct_png
+            .find(r#"<Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml""#)
+            .unwrap();
+        assert!(live_png_pos > ct_png.find("-->").unwrap());
+
+        // 2. Commented <Override/> without any live <Override> inserts before </Types>
+        let ct_only_commented_override = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<!-- <Override PartName="/word/custom.xml" ContentType="text/xml"/> </Types> -->"#,
+            r#"</Types>"#,
+        );
+        let (ct_svg, changed_svg) = ensure_svg_content_type(ct_only_commented_override).unwrap();
+        assert!(changed_svg);
+        assert_eq!(count_live_defaults(&ct_svg, "svg"), 1, "{ct_svg}");
+
+        // 3. Self-closing <Types .../> and <Relationships .../> expand cleanly
+        let ct_self_closing = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+        let (ct_expanded, changed_expanded) = ensure_svg_content_type(ct_self_closing).unwrap();
+        assert!(changed_expanded);
+        assert_eq!(count_live_defaults(&ct_expanded, "svg"), 1, "{ct_expanded}");
+
+        let rels_self_closing = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+        let (rels_expanded, rid) =
+            append_image_relationship(rels_self_closing, "media/image1.png").unwrap();
+        assert_eq!(rid, "rId1");
+        verify_well_formed_xml(&rels_expanded).unwrap();
+        assert!(rels_expanded.contains(r#"Target="media/image1.png""#));
     }
 }
