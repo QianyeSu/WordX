@@ -69,7 +69,7 @@ use crate::commands::{
     build_outline_report_with_predecoded, build_read_page_with_scope,
     build_stats_report_with_filter, build_stats_report_with_filter_predecoded,
     build_validate_report_from_cached, collect_searchable_parts, commit_package,
-    detect_package_citations_with_predecoded, open_docx_counted, paginate_items,
+    detect_package_citations_with_predecoded, is_non_lock_docx, open_docx_counted, paginate_items,
     parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
     resolve_part_path, search_docx_parts_with_scope,
 };
@@ -318,6 +318,10 @@ impl McpSandbox {
 
     pub fn has_explicit_roots(&self) -> bool {
         self.explicit_roots
+    }
+
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read_roots
     }
 
     fn is_in_roots(roots: &[PathBuf], canon: &Path) -> bool {
@@ -3460,6 +3464,164 @@ fn dispatch_tool(
     )
 }
 
+const DEFAULT_LIST_DOCUMENTS_LIMIT: usize = 200;
+const MAX_LIST_DOCUMENTS_LIMIT: usize = 1000;
+
+#[derive(Debug, Serialize)]
+struct ListedDocument {
+    path: String,
+    filename: String,
+    size_bytes: u64,
+    modified: Option<String>,
+}
+
+fn list_mcp_documents(args: &Value, sandbox: &McpSandbox) -> Result<Value, String> {
+    let recursive = opt_bool_strict(args, "recursive")?.unwrap_or(false);
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => DEFAULT_LIST_DOCUMENTS_LIMIT,
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(
+                    "invalid 'limit' (expected positive integer between 1 and 1000)".to_string(),
+                );
+            };
+            if n == 0 {
+                return Err(
+                    "invalid 'limit' (expected positive integer between 1 and 1000)".to_string(),
+                );
+            }
+            usize::try_from(n)
+                .unwrap_or(MAX_LIST_DOCUMENTS_LIMIT)
+                .min(MAX_LIST_DOCUMENTS_LIMIT)
+        }
+    };
+
+    let explicit_dir = match args.get("directory") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Err("invalid 'directory' (must not be empty)".to_string());
+            }
+            Some(s.as_str())
+        }
+        Some(_) => return Err("invalid 'directory' (expected string)".to_string()),
+    };
+
+    let scan_roots: Vec<PathBuf> = if let Some(dir_raw) = explicit_dir {
+        let canon = sandbox.check_read_path(Path::new(dir_raw))?;
+        let meta = fs::metadata(&canon)
+            .map_err(|e| format!("cannot access '{}': {e}", canon.display()))?;
+        if !meta.is_dir() {
+            return Err(format!(
+                "directory '{}' is not a directory",
+                canon.display()
+            ));
+        }
+        vec![canon]
+    } else {
+        let roots = sandbox.read_roots();
+        if roots.is_empty() {
+            return Err("access denied: no readable MCP sandbox directory configured".to_string());
+        }
+        roots.to_vec()
+    };
+
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut reported_roots: Vec<String> = Vec::with_capacity(scan_roots.len());
+
+    for root in scan_roots {
+        if fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+            reported_roots.push(root.display().to_string());
+            if visited_dirs.insert(root.clone()) {
+                queue.push_back(root);
+            }
+        }
+    }
+
+    let mut top_docs: BTreeMap<String, ListedDocument> = BTreeMap::new();
+    let mut truncated = false;
+    let is_explicit = explicit_dir.is_some();
+
+    while let Some(dir) = queue.pop_front() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e)
+                if is_explicit
+                    && reported_roots
+                        .first()
+                        .is_some_and(|r| r == &dir.display().to_string()) =>
+            {
+                return Err(format!("failed reading directory '{}': {e}", dir.display()));
+            }
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(canon_path) = sandbox.check_read_path(&entry_path) else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&canon_path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if recursive && visited_dirs.insert(canon_path.clone()) {
+                    queue.push_back(canon_path);
+                }
+                continue;
+            }
+            if !meta.is_file() || !is_non_lock_docx(&entry_path) || !is_non_lock_docx(&canon_path) {
+                continue;
+            }
+            if !seen_files.insert(canon_path.clone()) {
+                continue;
+            }
+            let path_key = canon_path.display().to_string();
+            let filename = canon_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| wordx_review::time_util::format_unix_secs_iso8601(d.as_secs()));
+            let doc = ListedDocument {
+                path: path_key.clone(),
+                filename,
+                size_bytes: meta.len(),
+                modified,
+            };
+            if top_docs.len() < limit {
+                top_docs.insert(path_key, doc);
+            } else {
+                truncated = true;
+                let should_replace = top_docs
+                    .last_key_value()
+                    .is_some_and(|(max_key, _)| &path_key < max_key);
+                if should_replace {
+                    top_docs.pop_last();
+                    top_docs.insert(path_key, doc);
+                }
+            }
+        }
+    }
+
+    let documents: Vec<ListedDocument> = top_docs.into_values().collect();
+    let count = documents.len();
+    Ok(json!({
+        "action": "list_documents",
+        "roots": reported_roots,
+        "recursive": recursive,
+        "limit": limit,
+        "count": count,
+        "truncated": truncated,
+        "documents": documents,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_tool_with_opts(
     name: &str,
@@ -3583,24 +3745,42 @@ fn dispatch_tool_with_opts(
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_inspect" => {
-            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            if opt_bool(args, "fast", false) {
-                let rep = build_inspect_report_fast(&file)?;
-                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            let action = match args.get("action") {
+                None | Some(Value::Null) => "inspect",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    return Err(
+                        "invalid 'action' for wordx_inspect (expected string: inspect|list_documents)"
+                            .to_string(),
+                    );
+                }
+            };
+            match action {
+                "inspect" => {
+                    let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+                    if opt_bool(args, "fast", false) {
+                        let rep = build_inspect_report_fast(&file)?;
+                        return serde_json::to_value(rep).map_err(|e| e.to_string());
+                    }
+                    let cached = doc_cache.get_or_load(&file)?;
+                    if let Some(val) = cached.inspect_report.get() {
+                        return Ok(val.clone());
+                    }
+                    let rep = build_inspect_report_from_cached(
+                        &file,
+                        &cached.pkg,
+                        &cached.doc_xml,
+                        &cached.doc_index,
+                    )?;
+                    let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
+                    doc_cache.cache_inspect_report(&cached, val.clone());
+                    Ok(val)
+                }
+                "list_documents" => list_mcp_documents(args, sandbox),
+                other => Err(format!(
+                    "unknown action '{other}' for wordx_inspect (expected inspect|list_documents)"
+                )),
             }
-            let cached = doc_cache.get_or_load(&file)?;
-            if let Some(val) = cached.inspect_report.get() {
-                return Ok(val.clone());
-            }
-            let rep = build_inspect_report_from_cached(
-                &file,
-                &cached.pkg,
-                &cached.doc_xml,
-                &cached.doc_index,
-            )?;
-            let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
-            doc_cache.cache_inspect_report(&cached, val.clone());
-            Ok(val)
         }
         "wordx_outline" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -9082,12 +9262,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_inspect",
-            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats (pass fast=true to stream without full DocumentIndex allocation).",
+            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats (pass fast=true to stream without full DocumentIndex allocation), or list non-lock .docx files in allowed read roots (action='list_documents').",
             json!({
-                "file": { "type": "string" },
-                "fast": { "type": "boolean", "description": "Use streaming scanner without full DocumentIndex construction or citation validation" }
+                "action": { "type": "string", "enum": ["inspect", "list_documents"], "description": "Action to perform (default: 'inspect'); use 'list_documents' to list available .docx files in allowed sandbox read roots" },
+                "file": { "type": "string", "description": "Path to .docx file (required when action is 'inspect')" },
+                "fast": { "type": "boolean", "description": "Use streaming scanner without full DocumentIndex construction or citation validation" },
+                "directory": { "type": "string", "description": "Optional directory inside allowed read roots to scan when action is 'list_documents' (defaults to all allowed read roots)" },
+                "recursive": { "type": "boolean", "description": "Scan subdirectories recursively when action is 'list_documents' (default: false)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of documents to return when action is 'list_documents' (default: 200, max: 1000)" }
             }),
-            &["file"],
+            &[],
         ),
         tool_def(
             "wordx_outline",
@@ -24702,5 +24886,203 @@ mod tests {
             !bbt_err_resp.to_string().contains(&outside_dir_s),
             "BBT fallback denial leaked host path: {bbt_err_resp}"
         );
+    }
+
+    #[test]
+    fn mcp_wordx_inspect_list_documents_discovers_sandboxed_docx_and_enforces_limits() {
+        let _root_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_list_docs_root");
+        let root = _root_guard.path().to_path_buf();
+        let sub = root.join("chapters");
+        let nested = sub.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_list_docs_outside");
+        let outside = _outside_guard.path().to_path_buf();
+        fs::create_dir_all(&outside).unwrap();
+
+        let doc_a = root.join("alpha.docx");
+        let doc_b = root.join("beta.DOCX");
+        let lock_file = root.join("~$alpha.docx");
+        let non_docx = root.join("notes.txt");
+        let sub_doc = sub.join("ch1.docx");
+        let nested_doc = nested.join("ch2.docx");
+        let outside_doc = outside.join("secret.docx");
+
+        fs::write(&doc_a, b"alpha-docx-content").unwrap();
+        fs::write(&doc_b, b"beta").unwrap();
+        fs::write(&lock_file, b"lock").unwrap();
+        fs::write(&non_docx, b"notes").unwrap();
+        fs::write(&sub_doc, b"chapter1").unwrap();
+        fs::write(&nested_doc, b"chapter2").unwrap();
+        fs::write(&outside_doc, b"outside").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_doc, root.join("escape_file.docx")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(&root, nested.join("loop_root")).unwrap();
+        }
+
+        let sandbox_ro = McpSandbox::new(std::slice::from_ref(&root), true).unwrap();
+        let cfg = WordxConfig::default();
+
+        let call = |sandbox: &McpSandbox, arguments: Value| -> Value {
+            let req = format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "wordx_inspect", "arguments": arguments }
+                })
+            );
+            let mut out = Vec::new();
+            run_mcp_server(Cursor::new(req.as_bytes()), &mut out, sandbox, &cfg).unwrap();
+            serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
+        };
+
+        let parse_ok = |resp: &Value| -> Value {
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Default root listing (non-recursive) in --read-only mode excludes ~$ lock files,
+        //    non-.docx files, and symlink escapes pointing outside read_roots.
+        let resp_default = call(&sandbox_ro, json!({ "action": "list_documents" }));
+        let sc = parse_ok(&resp_default);
+        assert_eq!(sc["action"], "list_documents");
+        assert_eq!(sc["recursive"], false);
+        assert_eq!(sc["truncated"], false);
+        let docs = sc["documents"].as_array().unwrap();
+        assert_eq!(
+            docs.len(),
+            2,
+            "expected only alpha.docx and beta.DOCX: {sc}"
+        );
+        assert_eq!(sc["count"], 2);
+        assert_eq!(docs[0]["filename"], "alpha.docx");
+        assert_eq!(docs[0]["size_bytes"], 18);
+        assert!(
+            docs[0]["modified"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.len() == 20),
+            "expected ISO-8601 UTC modified timestamp: {sc}"
+        );
+        assert_eq!(docs[1]["filename"], "beta.DOCX");
+        assert_eq!(docs[1]["size_bytes"], 4);
+
+        // 2. Explicit subdirectory listing (non-recursive).
+        let resp_sub = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "directory": sub.display().to_string()
+            }),
+        );
+        let sub_sc = parse_ok(&resp_sub);
+        let sub_docs = sub_sc["documents"].as_array().unwrap();
+        assert_eq!(sub_docs.len(), 1);
+        assert_eq!(sub_docs[0]["filename"], "ch1.docx");
+
+        // 3. Recursive listing finds nested documents, terminates cleanly on symlink loop,
+        //    and still skips symlink escapes outside read_roots.
+        let resp_rec = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "recursive": true
+            }),
+        );
+        let rec_sc = parse_ok(&resp_rec);
+        assert_eq!(rec_sc["recursive"], true);
+        assert_eq!(rec_sc["truncated"], false);
+        let rec_docs = rec_sc["documents"].as_array().unwrap();
+        let rec_names: Vec<&str> = rec_docs
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(
+            rec_names,
+            vec!["alpha.docx", "beta.DOCX", "ch1.docx", "ch2.docx"]
+        );
+
+        // 4. Limit caps output deterministically and sets truncated = true.
+        let resp_lim = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "recursive": true,
+                "limit": 2
+            }),
+        );
+        let lim_sc = parse_ok(&resp_lim);
+        assert_eq!(lim_sc["limit"], 2);
+        assert_eq!(lim_sc["count"], 2);
+        assert_eq!(lim_sc["truncated"], true);
+        let lim_names: Vec<&str> = lim_sc["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(lim_names, vec!["alpha.docx", "beta.DOCX"]);
+
+        // 5. Regular file passed as directory returns a clear error.
+        let resp_file = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "directory": doc_a.display().to_string()
+            }),
+        );
+        assert_eq!(resp_file["result"]["isError"], true, "{resp_file}");
+        assert!(
+            resp_file["result"]["structuredContent"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("is not a directory"),
+            "{resp_file}"
+        );
+
+        // 6. Directory outside allowed read roots is rejected with PATH_DENIED.
+        let resp_out = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "directory": outside.display().to_string()
+            }),
+        );
+        assert_eq!(resp_out["result"]["isError"], true, "{resp_out}");
+        assert_eq!(
+            resp_out["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{resp_out}"
+        );
+
+        // 7. Symlink directory pointing outside allowed read roots is rejected with PATH_DENIED.
+        #[cfg(unix)]
+        {
+            let resp_sym_dir = call(
+                &sandbox_ro,
+                json!({
+                    "action": "list_documents",
+                    "directory": root.join("escape_dir").display().to_string()
+                }),
+            );
+            assert_eq!(resp_sym_dir["result"]["isError"], true, "{resp_sym_dir}");
+            assert_eq!(
+                resp_sym_dir["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{resp_sym_dir}"
+            );
+        }
+
+        // 8. Unknown action returns INVALID_SELECTOR; 50-tool ceiling is preserved.
+        let resp_unknown = call(&sandbox_ro, json!({ "action": "unknown_mode" }));
+        assert_eq!(resp_unknown["result"]["isError"], true, "{resp_unknown}");
+        assert_eq!(
+            resp_unknown["result"]["structuredContent"]["code"], "INVALID_SELECTOR",
+            "{resp_unknown}"
+        );
+        assert_eq!(tool_definitions().len(), 50);
     }
 }
