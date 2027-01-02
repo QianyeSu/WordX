@@ -3494,10 +3494,11 @@ fn tokenize_case_segments(input: &str) -> Vec<CaseSegment<'_>> {
             pos += rel_end + 1;
             continue;
         }
+        let first_len = rest.chars().next().map_or(0, char::len_utf8);
         let next_tag = rest
-            .get(1..)
+            .get(first_len..)
             .and_then(|s| s.find('<'))
-            .map(|rel| pos + 1 + rel)
+            .map(|rel| pos + first_len + rel)
             .unwrap_or(input.len());
         segs.push(CaseSegment::Text(&input[pos..next_tag]));
         pos = next_tag;
@@ -7007,5 +7008,80 @@ mod tests {
         let _ = scale_style.render_document(&cluster_12, key_fn);
         let evals_cluster_12 = SORT_KEY_EVAL_COUNT.with(|c| c.get());
         assert_eq!(evals_cluster_12, 12 * 3 + 12 * 2);
+    }
+
+    #[test]
+    fn multibyte_utf8_characters_preserve_nocase_and_inline_html_tags() {
+        let make_style = |case_attr: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info><title>Test</title><id>http://example.org/test</id></info>
+  <citation><layout><text variable="citation-number"/></layout></citation>
+  <bibliography><layout><text variable="title" text-case="{case_attr}"/></layout></bibliography>
+</style>"#
+            );
+            CompiledCslStyle::parse_xml_with_path(&xml, None).unwrap()
+        };
+
+        let render_title = |style: &CompiledCslStyle, title: &str| -> String {
+            let cites = vec![CslCitationInput {
+                items: vec![json!({
+                    "id": "k1",
+                    "type": "article-journal",
+                    "title": title,
+                })],
+                note_index: 0,
+            }];
+            style
+                .render_document(&cites, |v| v["id"].as_str().unwrap().to_string())
+                .bibliography
+                .into_iter()
+                .next()
+                .unwrap()
+        };
+
+        let title_style = make_style("title");
+        let sentence_style = make_style("sentence");
+        let lower_style = make_style("lowercase");
+        let upper_style = make_style("uppercase");
+
+        let title_accent = "Évolution of <span class=\"nocase\">DNA</span> in <i>Drosophila</i>";
+        let out_title = render_title(&title_style, title_accent);
+        assert!(
+            out_title.contains("<span class=\"nocase\">DNA</span>"),
+            "{out_title}"
+        );
+        assert!(out_title.contains("<i>Drosophila</i>"), "{out_title}");
+        assert!(!out_title.contains("<Span"), "{out_title}");
+
+        let title_en_dash =
+            "Übersicht of <i>Alpha</i>–beta <span class=\"nocase\">mRNA</span> and α-helix";
+        let out_sentence = render_title(&sentence_style, title_en_dash);
+        assert!(out_sentence.contains("<i>alpha</i>"), "{out_sentence}");
+        assert!(
+            out_sentence.contains("<span class=\"nocase\">mRNA</span>"),
+            "{out_sentence}"
+        );
+        assert!(!out_sentence.contains("<Span"), "{out_sentence}");
+
+        let title_greek_cjk =
+            "α-Tocopherol 研究 of <span class=\"nocase\">CRISPR</span> in <i>Mus</i>";
+        let out_lower = render_title(&lower_style, title_greek_cjk);
+        assert!(
+            out_lower.contains("<span class=\"nocase\">CRISPR</span>"),
+            "{out_lower}"
+        );
+        assert!(out_lower.contains("<i>mus</i>"), "{out_lower}");
+
+        let out_upper = render_title(
+            &upper_style,
+            "–Prefix <span class=\"nocase\">pH</span> and <i>in vivo</i>",
+        );
+        assert!(
+            out_upper.contains("<span class=\"nocase\">pH</span>"),
+            "{out_upper}"
+        );
+        assert!(out_upper.contains("<i>IN VIVO</i>"), "{out_upper}");
     }
 }

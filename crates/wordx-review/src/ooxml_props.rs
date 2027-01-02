@@ -217,6 +217,34 @@ pub(crate) fn upsert_ranked_elem(
     }
 }
 
+/// Upserts a raw `XmlChildElem` (such as `<w:rPrChange>...</w:rPrChange>`) into
+/// `children` in canonical schema rank order.
+pub(crate) fn upsert_ranked_raw_elem(
+    children: &mut Vec<XmlChildElem>,
+    name: &str,
+    raw_xml: String,
+    rank_fn: fn(&str) -> u8,
+) {
+    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
+        existing.attrs.clear();
+        existing.raw_xml = raw_xml;
+    } else {
+        let rank = rank_fn(name);
+        let pos = children
+            .iter()
+            .position(|c| rank_fn(&c.name) > rank)
+            .unwrap_or(children.len());
+        children.insert(
+            pos,
+            XmlChildElem {
+                name: name.to_string(),
+                attrs: Vec::new(),
+                raw_xml,
+            },
+        );
+    }
+}
+
 /// Upserts a raw `(tag_name, raw_xml)` child into `children` in canonical schema rank order.
 pub(crate) fn upsert_ranked_child(
     children: &mut Vec<(String, String)>,

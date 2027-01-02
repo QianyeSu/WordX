@@ -219,7 +219,24 @@ fn cli_validate_and_mcp_readonly_guard_with_bom_and_utf16_parity() {
         ],
     );
     assert_eq!(ro_resps.len(), 9);
-    assert_eq!(ro_resps[1]["result"]["tools"].as_array().unwrap().len(), 50);
+    let ro_tools = ro_resps[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(ro_tools.len(), 33);
+    assert!(
+        ro_tools.iter().all(|t| {
+            t["annotations"]["readOnlyHint"].is_boolean()
+                && t["annotations"]["destructiveHint"].is_boolean()
+                && t["annotations"]["idempotentHint"].is_boolean()
+                && t["annotations"]["openWorldHint"].is_boolean()
+        }),
+        "every advertised tool must include boolean MCP annotations"
+    );
+    assert!(
+        !ro_tools.iter().any(|t| matches!(
+            t["name"].as_str(),
+            Some("wordx_new" | "wordx_batch" | "wordx_edit_delete_paragraph" | "wordx_cite_inject")
+        )),
+        "always-mutating tools must not be advertised in --read-only mode"
+    );
 
     assert_eq!(ro_resps[2]["result"]["isError"], false, "{}", ro_resps[2]);
     let mcp_val_ok: Value = serde_json::from_str(

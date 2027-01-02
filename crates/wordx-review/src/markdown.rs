@@ -3147,39 +3147,40 @@ fn compile_md_inline_to_ooxml(
                 let alt_trimmed = alt.trim();
                 let url_trimmed = url.trim();
                 // Never read arbitrary local files from disk here so Markdown cannot bypass McpSandbox.
-                if is_http_url(url_trimmed)
-                    && let Some(ref mut lc) = links
-                {
-                    let label = if alt_trimmed.is_empty() {
-                        format!("[Image: {url_trimmed}]")
-                    } else {
-                        format!("[Image: {alt_trimmed}]")
-                    };
-                    let mut rb = RunBuilder::from_style(&label, base_style).color("0563C1");
-                    rb.east_asia_font = base_style.east_asia_font.clone();
-                    let mut rpr = rb.build_rpr_xml();
-                    rpr = rpr.replacen("</w:rPr>", r#"<w:u w:val="single"/></w:rPr>"#, 1);
-                    let sp = space_preserve_attr(&label);
-                    let esc_lbl = escape_xml_text(&label);
-                    let run_xml = format!("<w:r>{rpr}<w:t{sp}>{esc_lbl}</w:t></w:r>");
+                if is_http_url(url_trimmed) {
+                    crate::hyperlinks::validate_external_hyperlink_url(url_trimmed)?;
+                    if let Some(ref mut lc) = links {
+                        let label = if alt_trimmed.is_empty() {
+                            format!("[Image: {url_trimmed}]")
+                        } else {
+                            format!("[Image: {alt_trimmed}]")
+                        };
+                        let mut rb = RunBuilder::from_style(&label, base_style).color("0563C1");
+                        rb.east_asia_font = base_style.east_asia_font.clone();
+                        let mut rpr = rb.build_rpr_xml();
+                        rpr = rpr.replacen("</w:rPr>", r#"<w:u w:val="single"/></w:rPr>"#, 1);
+                        let sp = space_preserve_attr(&label);
+                        let esc_lbl = escape_xml_text(&label);
+                        let run_xml = format!("<w:r>{rpr}<w:t{sp}>{esc_lbl}</w:t></w:r>");
 
-                    flush_buf(&mut buf, &mut out, &mut track)?;
-                    lc.next_rid += 1;
-                    let rid = format!("rId{}", lc.next_rid);
-                    lc.new_rels.push(format!(
+                        flush_buf(&mut buf, &mut out, &mut track)?;
+                        lc.next_rid += 1;
+                        let rid = format!("rId{}", lc.next_rid);
+                        lc.new_rels.push(format!(
                             r#"<Relationship Id="{}" Type="{HYPERLINK_REL_TYPE}" Target="{}" TargetMode="External"/>"#,
                             escape_xml_attr(&rid),
                             escape_xml_attr(url_trimmed),
                         ));
-                    let wrapped = match track.as_deref_mut() {
-                        Some(tb) => tb.wrap_insertion(&run_xml)?,
-                        None => run_xml,
-                    };
-                    out.push_str(&format!(
-                        r#"<w:hyperlink r:id="{}">{wrapped}</w:hyperlink>"#,
-                        escape_xml_attr(&rid)
-                    ));
-                    continue;
+                        let wrapped = match track.as_deref_mut() {
+                            Some(tb) => tb.wrap_insertion(&run_xml)?,
+                            None => run_xml,
+                        };
+                        out.push_str(&format!(
+                            r#"<w:hyperlink r:id="{}">{wrapped}</w:hyperlink>"#,
+                            escape_xml_attr(&rid)
+                        ));
+                        continue;
+                    }
                 }
 
                 let placeholder = match (alt_trimmed.is_empty(), url_trimmed.is_empty()) {
@@ -3979,12 +3980,13 @@ fn compile_markdown_blocks(
     if !new_rels.is_empty()
         && let Some(rels) = cur_rels.take()
     {
-        let close_idx = rels
-            .rfind("</Relationships>")
-            .ok_or_else(|| ReviewError::Xml("missing </Relationships>".to_string()))?;
-        let mut p = PatchSet::new();
-        p.insert_at(close_idx, new_rels.concat());
-        cur_rels = Some(p.apply(&rels)?);
+        cur_rels = Some(crate::comments::insert_before_closing_or_expand(
+            &rels,
+            "</Relationships>",
+            "<Relationships",
+            &new_rels.concat(),
+            "word/_rels/document.xml.rels",
+        )?);
     }
 
     if updated_footnotes.is_some() {
@@ -4309,21 +4311,23 @@ pub fn append_markdown_to_pkg_ext<B: MergePackageWrite>(
                 pkg.set_part_string("docProps/core.xml", &updated_core);
                 if pkg.has_part("[Content_Types].xml") {
                     let ct = pkg.read_part_string("[Content_Types].xml")?;
-                    if !ct.contains("/docProps/core.xml") {
-                        let updated_ct = ct.replace(
-                                "</Types>",
-                                r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#,
-                            );
+                    let (updated_ct, changed) = crate::meta::ensure_override_in_ct(
+                        &ct,
+                        "/docProps/core.xml",
+                        "application/vnd.openxmlformats-package.core-properties+xml",
+                    )?;
+                    if changed {
                         pkg.set_part_string("[Content_Types].xml", &updated_ct);
                     }
                 }
                 if pkg.has_part("_rels/.rels") {
                     let rels = pkg.read_part_string("_rels/.rels")?;
-                    if !rels.contains("docProps/core.xml") {
-                        let updated_rels = rels.replace(
-                                "</Relationships>",
-                                r#"  <Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
-                            );
+                    let (updated_rels, changed) = crate::meta::ensure_rel_in_rels(
+                        &rels,
+                        "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
+                        "docProps/core.xml",
+                    )?;
+                    if changed {
                         pkg.set_part_string("_rels/.rels", &updated_rels);
                     }
                 }
@@ -5374,5 +5378,86 @@ mod tests {
         assert!(u2.contains("<!-- <dc:title>fake</dc:title> -->"));
         assert!(u2.contains("<dc:title>New Title</dc:title>"));
         assert!(u2.contains(r#"<dc:description xml:lang="a>b">NewDesc</dc:description>"#));
+    }
+
+    #[test]
+    fn frontmatter_core_registration_expands_self_closing_roots_and_validates_image_urls() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let md = "---\ntitle: Hello\n---\n\nParagraph text.\n";
+        let opts = AppendMarkdownExtOptions {
+            apply_frontmatter_to_core: true,
+            ..AppendMarkdownExtOptions::default()
+        };
+
+        // 1. Self-closing [Content_Types].xml and _rels/.rels expand cleanly
+        let mut pkg_self_closing = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str(
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            )
+            .with_str(
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+            );
+        append_markdown_to_pkg_ext(&mut pkg_self_closing, md, &opts).unwrap();
+        let ct_after = pkg_self_closing
+            .read_part_string("[Content_Types].xml")
+            .unwrap();
+        let rels_after = pkg_self_closing.read_part_string("_rels/.rels").unwrap();
+        verify_well_formed_xml(&ct_after).unwrap();
+        verify_well_formed_xml(&rels_after).unwrap();
+        assert!(ct_after.contains(r#"PartName="/docProps/core.xml""#));
+        assert!(rels_after.contains(r#"Target="docProps/core.xml""#));
+
+        // 2. Pre-existing Id="rIdCore" does not cause duplicate relationship IDs
+        let mut pkg_collision = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str(
+                "[Content_Types].xml",
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#,
+            )
+            .with_str(
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            );
+        append_markdown_to_pkg_ext(&mut pkg_collision, md, &opts).unwrap();
+        let rels_collision = pkg_collision.read_part_string("_rels/.rels").unwrap();
+        verify_well_formed_xml(&rels_collision).unwrap();
+        assert_eq!(rels_collision.matches(r#"Id="rIdCore""#).count(), 1);
+        assert!(rels_collision.contains(r#"Target="docProps/core.xml""#));
+
+        // 3. External MdInline::Image URLs enforce validate_external_hyperlink_url
+        let mut pkg_bad_img = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str(
+                "word/_rels/document.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+            );
+        let err = append_markdown_to_pkg_ext(
+            &mut pkg_bad_img,
+            "![alt](https://example.com/a\tb.png)",
+            &AppendMarkdownExtOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ReviewError::Edit(_)),
+            "expected ReviewError::Edit, got {err:?}"
+        );
+
+        let err_no_rels = append_md_doc_for_test(
+            doc,
+            "![alt](https://example.com/a\nb.png)",
+            &AppendMarkdownOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_no_rels, ReviewError::Edit(_)),
+            "expected ReviewError::Edit, got {err_no_rels:?}"
+        );
     }
 }

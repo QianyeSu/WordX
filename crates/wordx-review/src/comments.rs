@@ -4,7 +4,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text,
+    ByteSpan, DocumentIndex, ParagraphSpan, PatchSet, escape_xml_attr, escape_xml_text,
     extract_editable_clusters_with_context, space_preserve_attr, verify_well_formed_xml,
 };
 
@@ -989,6 +989,40 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
     Ok(scan_comment_anchors(doc_xml)?.ranges)
 }
 
+fn textbox_container_for_para(index: &DocumentIndex, para_idx: usize) -> Option<usize> {
+    index
+        .textboxes
+        .iter()
+        .find(|tb| tb.paragraphs.iter().any(|tp| tp.para_idx == Some(para_idx)))
+        .map(|tb| tb.index)
+}
+
+fn validate_same_comment_story(
+    index: &DocumentIndex,
+    start: &ParagraphSpan,
+    end: &ParagraphSpan,
+) -> Result<(), ReviewError> {
+    let encloses = (start.span.start <= end.span.start && end.span.end <= start.span.end)
+        || (end.span.start <= start.span.start && start.span.end <= end.span.end);
+    if start.in_textbox != end.in_textbox || encloses {
+        return Err(ReviewError::Edit(format!(
+            "comment range p{}..p{} cannot span across document body and textbox stories",
+            start.index, end.index
+        )));
+    }
+    if start.in_textbox {
+        let start_tb = textbox_container_for_para(index, start.index);
+        let end_tb = textbox_container_for_para(index, end.index);
+        if start_tb.is_none() || start_tb != end_tb {
+            return Err(ReviewError::Edit(format!(
+                "comment range p{}..p{} cannot span across different textbox stories",
+                start.index, end.index
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Appends comment range/reference patches into `patches` without reparsing `doc_xml`,
 /// advancing `alloc_state` and `next_rev_id`, and returns updated comment sidecar XML strings.
 #[allow(clippy::too_many_arguments)]
@@ -1019,6 +1053,9 @@ pub fn add_comment_into_patches(
                 "comment end paragraph p{} precedes start paragraph p{}",
                 ep.index, para.index
             )));
+        }
+        if ep.index > para.index {
+            validate_same_comment_story(index, para, ep)?;
         }
         Some(ep)
     } else {
@@ -3417,5 +3454,50 @@ mod tests {
             Some("ee bold italic2 mo")
         );
         assert_eq!(parsed[1].anchored_text.as_deref(), Some("See bold*"));
+    }
+
+    #[test]
+    fn multi_paragraph_comment_range_rejects_cross_story_and_allows_same_story() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>"#,
+            r#"<w:p><w:r><w:t>BodyHost</w:t></w:r><w:r><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>BoxA</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>BodyTail</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>BoxB1</w:t></w:r></w:p><w:p><w:r><w:t>BoxB2</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        // p0: BodyHost (body), p1: BoxA (tb 0), p2: BodyTail (body), p3: <p> hosting BoxB (body), p4: BoxB1 (tb 1), p5: BoxB2 (tb 1)
+        let add_span = |start: usize, end: usize| {
+            add_comment_with_range_and_extensible(
+                doc,
+                None,
+                None,
+                None,
+                None,
+                &ParaSelector::Index(start),
+                Some(&ParaSelector::Index(end)),
+                None,
+                "Range comment",
+                "Alice",
+                Some("A"),
+                None,
+                Some("2026-01-01T00:00:00Z"),
+            )
+        };
+
+        // Cross-story: body host -> nested textbox
+        assert!(matches!(add_span(0, 1), Err(ReviewError::Edit(_))));
+        // Cross-story: textbox -> body
+        assert!(matches!(add_span(1, 2), Err(ReviewError::Edit(_))));
+        // Cross-story: textbox A -> textbox B
+        assert!(matches!(add_span(1, 4), Err(ReviewError::Edit(_))));
+
+        // Same-story: body -> body
+        let (body_ok, _) = add_span(0, 2).unwrap();
+        verify_well_formed_xml(&body_ok.updated_doc_xml).unwrap();
+
+        // Same-story: textbox B para 1 -> textbox B para 2
+        let (tb_ok, _) = add_span(4, 5).unwrap();
+        verify_well_formed_xml(&tb_ok.updated_doc_xml).unwrap();
     }
 }
