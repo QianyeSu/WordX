@@ -1653,22 +1653,151 @@ impl McpDocCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolMutability {
+    AlwaysReadOnly,
+    ConditionalReadOnly,
+    AlwaysMutating,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToolMetadata {
+    name: &'static str,
+    mutability: ToolMutability,
+    read_only_hint: bool,
+    destructive_hint: bool,
+    idempotent_hint: bool,
+    open_world_hint: bool,
+}
+
+impl ToolMetadata {
+    const fn always_read_only(name: &'static str, open_world_hint: bool) -> Self {
+        Self {
+            name,
+            mutability: ToolMutability::AlwaysReadOnly,
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint,
+        }
+    }
+
+    const fn conditional_read_only(
+        name: &'static str,
+        destructive_hint: bool,
+        idempotent_hint: bool,
+        open_world_hint: bool,
+    ) -> Self {
+        Self {
+            name,
+            mutability: ToolMutability::ConditionalReadOnly,
+            read_only_hint: false,
+            destructive_hint,
+            idempotent_hint,
+            open_world_hint,
+        }
+    }
+
+    const fn always_mutating(
+        name: &'static str,
+        destructive_hint: bool,
+        idempotent_hint: bool,
+        open_world_hint: bool,
+    ) -> Self {
+        Self {
+            name,
+            mutability: ToolMutability::AlwaysMutating,
+            read_only_hint: false,
+            destructive_hint,
+            idempotent_hint,
+            open_world_hint,
+        }
+    }
+
+    fn annotations_json(&self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only_hint,
+            "destructiveHint": self.destructive_hint,
+            "idempotentHint": self.idempotent_hint,
+            "openWorldHint": self.open_world_hint,
+        })
+    }
+}
+
+const TOOL_METADATA: &[ToolMetadata] = &[
+    // Always read-only tools (14)
+    ToolMetadata::always_read_only("wordx_inspect", false),
+    ToolMetadata::always_read_only("wordx_outline", false),
+    ToolMetadata::always_read_only("wordx_read", false),
+    ToolMetadata::always_read_only("wordx_search", false),
+    ToolMetadata::always_read_only("wordx_validate", false),
+    ToolMetadata::always_read_only("wordx_lint", false),
+    ToolMetadata::always_read_only("wordx_comments_list", false),
+    ToolMetadata::always_read_only("wordx_table_read", false),
+    ToolMetadata::always_read_only("wordx_cite_audit", false),
+    ToolMetadata::always_read_only("wordx_cite_db_info", false),
+    ToolMetadata::always_read_only("wordx_cite_search", true),
+    ToolMetadata::always_read_only("wordx_figure_list", false),
+    ToolMetadata::always_read_only("wordx_format_inspect", false),
+    ToolMetadata::always_read_only("wordx_review_list", false),
+    // Conditional read-only tools (19)
+    ToolMetadata::conditional_read_only("wordx_math_render", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_cite_list", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_stats", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_footnote", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_header_footer", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_bookmark", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_xref_sync", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_list", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_sdt", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_link", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_cite_edit", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_cite_sync_preview", true, false, true),
+    ToolMetadata::conditional_read_only("wordx_format_apply", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_sanitize", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_export", false, true, false),
+    ToolMetadata::conditional_read_only("wordx_edit_replace_text", true, false, false),
+    ToolMetadata::conditional_read_only("wordx_meta", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_chart", true, true, false),
+    ToolMetadata::conditional_read_only("wordx_eq_xref", true, false, true),
+    // Always mutating tools (17)
+    ToolMetadata::always_mutating("wordx_new", true, false, false),
+    ToolMetadata::always_mutating("wordx_edit_insert_paragraph", false, false, false),
+    ToolMetadata::always_mutating("wordx_edit_delete_paragraph", true, false, false),
+    ToolMetadata::always_mutating("wordx_table_edit", true, false, false),
+    ToolMetadata::always_mutating("wordx_cite_inject", false, false, true),
+    ToolMetadata::always_mutating("wordx_cite_unlink", true, true, false),
+    ToolMetadata::always_mutating("wordx_figure_edit", true, false, false),
+    ToolMetadata::always_mutating("wordx_comments_add", false, false, false),
+    ToolMetadata::always_mutating("wordx_review_accept_all", true, true, false),
+    ToolMetadata::always_mutating("wordx_batch", true, false, false),
+    ToolMetadata::always_mutating("wordx_review_accept", true, true, false),
+    ToolMetadata::always_mutating("wordx_review_reject", true, true, false),
+    ToolMetadata::always_mutating("wordx_diff", false, true, false),
+    ToolMetadata::always_mutating("wordx_merge", true, false, false),
+    ToolMetadata::always_mutating("wordx_comments_resolve", false, true, false),
+    ToolMetadata::always_mutating("wordx_comments_delete", true, false, false),
+    ToolMetadata::always_mutating("wordx_cite_bib_init", false, false, false),
+];
+
+fn tool_metadata(name: &str) -> Option<&'static ToolMetadata> {
+    TOOL_METADATA.iter().find(|meta| meta.name == name)
+}
+
+fn tool_visible_in_read_only(name: &str) -> bool {
+    !matches!(
+        tool_metadata(name).map(|meta| meta.mutability),
+        Some(ToolMutability::AlwaysMutating) | None
+    )
+}
+
 fn tool_is_mutating(name: &str, args: &Value) -> bool {
+    match tool_metadata(name).map(|meta| meta.mutability) {
+        Some(ToolMutability::AlwaysReadOnly) => return false,
+        Some(ToolMutability::AlwaysMutating) | None => return true,
+        Some(ToolMutability::ConditionalReadOnly) => {}
+    }
     match name {
-        "wordx_inspect"
-        | "wordx_outline"
-        | "wordx_read"
-        | "wordx_search"
-        | "wordx_validate"
-        | "wordx_lint"
-        | "wordx_comments_list"
-        | "wordx_table_read"
-        | "wordx_cite_audit"
-        | "wordx_cite_db_info"
-        | "wordx_cite_search"
-        | "wordx_figure_list"
-        | "wordx_format_inspect"
-        | "wordx_review_list" => false,
         "wordx_math_render" => match opt_str(args, "action") {
             Some("list") => false,
             Some("replace" | "delete" | "insert_numbered") => true,
@@ -2385,14 +2514,18 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                 })
             }
             "tools/list" => {
+                let read_only = sandbox.is_read_only();
                 let tools: Vec<&Value> = tool_definitions()
                     .iter()
                     .filter(|t| {
-                        let Some(allowed) = &allowed_toolsets else {
-                            return true;
-                        };
                         let tname = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        allowed.contains(tool_group(tname))
+                        if read_only && !tool_visible_in_read_only(tname) {
+                            return false;
+                        }
+                        match &allowed_toolsets {
+                            Some(allowed) => allowed.contains(tool_group(tname)),
+                            None => true,
+                        }
                     })
                     .collect();
                 json!({
@@ -9042,6 +9175,16 @@ fn mcp_math_insert_numbered(
 }
 
 fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let annotations = tool_metadata(name)
+        .map(ToolMetadata::annotations_json)
+        .unwrap_or_else(|| {
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            })
+        });
     json!({
         "name": name,
         "description": description,
@@ -9049,7 +9192,8 @@ fn tool_def(name: &str, description: &str, properties: Value, required: &[&str])
             "type": "object",
             "properties": properties,
             "required": required,
-        }
+        },
+        "annotations": annotations,
     })
 }
 
@@ -11134,6 +11278,348 @@ mod tests {
         assert!(!first.is_empty());
         assert_eq!(first.len(), second.len());
         assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+    }
+
+    #[test]
+    fn tool_metadata_matches_definitions_annotations_and_mutability() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50);
+        assert_eq!(TOOL_METADATA.len(), 50);
+
+        let mut meta_names = BTreeSet::new();
+        let mut always_ro = 0usize;
+        let mut conditional_ro = 0usize;
+        let mut always_mut = 0usize;
+
+        for meta in TOOL_METADATA {
+            assert!(
+                meta_names.insert(meta.name),
+                "duplicate TOOL_METADATA entry: {}",
+                meta.name
+            );
+            match meta.mutability {
+                ToolMutability::AlwaysReadOnly => {
+                    always_ro += 1;
+                    assert!(
+                        meta.read_only_hint && !meta.destructive_hint,
+                        "always read-only tool {} must set readOnlyHint=true and destructiveHint=false",
+                        meta.name
+                    );
+                    assert!(
+                        !tool_is_mutating(meta.name, &json!({})),
+                        "always read-only tool {} must not be mutating",
+                        meta.name
+                    );
+                    assert!(tool_visible_in_read_only(meta.name));
+                }
+                ToolMutability::ConditionalReadOnly => {
+                    conditional_ro += 1;
+                    assert!(
+                        !meta.read_only_hint,
+                        "conditional tool {} must set readOnlyHint=false",
+                        meta.name
+                    );
+                    assert!(tool_visible_in_read_only(meta.name));
+                }
+                ToolMutability::AlwaysMutating => {
+                    always_mut += 1;
+                    assert!(
+                        !meta.read_only_hint,
+                        "always mutating tool {} must set readOnlyHint=false",
+                        meta.name
+                    );
+                    assert!(
+                        tool_is_mutating(meta.name, &json!({})),
+                        "always mutating tool {} must be mutating",
+                        meta.name
+                    );
+                    assert!(!tool_visible_in_read_only(meta.name));
+                }
+            }
+        }
+
+        assert_eq!(always_ro, 14);
+        assert_eq!(conditional_ro, 19);
+        assert_eq!(always_mut, 17);
+
+        let mut def_names = BTreeSet::new();
+        for def in defs {
+            let name = def["name"].as_str().expect("tool name");
+            assert!(def_names.insert(name), "duplicate tool definition: {name}");
+            let meta = tool_metadata(name)
+                .unwrap_or_else(|| panic!("tool '{name}' missing from TOOL_METADATA"));
+            let ann = def["annotations"]
+                .as_object()
+                .unwrap_or_else(|| panic!("tool '{name}' missing annotations object"));
+            assert_eq!(ann.len(), 4, "tool '{name}' annotations field count");
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(meta.read_only_hint),
+                "readOnlyHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(meta.destructive_hint),
+                "destructiveHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(meta.idempotent_hint),
+                "idempotentHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(meta.open_world_hint),
+                "openWorldHint mismatch for {name}"
+            );
+        }
+        assert_eq!(def_names, meta_names);
+
+        // Verify external network / Zotero BBT callers vs local file tools.
+        for open_world_tool in [
+            "wordx_cite_sync_preview",
+            "wordx_cite_search",
+            "wordx_cite_inject",
+            "wordx_eq_xref",
+        ] {
+            let meta = tool_metadata(open_world_tool).expect("open-world tool metadata");
+            assert!(
+                meta.open_world_hint,
+                "{open_world_tool} should set openWorldHint=true"
+            );
+        }
+        for local_tool in [
+            "wordx_read",
+            "wordx_inspect",
+            "wordx_validate",
+            "wordx_edit_delete_paragraph",
+            "wordx_batch",
+        ] {
+            let meta = tool_metadata(local_tool).expect("local tool metadata");
+            assert!(
+                !meta.open_world_hint,
+                "{local_tool} should set openWorldHint=false"
+            );
+        }
+
+        // Verify every conditional tool has both a read-only and a mutating invocation in tool_is_mutating().
+        let conditional_cases: &[(&str, Value, Value)] = &[
+            (
+                "wordx_math_render",
+                json!({ "action": "list" }),
+                json!({ "action": "delete" }),
+            ),
+            (
+                "wordx_cite_list",
+                json!({ "file": "a.docx" }),
+                json!({ "file": "a.docx", "output": "refs.bib" }),
+            ),
+            (
+                "wordx_stats",
+                json!({ "file": "a.docx" }),
+                json!({ "file": "a.docx", "sync_app_xml": true }),
+            ),
+            (
+                "wordx_footnote",
+                json!({ "action": "list" }),
+                json!({ "action": "add" }),
+            ),
+            (
+                "wordx_header_footer",
+                json!({ "action": "list" }),
+                json!({ "action": "set" }),
+            ),
+            (
+                "wordx_bookmark",
+                json!({ "action": "list" }),
+                json!({ "action": "add" }),
+            ),
+            (
+                "wordx_xref_sync",
+                json!({ "action": "list" }),
+                json!({ "action": "sync" }),
+            ),
+            (
+                "wordx_list",
+                json!({ "action": "ls" }),
+                json!({ "action": "insert" }),
+            ),
+            (
+                "wordx_sdt",
+                json!({ "action": "list" }),
+                json!({ "action": "set" }),
+            ),
+            (
+                "wordx_link",
+                json!({ "action": "list" }),
+                json!({ "action": "add" }),
+            ),
+            (
+                "wordx_cite_edit",
+                json!({ "action": "relink", "dry_run": true }),
+                json!({ "action": "relink" }),
+            ),
+            (
+                "wordx_cite_sync_preview",
+                json!({ "action": "prefs_get" }),
+                json!({ "action": "sync" }),
+            ),
+            (
+                "wordx_format_apply",
+                json!({ "target": "compat" }),
+                json!({ "target": "compat", "upgrade": true }),
+            ),
+            (
+                "wordx_sanitize",
+                json!({ "inspect_only": true }),
+                json!({ "inspect_only": false }),
+            ),
+            (
+                "wordx_export",
+                json!({ "action": "md" }),
+                json!({ "action": "md", "output": "out.md" }),
+            ),
+            (
+                "wordx_edit_replace_text",
+                json!({ "template_action": "inspect" }),
+                json!({ "para": "p0", "old": "a", "new": "b" }),
+            ),
+            (
+                "wordx_meta",
+                json!({ "action": "get" }),
+                json!({ "action": "set" }),
+            ),
+            (
+                "wordx_chart",
+                json!({ "action": "list" }),
+                json!({ "action": "update" }),
+            ),
+            (
+                "wordx_eq_xref",
+                json!({ "action": "sync_fields", "dry_run": true }),
+                json!({ "action": "sync_fields" }),
+            ),
+        ];
+        assert_eq!(conditional_cases.len(), conditional_ro);
+        for (name, ro_args, mut_args) in conditional_cases {
+            assert_eq!(
+                tool_metadata(name).map(|m| m.mutability),
+                Some(ToolMutability::ConditionalReadOnly),
+                "{name} must be classified as ConditionalReadOnly"
+            );
+            assert!(
+                !tool_is_mutating(name, ro_args),
+                "{name} should be read-only for {ro_args}"
+            );
+            assert!(
+                tool_is_mutating(name, mut_args),
+                "{name} should be mutating for {mut_args}"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_list_filters_always_mutating_in_read_only_and_composes_with_toolsets() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_readonly_list_filter_test");
+        let dir = _dir_guard.path().to_path_buf();
+        let cfg = WordxConfig::default();
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+
+        // 1. Standard writable session advertises all 50 tools with annotations.
+        let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let rw_resp: Value = serde_json::from_slice(&rw_out).unwrap();
+        let rw_tools = rw_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(rw_tools.len(), 50);
+        for tool in rw_tools {
+            let ann = tool["annotations"].as_object().expect("annotations object");
+            assert!(ann["readOnlyHint"].is_boolean());
+            assert!(ann["destructiveHint"].is_boolean());
+            assert!(ann["idempotentHint"].is_boolean());
+            assert!(ann["openWorldHint"].is_boolean());
+        }
+
+        // 2. Read-only session omits all 17 always-mutating tools and keeps 14 RO + 19 conditional = 33.
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resp: Value = serde_json::from_slice(&ro_out).unwrap();
+        let ro_tools = ro_resp["result"]["tools"].as_array().unwrap();
+        let ro_names: BTreeSet<&str> = ro_tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(ro_names.len(), 33);
+        for meta in TOOL_METADATA {
+            match meta.mutability {
+                ToolMutability::AlwaysReadOnly | ToolMutability::ConditionalReadOnly => {
+                    assert!(
+                        ro_names.contains(meta.name),
+                        "expected {} in read-only tools/list",
+                        meta.name
+                    );
+                }
+                ToolMutability::AlwaysMutating => {
+                    assert!(
+                        !ro_names.contains(meta.name),
+                        "always-mutating tool {} must be excluded from read-only tools/list",
+                        meta.name
+                    );
+                }
+            }
+        }
+
+        // 3. Read-only + --toolset returns the exact intersection of both filters.
+        let scoped_opts = McpOptions {
+            toolsets: vec!["cite".to_string(), "review".to_string()],
+            ..McpOptions::default()
+        };
+        let mut scoped_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req.as_bytes()),
+            &mut scoped_out,
+            &ro_sandbox,
+            &scoped_opts,
+            &cfg,
+        )
+        .unwrap();
+        let scoped_resp: Value = serde_json::from_slice(&scoped_out).unwrap();
+        let scoped_names: BTreeSet<&str> = scoped_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let expected_intersection: BTreeSet<&str> = TOOL_METADATA
+            .iter()
+            .filter(|m| {
+                m.mutability != ToolMutability::AlwaysMutating
+                    && matches!(tool_group(m.name), "cite" | "review")
+            })
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(scoped_names, expected_intersection);
+        assert!(scoped_names.contains("wordx_cite_audit"));
+        assert!(scoped_names.contains("wordx_sanitize"));
+        assert!(!scoped_names.contains("wordx_cite_inject"));
+        assert!(!scoped_names.contains("wordx_comments_delete"));
+        assert!(!scoped_names.contains("wordx_read"));
     }
 
     #[test]
@@ -17555,7 +18041,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 33);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("<untrusted_docx_content>"));
@@ -17994,7 +18480,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 2);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 33);
 
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let raw = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
