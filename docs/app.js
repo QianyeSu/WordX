@@ -136,7 +136,6 @@
       'foot.issues': 'ISSUES',
       'foot.top': 'TOP ↑',
       'a11y.themeToggle': 'Toggle color theme',
-      'a11y.stagePauseBtn': 'Pause live preview auto-cycling',
       'a11y.copyCode': 'Copy reference workflow commands',
       'a11y.copyInstall': 'Copy npm install command',
       'a11y.copyAlt': 'Copy Homebrew, Cargo, and MCP commands',
@@ -269,7 +268,6 @@
       'foot.issues': '问题反馈',
       'foot.top': '顶部 ↑',
       'a11y.themeToggle': '切换深浅色主题',
-      'a11y.stagePauseBtn': '暂停实时预览自动轮播',
       'a11y.copyCode': '复制参考工作流命令',
       'a11y.copyInstall': '复制 npm 安装命令',
       'a11y.copyAlt': '复制 Homebrew、Cargo 与 MCP 命令',
@@ -845,7 +843,7 @@
     if (status) {
       status.textContent = dict[effectivePaused ? 'stage.paused' : 'stage.auto'];
       status.disabled = reduced;
-      syncToggleState(status, effectivePaused, dict['a11y.stagePauseBtn']);
+      syncToggleState(status, effectivePaused);
     }
     if (effectivePaused) {
       stopStageCycle();
@@ -953,7 +951,7 @@
       var effectivePaused = reduced || state.stagePaused;
       status.textContent = dict[effectivePaused ? 'stage.paused' : 'stage.auto'];
       status.disabled = reduced;
-      syncToggleState(status, effectivePaused, dict['a11y.stagePauseBtn']);
+      syncToggleState(status, effectivePaused);
     }
 
     var themeBtn = document.getElementById('theme-toggle');
