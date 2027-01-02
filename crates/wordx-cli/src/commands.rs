@@ -1473,17 +1473,47 @@ pub fn build_outline_report(
     pkg: &DocxPackage,
     part: Option<&str>,
 ) -> Result<OutlineReport, String> {
+    build_outline_report_with_predecoded(pkg, part, None)
+}
+
+pub fn build_outline_report_with_predecoded(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+    predecoded_doc: Option<(&str, &DocumentIndex)>,
+) -> Result<OutlineReport, String> {
     let part_path = resolve_part_path(part);
-    let batch = pkg
-        .read_parts_batch_strings(&[part_path.as_str(), "word/styles.xml"])
-        .map_err(|e| e.to_string())?;
-    let doc_xml = batch
-        .get(&part_path)
-        .ok_or_else(|| format!("missing required OOXML part: {part_path}"))?;
-    let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
-    let style_levels = batch
-        .get("word/styles.xml")
-        .map(|s| parse_styles_heading_levels(s))
+    let owned_doc_xml: String;
+    let owned_idx: DocumentIndex;
+    let (doc_xml, idx, styles_xml) = if part_path == "word/document.xml"
+        && let Some((pre_xml, pre_idx)) = predecoded_doc
+    {
+        let styles = if pkg.has_part("word/styles.xml") {
+            Some(
+                pkg.read_part_string("word/styles.xml")
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        (pre_xml, pre_idx, styles)
+    } else {
+        let mut batch = pkg
+            .read_parts_batch_strings(&[part_path.as_str(), "word/styles.xml"])
+            .map_err(|e| e.to_string())?;
+        owned_doc_xml = batch
+            .remove(&part_path)
+            .ok_or_else(|| format!("missing required OOXML part: {part_path}"))?;
+        owned_idx = if part_path == "word/document.xml" {
+            parse_doc_index_counted(&owned_doc_xml)?
+        } else {
+            parse_part_index_counted(&part_path, &owned_doc_xml)?
+        };
+        let styles = batch.remove("word/styles.xml");
+        (owned_doc_xml.as_str(), &owned_idx, styles)
+    };
+    let style_levels = styles_xml
+        .as_deref()
+        .map(parse_styles_heading_levels)
         .unwrap_or_default();
 
     struct RawHeading {
@@ -1601,17 +1631,37 @@ pub fn build_stats_report_with_filter(
     opts: &StatsOptions,
     filter: Option<&StatsFilterOptions>,
 ) -> Result<(DocStatsReport, Option<FilteredStatsReport>), String> {
-    let batch = pkg
-        .read_parts_batch_strings(&[
-            "word/document.xml",
-            "word/styles.xml",
-            "word/footnotes.xml",
-            "word/endnotes.xml",
-        ])
-        .map_err(|e| e.to_string())?;
-    let doc_xml = batch
-        .get("word/document.xml")
-        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    build_stats_report_with_filter_predecoded(pkg, opts, filter, None)
+}
+
+pub fn build_stats_report_with_filter_predecoded(
+    pkg: &DocxPackage,
+    opts: &StatsOptions,
+    filter: Option<&StatsFilterOptions>,
+    predecoded_doc_xml: Option<&str>,
+) -> Result<(DocStatsReport, Option<FilteredStatsReport>), String> {
+    let mut to_read: Vec<&str> = Vec::with_capacity(4);
+    if predecoded_doc_xml.is_none() {
+        to_read.push("word/document.xml");
+    }
+    for secondary in ["word/styles.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if pkg.has_part(secondary) {
+            to_read.push(secondary);
+        }
+    }
+    let batch = if to_read.is_empty() {
+        BTreeMap::new()
+    } else {
+        pkg.read_parts_batch_strings(&to_read)
+            .map_err(|e| e.to_string())?
+    };
+    let doc_xml = match predecoded_doc_xml {
+        Some(xml) => xml,
+        None => batch
+            .get("word/document.xml")
+            .map(String::as_str)
+            .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?,
+    };
     let styles_xml = batch.get("word/styles.xml").map(String::as_str);
     let fn_xml = batch.get("word/footnotes.xml").map(String::as_str);
     let en_xml = batch.get("word/endnotes.xml").map(String::as_str);
@@ -4772,7 +4822,7 @@ fn collect_lint_issues_from_parts(
     issues
 }
 
-fn build_lint_issues_with_predecoded(
+pub fn build_lint_issues_with_predecoded(
     pkg: &DocxPackage,
     profile: LintProfile,
     pkg_parts: &[String],
@@ -4860,6 +4910,7 @@ fn build_lint_issues_with_context(
     Ok((issues, doc_xml, styles_xml, idx))
 }
 
+#[allow(dead_code)]
 pub fn build_lint_issues(
     pkg: &DocxPackage,
     profile: LintProfile,
@@ -4890,14 +4941,37 @@ pub fn apply_template_inspect(
     pkg: &DocxPackage,
     include_sdt: bool,
 ) -> Result<TemplateInspectReport, String> {
+    apply_template_inspect_with_predecoded(pkg, include_sdt, None)
+}
+
+pub fn apply_template_inspect_with_predecoded(
+    pkg: &DocxPackage,
+    include_sdt: bool,
+    predecoded_doc_xml: Option<&str>,
+) -> Result<TemplateInspectReport, String> {
     let part_names = template_xml_parts(pkg);
-    let name_refs: Vec<&str> = part_names.iter().map(String::as_str).collect();
-    let loaded = pkg
-        .read_parts_batch_strings(&name_refs)
-        .map_err(|e| e.to_string())?;
+    let name_refs: Vec<&str> = part_names
+        .iter()
+        .map(String::as_str)
+        .filter(|&p| !(predecoded_doc_xml.is_some() && p == "word/document.xml"))
+        .collect();
+    let loaded = if name_refs.is_empty() {
+        BTreeMap::new()
+    } else {
+        pkg.read_parts_batch_strings(&name_refs)
+            .map_err(|e| e.to_string())?
+    };
     let part_pairs: Vec<(&str, &str)> = part_names
         .iter()
-        .filter_map(|p| loaded.get(p).map(|xml| (p.as_str(), xml.as_str())))
+        .filter_map(|p| {
+            if p == "word/document.xml"
+                && let Some(doc_xml) = predecoded_doc_xml
+            {
+                Some((p.as_str(), doc_xml))
+            } else {
+                loaded.get(p).map(|xml| (p.as_str(), xml.as_str()))
+            }
+        })
         .collect();
     inspect_templates_in_parts_with_opts(&part_pairs, include_sdt).map_err(|e| e.to_string())
 }
@@ -5589,23 +5663,50 @@ pub fn cmd_comments_list(path: &Path, unresolved_only: bool, json_out: bool) -> 
 }
 
 pub fn detect_package_citations(pkg: &DocxPackage) -> Result<Vec<DetectedCitation>, String> {
-    let batch = pkg
-        .read_parts_batch_strings(&[
-            "word/document.xml",
-            "word/footnotes.xml",
-            "word/endnotes.xml",
-        ])
-        .map_err(|e| e.to_string())?;
+    detect_package_citations_with_predecoded(pkg, None)
+}
+
+pub fn detect_package_citations_with_predecoded(
+    pkg: &DocxPackage,
+    predecoded_doc: Option<(&str, &DocumentIndex)>,
+) -> Result<Vec<DetectedCitation>, String> {
+    let mut to_read: Vec<&str> = Vec::with_capacity(3);
+    if predecoded_doc.is_none() && pkg.has_part("word/document.xml") {
+        to_read.push("word/document.xml");
+    }
+    for secondary in ["word/footnotes.xml", "word/endnotes.xml"] {
+        if pkg.has_part(secondary) {
+            to_read.push(secondary);
+        }
+    }
+    let batch = if to_read.is_empty() {
+        BTreeMap::new()
+    } else {
+        pkg.read_parts_batch_strings(&to_read)
+            .map_err(|e| e.to_string())?
+    };
     let mut out = Vec::new();
     for part_name in [
         "word/document.xml",
         "word/footnotes.xml",
         "word/endnotes.xml",
     ] {
+        if part_name == "word/document.xml"
+            && let Some((doc_xml, doc_idx)) = predecoded_doc
+        {
+            if pkg.has_part("word/document.xml") {
+                out.extend(detect_citations_in_part(part_name, doc_xml, doc_idx));
+            }
+            continue;
+        }
         let Some(xml) = batch.get(part_name) else {
             continue;
         };
-        let idx = DocumentIndex::parse(xml).map_err(|e| e.to_string())?;
+        let idx = if part_name == "word/document.xml" {
+            parse_doc_index_counted(xml)?
+        } else {
+            parse_part_index_counted(part_name, xml)?
+        };
         out.extend(detect_citations_in_part(part_name, xml, &idx));
     }
     Ok(out)

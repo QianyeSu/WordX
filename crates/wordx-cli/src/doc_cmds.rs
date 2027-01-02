@@ -4270,20 +4270,48 @@ pub fn list_math_entries_with_scope(
     part: Option<&str>,
     scope_query: &ScopeQuery,
 ) -> Result<Vec<MathEntry>, String> {
+    list_math_entries_with_scope_predecoded(pkg, part, scope_query, None)
+}
+
+pub fn list_math_entries_with_scope_predecoded(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+    scope_query: &ScopeQuery,
+    predecoded_doc: Option<(&str, &DocumentIndex)>,
+) -> Result<Vec<MathEntry>, String> {
     let part_path = resolve_part_path(part);
-    let xml = pkg
-        .read_part_string(&part_path)
-        .map_err(|e| e.to_string())?;
-    let mut entries = list_math_spans(&xml).map_err(|e| e.to_string())?;
+    let owned_xml: String;
+    let (xml, pre_idx) = if part_path == "word/document.xml"
+        && let Some((doc_xml, doc_idx)) = predecoded_doc
+    {
+        (doc_xml, Some(doc_idx))
+    } else {
+        owned_xml = pkg
+            .read_part_string(&part_path)
+            .map_err(|e| e.to_string())?;
+        (owned_xml.as_str(), None)
+    };
+    let mut entries = list_math_spans(xml).map_err(|e| e.to_string())?;
     if !scope_query.is_empty() {
         let styles_xml = if pkg.has_part("word/styles.xml") {
             pkg.read_part_string("word/styles.xml").ok()
         } else {
             None
         };
-        let idx = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
+        let owned_idx: DocumentIndex;
+        let idx = match pre_idx {
+            Some(cached_idx) => cached_idx,
+            None => {
+                owned_idx = if part_path == "word/document.xml" {
+                    crate::commands::parse_doc_index_counted(xml)?
+                } else {
+                    DocumentIndex::parse(xml).map_err(|e| e.to_string())?
+                };
+                &owned_idx
+            }
+        };
         let allowed: HashSet<usize> = scope_query
-            .resolve(&xml, styles_xml.as_deref(), &idx)
+            .resolve(xml, styles_xml.as_deref(), idx)
             .map_err(|e| e.to_string())?
             .into_iter()
             .collect();

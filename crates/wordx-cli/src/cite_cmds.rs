@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -2918,6 +2919,16 @@ pub fn cmd_cite_prefs_set(
 }
 
 pub fn collect_citation_audit_parts(pkg: &DocxPackage) -> Result<Vec<(String, String)>, String> {
+    Ok(collect_citation_audit_parts_with_predecoded(pkg, None)?
+        .into_iter()
+        .map(|(name, xml)| (name, xml.into_owned()))
+        .collect())
+}
+
+pub fn collect_citation_audit_parts_with_predecoded<'a>(
+    pkg: &DocxPackage,
+    predecoded_doc_xml: Option<&'a str>,
+) -> Result<Vec<(String, Cow<'a, str>)>, String> {
     let mut part_names = Vec::new();
     for fixed in [
         "word/document.xml",
@@ -2943,8 +2954,14 @@ pub fn collect_citation_audit_parts(pkg: &DocxPackage) -> Result<Vec<(String, St
 
     let mut out = Vec::with_capacity(part_names.len());
     for name in part_names {
+        if name == "word/document.xml"
+            && let Some(doc_xml) = predecoded_doc_xml
+        {
+            out.push((name, Cow::Borrowed(doc_xml)));
+            continue;
+        }
         let xml = pkg.read_part_string(&name).map_err(|e| e.to_string())?;
-        out.push((name, xml));
+        out.push((name, Cow::Owned(xml)));
     }
     Ok(out)
 }
@@ -3017,6 +3034,29 @@ pub fn apply_cite_audit_in_library_with_wal_and_options(
     library: Option<&str>,
     options: CitationAuditOptions,
 ) -> Result<(CiteAuditReport, bool), String> {
+    apply_cite_audit_in_library_with_predecoded(
+        pkg,
+        None,
+        explicit_db,
+        config_override,
+        bib_file,
+        collection,
+        library,
+        options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_audit_in_library_with_predecoded(
+    pkg: &DocxPackage,
+    predecoded_doc_xml: Option<&str>,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    collection: Option<&str>,
+    library: Option<&str>,
+    options: CitationAuditOptions,
+) -> Result<(CiteAuditReport, bool), String> {
     let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
     if bib_file.is_some() && explicit_db.is_some() {
         return Err("specify either --db or --bib, not both".to_string());
@@ -3028,10 +3068,10 @@ pub fn apply_cite_audit_in_library_with_wal_and_options(
         );
     }
 
-    let part_pairs = collect_citation_audit_parts(pkg)?;
+    let part_pairs = collect_citation_audit_parts_with_predecoded(pkg, predecoded_doc_xml)?;
     let parts_ref: Vec<(&str, &str)> = part_pairs
         .iter()
-        .map(|(name, xml)| (name.as_str(), xml.as_str()))
+        .map(|(name, xml)| (name.as_str(), xml.as_ref()))
         .collect();
 
     let custom_xml = if pkg.has_part("docProps/custom.xml") {

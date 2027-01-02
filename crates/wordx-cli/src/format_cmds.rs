@@ -1598,9 +1598,23 @@ pub fn cmd_format_styles(path: &Path, json_out: bool) -> Result<(), String> {
 }
 
 pub fn apply_format_fonts(pkg: &DocxPackage) -> Result<FontTableAuditReport, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
+    apply_format_fonts_with_predecoded(pkg, None)
+}
+
+pub fn apply_format_fonts_with_predecoded(
+    pkg: &DocxPackage,
+    predecoded_doc_xml: Option<&str>,
+) -> Result<FontTableAuditReport, String> {
+    let owned_doc_xml: String;
+    let doc_xml = match predecoded_doc_xml {
+        Some(xml) => xml,
+        None => {
+            owned_doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            owned_doc_xml.as_str()
+        }
+    };
     let styles_xml = if pkg.has_part("word/styles.xml") {
         Some(
             pkg.read_part_string("word/styles.xml")
@@ -1629,7 +1643,7 @@ pub fn apply_format_fonts(pkg: &DocxPackage) -> Result<FontTableAuditReport, Str
     audit_font_table(
         ft_xml.as_deref(),
         ft_rels_xml.as_deref(),
-        &doc_xml,
+        doc_xml,
         styles_xml.as_deref(),
         &parts,
     )
