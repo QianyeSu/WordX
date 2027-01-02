@@ -46,7 +46,8 @@ Any code or skill contribution must respect WordX's core architectural invariant
      ./tools/run_ci_checks.sh --locked
      ```
    - Pass `--base-ref origin/main` (e.g. `./tools/run_ci_checks.sh --locked --base-ref origin/main`) to also run PR-diff hygiene checks against `origin/main`.
-   - The script mirrors CI by running formatting (`cargo fmt --all -- --check`), warning-free rustdoc (`RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`), Tier 1 and Tier 2 Clippy across the workspace feature matrix (`--locked`), `fast-test` workspace tests (`RUSTFLAGS="-D warnings" cargo test --locked --profile fast-test --workspace`), and `tools/check_ci_guardrails.py` (self-test, privacy/hygiene checks, and `--cpd`).
+   - The script mirrors CI by running formatting (`cargo fmt --all -- --check`), warning-free rustdoc (`RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`), tier-grouped Tier 1 (`--all-targets`) and Tier 2 (`--lib --bins`) Clippy (`--locked`), `fast-test` workspace tests (`RUSTFLAGS="-D warnings" cargo test --locked --profile fast-test --workspace`), and `tools/check_ci_guardrails.py` (self-test, privacy/hygiene checks, and `--cpd`).
+   - Workspace Cargo features are detected automatically via `cargo metadata --no-deps`: when zero workspace features exist, redundant `--all-features` and `--no-default-features` Clippy passes are skipped; when any workspace crate defines a Cargo feature (or when `--full-feature-matrix` is passed), all Tier 1 passes run consecutively followed by all Tier 2 passes.
    - When adding or updating dependencies in `Cargo.toml`, refresh and commit `Cargo.lock` (for example via `cargo update --workspace` or `./tools/with_ramdisk.sh cargo check --workspace`) before running `--locked` checks.
 
 ## Security Vulnerabilities
