@@ -1073,8 +1073,13 @@ mod tests {
 </w:hdr>"#;
         let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:v="urn:schemas-microsoft-com:vml"
+            xmlns:o="urn:schemas-microsoft-com:office:office">
   <w:attachedTemplate r:id="rIdTpl"/>
+  <a:blip r:link="rIdSetBlip"/>
+  <v:imagedata o:relid="rIdSetVml"/>
   <w:endnotePr/>
 </w:settings>"#;
         let numbering_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1095,6 +1100,7 @@ mod tests {
         let settings_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rIdTpl" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/t.dotm" TargetMode="External"/>
+  <Relationship Id="rIdSetVml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://tracker.example/settings-vml.png" TargetMode="External"/>
 </Relationships>"#;
 
         let ct_scan = PartValidationScan::scan("[Content_Types].xml", ct_xml);
@@ -1225,17 +1231,22 @@ mod tests {
             &rels_parts,
         )
         .unwrap();
-        assert_eq!(scan_sec.is_clean, legacy_sec.is_clean);
-        assert_eq!(
-            scan_sec.macro_or_activex_parts,
-            legacy_sec.macro_or_activex_parts
-        );
-        assert_eq!(scan_sec.external_templates, legacy_sec.external_templates);
-        assert_eq!(
-            scan_sec.external_tracking_links,
-            legacy_sec.external_tracking_links
-        );
-        assert_eq!(scan_sec.findings.len(), legacy_sec.findings.len());
+        assert_eq!(scan_sec, legacy_sec);
         assert!(!scan_sec.is_clean);
+        assert!(scan_sec.findings.iter().any(|f| {
+            f.kind == crate::sanitize::SecurityThreatKind::ExternalTemplate
+                && f.part == "word/settings.xml"
+                && f.rel_id.as_deref() == Some("rIdTpl")
+        }));
+        assert!(scan_sec.findings.iter().any(|f| {
+            f.kind == crate::sanitize::SecurityThreatKind::ExternalTrackingLink
+                && f.part == "word/settings.xml"
+                && f.rel_id.as_deref() == Some("rIdSetBlip")
+        }));
+        assert!(scan_sec.findings.iter().any(|f| {
+            f.kind == crate::sanitize::SecurityThreatKind::ExternalTrackingLink
+                && f.part == "word/settings.xml"
+                && f.rel_id.as_deref() == Some("rIdSetVml")
+        }));
     }
 }
