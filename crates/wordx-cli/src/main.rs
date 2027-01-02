@@ -7317,6 +7317,7 @@ fn run_main() -> u8 {
                     allow_http,
                     configured_sources: cfg.to_csl_source_overrides(),
                     dry_run,
+                    ..Default::default()
                 },
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,

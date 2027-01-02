@@ -119,8 +119,9 @@ pub use csl_styles::{
     RemoteCslStyleEntry, RemoteStyleSearchReport, ResolvedJournalStyle, StyleFetchReport,
     StyleInstallReport, StyleListReport, StyleRemoveReport, StyleSearchReport,
     builtin_catalog_by_slug, builtin_journal_catalog, fetch_csl_style, get_csl_style_info,
-    install_csl_style, list_csl_styles, parse_csl_style_file, parse_csl_style_header,
-    parse_csl_style_header_from_reader, redact_home_path, remove_csl_style, resolve_journal_style,
+    get_csl_style_info_slug_or_uri, install_csl_style, list_csl_styles, parse_csl_style_file,
+    parse_csl_style_header, parse_csl_style_header_from_reader, redact_home_path, remove_csl_style,
+    resolve_journal_style, resolve_journal_style_from_file, resolve_journal_style_slug_or_uri,
     scan_installed_csl_styles, search_csl_styles, search_remote_csl_styles,
 };
 pub use custom_props::{
