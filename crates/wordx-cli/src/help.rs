@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 
 use clap::Command;
@@ -117,4 +118,67 @@ pub(crate) fn render_grouped_root_help(cmd: &Command) -> String {
 pub(crate) fn command_with_grouped_help(cmd: Command) -> Command {
     let rendered = render_grouped_root_help(&cmd);
     cmd.override_help(rendered)
+}
+
+/// Returns `true` when raw CLI arguments (excluding `argv[0]`) will display
+/// top-level help (e.g. `wordx`, `wordx -h`, `wordx --help`, `wordx help`),
+/// allowing normal invocations to skip rendering grouped root help.
+pub(crate) fn requests_root_help<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter().filter(|arg| {
+        !matches!(
+            arg.as_ref().to_str(),
+            Some("--diff" | "--no-backup" | "--ignore-config")
+        )
+    });
+    match iter.next() {
+        None => true,
+        Some(first) => match first.as_ref().to_str() {
+            Some("-h" | "--help") => true,
+            Some("help") => iter.next().is_none(),
+            _ => false,
+        },
+    }
+}
+
+/// Build the root `Command`, lazily attaching grouped root help only when
+/// top-level help is actually requested.
+pub(crate) fn command_for_args<I, S>(cmd: Command, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    if requests_root_help(args) {
+        command_with_grouped_help(cmd)
+    } else {
+        cmd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::requests_root_help;
+
+    #[test]
+    fn requests_root_help_matches_only_top_level_help_invocations() {
+        assert!(requests_root_help::<[&str; 0], _>([]));
+        assert!(requests_root_help(["-h"]));
+        assert!(requests_root_help(["--help"]));
+        assert!(requests_root_help(["help"]));
+        assert!(requests_root_help(["--diff", "--help"]));
+        assert!(requests_root_help(["--no-backup", "-h"]));
+        assert!(requests_root_help(["--ignore-config", "help"]));
+        assert!(requests_root_help(["--ignore-config"]));
+
+        assert!(!requests_root_help(["read", "paper.docx"]));
+        assert!(!requests_root_help(["sync", "--help"]));
+        assert!(!requests_root_help(["help", "sync"]));
+        assert!(!requests_root_help(["help", "table", "widths"]));
+        assert!(!requests_root_help(["--version"]));
+        assert!(!requests_root_help(["-V"]));
+        assert!(!requests_root_help(["--unknown-flag"]));
+    }
 }

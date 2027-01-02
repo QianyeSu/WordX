@@ -5472,7 +5472,10 @@ fn main() -> ExitCode {
 }
 
 fn run_main() -> u8 {
-    let matches = match help::command_with_grouped_help(Cli::command()).try_get_matches() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let matches = match help::command_for_args(Cli::command(), raw_args.iter().skip(1))
+        .try_get_matches_from(&raw_args)
+    {
         Ok(matches) => matches,
         Err(err) => {
             let code = if err.use_stderr() {
@@ -10340,5 +10343,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unified_sync_frontmatter_parses_output_dir_and_word_sync_flags() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "wordx",
+                    "sync",
+                    "frontmatter",
+                    "master.docx",
+                    "ch1.docx",
+                    "ch2.docx",
+                    "--word-sync",
+                    "--output-dir",
+                    "synced_out",
+                ])
+                .unwrap();
+                match cli.command {
+                    Commands::Sync {
+                        action: SyncCmd::Frontmatter(args),
+                    } => {
+                        assert_eq!(args.source, PathBuf::from("master.docx"));
+                        assert_eq!(
+                            args.targets,
+                            vec![PathBuf::from("ch1.docx"), PathBuf::from("ch2.docx")]
+                        );
+                        assert!(args.word_sync);
+                        assert_eq!(args.output_dir, Some(PathBuf::from("synced_out")));
+                    }
+                    _ => panic!("expected Commands::Sync(SyncCmd::Frontmatter)"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
