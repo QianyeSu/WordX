@@ -1450,7 +1450,7 @@
 
   function updateSectionMarks() {
     var maxScroll = getMaxScroll();
-    var offset = 84;
+    var offset = rulerState.topbarH;
     var track = document.getElementById('ruler-track');
     var trackH = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
     var pad = rulerState.pad;
@@ -1467,7 +1467,7 @@
       if (!el || !mark) {
         continue;
       }
-      var top = el.getBoundingClientRect().top + window.scrollY - (i === 0 ? 48 : offset);
+      var top = el.getBoundingClientRect().top + window.scrollY - offset;
       var prog = Math.max(0, Math.min(1, top / maxScroll));
       rulerState.sectionProgs[i] = prog;
       mark.style.setProperty('--prog', prog.toFixed(6));
@@ -1482,7 +1482,7 @@
   }
 
   function updateActiveSection() {
-    var probe = window.scrollY + 140;
+    var probe = window.scrollY + rulerState.topbarH + 8;
     var activeIdx = 0;
     for (var i = 0; i < SECTIONS.length; i++) {
       var el = document.getElementById(SECTIONS[i].id);
